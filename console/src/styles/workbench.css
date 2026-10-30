@@ -189,6 +189,29 @@
   }
 }
 
+/* Decisions. */
+.decision {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.5rem;
+}
+.decision-label {
+  font-size: 0.9375rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.decision-score {
+  font-variant-numeric: tabular-nums;
+}
+.decision-json {
+  margin: 0 0 0.75rem;
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
 /* Forced colors for every view: this file loads last, so these win. */
 @media (forced-colors: active) {
   .gauge span {

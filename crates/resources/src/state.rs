@@ -23,8 +23,52 @@ pub enum Client {
     Model(Arc<Provider>),
 }
 
-/// Clients by (resource, revision), with the wire a model client was built for.
-type Cache = HashMap<(String, i32), (Client, Option<Wire>)>;
+/// Clients by (resource, revision), with the wire a model client was built for, and a
+/// generation per resource that [`Shared::retire`] bumps. A client built from state read before
+/// a retire (a key file since rotated, say) is served once but never cached.
+#[derive(Default)]
+struct Cache {
+    clients: HashMap<(String, i32), (Client, Option<Wire>)>,
+    generations: HashMap<String, u64>,
+}
+
+impl Cache {
+    fn generation(&self, resource: &str) -> u64 {
+        self.generations.get(resource).copied().unwrap_or(0)
+    }
+
+    fn bump(&mut self, resource: &str) {
+        *self.generations.entry(resource.to_owned()).or_insert(0) += 1;
+    }
+
+    /// The decision behind [`Shared::store`]: the client to use, and one to close.
+    fn put(
+        &mut self,
+        key: (String, i32),
+        generation: u64,
+        client: Client,
+        wire: Option<Wire>,
+    ) -> (Client, Option<Client>) {
+        use std::collections::hash_map::Entry;
+        // Retired since the build began, or a newer revision is cached: serve without caching.
+        if self.generation(&key.0) != generation
+            || self.clients.keys().any(|(id, rev)| *id == key.0 && *rev > key.1)
+        {
+            return (client, None);
+        }
+        match self.clients.entry(key) {
+            Entry::Occupied(e) if e.get().1 == wire => (e.get().0.clone(), Some(client)),
+            Entry::Occupied(mut e) => {
+                e.insert((client.clone(), wire));
+                (client, None)
+            }
+            Entry::Vacant(e) => {
+                e.insert((client.clone(), wire));
+                (client, None)
+            }
+        }
+    }
+}
 
 pub struct Shared {
     pub kernel: Kernel,
@@ -49,7 +93,7 @@ impl Shared {
         let slots = l.model_max_concurrency;
         let queue = slots + l.model_queue_depth;
         Arc::new(Self {
-            clients: Mutex::new(HashMap::new()),
+            clients: Mutex::new(Cache::default()),
             queue: Arc::new(Semaphore::new(queue)),
             slots: Arc::new(Semaphore::new(slots)),
             tracker: TaskTracker::new(),
@@ -67,9 +111,13 @@ impl Shared {
         cfg: &ResourceConfig,
     ) -> Result<Client, ApiError> {
         let key = (resource.to_owned(), revision);
-        if let Some((c, _)) = self.lock().get(&key) {
-            return Ok(c.clone());
-        }
+        let generation = {
+            let cache = self.lock();
+            if let Some((c, _)) = cache.clients.get(&key) {
+                return Ok(c.clone());
+            }
+            cache.generation(resource)
+        };
         let client = match cfg {
             ResourceConfig::Sql(c) => Client::Pool(pool(&self.kernel, &c.database_url)?),
             ResourceConfig::Vector(c) => Client::Pool(pool(&self.kernel, &c.database_url)?),
@@ -77,7 +125,7 @@ impl Shared {
                 return Err(ApiError::internal("model clients come from model_client"));
             }
         };
-        Ok(self.store(key, client, None))
+        Ok(self.store(key, generation, client, None))
     }
 
     /// Provider for one model revision and the wire it resolved to at admission. A cached
@@ -90,14 +138,25 @@ impl Shared {
         timeout: Duration,
     ) -> Result<Arc<Provider>, ApiError> {
         let key = (resource.to_owned(), revision);
-        if let Some((Client::Model(p), Some(w))) = self.lock().get(&key)
-            && w == wire
-        {
-            return Ok(p.clone());
-        }
+        // Read before the build, which reads the credential: a retire during the build (a
+        // connection edit after a key rotation) keeps this client out of the cache.
+        let generation = {
+            let cache = self.lock();
+            if let Some((Client::Model(p), Some(w))) = cache.clients.get(&key)
+                && w == wire
+            {
+                return Ok(p.clone());
+            }
+            cache.generation(resource)
+        };
         let provider =
             Arc::new(Provider::build(wire, timeout, &self.kernel.config.connection_secrets_dir).await?);
-        match self.store(key, Client::Model(provider.clone()), Some(wire.clone())) {
+        match self.store(
+            key,
+            generation,
+            Client::Model(provider.clone()),
+            Some(wire.clone()),
+        ) {
             Client::Model(kept) => Ok(kept),
             Client::Pool(_) => Ok(provider),
         }
@@ -106,38 +165,24 @@ impl Shared {
     /// Cache a client built outside the lock and return the one to use. When a racing build
     /// already cached one for the same wire (always, for a pool), the first stays and the new
     /// one is dropped (a pool is closed); a model client built for a different wire replaces it.
-    fn store(&self, key: (String, i32), client: Client, wire: Option<Wire>) -> Client {
-        use std::collections::hash_map::Entry;
-        let (dropped, kept) = {
-            let mut map = self.lock();
-            // A newer revision already cached means this one was retired; serve without caching.
-            if map.keys().any(|(id, rev)| *id == key.0 && *rev > key.1) {
-                return client;
-            }
-            match map.entry(key) {
-                Entry::Occupied(e) if e.get().1 == wire => (client, e.get().0.clone()),
-                Entry::Occupied(mut e) => {
-                    e.insert((client.clone(), wire));
-                    return client;
-                }
-                Entry::Vacant(e) => {
-                    e.insert((client.clone(), wire));
-                    return client;
-                }
-            }
-        };
-        if let Client::Pool(p) = dropped {
+    /// A client built under an older `generation` is returned without being cached.
+    fn store(&self, key: (String, i32), generation: u64, client: Client, wire: Option<Wire>) -> Client {
+        let (kept, dropped) = self.lock().put(key, generation, client, wire);
+        if let Some(Client::Pool(p)) = dropped {
             self.tracker.spawn(async move { p.close().await });
         }
         kept
     }
 
     /// Drop cached clients for a resource after disable, revision or an edit of its
-    /// connection. In-flight work keeps its own handle and finishes within its deadline; pools
-    /// close once their connections return.
+    /// connection, and bump its generation so a build already under way is not cached. In-flight
+    /// work keeps its own handle and finishes within its deadline; pools close once their
+    /// connections return.
     pub fn retire(&self, resource: &str) {
         let retired: Vec<Client> = {
-            let mut map = self.lock();
+            let mut cache = self.lock();
+            cache.bump(resource);
+            let map = &mut cache.clients;
             let keys: Vec<_> = map.keys().filter(|(id, _)| id == resource).cloned().collect();
             keys.into_iter()
                 .filter_map(|k| map.remove(&k))
@@ -184,5 +229,33 @@ pub fn db_kind(e: &sqlx::Error) -> String {
         sqlx::Error::Protocol(_) => "protocol".into(),
         sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => "decode".into(),
         _ => "other".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool() -> Client {
+        Client::Pool(
+            PgPoolOptions::new()
+                .connect_lazy("postgres://unused@127.0.0.1:1/x")
+                .expect("lazy pool"),
+        )
+    }
+
+    /// A client built before a retire (it may hold a rotated-out key) is served but not cached.
+    #[tokio::test]
+    async fn a_build_that_spans_a_retire_is_not_cached() {
+        let mut cache = Cache::default();
+        let key = ("res".to_owned(), 1);
+        let before = cache.generation("res");
+        cache.bump("res");
+        let (_, dropped) = cache.put(key.clone(), before, pool(), None);
+        assert!(dropped.is_none());
+        assert!(cache.clients.is_empty(), "stale build cached");
+        let (_, dropped) = cache.put(key, cache.generation("res"), pool(), None);
+        assert!(dropped.is_none());
+        assert_eq!(cache.clients.len(), 1, "a build after the retire is cached");
     }
 }

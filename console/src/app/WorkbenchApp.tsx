@@ -13,6 +13,7 @@ import { sqlChoices, SqlPanel } from './SqlPanel.tsx';
 import { corpusChoices, SearchPanel } from './SearchPanel.tsx';
 import { GeneratePanel, modelChoices } from './GeneratePanel.tsx';
 import { AnswerPanel } from './AnswerPanel.tsx';
+import { DecidePanel, decideChoices } from './DecidePanel.tsx';
 
 const TABS = [
   {
@@ -23,6 +24,7 @@ const TABS = [
   { id: 'sql', label: 'SQL', has: (r: AppResource[]) => sqlChoices(r).length > 0 },
   { id: 'search', label: 'Search', has: (r: AppResource[]) => corpusChoices(r).length > 0 },
   { id: 'generate', label: 'Generate', has: (r: AppResource[]) => modelChoices(r).length > 0 },
+  { id: 'decide', label: 'Decide', has: (r: AppResource[]) => decideChoices(r).length > 0 },
 ] as const;
 type TabId = (typeof TABS)[number]['id'];
 
@@ -172,6 +174,7 @@ export function WorkbenchApp() {
             {t.id === 'sql' && <SqlPanel resources={app.resources} />}
             {t.id === 'search' && <SearchPanel resources={app.resources} />}
             {t.id === 'generate' && <GeneratePanel resources={app.resources} />}
+            {t.id === 'decide' && <DecidePanel resources={app.resources} />}
             {t.id === 'answer' && <AnswerPanel resources={app.resources} />}
           </section>
         ))}

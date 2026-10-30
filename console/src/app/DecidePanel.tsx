@@ -1,0 +1,164 @@
+/**
+ * Workbench: one typed decision. The app view does not say which output contract a resource
+ * has, so the result renders by its shape: text as a label, a number as a score, anything else as
+ * JSON. Every value renders as text, never as markup.
+ */
+import { useState } from 'preact/hooks';
+import { useAction } from '../lib/hooks.ts';
+import { billing, count, dollars } from '../lib/format.ts';
+import type { AppDecideOutput, AppResource, DecideResult } from '../lib/types.ts';
+import { ActionStatus, Empty, RequestId } from '../components/State.tsx';
+import { submitOnModEnter } from '../components/Controls.tsx';
+import { ModelSelect } from './GeneratePanel.tsx';
+import { runDecide } from './calls.ts';
+
+export function decideChoices(resources: AppResource[]): AppResource[] {
+  return resources.filter((r) => r.kind === 'model' && r.operations.includes('model.decide'));
+}
+
+const INVALID = 'The model’s answer did not match the contract; it was still charged.';
+
+type Kind = AppDecideOutput['kind'] | undefined;
+
+/** The kind to render: the resource's contract when the server sent it, else the value's shape. */
+function kindOf(kind: Kind, v: unknown): Kind {
+  if (kind) return kind;
+  if (typeof v === 'string') return 'label';
+  if (typeof v === 'number') return 'score';
+  return 'json';
+}
+
+/** Short text for the live region. */
+function summary(v: unknown, kind: Kind): string {
+  const k = kindOf(kind, v);
+  if (k === 'label') return `Decision: ${String(v)}`;
+  if (k === 'score') return `Score ${String(v)}`;
+  return 'Decision returned as JSON';
+}
+
+function Result({ value, kind }: { value: unknown; kind: Kind }) {
+  const k = kindOf(kind, value);
+  if (k === 'label' && typeof value === 'string')
+    return (
+      <p class="decision">
+        <span class="dim">Label</span> <span class="badge badge-ok decision-label">{value}</span>
+      </p>
+    );
+  if (k === 'score' && typeof value === 'number') {
+    const inRange = value >= 0 && value <= 1;
+    return (
+      <p class="decision">
+        <span class="dim">Score</span> <strong class="decision-score">{value}</strong>
+        {inRange && (
+          <span class="gauge" aria-hidden="true">
+            <span style={{ inlineSize: `${Math.max(2, value * 100)}%` }} />
+          </span>
+        )}
+      </p>
+    );
+  }
+  return (
+    <>
+      <p class="decision">
+        <span class="dim">JSON</span>
+      </p>
+      <pre class="stream-text decision-json">{JSON.stringify(value, null, 2)}</pre>
+    </>
+  );
+}
+
+function Usage({ r }: { r: DecideResult }) {
+  const u = r.usage;
+  return (
+    <dl class="facts facts-inline">
+      <div>
+        <dt>Billing</dt>
+        <dd>{u.state ? billing(u.state) : 'Not reported. Check the request status.'}</dd>
+      </div>
+      {u.input_tokens != null && (
+        <div>
+          <dt>Tokens</dt>
+          <dd>
+            {count(u.input_tokens)} in, {count(u.output_tokens ?? 0)} out
+            {u.cost_micros != null && `, ${dollars(u.cost_micros)}`}
+          </dd>
+        </div>
+      )}
+    </dl>
+  );
+}
+
+export function DecidePanel({ resources }: { resources: AppResource[] }) {
+  const models = decideChoices(resources);
+  const [model, setModel] = useState(models[0]?.id ?? '');
+  const [state, run] = useAction((id: string, input: string, context: string) => runDecide(id, input, context));
+  if (models.length === 0)
+    return (
+      <Empty>
+        <p>No decision model is granted to you through this app.</p>
+      </Empty>
+    );
+  const selected = models.some((m) => m.id === model) ? model : (models[0]?.id ?? '');
+  const kind = models.find((m) => m.id === selected)?.decide_output?.kind;
+  const invalid = state.status === 'error' && state.error.code === 'decision_invalid' ? state.error : null;
+  return (
+    <>
+      <h2>Decide</h2>
+      <p class="small">
+        The model returns a label, a score or JSON, checked against the contract its operator set. Each run is a new paid call,
+        and an answer that fails the check is still charged.
+      </p>
+      <form
+        class="form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const f = new FormData(e.currentTarget);
+          void run(selected, String(f.get('input') ?? ''), String(f.get('context') ?? '').trim());
+        }}
+      >
+        <label class="field">
+          <span>Input</span>
+          <textarea name="input" rows={4} required maxLength={20000} onKeyDown={submitOnModEnter} aria-describedby="dec-keys" />
+          <small id="dec-keys">Ctrl+Enter or ⌘+Enter runs it.</small>
+        </label>
+        <label class="field">
+          <span>Context (optional)</span>
+          <textarea name="context" rows={3} maxLength={20000} onKeyDown={submitOnModEnter} />
+          <small>Background the model reads before the input.</small>
+        </label>
+        <div class="form-row">
+          <ModelSelect models={models} value={selected} onChange={setModel} />
+        </div>
+        <div class="form-actions">
+          <button class="button button-primary" type="submit" disabled={state.status === 'pending'}>
+            {state.status === 'pending' ? 'Deciding…' : 'Decide'}
+          </button>
+        </div>
+      </form>
+      <div aria-live="polite">
+        {invalid && (
+          <div class="notice notice-warn">
+            <p class="notice-title">{INVALID}</p>
+            <p class="notice-meta">
+              <span>
+                Code <code>{invalid.code}</code>
+              </span>
+              <RequestId id={invalid.requestId} />
+            </p>
+          </div>
+        )}
+      </div>
+      <ActionStatus
+        state={invalid ? { status: 'idle' } : state}
+        pending="Deciding"
+        announce={(r) => summary(r.result, kind)}
+        success={(r) => (
+          <>
+            <Result value={r.result} kind={kind} />
+            <Usage r={r} />
+          </>
+        )}
+      />
+    </>
+  );
+}

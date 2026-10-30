@@ -1,4 +1,4 @@
-//! Paid admission shared by generate, embed and the query embedding inside vector search.
+//! Paid admission shared by generate, embed, decide and the query embedding inside vector search.
 //! Order: shutdown and queue gate, disk pressure, key window, then a transaction that
 //! authorizes the paid operation, records the request and reserves; then a run slot,
 //! dispatch intent, provider.
@@ -131,6 +131,17 @@ pub async fn reserve_in(
         return Err(ApiError::new(Code::UnsupportedCapability));
     }
     check(model)?;
+    // A decision's output cap and prompt come from the resource, so its estimate is known only
+    // once the revision is loaded. A decide call on a revision without a decide configuration
+    // is refused here, before anything is reserved.
+    let (max_tokens, input_chars) = match (spec.op, &model.decide) {
+        (Operation::ModelDecide, Some(d)) => (
+            d.max_tokens(state.kernel.config.limits.model_max_output_tokens),
+            spec.input_chars + d.system_prompt().chars().count(),
+        ),
+        (Operation::ModelDecide, None) => return Err(ApiError::new(Code::UnsupportedCapability)),
+        _ => (spec.max_tokens, spec.input_chars),
+    };
     let wire = connection::resolve(conn, model).await?;
     let provider = state
         .model_client(
@@ -150,8 +161,8 @@ pub async fn reserve_in(
         operation: spec.op.as_str(),
         key,
         request_hash: hash.clone(),
-        est_tokens: estimate_tokens(spec.input_chars, spec.max_tokens),
-        est_output: i64::from(spec.max_tokens),
+        est_tokens: estimate_tokens(input_chars, max_tokens),
+        est_output: i64::from(max_tokens),
         pricing: model.pricing,
     };
     Ok(match reserve(conn, r, &state.kernel).await? {

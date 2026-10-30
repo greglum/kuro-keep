@@ -1,9 +1,10 @@
 /**
  * Create a model resource or a new revision of one. It uses a connection (offered only when the
  * connection serves every checked capability) or inline settings. With a connection the saved
- * config carries no provider, region or endpoint: those live on the connection. A resource needs
- * pricing unless its connection allows private networks and sends no key (a local server, say):
- * a key or a public address means the provider can charge.
+ * config carries no provider, region or endpoint: those live on the connection. Pricing follows
+ * the server's rule (`pricingRule.ts`): required unless the connection is an OpenAI-compatible one
+ * that allows private networks, sends no key and reaches only private addresses; always required
+ * for inline Bedrock. For a host name the server decides on save, and its refusal shows as is.
  */
 import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
@@ -13,11 +14,15 @@ import type { Connection, Resource } from '../lib/types.ts';
 import { ActionStatus } from '../components/State.tsx';
 import { presetOf, supports } from './connectionPresets.ts';
 import { modelSettings } from './catalog.ts';
+import { pricingRule, type PricingRule } from './pricingRule.ts';
+import { DecideFields } from './DecideFields.tsx';
+import { buildOutput, draftOf } from './decideContract.ts';
 
-type Cap = 'model.generate' | 'model.embed';
+type Cap = 'model.generate' | 'model.embed' | 'model.decide';
 const CAPS: { id: Cap; label: string }[] = [
   { id: 'model.generate', label: 'Generate text' },
   { id: 'model.embed', label: 'Embeddings' },
+  { id: 'model.decide', label: 'Decisions' },
 ];
 
 const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
@@ -25,8 +30,14 @@ const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
 const micros = (usd: string) => Math.round(Number(usd) * 1_000_000);
 const usd = (m: number | undefined) => (m == null ? '' : String(m / 1_000_000));
 
-/** Only an unauthenticated connection to a private network may serve unpriced models. */
-const pricingExempt = (c: Connection) => c.allow_private_network && c.auth.kind === 'none';
+/** Why pricing is required or not, shown above the price fields. */
+const PRICING_NOTE: Record<PricingRule, string> = {
+  required:
+    'Required because this connection sends a key, reaches a public address or goes to a paid provider. Only an OpenAI-compatible connection to a private address without a key may serve unpriced models.',
+  server:
+    'This connection names its server by host name. When you save, the server looks it up: if it resolves only to private addresses, pricing is optional; if not, the save is refused with the reason.',
+  optional: 'Optional: this connection reaches a private address without a key.',
+};
 
 /** The connection list failed to load: say so, with a way to load it again. */
 export function ConnectionsFailed({ retry }: { retry: () => void }) {
@@ -66,6 +77,8 @@ export function ModelResourceForm({
   const [connId, setConnId] = useState(m.connection ?? '');
   const [provider, setProvider] = useState<'bedrock' | 'http_fixture'>(m.provider ?? 'bedrock');
   const [problem, setProblem] = useState('');
+  const [decide, setDecide] = useState(() => draftOf(m.decide?.output));
+  const [tried, setTried] = useState(false);
   const [state, run] = useAction(
     (body: Record<string, unknown>) => {
       const path = existing ? `/admin/resources/${encodeURIComponent(existing.id)}/revisions` : '/admin/resources';
@@ -76,13 +89,16 @@ export function ModelResourceForm({
   const formId = existing ? `mrev-${existing.id}` : `mnew-${capability}`;
   const usable = connections.filter((c) => caps.every((cap) => supports(c, cap)));
   const chosen = usable.find((c) => c.id === connId);
-  const needsPricing = source === 'connection' && chosen !== undefined && !pricingExempt(chosen);
+  const rule: PricingRule | null =
+    source === 'inline' ? (provider === 'bedrock' ? 'required' : null) : chosen ? pricingRule(chosen) : null;
+  const needsPricing = rule === 'required';
 
   const toggleCap = (cap: Cap, on: boolean) => setCaps(on ? [...caps, cap] : caps.filter((c) => c !== cap));
 
   const submit = (form: HTMLFormElement) => {
     const f = new FormData(form);
     const fail = (msg: string) => setProblem(msg);
+    setTried(true);
     if (caps.length === 0) return fail('Choose at least one capability.');
     const config: Record<string, unknown> = {};
     if (source === 'connection') {
@@ -100,13 +116,23 @@ export function ModelResourceForm({
         version: text(f, 'embed_version'),
         dimensions: Number(text(f, 'embed_dimensions')),
       };
+    if (caps.includes('model.decide')) {
+      const built = buildOutput(decide);
+      if (built.error) return fail(built.error);
+      const cap = text(f, 'decide_max_tokens');
+      config['decide'] = { model: text(f, 'decide_model'), ...(cap ? { max_tokens: Number(cap) } : {}), output: built.output };
+    }
     const input = text(f, 'price_in');
     const output = text(f, 'price_out');
     if (input || output) {
       if (!input || !output) return fail('Pricing needs both the input and the output price.');
       config['pricing'] = { input_micros_per_mtok: micros(input), output_micros_per_mtok: micros(output) };
     } else if (needsPricing)
-      return fail('This connection sends a key or reaches public addresses, so the resource needs pricing.');
+      return fail(
+        source === 'inline'
+          ? 'An inline Bedrock resource needs pricing.'
+          : 'This connection sends a key, reaches a public address or goes to a paid provider, so the resource needs pricing.',
+      );
     const timeout = text(f, 'timeout_secs');
     if (timeout) config['timeout_secs'] = Number(timeout);
     setProblem('');
@@ -235,12 +261,22 @@ export function ModelResourceForm({
           </label>
         </div>
       )}
-      <fieldset class="field">
-        <legend>Pricing, USD per million tokens{needsPricing ? '' : ' (optional)'}</legend>
-        {needsPricing && (
+      {caps.includes('model.decide') && (
+        <DecideFields
+          formId={formId}
+          draft={decide}
+          onChange={setDecide}
+          model={m.decide?.model ?? ''}
+          maxTokens={m.decide?.max_tokens}
+          submitted={tried}
+        />
+      )}
+      <fieldset class="field" aria-describedby={rule ? `${formId}-pricing` : undefined}>
+        <legend>Pricing, USD per million tokens{rule === 'required' || rule === 'server' ? '' : ' (optional)'}</legend>
+        {rule && (
           <p class="small" id={`${formId}-pricing`}>
-            Required because this connection sends a key or reaches public addresses. Only a private connection without a key may
-            serve unpriced models. Calls are charged to each app’s allowance at these prices.
+            {source === 'inline' ? 'Required: Bedrock is a paid service.' : PRICING_NOTE[rule]} Calls are charged to each app’s
+            allowance at these prices.
           </p>
         )}
         <div class="form-row">

@@ -17,14 +17,17 @@ pub enum Operation {
     ModelGenerate,
     #[serde(rename = "model.embed")]
     ModelEmbed,
+    #[serde(rename = "model.decide")]
+    ModelDecide,
 }
 
 impl Operation {
-    pub const ALL: [Operation; 4] = [
+    pub const ALL: [Operation; 5] = [
         Self::SqlQuery,
         Self::VectorSearch,
         Self::ModelGenerate,
         Self::ModelEmbed,
+        Self::ModelDecide,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -33,6 +36,7 @@ impl Operation {
             Self::VectorSearch => "vector.search",
             Self::ModelGenerate => "model.generate",
             Self::ModelEmbed => "model.embed",
+            Self::ModelDecide => "model.decide",
         }
     }
 
@@ -45,7 +49,7 @@ impl Operation {
         match self {
             Self::SqlQuery => "sql",
             Self::VectorSearch => "vector",
-            Self::ModelGenerate | Self::ModelEmbed => "model",
+            Self::ModelGenerate | Self::ModelEmbed | Self::ModelDecide => "model",
         }
     }
 }

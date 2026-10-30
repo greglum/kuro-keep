@@ -11,7 +11,7 @@ use sqlx::postgres::PgPoolOptions;
 
 use crate::{
     config::{ProviderKind, ResourceConfig, is_ident, load_revision, model_timeout},
-    model::{EmbedRequest, Provider, Wire},
+    model::{EmbedPurpose, EmbedRequest, Provider, Wire},
     vector::vector_literal,
 };
 
@@ -141,6 +141,7 @@ pub async fn load_corpus(
                 inputs,
                 dimensions: embed.dimensions,
                 request_hash: format!("loader:{}", spec.corpus),
+                purpose: EmbedPurpose::Document,
             };
             let out = provider
                 .embed(req)

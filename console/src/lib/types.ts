@@ -3,6 +3,7 @@
  * (migrations/0001_control.sql) and docs/ARCHITECTURE.md. Optional fields are ones the console
  * shows when present and leaves out when the server does not send them.
  */
+import type { StreamUsage } from './stream.ts';
 
 export interface Me {
   principal: { id: string; display_name?: string | null; issuer?: string; subject?: string };
@@ -52,8 +53,14 @@ export interface Release {
 }
 
 export type ResourceKind = 'sql' | 'vector' | 'model';
-export type Operation = 'sql.query' | 'vector.search' | 'model.generate' | 'model.embed';
-export const OPERATIONS: Operation[] = ['sql.query', 'vector.search', 'model.generate', 'model.embed'];
+export type Operation = 'sql.query' | 'vector.search' | 'model.generate' | 'model.embed' | 'model.decide';
+export const OPERATIONS: Operation[] = ['sql.query', 'vector.search', 'model.generate', 'model.embed', 'model.decide'];
+
+/** A decision resource's output contract (`decide.output` in a model resource's config). */
+export type DecideOutput = { kind: 'label'; labels: string[] } | { kind: 'score' } | { kind: 'json'; schema: unknown };
+
+/** What an app sees of that contract: the kind, and the labels for a label decision. */
+export type AppDecideOutput = { kind: 'label'; labels: string[] } | { kind: 'score' } | { kind: 'json' };
 
 /** A credential as the server shows it: the reference and whether it resolves. Never a value. */
 export interface CredentialView {
@@ -80,8 +87,9 @@ export function credentialsOf(r: Resource): [string, CredentialView][] {
   );
 }
 
-export type ConnectionProtocol = 'openai_compatible' | 'bedrock';
-export type ConnectionPreset = 'openai' | 'azure_openai' | 'ollama' | 'vllm' | 'hf_tgi' | 'hf_tei';
+export type ConnectionProtocol = 'openai_compatible' | 'bedrock' | 'anthropic' | 'gemini' | 'cohere';
+export type ConnectionPreset =
+  'openai' | 'azure_openai' | 'ollama' | 'vllm' | 'hf_tgi' | 'hf_tei' | 'anthropic' | 'gemini_api' | 'vertex_ai' | 'cohere';
 export type AuthKind = 'none' | 'bearer' | 'api_key_header';
 
 /** How a model resource reaches a provider. The secret is a reference shown as `{ref, set}`. */
@@ -221,6 +229,8 @@ export interface AppResource {
   operations: Operation[];
   sql_operations?: SqlOperation[];
   corpora?: { id: string; name?: string }[];
+  /** The output kind of a decision model (labels too), sent with `model.decide`. */
+  decide_output?: AppDecideOutput;
 }
 
 export interface AppInfo {
@@ -251,4 +261,11 @@ export interface VectorMatch {
 export interface VectorResult {
   matches: VectorMatch[];
   request_id?: string;
+}
+
+/** A decision: a label (string), a score (number in [0, 1]) or JSON matching the resource's schema. */
+export interface DecideResult {
+  request_id: string;
+  result: unknown;
+  usage: StreamUsage;
 }

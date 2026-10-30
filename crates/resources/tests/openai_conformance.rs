@@ -14,8 +14,11 @@ use common::{
 };
 use serde_json::{Value, json};
 
+/// `model_timeout_secs` below: the provider read timeout and the request deadline.
+const MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn budget_env_tune(l: &mut kernel::config::Limits) {
-    l.model_timeout_secs = 2;
+    l.model_timeout_secs = MODEL_TIMEOUT.as_secs();
     l.request_timeout_secs = 10;
 }
 
@@ -96,13 +99,17 @@ async fn azure_and_bearer_presets_stream_and_settle_with_provider_usage() {
     assert_eq!(chat.body["model"], "fixture-chat");
     assert_eq!(seen[1].body["dimensions"], 16, "azure sends dimensions");
 
-    // Bearer auth through a preset that does not send dimensions (the fixture defaults to 8),
-    // addressed by hostname so the request goes through the egress resolver and is allowed.
+    // Bearer auth through a preset that does not send dimensions (the fixture defaults to 8).
+    // A credential over http is allowed only to a loopback IP literal, never to a name.
     let (origin, rec) = openai_server().await;
     let by_name = origin.replace("127.0.0.1", "localhost");
     let token = e.secret_value("vllm-token", "vllm-test-token");
     let mut conn = private(&format!("{by_name}/v1"));
     conn["auth"] = json!({ "kind": "bearer", "secret": token });
+    let (s, v) = e.create_connection(conn.clone()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    conn["id"] = json!(unique("c-"));
+    conn["base_url"] = json!(format!("{origin}/v1"));
     let res = e.connected_model(conn, model(8)).await;
     let (s, v) = e.embed(&res, &["hello"]).await;
     assert_eq!(
@@ -121,6 +128,22 @@ async fn azure_and_bearer_presets_stream_and_settle_with_provider_usage() {
     assert_eq!(seen[0].api_version, None);
     assert_eq!(seen[1].body["max_tokens"], 16, "vllm keeps max_tokens");
     assert!(seen[1].body.get("max_completion_tokens").is_none());
+
+    // An unpriced call on a keyless private connection, addressed by name: admitted under the
+    // pricing exemption, it connects through the private-only resolver, which allows loopback.
+    // An app with a cost limit refuses unpriced calls, so the limit is lifted first.
+    e.budget(1_000_000, None, 50).await;
+    let mut unpriced = model(8);
+    unpriced.as_object_mut().unwrap().remove("pricing");
+    let res = e
+        .connected_model(private(&format!("{by_name}/v1")), unpriced)
+        .await;
+    let (s, v) = e.embed(&res, &["hello"]).await;
+    assert_eq!(
+        (s, v["usage"]["state"].as_str()),
+        (StatusCode::OK, Some("settled")),
+        "{v}"
+    );
 }
 
 #[tokio::test]
@@ -138,11 +161,23 @@ async fn provider_failures_after_sending_are_unresolved() {
         ("[[finish-error]] x", "provider_error"),
         ("[[no-usage]] x", "no_usage"),
         // A hang ends at whichever fires first, the provider read timeout or the request
-        // deadline; both leave the charge unresolved.
+        // deadline (both `MODEL_TIMEOUT`); either leaves the charge unresolved.
         ("[[hang]] x", "deadline|provider_error"),
     ];
     for (i, (prompt, reason)) in cases.into_iter().enumerate() {
+        let started = std::time::Instant::now();
         let (s, events, id) = e.generate(&res, prompt).await;
+        let elapsed = started.elapsed();
+        let deltas = events.iter().filter(|(n, _)| n == "delta").count();
+        // The hang waited out the timeout without output; a mid-stream failure streamed first
+        // and ended well before it, so the two are not the same failure.
+        if prompt.contains("[[hang]]") {
+            assert!(elapsed >= MODEL_TIMEOUT, "{prompt}: ended after {elapsed:?}");
+            assert_eq!(deltas, 0, "{prompt}: {events:?}");
+        } else if prompt.contains("[[fail-mid]]") {
+            assert!(elapsed < MODEL_TIMEOUT, "{prompt}: took {elapsed:?}");
+            assert!(deltas > 0, "{prompt}: {events:?}");
+        }
         assert_eq!(s, StatusCode::OK, "{prompt}");
         // A stream that ends normally without usage is `done` for the client, `unresolved`
         // in the ledger.

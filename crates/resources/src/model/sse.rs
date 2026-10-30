@@ -1,6 +1,7 @@
-//! Server-sent events from an OpenAI-compatible `chat/completions` stream, mapped to provider
-//! events. Each `data:` line holds one chunk: `choices[0].delta.content` becomes a delta and
-//! `usage` (sent last when `stream_options.include_usage` is set) becomes usage. `[DONE]` ends
+//! Server-sent events mapped to provider events. The reader (`events_with`) splits lines and
+//! enforces the size caps; a `Dialect` maps lines to events for one wire protocol. The OpenAI
+//! dialect is here: each `data:` line holds one chunk, `choices[0].delta.content` becomes a delta
+//! and `usage` (sent last when `stream_options.include_usage` is set) becomes usage. `[DONE]` ends
 //! the stream. Other SSE fields and comments are ignored. Usage is never synthesized: a stream
 //! that ends without it is recorded `unresolved` by the caller.
 
@@ -10,6 +11,46 @@ use futures::StreamExt;
 use serde_json::Value;
 
 use super::{EventStream, ProviderError, ProviderEvent, body_error};
+
+pub type Item = Result<ProviderEvent, ProviderError>;
+
+/// One wire protocol's event mapping. `line` sees every line (newline included); `end` runs once
+/// when the body ends cleanly, for protocols whose stream has no end marker. Within one call,
+/// events go in the order delta, usage, then `Done` or an error: the reader stops after either.
+pub trait Dialect: Send + 'static {
+    fn line(&mut self, line: &[u8]) -> Vec<Item>;
+    fn end(&mut self) -> Vec<Item> {
+        Vec::new()
+    }
+}
+
+/// The JSON of a `data:` line; `None` for other SSE fields, comments and blank lines.
+pub fn data(line: &[u8]) -> Option<Result<Value, ProviderError>> {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return Some(Err(ProviderError::ambiguous("provider event is not UTF-8")));
+    };
+    let data = text.trim().strip_prefix("data:")?.trim();
+    Some(serde_json::from_str(data).map_err(|_| ProviderError::ambiguous("invalid provider event")))
+}
+
+/// A non-negative token count. Some providers send counts as JSON doubles (`5.0`).
+pub fn count(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| {
+            v.as_f64()
+                .filter(|f| f.fract() == 0.0 && *f <= 1e15)
+                .map(|f| f as i64)
+        })
+        .filter(|n| *n >= 0)
+}
+
+struct OpenAiDialect;
+
+impl Dialect for OpenAiDialect {
+    fn line(&mut self, line: &[u8]) -> Vec<Item> {
+        parse_line(line)
+    }
+}
 
 /// Finish reasons that end a choice normally, including TGI's legacy `eos_token` and
 /// `stop_sequence`. Anything else (an `error` or `abort` some servers send) means the provider
@@ -25,7 +66,7 @@ const NORMAL_FINISH: &[&str] = &[
 ];
 
 /// Events in one line, in order: delta, finish failure, usage, done.
-pub fn parse_line(line: &[u8]) -> Vec<Result<ProviderEvent, ProviderError>> {
+pub fn parse_line(line: &[u8]) -> Vec<Item> {
     let Ok(text) = std::str::from_utf8(line) else {
         return vec![Err(ProviderError::ambiguous("provider event is not UTF-8"))];
     };
@@ -85,24 +126,33 @@ pub fn stream_cap(max_tokens: u32) -> usize {
         .min(16 << 20)
 }
 
-struct Reader<S> {
+struct Reader<S, D> {
     bytes: S,
     buf: Vec<u8>,
-    pending: VecDeque<Result<ProviderEvent, ProviderError>>,
+    pending: VecDeque<Item>,
     finished: bool,
+    ended: bool,
     /// Bytes still allowed; a stream past its cap is ambiguous (the request arrived).
     budget: usize,
+    dialect: D,
 }
 
-/// The event stream for a successful response. Ends after `Done`, the first error, the end of
-/// the body, or `cap` bytes.
+/// The OpenAI-compatible event stream for a successful response.
 pub fn events(resp: reqwest::Response, cap: usize) -> EventStream {
+    events_with(resp, cap, OpenAiDialect)
+}
+
+/// The event stream for a successful response in `dialect`. Ends after `Done`, the first error,
+/// the end of the body, or `cap` bytes.
+pub fn events_with(resp: reqwest::Response, cap: usize, dialect: impl Dialect) -> EventStream {
     let reader = Reader {
         bytes: resp.bytes_stream(),
         buf: Vec::new(),
         pending: VecDeque::new(),
         finished: false,
+        ended: false,
         budget: cap,
+        dialect,
     };
     Box::pin(futures::stream::unfold(reader, |mut r| async move {
         loop {
@@ -115,12 +165,16 @@ pub fn events(resp: reqwest::Response, cap: usize) -> EventStream {
             }
             if let Some(pos) = r.buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = r.buf.drain(..=pos).collect();
-                r.pending.extend(parse_line(&line));
+                let items = r.dialect.line(&line);
+                r.pending.extend(items);
                 continue;
             }
             if r.buf.len() > MAX_LINE {
                 r.finished = true;
                 return Some((Err(ProviderError::ambiguous("provider event too large")), r));
+            }
+            if r.ended {
+                return None;
             }
             match r.bytes.next().await {
                 Some(Ok(chunk)) if chunk.len() > r.budget => {
@@ -137,11 +191,13 @@ pub fn events(resp: reqwest::Response, cap: usize) -> EventStream {
                 }
                 None => {
                     // A last line without a newline still counts.
+                    r.ended = true;
                     let rest = std::mem::take(&mut r.buf);
-                    r.pending.extend(parse_line(&rest));
-                    if r.pending.is_empty() {
-                        return None;
+                    let mut items = r.dialect.line(&rest);
+                    if items.iter().all(Result::is_ok) {
+                        items.extend(r.dialect.end());
                     }
+                    r.pending.extend(items);
                 }
             }
         }

@@ -1,13 +1,13 @@
 /**
  * The resource catalog's groups: what an app can do with a resource, not which vendor runs it.
- * A model with both capabilities sits in both model groups. Vendor and host come from the
+ * A model sits in every model group whose capability it serves. Vendor and host come from the
  * resource's connection, or from its inline provider.
  */
 import { href } from '../lib/router.ts';
-import type { Connection, Resource } from '../lib/types.ts';
+import type { Connection, DecideOutput, Resource } from '../lib/types.ts';
 import { presetOf } from './connectionPresets.ts';
 
-export type GroupId = 'language' | 'embedding' | 'sql' | 'search';
+export type GroupId = 'language' | 'embedding' | 'decision' | 'sql' | 'search';
 
 export interface Group {
   id: GroupId;
@@ -36,6 +36,14 @@ export const GROUPS: Group[] = [
     kind: 'model',
     intro: 'Vectors for search and corpora, admitted against each app’s allowance.',
     noun: 'embedding model',
+  },
+  {
+    id: 'decision',
+    label: 'Decision models',
+    capability: 'model.decide',
+    kind: 'model',
+    intro: 'Typed answers: a label, a score or JSON checked against a schema, admitted against each app’s allowance.',
+    noun: 'decision model',
   },
   {
     id: 'sql',
@@ -81,6 +89,7 @@ export interface ModelSettings {
   endpoint?: string | null;
   generate?: { model: string } | null;
   embed?: { model: string; version: string; dimensions: number } | null;
+  decide?: { model: string; max_tokens?: number | null; output: DecideOutput } | null;
   pricing?: { input_micros_per_mtok: number; output_micros_per_mtok: number } | null;
   timeout_secs?: number | null;
 }

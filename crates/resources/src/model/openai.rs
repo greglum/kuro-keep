@@ -6,55 +6,35 @@
 //! status (4xx included: the request arrived), body failure and timeout is ambiguous.
 //! Request and response bodies and provider error text are never logged.
 
-use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 
 use super::{
-    EmbedRequest, EmbedResult, EventStream, GenerateRequest, OpenAiWire, ProviderError, Role, embed_cap,
-    read_capped, send_error, sse, status_error,
+    AuthHeader, EmbedRequest, EmbedResult, EventStream, GenerateRequest, OpenAiWire, ProviderError, Role,
+    embed_cap, read_capped, send_error, sse, status_error,
 };
-use crate::connection::AuthKind;
-use kernel::secret::Secret;
 
 pub struct OpenAi {
     base: String,
     api_version: Option<String>,
     sends_dimensions: bool,
     max_completion_tokens: bool,
-    auth: Option<(HeaderName, HeaderValue)>,
+    structured_output: bool,
+    auth: Option<AuthHeader>,
     http: reqwest::Client,
 }
 
 impl OpenAi {
-    /// `secret` is the resolved credential (`None` for auth kind `none`). Errors are fixed
-    /// text, never the secret or its reference.
-    pub fn new(w: &OpenAiWire, secret: Option<Secret>, http: reqwest::Client) -> Result<Self, &'static str> {
-        let auth = match (w.auth.kind, secret) {
-            (AuthKind::None, _) => None,
-            (_, None) => return Err("connection credential is unavailable"),
-            (kind, Some(secret)) => {
-                let (name, raw) = match kind {
-                    AuthKind::Bearer => (AUTHORIZATION, format!("Bearer {}", secret.expose())),
-                    _ => (
-                        HeaderName::from_bytes(w.auth.header.as_deref().unwrap_or("").as_bytes())
-                            .map_err(|_| "connection auth header is invalid")?,
-                        secret.expose().to_owned(),
-                    ),
-                };
-                let mut value =
-                    HeaderValue::from_str(&raw).map_err(|_| "connection credential is not a valid header")?;
-                value.set_sensitive(true);
-                Some((name, value))
-            }
-        };
-        Ok(Self {
+    /// `auth` is the connection's credential header (`None` for auth kind `none`).
+    pub fn new(w: &OpenAiWire, auth: Option<AuthHeader>, http: reqwest::Client) -> Self {
+        Self {
             base: w.base_url.trim_end_matches('/').to_owned(),
             api_version: w.api_version.clone(),
             sends_dimensions: w.sends_dimensions,
             max_completion_tokens: w.max_completion_tokens,
+            structured_output: w.structured_output,
             auth,
             http,
-        })
+        }
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<reqwest::RequestBuilder, ProviderError> {
@@ -72,7 +52,10 @@ impl OpenAi {
 
     pub async fn generate(&self, req: GenerateRequest) -> Result<EventStream, ProviderError> {
         let resp = self
-            .post("chat/completions", &chat_body(&req, self.max_completion_tokens))?
+            .post(
+                "chat/completions",
+                &chat_body(&req, self.max_completion_tokens, self.structured_output),
+            )?
             .send()
             .await
             .map_err(send_error)?;
@@ -99,8 +82,10 @@ impl OpenAi {
 }
 
 /// OpenAI and Azure OpenAI take `max_completion_tokens` (reasoning models refuse the deprecated
-/// `max_tokens`); vLLM, Ollama and TGI take `max_tokens`.
-fn chat_body(req: &GenerateRequest, max_completion_tokens: bool) -> Value {
+/// `max_tokens`); vLLM, Ollama and TGI take `max_tokens`. A decision's schema goes out as
+/// `response_format: {type: "json_schema", json_schema: {name, schema, strict}}` only when the
+/// preset accepts it (`structured`); otherwise the prompt alone carries the contract.
+fn chat_body(req: &GenerateRequest, max_completion_tokens: bool, structured: bool) -> Value {
     let mut messages = Vec::with_capacity(req.messages.len() + 1);
     if let Some(system) = &req.system {
         messages.push(json!({ "role": "system", "content": system }));
@@ -124,6 +109,12 @@ fn chat_body(req: &GenerateRequest, max_completion_tokens: bool) -> Value {
         "stream_options": { "include_usage": true },
     });
     body[cap] = json!(req.max_tokens);
+    if let (true, Some(rs)) = (structured, &req.response_schema) {
+        body["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": { "name": "decision", "schema": rs.schema, "strict": rs.strict },
+        });
+    }
     body
 }
 

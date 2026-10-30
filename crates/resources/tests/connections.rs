@@ -42,6 +42,9 @@ async fn connections_validate_redact_and_audit() {
         // metadata service, even with the flag
         json!({ "protocol": "openai_compatible", "base_url": "http://169.254.169.254/v1", "allow_private_network": true }),
         json!({ "protocol": "openai_compatible", "base_url": "https://10.0.0.5/v1" }),
+        // a credential needs https, even on a private network (loopback IP literals excepted)
+        json!({ "protocol": "openai_compatible", "base_url": "http://10.0.0.5/v1", "allow_private_network": true,
+                "auth": { "kind": "bearer", "secret": secret } }),
         // bearer without a secret
         json!({ "protocol": "openai_compatible", "base_url": "https://llm.example.com/v1", "auth": { "kind": "bearer" } }),
         // openai preset needs bearer
@@ -225,7 +228,8 @@ async fn connection_secrets_stay_inside_their_scope() {
     let refused = [
         ("env:DATABASE_URL".to_owned(), "env:MW_CONN_"),
         (file(&outside), "env:MW_CONN_"),
-        (file(&link), "env:MW_CONN_"),
+        // Never followed, so where it points is not revealed: refused as a symlink.
+        (file(&link), "no symlink"),
         (file(&sub), "regular files"),
         (file(&big), "regular files"),
     ];
@@ -263,12 +267,12 @@ async fn patches_clear_nullable_fields_audit_the_endpoint_and_keep_paid_models_p
     let (s, v) = e
         .create_connection(json!({
             "id": id, "display_name": "LAN", "protocol": "openai_compatible", "preset": "vllm",
-            "base_url": "https://llm.example.com/v1", "api_version": "2024-10-21",
+            "base_url": "http://127.0.0.1:9/v1", "api_version": "2024-10-21",
             "allow_private_network": true,
         }))
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    // A private connection's resources may be unpriced.
+    // A private, keyless connection on a private address may serve unpriced resources.
     let res = unique("res");
     let config = json!({ "connection": id, "generate": { "model": "m" } });
     let body = json!({ "id": res, "kind": "model", "display_name": "m", "config": config });
@@ -279,7 +283,12 @@ async fn patches_clear_nullable_fields_audit_the_endpoint_and_keep_paid_models_p
     let (s, v) = e.call("PATCH", &path, &[], json!({})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "an empty patch: {v}");
     let (s, v) = e
-        .call("PATCH", &path, &[], json!({ "allow_private_network": false }))
+        .call(
+            "PATCH",
+            &path,
+            &[],
+            json!({ "allow_private_network": false, "base_url": "https://llm.example.com/v1" }),
+        )
         .await;
     assert_eq!(
         s,
@@ -301,7 +310,7 @@ async fn patches_clear_nullable_fields_audit_the_endpoint_and_keep_paid_models_p
             "PATCH",
             &path,
             &[],
-            json!({ "api_version": null, "base_url": "https://llm2.example.com/v1" }),
+            json!({ "api_version": null, "base_url": "http://127.0.0.2:9/v1" }),
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -315,7 +324,7 @@ async fn patches_clear_nullable_fields_audit_the_endpoint_and_keep_paid_models_p
     .unwrap();
     assert_eq!(
         detail["base_url"],
-        json!({ "old": "https://llm.example.com/v1", "new": "https://llm2.example.com/v1" })
+        json!({ "old": "http://127.0.0.1:9/v1", "new": "http://127.0.0.2:9/v1" })
     );
     assert_eq!(detail["fields"], json!(["base_url", "api_version"]));
 }

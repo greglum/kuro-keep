@@ -1,6 +1,6 @@
 /** Workbench calls on the app origin. Each is one governed operation the server authorizes. */
 import { idempotencyKey, request } from '../lib/api.ts';
-import type { SqlParam, SqlResult, VectorResult } from '../lib/types.ts';
+import type { DecideResult, SqlParam, SqlResult, VectorResult } from '../lib/types.ts';
 
 export type ParamValue = string | number | boolean | null;
 
@@ -33,6 +33,16 @@ export function runSearch(resource: string, corpus: string, query: string, k: nu
   return request<VectorResult>(`/vector/${encodeURIComponent(resource)}/search`, {
     method: 'POST',
     body: { corpus, query, k, filters: {} },
+    headers: { 'idempotency-key': idempotencyKey() },
+    ...(signal ? { signal } : {}),
+  });
+}
+
+/** One typed decision, a paid call with its own idempotency key. A blank context is left out. */
+export function runDecide(resource: string, input: string, context: string, signal?: AbortSignal) {
+  return request<DecideResult>(`/models/${encodeURIComponent(resource)}/decide`, {
+    method: 'POST',
+    body: context ? { input, context } : { input },
     headers: { 'idempotency-key': idempotencyKey() },
     ...(signal ? { signal } : {}),
   });

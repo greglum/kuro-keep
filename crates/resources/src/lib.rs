@@ -12,6 +12,7 @@ mod admin_resources;
 mod app_api;
 mod config;
 mod connection;
+mod decide;
 mod egress;
 mod embed;
 mod generate;
@@ -117,6 +118,10 @@ fn router(state: state::State) -> Router<Kernel> {
             post(generate::handler),
         )
         .route(&format!("{app}/models/{{resource}}/embed"), post(embed::handler))
+        .route(
+            &format!("{app}/models/{{resource}}/decide"),
+            post(decide::handler),
+        )
         .route(&format!("{app}/requests/{{id}}"), get(app_api::request_status))
         .route(&format!("{app}/usage"), get(app_api::usage))
         .with_state(state)

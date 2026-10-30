@@ -1,22 +1,27 @@
 //! Model providers behind one small enum, one adapter per wire protocol: Bedrock, the
-//! OpenAI-compatible HTTP API, and the deterministic HTTP fixture (inline resources only). Each streams generation
-//! events and returns embeddings with usage. None retries.
+//! OpenAI-compatible HTTP API, Anthropic Messages, Gemini (API and Vertex AI), Cohere v2, and the
+//! deterministic HTTP fixture (inline resources only). Each streams generation events and returns
+//! embeddings with usage. None retries.
 
+pub mod anthropic;
+mod auth;
 pub mod bedrock;
+pub mod cohere;
+pub mod gemini;
+mod gemini_embed;
 pub mod http_fixture;
 pub mod openai;
 mod sse;
 
+pub use auth::AuthHeader;
+
 use std::{pin::Pin, time::Duration};
 
 use futures::Stream;
-use kernel::{ApiError, Code};
+use kernel::ApiError;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    connection::{Auth, AuthKind, secrets},
-    egress,
-};
+use crate::{connection::Auth, egress};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
@@ -73,6 +78,17 @@ pub struct GenerateRequest {
     pub max_tokens: u32,
     /// Stored request hash; the fixture records dispatches by it.
     pub request_hash: String,
+    /// A decision's answer schema. Adapters with native structured output send it (OpenAI-compatible
+    /// presets that allow it, Gemini); the others rely on the prompt.
+    pub response_schema: Option<ResponseSchema>,
+}
+
+/// A JSON Schema the answer must match. `strict` is OpenAI's strict mode, set only for schemas it
+/// accepts.
+#[derive(Debug, Clone)]
+pub struct ResponseSchema {
+    pub schema: serde_json::Value,
+    pub strict: bool,
 }
 
 pub struct EmbedRequest {
@@ -80,6 +96,19 @@ pub struct EmbedRequest {
     pub inputs: Vec<String>,
     pub dimensions: u32,
     pub request_hash: String,
+    pub purpose: EmbedPurpose,
+}
+
+/// What the vectors are for. Cohere (`input_type`) and Gemini (task type) embed queries and
+/// documents differently; the OpenAI-compatible protocol, Bedrock and the fixture ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbedPurpose {
+    /// Text stored for search: corpus chunks, and app embed calls by default.
+    #[default]
+    Document,
+    /// A search query: vector search's query embedding.
+    Query,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +130,23 @@ pub enum Wire {
         endpoint: String,
     },
     OpenAi(OpenAiWire),
+    Anthropic(HttpWire),
+    /// `vertex`: Vertex AI URL shape and `:predict` embeddings instead of the Gemini API's.
+    Gemini {
+        http: HttpWire,
+        vertex: bool,
+    },
+    Cohere(HttpWire),
+}
+
+/// An HTTP connection's endpoint and credential, for protocols without per-preset wire flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpWire {
+    pub base_url: String,
+    pub auth: Auth,
+    /// Anthropic: the `anthropic-version` header.
+    pub api_version: Option<String>,
+    pub reach: egress::Reach,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,13 +157,18 @@ pub struct OpenAiWire {
     pub sends_dimensions: bool,
     /// Send the output cap as `max_completion_tokens` (OpenAI, Azure OpenAI) or `max_tokens`.
     pub max_completion_tokens: bool,
-    pub allow_private_network: bool,
+    /// The preset accepts `response_format: {type: "json_schema"}` (decisions).
+    pub structured_output: bool,
+    pub reach: egress::Reach,
 }
 
 pub enum Provider {
     Bedrock(bedrock::Bedrock),
     Fixture(http_fixture::Fixture),
     OpenAi(openai::OpenAi),
+    Anthropic(anthropic::Anthropic),
+    Gemini(gemini::Gemini),
+    Cohere(cohere::Cohere),
 }
 
 impl Provider {
@@ -133,23 +184,28 @@ impl Provider {
                 bedrock::Bedrock::new(region.clone(), timeout).await,
             )),
             Wire::Fixture { endpoint } => {
-                let http = http_client(timeout, true).map_err(ApiError::internal)?;
+                let reach = egress::Reach {
+                    allow_private: true,
+                    private_only: false,
+                };
+                let http = http_client(timeout, reach).map_err(ApiError::internal)?;
                 Ok(Self::Fixture(http_fixture::Fixture::new(endpoint.clone(), http)))
             }
             Wire::OpenAi(w) => {
-                let http = http_client(timeout, w.allow_private_network).map_err(ApiError::internal)?;
-                let secret = match (&w.auth.kind, &w.auth.secret) {
-                    (AuthKind::None, _) => Ok(None),
-                    (_, Some(r)) => secrets::resolve(r, secrets_dir).await.map(Some),
-                    (_, None) => Err("connection auth has no secret reference"),
-                };
-                let client = secret
-                    .and_then(|s| openai::OpenAi::new(w, s, http))
-                    .map_err(|cause| {
-                        tracing::error!(cause, "model connection unavailable");
-                        ApiError::new(Code::Unavailable)
-                    })?;
-                Ok(Self::OpenAi(client))
+                let (http, auth) = auth::connect(&w.auth, w.reach, timeout, secrets_dir).await?;
+                Ok(Self::OpenAi(openai::OpenAi::new(w, auth, http)))
+            }
+            Wire::Anthropic(w) => {
+                let (http, auth) = auth::connect(&w.auth, w.reach, timeout, secrets_dir).await?;
+                Ok(Self::Anthropic(anthropic::Anthropic::new(w, auth, http)))
+            }
+            Wire::Gemini { http: w, vertex } => {
+                let (http, auth) = auth::connect(&w.auth, w.reach, timeout, secrets_dir).await?;
+                Ok(Self::Gemini(gemini::Gemini::new(w, *vertex, auth, http)))
+            }
+            Wire::Cohere(w) => {
+                let (http, auth) = auth::connect(&w.auth, w.reach, timeout, secrets_dir).await?;
+                Ok(Self::Cohere(cohere::Cohere::new(w, auth, http)))
             }
         }
     }
@@ -159,6 +215,9 @@ impl Provider {
             Self::Bedrock(b) => b.generate(req).await,
             Self::Fixture(f) => f.generate(req).await,
             Self::OpenAi(o) => o.generate(req).await,
+            Self::Anthropic(a) => a.generate(req).await,
+            Self::Gemini(g) => g.generate(req).await,
+            Self::Cohere(c) => c.generate(req).await,
         }
     }
 
@@ -167,22 +226,26 @@ impl Provider {
             Self::Bedrock(b) => b.embed(req).await,
             Self::Fixture(f) => f.embed(req).await,
             Self::OpenAi(o) => o.embed(req).await,
+            // Anthropic has no embeddings API; connections refuse `model.embed` when saved.
+            Self::Anthropic(_) => Err(ProviderError::not_sent("protocol has no embeddings")),
+            Self::Gemini(g) => g.embed(req).await,
+            Self::Cohere(c) => c.embed(req).await,
         }
     }
 }
 
 /// HTTP client for provider endpoints: no retries, no redirects, no proxy from the
 /// environment. Names resolve through the egress policy, which checks every address and
-/// connects only to the checked ones; IP literals were checked when saved.
-pub fn http_client(timeout: Duration, allow_private: bool) -> Result<reqwest::Client, String> {
+/// connects only to the checked ones; IP literals were checked when saved and at admission.
+pub fn http_client(timeout: Duration, reach: egress::Reach) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(5).min(timeout))
         .read_timeout(timeout)
-        .dns_resolver(std::sync::Arc::new(egress::Pinned { allow_private }))
-        .https_only(!allow_private)
+        .dns_resolver(std::sync::Arc::new(egress::Pinned { reach }))
+        .https_only(!reach.allow_private)
         .build()
         .map_err(|e| format!("cannot build provider client: {e}"))
 }

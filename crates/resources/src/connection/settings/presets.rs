@@ -1,0 +1,200 @@
+//! Presets: vendor defaults and checks over one protocol. Vendor names appear only here and in
+//! the adapters; a preset never changes how its protocol's adapter speaks beyond these flags.
+
+use kernel::ApiError;
+
+use super::{AuthKind, Preset, Protocol};
+
+pub(super) struct PresetRules {
+    pub protocol: Protocol,
+    pub default_base_url: Option<&'static str>,
+    pub auth: &'static [AuthKind],
+    pub default_header: Option<&'static str>,
+    pub generate: bool,
+    pub embed: bool,
+    /// The embeddings endpoint accepts `dimensions`.
+    pub sends_dimensions: bool,
+    /// Chat completions take `max_completion_tokens`; reasoning models refuse `max_tokens`.
+    pub completion_tokens: bool,
+    /// Chat completions accept `response_format: {type: "json_schema"}` (see DECISIONS.md).
+    pub structured_output: bool,
+}
+
+pub(super) fn rules(p: Preset) -> PresetRules {
+    use AuthKind::*;
+    let any: &'static [AuthKind] = &[None, Bearer, ApiKeyHeader];
+    let base = PresetRules {
+        protocol: Protocol::OpenaiCompatible,
+        default_base_url: Option::None,
+        auth: any,
+        default_header: Option::None,
+        generate: true,
+        embed: true,
+        sends_dimensions: false,
+        completion_tokens: false,
+        structured_output: false,
+    };
+    match p {
+        Preset::Openai => PresetRules {
+            default_base_url: Some("https://api.openai.com/v1"),
+            auth: &[Bearer],
+            sends_dimensions: true,
+            completion_tokens: true,
+            structured_output: true,
+            ..base
+        },
+        Preset::AzureOpenai => PresetRules {
+            auth: &[ApiKeyHeader, Bearer],
+            default_header: Some("api-key"),
+            sends_dimensions: true,
+            completion_tokens: true,
+            structured_output: true,
+            ..base
+        },
+        Preset::Ollama => PresetRules {
+            default_base_url: Some("http://127.0.0.1:11434/v1"),
+            structured_output: true,
+            ..base
+        },
+        Preset::Vllm => PresetRules {
+            structured_output: true,
+            ..base
+        },
+        Preset::HfTgi => PresetRules { embed: false, ..base },
+        Preset::HfTei => PresetRules {
+            generate: false,
+            ..base
+        },
+        Preset::Anthropic => PresetRules {
+            protocol: Protocol::Anthropic,
+            default_base_url: Some("https://api.anthropic.com"),
+            auth: &[ApiKeyHeader],
+            default_header: Some("x-api-key"),
+            embed: false,
+            ..base
+        },
+        Preset::GeminiApi => PresetRules {
+            protocol: Protocol::Gemini,
+            default_base_url: Some("https://generativelanguage.googleapis.com/v1beta"),
+            auth: &[ApiKeyHeader],
+            default_header: Some("x-goog-api-key"),
+            ..base
+        },
+        // Short-lived OAuth access token as a static bearer secret; see CONNECTIONS.md.
+        Preset::VertexAi => PresetRules {
+            protocol: Protocol::Gemini,
+            auth: &[Bearer],
+            ..base
+        },
+        Preset::Cohere => PresetRules {
+            protocol: Protocol::Cohere,
+            default_base_url: Some("https://api.cohere.com"),
+            auth: &[Bearer],
+            ..base
+        },
+    }
+}
+
+/// Whether the preset's embeddings endpoint accepts `dimensions`.
+pub fn sends_dimensions(preset: Option<Preset>) -> bool {
+    preset.is_some_and(|p| rules(p).sends_dimensions)
+}
+
+/// Whether the preset's chat endpoint takes `max_completion_tokens` instead of `max_tokens`.
+pub fn completion_tokens(preset: Option<Preset>) -> bool {
+    preset.is_some_and(|p| rules(p).completion_tokens)
+}
+
+/// Whether the preset's chat endpoint accepts a `json_schema` response format.
+pub fn structured_output(preset: Option<Preset>) -> bool {
+    preset.is_some_and(|p| rules(p).structured_output)
+}
+
+/// Whether a connection can serve a capability. Anthropic has no embeddings API; every other
+/// protocol serves both model capabilities, and a preset may narrow them.
+pub fn supports(protocol: Protocol, preset: Option<Preset>, capability: &str) -> bool {
+    let rules = preset.map(rules);
+    match capability {
+        // A decision runs on the connection's generation endpoint.
+        "model.generate" | "model.decide" => rules.is_none_or(|r| r.generate),
+        "model.embed" => protocol != Protocol::Anthropic && rules.is_none_or(|r| r.embed),
+        _ => false,
+    }
+}
+
+/// Vertex AI's base URL names the project and location:
+/// `https://{host}/v1/projects/{project}/locations/{location}` (`v1beta1` also accepted). The
+/// adapter appends `/publishers/google/models/{model}:{method}`.
+pub(super) fn check_vertex(base_url: &str) -> Result<(), ApiError> {
+    let path = url::Url::parse(base_url)
+        .map(|u| u.path().trim_end_matches('/').to_owned())
+        .unwrap_or_default();
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let id = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 63
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    let ok = matches!(segs.as_slice(), [v, "projects", p, "locations", l]
+        if matches!(*v, "v1" | "v1beta1") && id(p) && id(l));
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::validation(
+            "vertex_ai base_url must be https://{host}/v1/projects/{project}/locations/{location}",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_narrow_capabilities() {
+        let open = Protocol::OpenaiCompatible;
+        assert!(supports(open, None, "model.generate") && supports(open, None, "model.embed"));
+        assert!(!supports(open, Some(Preset::HfTei), "model.generate"));
+        assert!(!supports(open, Some(Preset::HfTgi), "model.embed"));
+        assert!(!supports(open, None, "sql.query"));
+        assert!(!supports(Protocol::Anthropic, None, "model.embed"));
+        assert!(!supports(
+            Protocol::Anthropic,
+            Some(Preset::Anthropic),
+            "model.embed"
+        ));
+        assert!(supports(
+            Protocol::Anthropic,
+            Some(Preset::Anthropic),
+            "model.generate"
+        ));
+        for (protocol, p) in [
+            (Protocol::Gemini, Preset::GeminiApi),
+            (Protocol::Gemini, Preset::VertexAi),
+            (Protocol::Cohere, Preset::Cohere),
+        ] {
+            assert!(
+                supports(protocol, Some(p), "model.generate") && supports(protocol, Some(p), "model.embed")
+            );
+        }
+    }
+
+    #[test]
+    fn vertex_base_urls_name_project_and_location() {
+        for ok in [
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1",
+            "https://aiplatform.googleapis.com/v1beta1/projects/p1/locations/global/",
+        ] {
+            assert!(check_vertex(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://us-central1-aiplatform.googleapis.com/v1",
+            "https://x/v1/projects/p/locations/l/publishers/google",
+            "https://x/v2/projects/p/locations/l",
+            "https://x/v1/projects/P_Q/locations/l",
+        ] {
+            assert!(check_vertex(bad).is_err(), "{bad}");
+        }
+    }
+}

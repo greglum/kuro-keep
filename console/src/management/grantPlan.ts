@@ -68,7 +68,7 @@ export const GOALS: GoalSpec[] = [
 export const KIND_OPS: Record<ResourceKind, Operation[]> = {
   sql: ['sql.query'],
   vector: ['vector.search'],
-  model: ['model.generate', 'model.embed'],
+  model: ['model.generate', 'model.embed', 'model.decide'],
 };
 
 /** Operations the resource offers, limited to what its kind supports. */

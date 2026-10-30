@@ -66,14 +66,18 @@ enabled, app enabled. It returns a `GrantSnapshot` (ids and current config revis
 the request. Declared dependencies grant nothing. Revocation deletes the grant row; the next call
 fails. Rollback of a release never touches grants.
 
-Operations: `sql.query`, `vector.search`, `model.generate`, `model.embed`.
+Operations: `sql.query`, `vector.search`, `model.generate`, `model.embed`, `model.decide`
+(a typed decision on a model resource's generation endpoint; [DECISIONS.md](DECISIONS.md)).
+Migrations live in `migrations/` and are embedded at compile time; `crates/kernel/build.rs`
+rebuilds the kernel when a migration file changes.
 
 ## Errors
 
 JSON body `{"error": {"code": "...", "message": "...", "request_id": "..."}}`. Stable codes:
 `unauthenticated` 401, `forbidden` 403, `app_context_mismatch` 403, `csrf_failed` 403,
 `not_found` 404, `unknown_origin` 421, `validation_failed` 422, `unsupported_capability` 422,
-`conflict` 409, `idempotency_conflict` 409, `key_expired` 422, `allowance_exhausted` 429,
+`decision_invalid` 422 (a decision's answer failed its contract), `conflict` 409,
+`idempotency_conflict` 409, `key_expired` 422, `allowance_exhausted` 429,
 `overloaded` 503, `storage_pressure` 503, `egress_budget_exhausted` 503, `upstream_failed` 502,
 `unavailable` 503, `internal` 500. Messages never include SQL, provider bodies, secrets or traces.
 A malformed JSON body, query string or path parameter is `validation_failed`.

@@ -30,6 +30,9 @@ pub enum Code {
     StoragePressure,
     EgressBudgetExhausted,
     UpstreamFailed,
+    /// A decision model's output did not match the resource's output contract. The call was
+    /// still charged.
+    DecisionInvalid,
     Unavailable,
     Internal,
 }
@@ -53,6 +56,7 @@ impl Code {
             Self::StoragePressure => "storage_pressure",
             Self::EgressBudgetExhausted => "egress_budget_exhausted",
             Self::UpstreamFailed => "upstream_failed",
+            Self::DecisionInvalid => "decision_invalid",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
@@ -64,9 +68,10 @@ impl Code {
             Self::Forbidden | Self::AppContextMismatch | Self::CsrfFailed => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::UnknownOrigin => StatusCode::MISDIRECTED_REQUEST,
-            Self::ValidationFailed | Self::UnsupportedCapability | Self::KeyExpired => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            Self::ValidationFailed
+            | Self::UnsupportedCapability
+            | Self::KeyExpired
+            | Self::DecisionInvalid => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Conflict | Self::IdempotencyConflict => StatusCode::CONFLICT,
             Self::AllowanceExhausted => StatusCode::TOO_MANY_REQUESTS,
             Self::Overloaded | Self::StoragePressure | Self::EgressBudgetExhausted | Self::Unavailable => {
@@ -95,6 +100,7 @@ impl Code {
             Self::StoragePressure => "The service is low on storage and is refusing new work.",
             Self::EgressBudgetExhausted => "This site has reached its transfer budget for the month.",
             Self::UpstreamFailed => "An upstream resource failed.",
+            Self::DecisionInvalid => "The model's answer did not match the decision's output contract.",
             Self::Unavailable => "The service is unavailable.",
             Self::Internal => "Something went wrong.",
         }

@@ -7,15 +7,24 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Env, key, openai_fixture, unique};
+use super::{Env, key, openai_fixture, unique, vendor_fixture};
 
 pub use openai_fixture::Recorder as OpenAiRecorder;
+pub use vendor_fixture::Recorder as VendorRecorder;
 
 /// A fresh OpenAI-compatible fixture on 127.0.0.1. Returns its origin (no path) and recorder.
 pub async fn openai_server() -> (String, Arc<OpenAiRecorder>) {
     let (addr, rec) = openai_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
         .expect("openai fixture");
+    (format!("http://{addr}"), rec)
+}
+
+/// A fresh Anthropic, Gemini and Cohere fixture on 127.0.0.1. Returns its origin and recorder.
+pub async fn vendor_server() -> (String, Arc<VendorRecorder>) {
+    let (addr, rec) = vendor_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("vendor fixture");
     (format!("http://{addr}"), rec)
 }
 
@@ -94,6 +103,15 @@ impl Env {
         prompt: &str,
     ) -> (StatusCode, Vec<(String, Value)>, Option<Uuid>) {
         let body = json!({ "messages": [{ "role": "user", "content": prompt }], "max_tokens": 16 });
+        self.generate_body(res, body).await
+    }
+
+    /// Generate with a full request body (system prompt, several turns).
+    pub async fn generate_body(
+        &self,
+        res: &str,
+        body: Value,
+    ) -> (StatusCode, Vec<(String, Value)>, Option<Uuid>) {
         let path = format!("/_mw/api/v1/models/{res}/generate");
         let (s, v) = self
             .call("POST", &path, &[("idempotency-key", &key())], body)
@@ -107,14 +125,14 @@ impl Env {
     }
 
     pub async fn embed(&self, res: &str, inputs: &[&str]) -> (StatusCode, Value) {
+        self.embed_body(res, json!({ "inputs": inputs })).await
+    }
+
+    /// Embed with a full request body (`purpose`).
+    pub async fn embed_body(&self, res: &str, body: Value) -> (StatusCode, Value) {
         let path = format!("/_mw/api/v1/models/{res}/embed");
-        self.call(
-            "POST",
-            &path,
-            &[("idempotency-key", &key())],
-            json!({ "inputs": inputs }),
-        )
-        .await
+        self.call("POST", &path, &[("idempotency-key", &key())], body)
+            .await
     }
 
     /// The single paid operation recorded for a resource.

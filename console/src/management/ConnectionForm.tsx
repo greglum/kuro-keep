@@ -9,7 +9,16 @@ import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import type { AuthKind, Connection } from '../lib/types.ts';
 import { ActionStatus } from '../components/State.tsx';
-import { AUTH_LABELS, PRESETS, SECRET_REF, presetById, presetOf, type PresetId, type PresetSpec } from './connectionPresets.ts';
+import {
+  AUTH_LABELS,
+  PRESETS,
+  SECRET_REF,
+  baseUrlProblem,
+  presetById,
+  presetOf,
+  type PresetId,
+  type PresetSpec,
+} from './connectionPresets.ts';
 
 type Body = Record<string, unknown>;
 
@@ -31,6 +40,8 @@ function createBody(spec: PresetSpec, f: FormData, kind: AuthKind): Body | strin
   }
   const base = text(f, 'base_url');
   if (base) body['base_url'] = base;
+  const urlProblem = baseUrlProblem(spec, base);
+  if (urlProblem) return urlProblem;
   const version = text(f, 'api_version');
   if (version) body['api_version'] = version;
   const secret = text(f, 'secret');
@@ -51,6 +62,8 @@ function patchBody(c: Connection, spec: PresetSpec, f: FormData, kind: AuthKind)
     const v = text(f, field);
     if (v !== (c[field] ?? '')) body[field] = v === '' ? null : v;
   }
+  const urlProblem = 'base_url' in body ? baseUrlProblem(spec, text(f, 'base_url')) : '';
+  if (urlProblem) return urlProblem;
   if (!spec.regionOnly) {
     const header = text(f, 'header');
     const secret = text(f, 'secret');
@@ -203,7 +216,14 @@ export function ConnectionForm({
             {kind !== 'none' && (
               <label class="field">
                 <span>Key reference{current ? ' (optional)' : ''}</span>
-                <input name="secret" autocomplete="off" spellcheck={false} placeholder="env:MW_CONN_NAME" required={!current} />
+                <input
+                  name="secret"
+                  autocomplete="off"
+                  spellcheck={false}
+                  placeholder="env:MW_CONN_NAME"
+                  required={!current}
+                  aria-describedby={spec.keyNote ? `${formId}-key-note` : undefined}
+                />
                 <small>
                   Where the server reads the key, never the key itself: an <code>env:MW_CONN_&lt;NAME&gt;</code> variable, or{' '}
                   <code>file:</code> and a path inside the connections directory set in the server’s config (
@@ -217,6 +237,11 @@ export function ConnectionForm({
                   )}
                 </small>
               </label>
+            )}
+            {kind !== 'none' && spec.keyNote && (
+              <p id={`${formId}-key-note`} class="small">
+                {spec.keyNote}
+              </p>
             )}
           </fieldset>
         )}
@@ -253,11 +278,17 @@ function EndpointFields({ spec, existing, formId }: { spec: PresetSpec; existing
           required={!spec.defaultBaseUrl}
           autocomplete="off"
           spellcheck={false}
-          placeholder={spec.defaultBaseUrl ?? 'https://llm.example.com/v1'}
+          placeholder={spec.defaultBaseUrl ?? spec.baseUrlShape ?? 'https://llm.example.com/v1'}
           defaultValue={existing?.base_url ?? ''}
         />
         <small>
           {spec.defaultBaseUrl ? `Leave empty for ${spec.defaultBaseUrl}. ` : ''}
+          {spec.baseUrlShape && (
+            <>
+              Must name the project and location: <code>{spec.baseUrlShape}</code> (<code>v1beta1</code> also works), with
+              lowercase IDs.{' '}
+            </>
+          )}
           Must be https unless private network access is on.
         </small>
       </label>
@@ -268,14 +299,20 @@ function EndpointFields({ spec, existing, formId }: { spec: PresetSpec; existing
             name="api_version"
             autocomplete="off"
             spellcheck={false}
-            placeholder="2024-10-21"
+            placeholder={spec.defaultApiVersion ?? '2024-10-21'}
             defaultValue={existing?.api_version ?? ''}
             aria-describedby={`${formId}-version`}
           />
-          <small id={`${formId}-version`}>
-            A URL with <code>/openai/deployments/</code> needs a dated version such as 2024-10-21. A URL ending in{' '}
-            <code>/openai/v1</code> takes none, <code>v1</code> or <code>preview</code>.
-          </small>
+          {spec.protocol === 'anthropic' ? (
+            <small id={`${formId}-version`}>
+              Sent as the <code>anthropic-version</code> header. Leave empty for {spec.defaultApiVersion ?? '2023-06-01'}.
+            </small>
+          ) : (
+            <small id={`${formId}-version`}>
+              A URL with <code>/openai/deployments/</code> needs a dated version such as 2024-10-21. A URL ending in{' '}
+              <code>/openai/v1</code> takes none, <code>v1</code> or <code>preview</code>.
+            </small>
+          )}
         </label>
       )}
       <label class="check">
@@ -289,7 +326,10 @@ function EndpointFields({ spec, existing, formId }: { spec: PresetSpec; existing
       </label>
       <p id={`${formId}-private`} class="small">
         For servers on this machine or a private network, over http or https. Link-local and cloud metadata addresses are always
-        refused. Models on a private connection without a key may be unpriced; a key or a public address means they need pricing.
+        refused.{' '}
+        {spec.protocol === 'openai_compatible'
+          ? 'Models on a private connection without a key may be unpriced; a key or a public address means they need pricing.'
+          : 'Models on this provider always need pricing.'}
       </p>
     </>
   );

@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     accounting::cost_micros,
     ledger::{self, Terminal},
-    model::{EmbedRequest, EmbedResult},
+    model::{EmbedPurpose, EmbedRequest, EmbedResult},
     paid::{self, Spec, Ticket},
     requests::{self, Ask},
     state::State,
@@ -33,6 +33,9 @@ use crate::{
 #[serde(deny_unknown_fields)]
 struct EmbedBody {
     inputs: Vec<String>,
+    /// `document` (the default) or `query`.
+    #[serde(default)]
+    purpose: EmbedPurpose,
 }
 
 pub struct Embedded {
@@ -43,13 +46,19 @@ pub struct Embedded {
 /// Spawn the owner and wait for it. Dropping this future (the caller left) cancels the owner
 /// only before dispatch; after that the owner finishes and records. `finish_row` closes the
 /// request row on success (false when a search continues).
-pub async fn run(state: &State, t: Ticket, inputs: Vec<String>, finish_row: bool) -> ApiResult<Embedded> {
+pub async fn run(
+    state: &State,
+    t: Ticket,
+    inputs: Vec<String>,
+    purpose: EmbedPurpose,
+    finish_row: bool,
+) -> ApiResult<Embedded> {
     let gone = CancellationToken::new();
     let _caller = gone.clone().drop_guard();
     let (otx, orx) = oneshot::channel();
     let st = state.clone();
     state.tracker.spawn(async move {
-        let _ = otx.send(own(st, t, inputs, finish_row, gone).await);
+        let _ = otx.send(own(st, t, inputs, purpose, finish_row, gone).await);
     });
     orx.await
         .map_err(|_| ApiError::internal("embed owner ended without a result"))?
@@ -59,6 +68,7 @@ async fn own(
     state: State,
     t: Ticket,
     inputs: Vec<String>,
+    purpose: EmbedPurpose,
     finish_row: bool,
     gone: CancellationToken,
 ) -> ApiResult<Embedded> {
@@ -77,6 +87,7 @@ async fn own(
         inputs,
         dimensions: spec.dimensions,
         request_hash: t.request_hash.clone(),
+        purpose,
     };
     let result = tokio::select! {
         r = t.provider.embed(req) => r.map_err(|e| (e.no_charge_proof, "provider_error")),
@@ -144,7 +155,7 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelEmbed,
-        input_hash: sha256_hex(serde_json::to_vec(&parsed.inputs).map_err(ApiError::internal)?),
+        input_hash: input_hash(&parsed)?,
         input_chars: chars,
         max_tokens: 0,
     };
@@ -155,7 +166,7 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
     };
     let id = ticket.request_id;
     let model_name = ticket.model.embed.as_ref().map(|e| e.model.clone());
-    let out = run(state, ticket, parsed.inputs, true).await?;
+    let out = run(state, ticket, parsed.inputs, parsed.purpose, true).await?;
     Ok(Json(json!({
         "request_id": id,
         "model": model_name,
@@ -163,4 +174,14 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         "usage": out.terminal.usage(),
     }))
     .into_response())
+}
+
+/// Document embeds hash their inputs alone, as before `purpose` existed; a query embed also
+/// hashes its purpose, so one key cannot be replayed with the other purpose.
+fn input_hash(b: &EmbedBody) -> ApiResult<String> {
+    let inputs = serde_json::to_vec(&b.inputs).map_err(ApiError::internal)?;
+    Ok(match b.purpose {
+        EmbedPurpose::Document => sha256_hex(inputs),
+        EmbedPurpose::Query => sha256_hex([b"query\n".as_slice(), &inputs].concat()),
+    })
 }

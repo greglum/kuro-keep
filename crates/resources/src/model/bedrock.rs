@@ -203,6 +203,7 @@ mod tests {
             }],
             max_tokens: 64,
             request_hash: "h".into(),
+            response_schema: None,
         };
         let built = Bedrock::converse_request(&client, &req);
         let input = built.as_input();

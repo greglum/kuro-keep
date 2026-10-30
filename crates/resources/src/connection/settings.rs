@@ -1,9 +1,13 @@
 //! Connection settings and their validation: protocol, preset, endpoint, region and auth.
-//! Presets supply defaults and checks for the OpenAI-compatible protocol; they never change
-//! how the adapter speaks.
+//! Presets (`presets`) supply defaults and checks over one protocol; they never change how the
+//! adapter speaks.
+
+mod presets;
 
 use kernel::{ApiError, secret::SecretRef};
 use serde::{Deserialize, Serialize};
+
+pub use presets::{completion_tokens, sends_dimensions, structured_output, supports};
 
 use crate::egress;
 
@@ -13,6 +17,9 @@ use crate::egress;
 pub enum Protocol {
     OpenaiCompatible,
     Bedrock,
+    Anthropic,
+    Gemini,
+    Cohere,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
@@ -25,6 +32,10 @@ pub enum Preset {
     Vllm,
     HfTgi,
     HfTei,
+    Anthropic,
+    GeminiApi,
+    VertexAi,
+    Cohere,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,80 +70,6 @@ pub struct Settings {
     pub api_version: Option<String>,
     pub auth: Auth,
     pub allow_private_network: bool,
-}
-
-/// What a preset adds to the OpenAI-compatible protocol. Vendor names appear only here.
-struct PresetRules {
-    default_base_url: Option<&'static str>,
-    auth: &'static [AuthKind],
-    default_header: Option<&'static str>,
-    generate: bool,
-    embed: bool,
-    /// The embeddings endpoint accepts `dimensions`.
-    sends_dimensions: bool,
-    /// Chat completions take `max_completion_tokens`; reasoning models refuse `max_tokens`.
-    completion_tokens: bool,
-}
-
-fn rules(p: Preset) -> PresetRules {
-    use AuthKind::*;
-    let any: &'static [AuthKind] = &[None, Bearer, ApiKeyHeader];
-    let base = PresetRules {
-        default_base_url: Option::None,
-        auth: any,
-        default_header: Option::None,
-        generate: true,
-        embed: true,
-        sends_dimensions: false,
-        completion_tokens: false,
-    };
-    match p {
-        Preset::Openai => PresetRules {
-            default_base_url: Some("https://api.openai.com/v1"),
-            auth: &[Bearer],
-            sends_dimensions: true,
-            completion_tokens: true,
-            ..base
-        },
-        Preset::AzureOpenai => PresetRules {
-            auth: &[ApiKeyHeader, Bearer],
-            default_header: Some("api-key"),
-            sends_dimensions: true,
-            completion_tokens: true,
-            ..base
-        },
-        Preset::Ollama => PresetRules {
-            default_base_url: Some("http://127.0.0.1:11434/v1"),
-            ..base
-        },
-        Preset::Vllm => base,
-        Preset::HfTgi => PresetRules { embed: false, ..base },
-        Preset::HfTei => PresetRules {
-            generate: false,
-            ..base
-        },
-    }
-}
-
-/// Whether the preset's embeddings endpoint accepts `dimensions`.
-pub fn sends_dimensions(preset: Option<Preset>) -> bool {
-    preset.is_some_and(|p| rules(p).sends_dimensions)
-}
-
-/// Whether the preset's chat endpoint takes `max_completion_tokens` instead of `max_tokens`.
-pub fn completion_tokens(preset: Option<Preset>) -> bool {
-    preset.is_some_and(|p| rules(p).completion_tokens)
-}
-
-/// Whether a connection can serve a capability: every protocol serves both model capabilities,
-/// and a preset may narrow them.
-pub fn supports(preset: Option<Preset>, capability: &str) -> bool {
-    let rules = preset.map(rules);
-    match capability {
-        "model.generate" => rules.is_none_or(|r| r.generate),
-        "model.embed" => rules.is_none_or(|r| r.embed),
-        _ => false,
-    }
 }
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -170,10 +107,10 @@ impl Settings {
     /// Fill preset defaults, then validate. Called on create and on every patch.
     pub fn normalize(&mut self) -> Result<(), ApiError> {
         if let Some(p) = self.preset {
-            if self.protocol != Protocol::OpenaiCompatible {
-                return Err(bad("presets apply to the openai_compatible protocol only"));
+            let r = presets::rules(p);
+            if self.protocol != r.protocol {
+                return Err(bad("this preset belongs to another protocol"));
             }
-            let r = rules(p);
             if self.base_url.is_none() {
                 self.base_url = r.default_base_url.map(str::to_owned);
             }
@@ -183,6 +120,11 @@ impl Settings {
             if !r.auth.contains(&self.auth.kind) {
                 return Err(bad("this preset does not accept that auth kind"));
             }
+        }
+        // Anthropic needs an `anthropic-version` header; it is stored here, with or without a
+        // preset, so the adapter sends exactly what the connection shows.
+        if self.protocol == Protocol::Anthropic && self.api_version.is_none() {
+            self.api_version = Some(crate::model::anthropic::DEFAULT_VERSION.to_owned());
         }
         self.validate_auth()?;
         match self.protocol {
@@ -206,27 +148,36 @@ impl Settings {
                     return Err(bad("bedrock does not take allow_private_network"));
                 }
             }
-            Protocol::OpenaiCompatible => {
+            Protocol::OpenaiCompatible | Protocol::Anthropic | Protocol::Gemini | Protocol::Cohere => {
                 let raw = self
                     .base_url
                     .as_deref()
                     .ok_or_else(|| bad("base_url is required"))?;
-                egress::check_url(raw, self.allow_private_network).map_err(|e| bad(e.0))?;
+                let credential = self.auth.kind != AuthKind::None;
+                egress::check_url(raw, self.allow_private_network, credential).map_err(|e| bad(e.0))?;
                 if self.region.is_some() {
                     return Err(bad("region applies to bedrock only"));
                 }
             }
+        }
+        if self.protocol == Protocol::Gemini && self.preset.is_none() {
+            return Err(bad("gemini needs the gemini_api or vertex_ai preset"));
+        }
+        if self.api_version.is_some()
+            && !matches!(self.protocol, Protocol::OpenaiCompatible | Protocol::Anthropic)
+        {
+            return Err(bad("api_version applies to openai_compatible and anthropic only"));
         }
         if let Some(v) = &self.api_version
             && (v.is_empty() || v.len() > 40 || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         {
             return Err(bad("api_version must be 1-40 letters, digits or '-'"));
         }
-        if self.preset == Some(Preset::AzureOpenai) {
-            super::azure::check(
-                self.base_url.as_deref().unwrap_or(""),
-                self.api_version.as_deref(),
-            )?;
+        let base_url = self.base_url.as_deref().unwrap_or("");
+        match self.preset {
+            Some(Preset::AzureOpenai) => super::azure::check(base_url, self.api_version.as_deref())?,
+            Some(Preset::VertexAi) => presets::check_vertex(base_url)?,
+            _ => {}
         }
         Ok(())
     }
@@ -377,10 +328,57 @@ mod tests {
     }
 
     #[test]
-    fn presets_narrow_capabilities() {
-        assert!(supports(None, "model.generate") && supports(None, "model.embed"));
-        assert!(!supports(Some(Preset::HfTei), "model.generate"));
-        assert!(!supports(Some(Preset::HfTgi), "model.embed"));
-        assert!(!supports(None, "sql.query"));
+    fn vendor_presets_fill_defaults_and_check_protocol() {
+        let key = |kind| Auth {
+            kind,
+            secret: secret(),
+            header: None,
+        };
+        let mut s = openai(Some(Preset::Anthropic), key(AuthKind::ApiKeyHeader));
+        assert!(s.normalize().is_err(), "anthropic preset on openai_compatible");
+        s.protocol = Protocol::Anthropic;
+        s.normalize().expect("anthropic preset");
+        assert_eq!(
+            (
+                s.base_url.as_deref(),
+                s.auth.header.as_deref(),
+                s.api_version.as_deref()
+            ),
+            (
+                Some("https://api.anthropic.com"),
+                Some("x-api-key"),
+                Some("2023-06-01")
+            )
+        );
+
+        let mut bare = openai(None, key(AuthKind::Bearer));
+        bare.protocol = Protocol::Anthropic;
+        bare.base_url = Some("https://llm-gateway.example.com".into());
+        bare.normalize().expect("anthropic without a preset");
+        assert_eq!(bare.api_version.as_deref(), Some("2023-06-01"), "stored on save");
+
+        let mut g = openai(Some(Preset::GeminiApi), key(AuthKind::ApiKeyHeader));
+        g.protocol = Protocol::Gemini;
+        g.normalize().expect("gemini_api preset");
+        assert_eq!(g.auth.header.as_deref(), Some("x-goog-api-key"));
+        g.api_version = Some("v1".into());
+        assert!(g.normalize().is_err(), "gemini takes no api_version");
+        g.api_version = None;
+        g.preset = None;
+        assert!(g.normalize().is_err(), "gemini needs a preset");
+
+        let mut v = openai(Some(Preset::VertexAi), key(AuthKind::Bearer));
+        v.protocol = Protocol::Gemini;
+        assert!(v.normalize().is_err(), "vertex has no default base_url");
+        v.base_url =
+            Some("https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1".into());
+        v.normalize().expect("vertex_ai preset");
+        v.auth = key(AuthKind::ApiKeyHeader);
+        assert!(v.normalize().is_err(), "vertex takes bearer only");
+
+        let mut c = openai(Some(Preset::Cohere), key(AuthKind::Bearer));
+        c.protocol = Protocol::Cohere;
+        c.normalize().expect("cohere preset");
+        assert_eq!(c.base_url.as_deref(), Some("https://api.cohere.com"));
     }
 }

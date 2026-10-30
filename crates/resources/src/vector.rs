@@ -24,6 +24,7 @@ use sqlx::PgPool;
 use crate::{
     config::{ModelConfig, ResourceConfig, VectorConfig},
     embed,
+    model::EmbedPurpose,
     paid::{self, Spec},
     requests::{self, Ask},
     state::{Client, State, db_kind},
@@ -194,7 +195,7 @@ async fn search(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         Err(duplicate) => return Ok(duplicate),
     };
     let id = ticket.request_id;
-    let embedded = embed::run(state, ticket, vec![b.query.clone()], false).await?;
+    let embedded = embed::run(state, ticket, vec![b.query.clone()], EmbedPurpose::Query, false).await?;
     let qvec = embedded
         .result
         .vectors

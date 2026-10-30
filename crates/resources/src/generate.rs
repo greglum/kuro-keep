@@ -81,6 +81,7 @@ pub async fn handler(
         messages: parsed.messages,
         max_tokens: parsed.max_tokens,
         request_hash: ticket.request_hash.clone(),
+        response_schema: None,
     };
     let (tx, rx) = mpsc::channel::<Event>(BUFFER);
     let start = json!({

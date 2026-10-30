@@ -18,8 +18,14 @@ export interface PresetSpec {
   defaultBaseUrl?: string;
   /** Bedrock takes a region and nothing else. */
   regionOnly?: boolean;
-  /** Show the API version field (Azure OpenAI's dated API). */
+  /** Show the API version field (Azure OpenAI's dated API, Anthropic's `anthropic-version`). */
   apiVersion?: boolean;
+  /** Stored by the server when the API version is left empty. */
+  defaultApiVersion?: string;
+  /** The base URL's required shape, shown as help and checked before saving. */
+  baseUrlShape?: string;
+  /** Said beside the key reference: how the provider's credential behaves. */
+  keyNote?: string;
   auth: AuthKind[];
   defaultAuth: AuthKind;
   defaultHeader?: string;
@@ -115,6 +121,60 @@ export const PRESETS: PresetSpec[] = [
     hint: 'Any server that speaks the OpenAI chat completions and embeddings API.',
   },
   {
+    id: 'anthropic',
+    label: 'Anthropic',
+    protocol: 'anthropic',
+    preset: 'anthropic',
+    defaultBaseUrl: 'https://api.anthropic.com',
+    apiVersion: true,
+    defaultApiVersion: '2023-06-01',
+    auth: ['api_key_header'],
+    defaultAuth: 'api_key_header',
+    defaultHeader: 'x-api-key',
+    generate: true,
+    embed: false,
+    hint: 'The Anthropic Messages API with an API key. Language models only: Anthropic has no embeddings API.',
+  },
+  {
+    id: 'gemini_api',
+    label: 'Gemini API',
+    protocol: 'gemini',
+    preset: 'gemini_api',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    auth: ['api_key_header'],
+    defaultAuth: 'api_key_header',
+    defaultHeader: 'x-goog-api-key',
+    generate: true,
+    embed: true,
+    hint: 'Google’s Gemini API with an API key.',
+  },
+  {
+    id: 'vertex_ai',
+    label: 'Vertex AI',
+    protocol: 'gemini',
+    preset: 'vertex_ai',
+    baseUrlShape: 'https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}',
+    auth: ['bearer'],
+    defaultAuth: 'bearer',
+    keyNote:
+      'Vertex AI takes a Google OAuth access token, which expires, normally after an hour. The server reads it once, so a refreshed token takes effect only after an edit to this connection or a server restart. For unattended use, prefer the Gemini API with an API key.',
+    generate: true,
+    embed: true,
+    hint: 'Gemini models on Google Cloud Vertex AI, for one project and location, with a short-lived access token.',
+  },
+  {
+    id: 'cohere',
+    label: 'Cohere',
+    protocol: 'cohere',
+    preset: 'cohere',
+    defaultBaseUrl: 'https://api.cohere.com',
+    auth: ['bearer'],
+    defaultAuth: 'bearer',
+    generate: true,
+    embed: true,
+    hint: 'The Cohere API with an API key.',
+  },
+  {
     id: 'bedrock',
     label: 'Amazon Bedrock',
     protocol: 'bedrock',
@@ -140,18 +200,50 @@ export function presetById(id: PresetId): PresetSpec {
   return found;
 }
 
+/** A connection made without a preset, by protocol. Gemini is absent: the server refuses a Gemini
+ * connection without one. An Anthropic or Cohere connection without a preset reads as that vendor. */
+const PLAIN: Partial<Record<ConnectionProtocol, PresetId>> = {
+  openai_compatible: 'generic',
+  anthropic: 'anthropic',
+  cohere: 'cohere',
+};
+
 /** The preset a stored connection was made from. */
 export function presetOf(c: Pick<Connection, 'protocol' | 'preset'>): PresetSpec {
-  const id: PresetId = c.protocol === 'bedrock' ? 'bedrock' : (c.preset ?? 'generic');
-  return presetById(id);
+  return presetById(c.protocol === 'bedrock' ? 'bedrock' : (c.preset ?? PLAIN[c.protocol] ?? 'generic'));
 }
 
-/** Whether a connection serves a model capability, as the server checks when a revision is saved. */
+/** Whether a connection serves a model capability, as the server checks when a revision is saved:
+ * the anthropic protocol never embeds, and a preset may narrow the rest. */
 export function supports(c: Pick<Connection, 'protocol' | 'preset'>, capability: string): boolean {
   const p = presetOf(c);
-  if (capability === 'model.generate') return p.generate;
-  if (capability === 'model.embed') return p.embed;
+  // A decision runs on the connection's generation endpoint.
+  if (capability === 'model.generate' || capability === 'model.decide') return p.generate;
+  if (capability === 'model.embed') return c.protocol !== 'anthropic' && p.embed;
   return false;
+}
+
+const VERTEX_ID = /^[a-z0-9-]{1,63}$/;
+
+/** The server's Vertex AI base URL check: the path is `/v1` or `/v1beta1`, then
+ * `/projects/{project}/locations/{location}` with lowercase ids. The host is not checked. */
+export function baseUrlProblem(spec: PresetSpec, raw: string): string {
+  if (spec.id !== 'vertex_ai') return '';
+  let path = '';
+  try {
+    path = new URL(raw).pathname.replace(/\/+$/, '');
+  } catch {
+    path = '';
+  }
+  const [v, projects, p, locations, l, ...rest] = path.replace(/^\//, '').split('/');
+  const ok =
+    (v === 'v1' || v === 'v1beta1') &&
+    projects === 'projects' &&
+    locations === 'locations' &&
+    VERTEX_ID.test(p ?? '') &&
+    VERTEX_ID.test(l ?? '') &&
+    rest.length === 0;
+  return ok ? '' : `The Vertex AI base URL must name a project and location: ${spec.baseUrlShape ?? ''}, with lowercase IDs.`;
 }
 
 /** Secret references a connection accepts: an `MW_CONN_` variable or a file. The server also

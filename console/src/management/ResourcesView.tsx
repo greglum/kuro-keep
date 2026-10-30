@@ -1,6 +1,6 @@
 /**
- * Resources grouped by what an app can do with them: language models, embedding models, SQL
- * databases and search. A model with both capabilities is listed in both model groups. Each
+ * Resources grouped by what an app can do with them: language, embedding and decision models, SQL
+ * databases and search. A model is listed in every model group whose capability it serves. Each
  * group filters by provider; connections have their own page under the same nav.
  */
 import { useState } from 'preact/hooks';

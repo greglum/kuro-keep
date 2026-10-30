@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 pub use settings::{Auth, AuthKind, Preset, Protocol, Settings, supports};
 
 use crate::{
-    config::{ModelConfig, ProviderKind},
-    model::{OpenAiWire, Wire},
+    config::{ModelConfig, ProviderKind, is_region},
+    egress,
+    model::{HttpWire, OpenAiWire, Wire},
 };
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -87,14 +88,18 @@ pub async fn load(conn: &mut sqlx::PgConnection, id: &str) -> Result<Option<Row>
 
 /// Check a model resource's connection when a revision is saved: it exists, serves every
 /// capability the resource declares, and the resource is priced unless the connection is
-/// exempt. The row is read `FOR SHARE`, so a connection edit (which holds `FOR UPDATE`) waits
-/// for this transaction, and this one waits for it: neither can unprice the other.
+/// exempt. An inline Bedrock resource is always priced. The row is read `FOR SHARE`, so a
+/// connection edit (which holds `FOR UPDATE`) waits for this transaction, and this one waits
+/// for it: neither can unprice the other.
 pub async fn check_resource(
     conn: &mut sqlx::PgConnection,
     model: &ModelConfig,
     capabilities: &[String],
 ) -> Result<(), ApiError> {
     let Some(id) = &model.connection else {
+        if model.provider == Some(ProviderKind::Bedrock) && model.pricing.is_none() {
+            return Err(bad(BEDROCK_PRICING));
+        }
         return Ok(());
     };
     let sql = format!("SELECT {COLUMNS} FROM connections WHERE id = $1 FOR SHARE");
@@ -104,24 +109,34 @@ pub async fn check_resource(
         .await?
         .ok_or_else(|| bad(format!("connection {id:?} does not exist")))?;
     for cap in capabilities {
-        if !supports(row.preset, cap) {
+        if !supports(row.protocol, row.preset, cap) {
             return Err(bad(format!("connection {id:?} does not support {cap}")));
         }
     }
-    if !pricing_exempt(&row.settings()) && model.pricing.is_none() {
+    if model.pricing.is_none() && !pricing_exempt(&row.settings()).await {
         return Err(bad(PRICING_RULE));
     }
     Ok(())
 }
 
-/// Only an unauthenticated connection to a private network (a local Ollama, say) may serve
-/// unpriced models. A credential or a public address means the provider can charge.
-pub fn pricing_exempt(s: &Settings) -> bool {
-    s.allow_private_network && s.auth.kind == AuthKind::None
+/// Only an unauthenticated connection that actually reaches a private network (a local
+/// Ollama, say) may serve unpriced models: `allow_private_network`, auth `none`, and a base URL
+/// whose host is a private IP literal or resolves, now, only to private addresses. A
+/// credential or a public address means the provider can charge. Resolution is bounded and
+/// fails closed (`egress::private_only`); it is checked on save, on connection edits and at
+/// admission, so a name that starts resolving to a public address stops unpriced calls.
+pub async fn pricing_exempt(s: &Settings) -> bool {
+    s.protocol == Protocol::OpenaiCompatible
+        && s.allow_private_network
+        && s.auth.kind == AuthKind::None
+        && egress::private_only(s.base_url.as_deref().unwrap_or("")).await
 }
 
-const PRICING_RULE: &str =
-    "a model resource needs pricing unless its connection allows private networks and sends no credential";
+const PRICING_RULE: &str = "a model resource needs pricing unless its connection allows private networks, \
+     sends no credential and reaches only private addresses";
+const BEDROCK_PRICING: &str = "a bedrock model resource needs pricing";
+/// Shown to the caller when admission refuses an unpriced paid call. Fixed text.
+const UNPRICED_CALL: &str = "This model resource has no pricing and its connection is not a private, keyless one. An operator must set pricing.";
 
 /// Refuse when a model resource's current revision uses connection `id` without pricing:
 /// called before an edit ends the connection's pricing exemption.
@@ -143,17 +158,26 @@ pub async fn check_priced_users(conn: &mut sqlx::PgConnection, id: &str) -> Resu
 }
 
 /// Where a model resource's requests go, read at admission. A disabled connection refuses
-/// new work with `unavailable` before anything is reserved. Endpoints are checked against the
-/// egress policy again here, so a row written past the API cannot point a client anywhere.
+/// new work with `unavailable` before anything is reserved. Endpoints (with the https rule for
+/// credentials) and Bedrock regions are checked again here, so a row written past the API cannot
+/// point a client anywhere. An unpriced resource is refused unless its connection is
+/// pricing-exempt now (an inline Bedrock one never is), so a stored revision from before the
+/// rule loads but cannot spend. A call admitted under the exemption gets a private-only client
+/// ([`egress::Reach`]), so the address check holds at connect as well as here.
 pub async fn resolve(conn: &mut sqlx::PgConnection, model: &ModelConfig) -> Result<Wire, ApiError> {
     let Some(id) = &model.connection else {
         return match model.provider {
-            Some(ProviderKind::Bedrock) => Ok(Wire::Bedrock {
-                region: model.region.clone().unwrap_or_default(),
-            }),
+            Some(ProviderKind::Bedrock) => {
+                if model.pricing.is_none() {
+                    return Err(unpriced());
+                }
+                Ok(Wire::Bedrock {
+                    region: region_ok(model.region.as_deref())?,
+                })
+            }
             Some(ProviderKind::HttpFixture) => {
                 let endpoint = model.endpoint.clone().unwrap_or_default();
-                egress_ok(&endpoint, true)?;
+                egress_ok(&endpoint, true, false)?;
                 Ok(Wire::Fixture { endpoint })
             }
             None => Err(ApiError::internal("model resource has no provider")),
@@ -165,15 +189,44 @@ pub async fn resolve(conn: &mut sqlx::PgConnection, model: &ModelConfig) -> Resu
     if !row.enabled {
         return Err(ApiError::new(Code::Unavailable));
     }
-    if row.protocol == Protocol::OpenaiCompatible {
-        egress_ok(row.base_url.as_deref().unwrap_or(""), row.allow_private_network)?;
+    match row.protocol {
+        Protocol::OpenaiCompatible | Protocol::Anthropic | Protocol::Gemini | Protocol::Cohere => {
+            egress_ok(
+                row.base_url.as_deref().unwrap_or(""),
+                row.allow_private_network,
+                row.auth.0.kind != AuthKind::None,
+            )?;
+        }
+        Protocol::Bedrock => {
+            region_ok(row.region.as_deref())?;
+        }
     }
-    Ok(wire(&row))
+    let exempt = model.pricing.is_none();
+    if exempt && !pricing_exempt(&row.settings()).await {
+        return Err(unpriced());
+    }
+    Ok(wire(&row, exempt))
+}
+
+fn unpriced() -> ApiError {
+    tracing::error!("unpriced model call refused: the connection is not pricing-exempt");
+    ApiError::with_message(Code::Unavailable, UNPRICED_CALL)
+}
+
+/// A stored Bedrock region that fails validation is `unavailable`; the value is never logged.
+fn region_ok(region: Option<&str>) -> Result<String, ApiError> {
+    match region {
+        Some(r) if is_region(r) => Ok(r.to_owned()),
+        _ => {
+            tracing::error!("stored bedrock region fails validation");
+            Err(ApiError::new(Code::Unavailable))
+        }
+    }
 }
 
 /// A stored endpoint that fails the egress policy is `unavailable`; the URL is never logged.
-fn egress_ok(url: &str, allow_private: bool) -> Result<(), ApiError> {
-    crate::egress::check_url(url, allow_private)
+fn egress_ok(url: &str, allow_private: bool, credential: bool) -> Result<(), ApiError> {
+    egress::check_url(url, allow_private, credential)
         .map(|_| ())
         .map_err(|e| {
             tracing::error!(cause = e.0, "stored model endpoint fails the egress policy");
@@ -181,8 +234,14 @@ fn egress_ok(url: &str, allow_private: bool) -> Result<(), ApiError> {
         })
 }
 
-fn wire(row: &Row) -> Wire {
+/// `exempt`: the call was admitted under the pricing exemption, so its client reaches private
+/// addresses only. The bit is part of the wire, so exempt and priced clients are never shared.
+fn wire(row: &Row, exempt: bool) -> Wire {
     let base_url = row.base_url.clone().unwrap_or_default();
+    let reach = egress::Reach {
+        allow_private: row.allow_private_network,
+        private_only: exempt,
+    };
     match row.protocol {
         Protocol::Bedrock => Wire::Bedrock {
             region: row.region.clone().unwrap_or_default(),
@@ -193,7 +252,23 @@ fn wire(row: &Row) -> Wire {
             api_version: row.api_version.clone(),
             sends_dimensions: settings::sends_dimensions(row.preset),
             max_completion_tokens: settings::completion_tokens(row.preset),
-            allow_private_network: row.allow_private_network,
+            structured_output: settings::structured_output(row.preset),
+            reach,
         }),
+        Protocol::Anthropic => Wire::Anthropic(http_wire(row, base_url, reach)),
+        Protocol::Gemini => Wire::Gemini {
+            http: http_wire(row, base_url, reach),
+            vertex: row.preset == Some(Preset::VertexAi),
+        },
+        Protocol::Cohere => Wire::Cohere(http_wire(row, base_url, reach)),
+    }
+}
+
+fn http_wire(row: &Row, base_url: String, reach: egress::Reach) -> HttpWire {
+    HttpWire {
+        base_url,
+        auth: row.auth.0.clone(),
+        api_version: row.api_version.clone(),
+        reach,
     }
 }

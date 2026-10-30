@@ -11,6 +11,7 @@ import { InlineConfirm } from '../components/Controls.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
 import { ModelResourceForm } from './ModelResourceForm.tsx';
 import { connectionHref, modelSettings, providerOf, type Group } from './catalog.ts';
+import { DEFAULT_MAX_TOKENS, outputSummary } from './decideContract.ts';
 
 export function ResourceCard({
   resource: r,
@@ -174,6 +175,20 @@ function Facts({
             <code>{m.embed.model}</code> <span class="dim">{m.embed.version}</span> · {m.embed.dimensions} dimensions
           </dd>
         </div>
+      )}
+      {group.id === 'decision' && m.decide && (
+        <>
+          <div>
+            <dt>Model</dt>
+            <dd>
+              <code>{m.decide.model}</code> · up to {m.decide.max_tokens ?? `${DEFAULT_MAX_TOKENS} (default)`} tokens
+            </dd>
+          </div>
+          <div>
+            <dt>Answers with</dt>
+            <dd>{outputSummary(m.decide.output)}</dd>
+          </div>
+        </>
       )}
       {r.kind === 'model' && (
         <div>

@@ -5,7 +5,8 @@
 //! `stream_options.include_usage` is set, then `data: [DONE]`. Markers in the last message:
 //! `[[status-400]]`, `[[status-429]]`, `[[status-500]]` answer that status before any output;
 //! `[[fail-mid]]` sends an error chunk after two deltas; `[[finish-error]]` ends with
-//! `finish_reason: "error"`; `[[no-usage]]` omits usage; `[[hang]]` never sends headers.
+//! `finish_reason: "error"`; `[[no-usage]]` omits usage; `[[hang]]` never sends headers;
+//! `[[reply]]` answers the rest of the last message verbatim as one delta (decision tests).
 //! `POST /v1/embeddings` returns `data[].embedding` of `dimensions` (default 8) with
 //! `usage.prompt_tokens`; an input containing `[[fail]]` returns 500.
 //! Every request is recorded with its path, auth header names, `api-version` query and body.
@@ -144,11 +145,14 @@ async fn chat(
         .last()
         .and_then(|m| m["content"].as_str())
         .unwrap_or_default();
-    let mut words: Vec<String> = format!("Fixture answer: {last}")
-        .split_whitespace()
-        .filter(|w| !w.starts_with("[["))
-        .map(|w| format!("{w} "))
-        .collect();
+    let mut words: Vec<String> = match last.split_once("[[reply]]") {
+        Some((_, reply)) => vec![reply.to_owned()],
+        None => format!("Fixture answer: {last}")
+            .split_whitespace()
+            .filter(|w| !w.starts_with("[["))
+            .map(|w| format!("{w} "))
+            .collect(),
+    };
     let max_tokens = body["max_completion_tokens"]
         .as_u64()
         .or_else(|| body["max_tokens"].as_u64())

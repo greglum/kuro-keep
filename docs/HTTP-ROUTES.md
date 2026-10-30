@@ -44,11 +44,12 @@ App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need 
 
 | Route | Purpose |
 | --- | --- |
-| `GET /app` | `{app: {id, display_name, active_release}, release, principal: {id, display_name}, csrf_token, resources}`. Each resource lists the operations all three grants allow; SQL resources add `sql_operations` (`name`, `description`, typed `params`; never the statement), vector resources add `corpora` (`id`, `name`) granted to both app and user |
+| `GET /app` | `{app: {id, display_name, active_release}, release, principal: {id, display_name}, csrf_token, resources}`. Each resource lists the operations all three grants allow; SQL resources add `sql_operations` (`name`, `description`, typed `params`; never the statement), vector resources add `corpora` (`id`, `name`) granted to both app and user, and decision models add `decide_output`, the output kind: `{kind: label, labels}`, `{kind: score}` or `{kind: json}` (never the operator's schema or descriptions) |
 | `POST /sql/{resource}/{operation}` `{params}` | Named SQL read: `{columns: [name], rows: [[value]], truncated, request_id}` |
 | `POST /vector/{resource}/search` (`Idempotency-Key`) `{corpus, query, k, filters}` | Corpus search: `{corpus, matches: [{document_id, title, source_ref, chunk, text, score}], usage, request_id}` |
 | `POST /models/{resource}/generate` (SSE, `Idempotency-Key`) `{system?, messages: [{role, content}], max_tokens}` | Streamed generation. `role` is `user` or `assistant`; the system prompt goes in `system`. Events: `start`, `delta`, `usage` (`{input_tokens, output_tokens, cost_micros, state}`), then `done` or `error` |
-| `POST /models/{resource}/embed` (`Idempotency-Key`) `{inputs}` | Embeddings |
+| `POST /models/{resource}/embed` (`Idempotency-Key`) `{inputs, purpose?}` | Embeddings: `{request_id, model, embeddings, usage}`. `purpose` is `document` (default) or `query`; Cohere and Gemini embed the two differently ([CONNECTIONS.md](CONNECTIONS.md)) |
+| `POST /models/{resource}/decide` (`Idempotency-Key`) `{input, context?}` | One typed decision (`model.decide`): `{request_id, result, usage}`. `result` is a label (string), a score (number in [0, 1]) or JSON matching the resource's schema. An answer outside the contract is still charged and answers `422 decision_invalid` without the model's text; a provider failure is `502 upstream_failed`. Contract and billing: [DECISIONS.md](DECISIONS.md) |
 | `GET /requests/{id}`; `GET /usage` | Caller's own request status and the app's period usage |
 
 Also on app origins: `/_mw/auth/login|callback|logout`, and `/_mw/operator`, which redirects to the

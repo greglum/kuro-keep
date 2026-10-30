@@ -143,10 +143,19 @@ pub async fn app_info(
     for (id, kind, display_name, revision, operations) in rows {
         let mut entry =
             json!({ "id": id, "kind": kind, "display_name": display_name, "operations": operations });
-        if operations.iter().any(|o| o == Operation::SqlQuery.as_str()) {
-            let (_, config, _) = load_revision(&mut conn, &id, revision).await?;
-            if let ResourceConfig::Sql(cfg) = config {
-                entry["sql_operations"] = cfg.operations.iter().map(sql_operation_view).collect();
+        let granted = |op: Operation| operations.iter().any(|o| o == op.as_str());
+        if granted(Operation::SqlQuery) || granted(Operation::ModelDecide) {
+            match load_revision(&mut conn, &id, revision).await?.1 {
+                ResourceConfig::Sql(cfg) if granted(Operation::SqlQuery) => {
+                    entry["sql_operations"] = cfg.operations.iter().map(sql_operation_view).collect();
+                }
+                // The output kind (and labels), so a client can render the result by kind.
+                ResourceConfig::Model(m) if granted(Operation::ModelDecide) => {
+                    if let Some(d) = m.decide {
+                        entry["decide_output"] = d.app_view();
+                    }
+                }
+                _ => {}
             }
         }
         if operations.iter().any(|o| o == Operation::VectorSearch.as_str()) {

@@ -86,6 +86,9 @@ pub struct ModelConfig {
     pub endpoint: Option<String>,
     pub generate: Option<GenerateModel>,
     pub embed: Option<EmbedModel>,
+    /// `model.decide`: a typed decision on the connection's generation endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide: Option<crate::decide::DecideModel>,
     pub pricing: Option<Pricing>,
     pub timeout_secs: Option<u64>,
 }
@@ -158,6 +161,7 @@ impl ResourceConfig {
             Self::Model(m) => [
                 m.generate.as_ref().map(|_| "model.generate"),
                 m.embed.as_ref().map(|_| "model.embed"),
+                m.decide.as_ref().map(|_| "model.decide"),
             ]
             .into_iter()
             .flatten()
@@ -255,6 +259,14 @@ fn placeholders(sql: &str) -> Vec<usize> {
     out
 }
 
+/// An AWS region name as stored: 1-32 lowercase letters, digits or '-'. Checked on save and
+/// again at admission (`connection::resolve`).
+pub fn is_region(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 /// Connection and resource ids share one form: `^[a-z][a-z0-9-]{1,39}$`.
 pub fn is_connection_id(s: &str) -> bool {
     let mut chars = s.chars();
@@ -264,8 +276,8 @@ pub fn is_connection_id(s: &str) -> bool {
 }
 
 fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
-    if c.generate.is_none() && c.embed.is_none() {
-        return Err(bad("a model resource needs generate or embed"));
+    if c.generate.is_none() && c.embed.is_none() && c.decide.is_none() {
+        return Err(bad("a model resource needs generate, embed or decide"));
     }
     match (c.provider, &c.connection) {
         (None, Some(id)) => {
@@ -284,12 +296,9 @@ fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
             ));
         }
         (Some(ProviderKind::Bedrock), None) => {
-            let region = c.region.as_deref().unwrap_or("");
-            if region.is_empty()
-                || !region
-                    .chars()
-                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-            {
+            // Pricing is required when a revision is saved (`connection::check_resource`), not
+            // here: stored revisions from before that rule must still load.
+            if !c.region.as_deref().is_some_and(is_region) {
                 return Err(bad("bedrock needs a region"));
             }
         }
@@ -299,13 +308,16 @@ fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
                 .endpoint
                 .as_deref()
                 .ok_or_else(|| bad("http_fixture needs an endpoint URL"))?;
-            crate::egress::check_url(endpoint, true).map_err(|e| bad(e.0))?;
+            crate::egress::check_url(endpoint, true, false).map_err(|e| bad(e.0))?;
         }
     }
     if let Some(e) = &c.embed
         && (!(1..=16_000).contains(&e.dimensions) || e.model.is_empty() || e.version.is_empty())
     {
         return Err(bad("embed needs model, version and dimensions 1..16000"));
+    }
+    if let Some(d) = &c.decide {
+        d.check().map_err(bad)?;
     }
     if c.generate.as_ref().is_some_and(|g| g.model.is_empty()) {
         return Err(bad("generate needs a model"));
