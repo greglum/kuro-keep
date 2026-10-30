@@ -32,6 +32,15 @@ pub struct Config {
     /// Allows non-Secure cookies; refused unless every origin is a local development host.
     #[serde(default)]
     pub dev_insecure_cookies: bool,
+    /// Allows the inline `http_fixture` model provider (deterministic test fixture). Refused
+    /// unless every origin is a local development host; checked again at every admission.
+    #[serde(default)]
+    pub dev_fixture_providers: bool,
+    /// Allows SQL resources with `engine = "sqlserver"`, refused on save and at use without it.
+    /// The SQL Server adapter has never run against a live server (docs/SQL.md); keep this off in
+    /// production configs.
+    #[serde(default)]
+    pub experimental_sqlserver: bool,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -242,6 +251,9 @@ impl Config {
         }
         if self.dev_insecure_cookies && !self.origins.iter().all(|o| is_local_host(&o.host)) {
             return invalid("dev_insecure_cookies is only allowed when every origin is local".into());
+        }
+        if self.dev_fixture_providers && !self.origins.iter().all(|o| is_local_host(&o.host)) {
+            return invalid("dev_fixture_providers is only allowed when every origin is local".into());
         }
         if !self.console_base_path.starts_with('/') || !self.console_base_path.ends_with('/') {
             return invalid("console_base_path must start and end with '/'".into());

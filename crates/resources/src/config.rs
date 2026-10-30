@@ -5,12 +5,36 @@ use kernel::{ApiError, Kernel, secret::SecretRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// The database a SQL resource reaches. Revisions saved before engines existed are PostgreSQL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    #[default]
+    Postgres,
+    Sqlserver,
+    Mysql,
+}
+
+impl Engine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Sqlserver => "sqlserver",
+            Self::Mysql => "mysql",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqlConfig {
-    /// Least-privilege read-only role that can read only the approved views.
+    #[serde(default)]
+    pub engine: Engine,
+    /// Least-privilege read-only login that can read only the approved views: a URL for
+    /// PostgreSQL and MySQL, an ADO.NET (or `jdbc:sqlserver://`) connection string for SQL Server.
     pub database_url: SecretRef,
-    /// The only schema on the statement's search path.
+    /// PostgreSQL: the only schema on the search path. MySQL: the default database. SQL Server:
+    /// the schema browsed; statements name their objects with the schema.
     pub schema: String,
     pub max_rows: Option<u32>,
     pub max_bytes: Option<u64>,
@@ -129,25 +153,34 @@ pub fn is_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+pub const RESERVED_SECRET: &str =
+    "database_url may not be the control database URL or the OIDC client secret";
+
 fn bad(msg: impl Into<String>) -> ApiError {
     ApiError::validation(msg)
 }
 
 impl ResourceConfig {
     pub fn parse(kind: &str, value: Value) -> Result<Self, ApiError> {
-        let cfg = match kind {
-            "sql" => Self::Sql(serde_json::from_value(value).map_err(|e| bad(e.to_string()))?),
-            "vector" => Self::Vector(serde_json::from_value(value).map_err(|e| bad(e.to_string()))?),
-            "model" => Self::Model(serde_json::from_value(value).map_err(|e| bad(e.to_string()))?),
-            _ => return Err(bad("kind must be sql, vector or model")),
-        };
+        let cfg = Self::decode(kind, value)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
+    /// The config's shape only; `parse` also applies the save rules. A serde error can quote a
+    /// value, so callers that log must not log it.
+    fn decode(kind: &str, value: Value) -> Result<Self, ApiError> {
+        Ok(match kind {
+            "sql" => Self::Sql(serde_json::from_value(value).map_err(|e| bad(e.to_string()))?),
+            "vector" => Self::Vector(serde_json::from_value(value).map_err(|e| bad(e.to_string()))?),
+            "model" => Self::Model(serde_json::from_value(value).map_err(|e| bad(e.to_string()))?),
+            _ => return Err(bad("kind must be sql, vector or model")),
+        })
+    }
+
     fn validate(&self) -> Result<(), ApiError> {
         match self {
-            Self::Sql(c) => validate_sql(c),
+            Self::Sql(c) => crate::sql::statement::check(c).map_err(bad),
             Self::Vector(c) if !is_ident(&c.schema) => Err(bad("schema must be a lowercase identifier")),
             Self::Vector(_) => Ok(()),
             Self::Model(c) => validate_model(c),
@@ -170,6 +203,30 @@ impl ResourceConfig {
         caps.into_iter().map(String::from).collect()
     }
 
+    /// Refuse a SQL or vector `database_url` that is the control database URL or the OIDC client
+    /// secret from the deployment config: by reference, or by resolved value when both resolve.
+    /// Values are compared, never logged or answered.
+    pub fn check_database_ref(&self, kernel: &Kernel) -> Result<(), ApiError> {
+        let r = match self {
+            Self::Sql(c) => &c.database_url,
+            Self::Vector(c) => &c.database_url,
+            Self::Model(_) => return Ok(()),
+        };
+        let value = r.resolve().ok();
+        let c = &kernel.config;
+        let reserved = std::iter::once(&c.database_url).chain(c.oidc.client_secret.as_ref());
+        for s in reserved {
+            let same_value = || match (&value, s.resolve()) {
+                (Some(a), Ok(b)) => a.expose() == b.expose(),
+                _ => false,
+            };
+            if s == r || same_value() {
+                return Err(bad(RESERVED_SECRET));
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_value(&self) -> Value {
         let v = match self {
             Self::Sql(c) => serde_json::to_value(c),
@@ -190,71 +247,6 @@ pub fn redact(config: &Value) -> Value {
             .ok()
             .is_some_and(|s| s.resolve().is_ok());
         obj.insert("database_url".into(), json!({ "ref": r, "set": set }));
-    }
-    out
-}
-
-fn validate_sql(c: &SqlConfig) -> Result<(), ApiError> {
-    if !is_ident(&c.schema) {
-        return Err(bad("schema must be a lowercase identifier"));
-    }
-    if c.operations.is_empty() {
-        return Err(bad("at least one operation is required"));
-    }
-    let mut names = std::collections::HashSet::new();
-    for op in &c.operations {
-        if !is_ident(&op.name) || !names.insert(op.name.as_str()) {
-            return Err(bad(format!(
-                "operation name {:?} is invalid or repeated",
-                op.name
-            )));
-        }
-        if op.sql.trim().is_empty() || op.sql.len() > 10_000 || op.sql.contains(';') {
-            return Err(bad(format!(
-                "operation {} must be one statement without ';'",
-                op.name
-            )));
-        }
-        let max_placeholder = placeholders(&op.sql).into_iter().max().unwrap_or(0);
-        if max_placeholder != op.params.len() {
-            return Err(bad(format!(
-                "operation {} uses ${max_placeholder} but declares {} params",
-                op.name,
-                op.params.len()
-            )));
-        }
-        let mut pnames = std::collections::HashSet::new();
-        for p in &op.params {
-            if !is_ident(&p.name) || !pnames.insert(p.name.as_str()) {
-                return Err(bad(format!("param name {:?} is invalid or repeated", p.name)));
-            }
-            if p.ty == ParamType::Text && !p.max_len.is_some_and(|n| (1..=10_000).contains(&n)) {
-                return Err(bad(format!("text param {} needs max_len 1..10000", p.name)));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// `$n` placeholder numbers used in a statement.
-fn placeholders(sql: &str) -> Vec<usize> {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if let Ok(n) = sql[start..end].parse() {
-                out.push(n);
-            }
-            i = end.max(start);
-        } else {
-            i += 1;
-        }
     }
     out
 }
@@ -333,12 +325,25 @@ fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Load the configuration for a recorded revision.
+/// Load the configuration for a recorded revision. A stored revision that no longer parses or
+/// passes a save rule is logged and answers `500`.
 pub async fn load_revision(
     conn: &mut sqlx::PgConnection,
     resource_id: &str,
     revision: i32,
 ) -> Result<(String, ResourceConfig, Vec<String>), ApiError> {
+    try_load_revision(conn, resource_id, revision)
+        .await?
+        .ok_or_else(|| ApiError::new(kernel::Code::Internal))
+}
+
+/// As `load_revision`, with a stored revision that fails to parse or fails a save rule as `None`
+/// (logged), apart from database errors.
+pub async fn try_load_revision(
+    conn: &mut sqlx::PgConnection,
+    resource_id: &str,
+    revision: i32,
+) -> Result<Option<(String, ResourceConfig, Vec<String>)>, ApiError> {
     let (kind, config, caps): (String, Value, Vec<String>) = sqlx::query_as(
         "SELECT r.kind, v.config, v.capabilities FROM resources r
            JOIN resource_revisions v ON v.resource_id = r.id AND v.revision = $2
@@ -348,9 +353,27 @@ pub async fn load_revision(
     .bind(revision)
     .fetch_one(&mut *conn)
     .await?;
-    let parsed =
-        ResourceConfig::parse(&kind, config).map_err(|_| ApiError::internal("stored config invalid"))?;
-    Ok((kind, parsed, caps))
+    let Ok(parsed) = ResourceConfig::decode(&kind, config) else {
+        tracing::error!(
+            resource = resource_id,
+            revision,
+            rule = "shape",
+            "stored revision does not parse"
+        );
+        return Ok(None);
+    };
+    if let Err(e) = parsed.validate() {
+        // Rule messages name operations, parameters and keywords, never values or SQL.
+        let rule = e.message.as_deref().unwrap_or("");
+        tracing::error!(
+            resource = resource_id,
+            revision,
+            rule,
+            "stored revision fails a save rule"
+        );
+        return Ok(None);
+    }
+    Ok(Some((kind, parsed, caps)))
 }
 
 /// Effective model timeout: the revision's value capped by the deployment limit.

@@ -164,7 +164,12 @@ pub async fn check_priced_users(conn: &mut sqlx::PgConnection, id: &str) -> Resu
 /// pricing-exempt now (an inline Bedrock one never is), so a stored revision from before the
 /// rule loads but cannot spend. A call admitted under the exemption gets a private-only client
 /// ([`egress::Reach`]), so the address check holds at connect as well as here.
-pub async fn resolve(conn: &mut sqlx::PgConnection, model: &ModelConfig) -> Result<Wire, ApiError> {
+pub async fn resolve(
+    conn: &mut sqlx::PgConnection,
+    model: &ModelConfig,
+    fixtures: bool,
+) -> Result<Wire, ApiError> {
+    fixture_allowed(model, fixtures)?;
     let Some(id) = &model.connection else {
         return match model.provider {
             Some(ProviderKind::Bedrock) => {
@@ -206,6 +211,21 @@ pub async fn resolve(conn: &mut sqlx::PgConnection, model: &ModelConfig) -> Resu
         return Err(unpriced());
     }
     Ok(wire(&row, exempt))
+}
+
+/// Why an inline fixture resource is refused when `dev_fixture_providers` is off.
+pub const FIXTURE_RULE: &str =
+    "the http_fixture provider is a test fixture; it needs dev_fixture_providers in the server config";
+
+/// The inline `http_fixture` provider only runs where the deployment config allows it (local
+/// development and tests). Checked on save and at every admission, so a stored revision or a
+/// row written past the API cannot run it on a server without the flag.
+pub fn fixture_allowed(model: &ModelConfig, allowed: bool) -> Result<(), ApiError> {
+    if model.provider == Some(ProviderKind::HttpFixture) && !allowed {
+        tracing::warn!("inline fixture provider refused: dev_fixture_providers is off");
+        return Err(ApiError::with_message(Code::Unavailable, FIXTURE_RULE));
+    }
+    Ok(())
 }
 
 fn unpriced() -> ApiError {

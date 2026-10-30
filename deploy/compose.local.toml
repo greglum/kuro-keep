@@ -9,6 +9,8 @@ staging_dir = "/var/lib/middleware/staging"
 console_dir = "/app/console"
 console_base_path = "/"
 dev_insecure_cookies = true
+# The seeded resources use the inline http_fixture model provider.
+dev_fixture_providers = true
 trusted_proxies = []
 
 bootstrap_operators = [{ issuer = "http://127.0.0.1:19090", subject = "operator-1" }]

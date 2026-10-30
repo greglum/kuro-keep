@@ -6,6 +6,7 @@
 import { href } from '../lib/router.ts';
 import type { Connection, DecideOutput, Resource } from '../lib/types.ts';
 import { presetOf } from './connectionPresets.ts';
+import { ENGINES, engineOf } from './sqlConfig.ts';
 
 export type GroupId = 'language' | 'embedding' | 'decision' | 'sql' | 'search';
 
@@ -103,7 +104,7 @@ const INLINE: Record<string, string> = { bedrock: 'Amazon Bedrock', http_fixture
 /** Who serves a resource, for the row and the provider filter. `connectionsFailed`: the
  * connection list did not load, so a connection's provider is not known yet. */
 export function providerOf(r: Resource, connections: Map<string, Connection>, connectionsFailed = false): string {
-  if (r.kind === 'sql') return 'PostgreSQL';
+  if (r.kind === 'sql') return ENGINES[engineOf(r)].label;
   if (r.kind === 'vector') return 'pgvector';
   const m = modelSettings(r);
   if (m.connection) {

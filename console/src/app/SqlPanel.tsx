@@ -64,8 +64,30 @@ export function SqlChoiceFields({
         </select>
         {value.op.description && <small>{value.op.description}</small>}
       </label>
-      {value.op.params.map((p) => (
-        <label class={p.type === 'bool' ? 'check' : 'field'} key={`${choiceKey(value)}-${p.name}`}>
+      <SqlParamFields params={value.op.params} prefix={prefix} idBase={idBase} keyBase={choiceKey(value)} />
+    </>
+  );
+}
+
+/** A parameter with the bounds an operator set; app mode sees only name, type and required. */
+export type ParamField = SqlParam & { max_len?: number; min?: number; max?: number };
+
+/** Typed inputs for an operation's parameters, named `${prefix}${name}` for readParams. */
+export function SqlParamFields({
+  params,
+  prefix,
+  idBase,
+  keyBase,
+}: {
+  params: ParamField[];
+  prefix: string;
+  idBase: string;
+  keyBase: string;
+}) {
+  return (
+    <>
+      {params.map((p) => (
+        <label class={p.type === 'bool' ? 'check' : 'field'} key={`${keyBase}-${p.name}`}>
           {p.type === 'bool' ? (
             <>
               <input type="checkbox" name={`${prefix}${p.name}`} id={`${idBase}-${p.name}`} /> {p.name}
@@ -80,11 +102,19 @@ export function SqlChoiceFields({
                 </span>
               </span>
               {p.type === 'int' ? (
-                <input name={`${prefix}${p.name}`} type="number" step={1} required={p.required} autocomplete="off" />
+                <input
+                  name={`${prefix}${p.name}`}
+                  type="number"
+                  step={1}
+                  min={p.min}
+                  max={p.max}
+                  required={p.required}
+                  autocomplete="off"
+                />
               ) : p.type === 'date' ? (
                 <input name={`${prefix}${p.name}`} type="date" required={p.required} />
               ) : (
-                <input name={`${prefix}${p.name}`} type="text" required={p.required} autocomplete="off" />
+                <input name={`${prefix}${p.name}`} type="text" maxLength={p.max_len} required={p.required} autocomplete="off" />
               )}
             </>
           )}

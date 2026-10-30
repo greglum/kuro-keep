@@ -19,9 +19,9 @@ use uuid::Uuid;
 
 use crate::{
     accounting::period_of,
-    config::{ResourceConfig, load_revision},
+    config::{ResourceConfig, load_revision, try_load_revision},
     requests::{self, Ask},
-    sql_exec,
+    sql,
     state::{Client, State},
 };
 
@@ -77,7 +77,7 @@ async fn run_sql(
     admitted: &requests::Admitted,
     operation: &str,
     params: &Map<String, Value>,
-) -> ApiResult<sql_exec::Output> {
+) -> ApiResult<sql::Output> {
     let ResourceConfig::Sql(cfg) = &admitted.config else {
         return Err(ApiError::new(Code::UnsupportedCapability));
     };
@@ -86,25 +86,15 @@ async fn run_sql(
         .iter()
         .find(|o| o.name == operation)
         .ok_or_else(|| ApiError::new(Code::NotFound))?;
-    let l = &state.kernel.config.limits;
-    let limits = sql_exec::Limits {
-        max_rows: op
-            .max_rows
-            .or(cfg.max_rows)
-            .unwrap_or(l.sql_max_rows)
-            .min(l.sql_max_rows) as usize,
-        max_bytes: usize::try_from(cfg.max_bytes.unwrap_or(l.sql_max_bytes).min(l.sql_max_bytes))
-            .unwrap_or(usize::MAX),
-        timeout_ms: cfg.timeout_ms.unwrap_or(l.sql_timeout_ms).min(l.sql_timeout_ms),
-    };
+    let limits = sql::Limits::of(&state.kernel, cfg, op);
     let s = &admitted.snapshot;
-    let Client::Pool(pool) = state
+    let Client::Sql(pool) = state
         .client(&s.resource_id, s.resource_revision, &admitted.config)
         .await?
     else {
-        return Err(ApiError::internal("sql resource built a non-pool client"));
+        return Err(ApiError::internal("sql resource built a non-sql client"));
     };
-    sql_exec::run(&pool, cfg, op, params, limits).await
+    sql::run(&pool, &cfg.schema, op, params, limits).await
 }
 
 /// Sanitized app view: active release, the session's CSRF token, and the operations this user
@@ -145,7 +135,13 @@ pub async fn app_info(
             json!({ "id": id, "kind": kind, "display_name": display_name, "operations": operations });
         let granted = |op: Operation| operations.iter().any(|o| o == op.as_str());
         if granted(Operation::SqlQuery) || granted(Operation::ModelDecide) {
-            match load_revision(&mut conn, &id, revision).await?.1 {
+            // A stored revision that fails a save rule (logged by `try_load_revision`) leaves this
+            // resource out of the listing; calls to it still fail closed. Database errors answer.
+            let Some((_, config, _)) = try_load_revision(&mut conn, &id, revision).await? else {
+                tracing::warn!(resource = %id, revision, "resource left out of the app listing");
+                continue;
+            };
+            match config {
                 ResourceConfig::Sql(cfg) if granted(Operation::SqlQuery) => {
                     entry["sql_operations"] = cfg.operations.iter().map(sql_operation_view).collect();
                 }

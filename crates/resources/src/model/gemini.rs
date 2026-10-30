@@ -141,6 +141,20 @@ struct Events {
     usage: Option<ProviderEvent>,
 }
 
+impl Events {
+    /// A later complete usage replaces an earlier one unless it reports fewer output tokens:
+    /// a trailing chunk with a smaller count must not lower what the call is billed.
+    fn keep_larger(&mut self, u: ProviderEvent) {
+        let out = |e: &ProviderEvent| match e {
+            ProviderEvent::Usage { output, .. } => *output,
+            _ => 0,
+        };
+        if self.usage.as_ref().is_none_or(|old| out(&u) >= out(old)) {
+            self.usage = Some(u);
+        }
+    }
+}
+
 impl Dialect for Events {
     fn line(&mut self, line: &[u8]) -> Vec<Item> {
         let v = match sse::data(line) {
@@ -175,7 +189,7 @@ impl Dialect for Events {
             self.finished = true;
         }
         if let Some(u) = usage(&v["usageMetadata"], self.finished) {
-            self.usage = Some(u);
+            self.keep_larger(u);
         }
         out
     }
@@ -215,6 +229,14 @@ mod tests {
                 ProviderEvent::Usage { input: 5, output: 5 },
                 ProviderEvent::Done,
             ]
+        );
+        // A later usage with a smaller output count never lowers the bill.
+        let mut d = Events::default();
+        d.line(br#"data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":9}}"#);
+        d.line(br#"data: {"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#);
+        assert_eq!(
+            d.end().into_iter().map(|r| r.expect("ok")).collect::<Vec<_>>(),
+            vec![ProviderEvent::Usage { input: 5, output: 9 }, ProviderEvent::Done]
         );
         // No finish reason: the end adds nothing, so the caller records the stream as ended early.
         let mut d = Events::default();

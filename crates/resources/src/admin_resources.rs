@@ -41,10 +41,23 @@ async fn refused(
 }
 
 /// A model resource that names a connection: it exists and serves every declared capability.
-async fn check_connection(conn: &mut sqlx::PgConnection, cfg: &ResourceConfig) -> Result<(), ApiError> {
+/// The inline fixture provider needs `dev_fixture_providers`, and SQL Server `experimental_sqlserver`.
+async fn check_connection(
+    state: &State,
+    conn: &mut sqlx::PgConnection,
+    cfg: &ResourceConfig,
+) -> Result<(), ApiError> {
     match cfg {
-        ResourceConfig::Model(m) => connection::check_resource(conn, m, &cfg.capabilities()).await,
-        _ => Ok(()),
+        ResourceConfig::Model(m) => {
+            connection::fixture_allowed(m, state.kernel.config.dev_fixture_providers)
+                .map_err(|_| ApiError::validation(connection::FIXTURE_RULE))?;
+            connection::check_resource(conn, m, &cfg.capabilities()).await
+        }
+        ResourceConfig::Sql(c) => {
+            crate::sql::engine_allowed(&state.kernel, c.engine).map_err(ApiError::validation)?;
+            cfg.check_database_ref(&state.kernel)
+        }
+        ResourceConfig::Vector(_) => cfg.check_database_ref(&state.kernel),
     }
 }
 
@@ -107,7 +120,7 @@ pub async fn create(
             return Err(ApiError::validation("display_name is required"));
         }
         let mut tx = db.begin().await?;
-        check_connection(&mut tx, &cfg).await?;
+        check_connection(&state, &mut tx, &cfg).await?;
         let inserted = sqlx::query(
             "INSERT INTO resources (id, kind, display_name, enabled, current_revision) VALUES ($1, $2, $3, $4, 1)
              ON CONFLICT (id) DO NOTHING",
@@ -226,7 +239,7 @@ pub async fn revise(
             return Err(ApiError::new(Code::Conflict));
         }
         let cfg = ResourceConfig::parse(&kind, b.config.clone())?;
-        check_connection(&mut tx, &cfg).await?;
+        check_connection(&state, &mut tx, &cfg).await?;
         let next = current + 1;
         sqlx::query(
             "INSERT INTO resource_revisions (resource_id, revision, config, capabilities, created_by) VALUES ($1, $2, $3, $4, $5)",

@@ -123,6 +123,9 @@ pub async fn load_corpus(
                 "chunks without embeddings can only be embedded by an inline http_fixture provider".into(),
             );
         };
+        if !kernel.config.dev_fixture_providers {
+            return Err(crate::connection::FIXTURE_RULE.into());
+        }
         let wire = Wire::Fixture { endpoint };
         let provider = Provider::build(
             &wire,

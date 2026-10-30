@@ -8,7 +8,10 @@ use std::{
 };
 
 use kernel::{ApiError, Kernel};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use tokio::sync::Semaphore;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -19,7 +22,10 @@ use crate::{
 
 #[derive(Clone)]
 pub enum Client {
+    /// A vector store.
     Pool(PgPool),
+    /// A SQL resource on its engine.
+    Sql(crate::sql::Pool),
     Model(Arc<Provider>),
 }
 
@@ -103,7 +109,10 @@ impl Shared {
         })
     }
 
-    /// Pool for one SQL or vector revision. Built lazily; pools connect on first use.
+    /// Pool for one SQL or vector revision. Built lazily; pools connect on first use. A pool is
+    /// built only after its `database_url` passes `check_database_ref` (a stored revision saved
+    /// before that rule answers `503` with the fixed message) and its database host passes the
+    /// check in `sql::host`.
     pub async fn client(
         &self,
         resource: &str,
@@ -118,9 +127,15 @@ impl Shared {
             }
             cache.generation(resource)
         };
+        cfg.check_database_ref(&self.kernel).map_err(|_| {
+            tracing::error!(resource, revision, "stored database_url is a reserved secret");
+            ApiError::with_message(kernel::Code::Unavailable, crate::config::RESERVED_SECRET)
+        })?;
         let client = match cfg {
-            ResourceConfig::Sql(c) => Client::Pool(pool(&self.kernel, &c.database_url)?),
-            ResourceConfig::Vector(c) => Client::Pool(pool(&self.kernel, &c.database_url)?),
+            ResourceConfig::Sql(c) => Client::Sql(
+                crate::sql::connect(&self.kernel, c, self.kernel.config.limits.resource_pool_max).await?,
+            ),
+            ResourceConfig::Vector(c) => Client::Pool(pool(&self.kernel, &c.database_url).await?),
             ResourceConfig::Model(_) => {
                 return Err(ApiError::internal("model clients come from model_client"));
             }
@@ -158,7 +173,7 @@ impl Shared {
             Some(wire.clone()),
         ) {
             Client::Model(kept) => Ok(kept),
-            Client::Pool(_) => Ok(provider),
+            Client::Pool(_) | Client::Sql(_) => Ok(provider),
         }
     }
 
@@ -168,8 +183,8 @@ impl Shared {
     /// A client built under an older `generation` is returned without being cached.
     fn store(&self, key: (String, i32), generation: u64, client: Client, wire: Option<Wire>) -> Client {
         let (kept, dropped) = self.lock().put(key, generation, client, wire);
-        if let Some(Client::Pool(p)) = dropped {
-            self.tracker.spawn(async move { p.close().await });
+        if let Some(c) = dropped {
+            self.close(c);
         }
         kept
     }
@@ -190,9 +205,20 @@ impl Shared {
                 .collect()
         };
         for client in retired {
-            if let Client::Pool(p) = client {
+            self.close(client);
+        }
+    }
+
+    /// Close a pool once its connections return. Model clients need nothing.
+    fn close(&self, client: Client) {
+        match client {
+            Client::Pool(p) => {
                 self.tracker.spawn(async move { p.close().await });
             }
+            Client::Sql(p) => {
+                self.tracker.spawn(p.close());
+            }
+            Client::Model(_) => {}
         }
     }
 
@@ -201,19 +227,28 @@ impl Shared {
     }
 }
 
-fn pool(kernel: &Kernel, url: &kernel::secret::SecretRef) -> Result<PgPool, ApiError> {
+/// A vector (pgvector) pool. Its host gets the same check as a SQL PostgreSQL pool: a network
+/// host is resolved and refused if any address is link-local, reserved and so on; a Unix socket
+/// is not a network address and is allowed. The URL and any parse error stay out of logs.
+async fn pool(kernel: &Kernel, url: &kernel::secret::SecretRef) -> Result<PgPool, ApiError> {
     let l = &kernel.config.limits;
     let secret = url.resolve().map_err(|e| {
         tracing::error!(error = %e, "resource credential unavailable");
         ApiError::new(kernel::Code::Unavailable)
     })?;
-    PgPoolOptions::new()
+    // The parse error can echo the URL, so answer with a fixed message instead.
+    let opts: PgConnectOptions = secret
+        .expose()
+        .parse()
+        .map_err(|_| ApiError::internal("resource database URL is invalid"))?;
+    if opts.get_socket().is_none() {
+        crate::sql::host::check_host(opts.get_host(), opts.get_port()).await?;
+    }
+    Ok(PgPoolOptions::new()
         .max_connections(l.resource_pool_max)
         .acquire_timeout(Duration::from_secs(l.resource_pool_acquire_secs))
         .idle_timeout(Duration::from_secs(300))
-        .connect_lazy(secret.expose())
-        // The parse error can echo the URL, so log a fixed message instead.
-        .map_err(|_| ApiError::internal("resource database URL is invalid"))
+        .connect_lazy_with(opts))
 }
 
 /// A loggable description of a database error: the SQLSTATE or the error kind, never the

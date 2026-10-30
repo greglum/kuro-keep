@@ -122,6 +122,8 @@ staging_dir = "{dir}"
 console_dir = "{dir}"
 connection_secrets_dir = "{dir}"
 dev_insecure_cookies = true
+dev_fixture_providers = true
+experimental_sqlserver = true
 [oidc]
 issuer = "http://localhost:9090"
 client_id = "test"
@@ -184,6 +186,11 @@ pub fn key() -> String {
 
 /// A fresh environment. `tune` adjusts limits before the router is built.
 pub async fn env(tune: impl FnOnce(&mut Limits)) -> Env {
+    env_config(|c| tune(&mut c.limits)).await
+}
+
+/// A fresh environment whose whole deployment config `tune` may adjust.
+pub async fn env_config(tune: impl FnOnce(&mut Config)) -> Env {
     let guard = LOCK.lock().await;
     let base = base_url();
     let db = prepare(&base).await;
@@ -193,7 +200,7 @@ pub async fn env(tune: impl FnOnce(&mut Limits)) -> Env {
     std::fs::write(&secret, base.as_str()).expect("secret file");
     let app = unique("app");
     let mut cfg = config(&app, &dir, &secret);
-    tune(&mut cfg.limits);
+    tune(&mut cfg);
     let kernel = Kernel {
         config: Arc::new(cfg),
         db,

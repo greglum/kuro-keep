@@ -5,7 +5,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{env, unique};
+use common::{env, env_config, key, unique};
 use serde_json::{Value, json};
 
 fn code(v: &Value) -> Option<&str> {
@@ -134,6 +134,27 @@ async fn connections_validate_redact_and_audit() {
             "audit carries no auth: {detail}"
         );
     }
+
+    // A row saved under older rules (plain http with a credential) can still be renamed or
+    // disabled; a patch that touches the endpoint is checked again.
+    sqlx::query("UPDATE connections SET base_url = 'http://api.openai.com/v1' WHERE id = $1")
+        .bind(&id)
+        .execute(e.db())
+        .await
+        .unwrap();
+    let (s, v) = e
+        .call(
+            "PATCH",
+            &path,
+            &[],
+            json!({ "display_name": "Legacy", "enabled": false }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "rename a legacy row: {v}");
+    let (s, _) = e
+        .call("PATCH", &path, &[], json!({ "allow_private_network": false }))
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -327,4 +348,54 @@ async fn patches_clear_nullable_fields_audit_the_endpoint_and_keep_paid_models_p
         json!({ "old": "http://127.0.0.1:9/v1", "new": "http://127.0.0.2:9/v1" })
     );
     assert_eq!(detail["fields"], json!(["base_url", "api_version"]));
+}
+
+/// The inline fixture provider runs only with `dev_fixture_providers`: refused on save, and a
+/// row written past the API is refused at admission before anything is reserved or sent.
+#[tokio::test]
+async fn the_fixture_provider_needs_the_dev_flag() {
+    let e = env_config(|c| c.dev_fixture_providers = false).await;
+    let res = unique("fx");
+    let body = json!({ "id": res, "kind": "model", "display_name": "fx", "config": e.model_config(8) });
+    let (s, v) = e.call("POST", "/api/v1/admin/resources", &[], body).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("dev_fixture_providers"), "{v}");
+
+    sqlx::query("INSERT INTO resources (id, kind, display_name, enabled, current_revision) VALUES ($1, 'model', $1, true, 1)")
+        .bind(&res)
+        .execute(e.db())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO resource_revisions (resource_id, revision, config, capabilities, created_by)
+         VALUES ($1, 1, $2, ARRAY['model.generate', 'model.embed'], $3)",
+    )
+    .bind(&res)
+    .bind(e.model_config(8))
+    .bind(e.operator)
+    .execute(e.db())
+    .await
+    .unwrap();
+    e.grant(&res, "model.embed").await;
+    e.budget(1_000_000, None, 4).await;
+    let path = format!("/_mw/api/v1/models/{res}/embed");
+    let (s, v) = e
+        .call(
+            "POST",
+            &path,
+            &[("idempotency-key", &key())],
+            json!({ "inputs": ["hi"] }),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")),
+        "{v}"
+    );
+    let reserved: i64 = sqlx::query_scalar("SELECT count(*) FROM paid_operations WHERE resource_id = $1")
+        .bind(&res)
+        .fetch_one(e.db())
+        .await
+        .unwrap();
+    assert_eq!(reserved, 0);
 }

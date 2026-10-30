@@ -142,7 +142,7 @@ pub async fn reserve_in(
         (Operation::ModelDecide, None) => return Err(ApiError::new(Code::UnsupportedCapability)),
         _ => (spec.max_tokens, spec.input_chars),
     };
-    let wire = connection::resolve(conn, model).await?;
+    let wire = connection::resolve(conn, model, state.kernel.config.dev_fixture_providers).await?;
     let provider = state
         .model_client(
             spec.resource,

@@ -91,13 +91,20 @@ async fn a_subdirectory_swapped_for_a_symlink_is_refused() {
     std::fs::remove_dir_all(&swapped).unwrap();
     std::os::unix::fs::symlink(&real, &swapped).unwrap();
     let path = format!("/api/v1/admin/connections/{id}");
+    // A rename skips the settings checks (so a legacy row can be renamed or disabled); the
+    // listing still shows the reference unusable, and reading it refuses the symlink at use.
     let (s, v) = e
         .call("PATCH", &path, &[], json!({ "display_name": "renamed" }))
         .await;
+    assert_eq!(s, StatusCode::OK, "a rename does not re-check the reference: {v}");
+    assert_eq!(v["auth"]["secret"]["set"], false, "{v}");
+    let auth =
+        json!({ "auth": { "kind": "bearer", "secret": format!("file:{}", swapped.join("key").display()) } });
+    let (s, v) = e.call("PATCH", &path, &[], auth).await;
     assert_eq!(
         s,
         StatusCode::UNPROCESSABLE_ENTITY,
-        "an edit re-checks the reference: {v}"
+        "an auth edit re-checks the reference: {v}"
     );
     let mut cursor = String::new();
     let row = loop {

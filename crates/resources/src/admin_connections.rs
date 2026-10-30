@@ -237,13 +237,19 @@ pub async fn patch(
         s.api_version = b.api_version.clone().unwrap_or(s.api_version);
         s.auth = b.auth.clone().unwrap_or(s.auth);
         s.allow_private_network = b.allow_private_network.unwrap_or(s.allow_private_network);
-        s.normalize()?;
-        check_secret(&state, &s.auth).await?;
+        // A patch that only renames or enables/disables skips the settings checks, so a row
+        // saved under older rules can still be renamed or disabled; admission
+        // (`connection::resolve`) refuses an unsafe row whatever the patch did.
+        let settings = b.region.is_some() || b.api_version.is_some();
+        let reach = b.base_url.is_some() || b.auth.is_some() || b.allow_private_network.is_some();
+        if settings || reach {
+            s.normalize()?;
+            check_secret(&state, &s.auth).await?;
+        }
         // Going public (the flag, or an endpoint that is or resolves to a public address) or
         // adding a credential makes every model on the connection a possible paid call. Only
         // edits to those fields are checked, so a non-exempt connection can still be renamed
         // or disabled; admission refuses its unpriced calls either way.
-        let reach = b.base_url.is_some() || b.auth.is_some() || b.allow_private_network.is_some();
         if reach && !connection::pricing_exempt(&s).await {
             connection::check_priced_users(&mut tx, &id).await?;
         }

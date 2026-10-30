@@ -19,7 +19,7 @@ fn sql_config(reader: &str, max_bytes: u64, timeout_ms: u64) -> Value {
             { "name": "by_region", "sql": "SELECT region, month, visits, conversion_rate, is_forecast FROM v_region_metrics WHERE region = $1 ORDER BY month",
               "params": [{ "name": "region", "type": "text", "required": true, "max_len": 64 }] },
             { "name": "all_metrics", "sql": "SELECT region, name, month, visits FROM v_region_metrics ORDER BY region, month", "max_rows": 4 },
-            { "name": "write_note", "sql": "INSERT INTO facts.internal_notes (note) VALUES ($1)",
+            { "name": "write_note", "sql": "WITH w AS (INSERT INTO facts.internal_notes (note) VALUES ($1) RETURNING note) SELECT note FROM w",
               "params": [{ "name": "note", "type": "text", "required": true, "max_len": 64 }] },
             { "name": "base_table", "sql": "SELECT note FROM facts.internal_notes" },
             { "name": "control_table", "sql": "SELECT count(*)::int AS n FROM public.principals" },
@@ -135,6 +135,34 @@ async fn ac04_sql_params_are_bound_writes_refused_results_capped_and_timeout_can
     let (_, v) = e.call("POST", &path("all_metrics"), &[], json!({})).await;
     let rows = v["rows"].as_array().map(Vec::len).unwrap_or(99);
     assert!(rows < 4 && v["truncated"] == json!(true), "{v}");
+}
+
+/// A session advisory lock taken through SQL text (`query_to_xml`) survives the rollback; the run
+/// releases it before the connection goes back to the pool.
+#[tokio::test]
+async fn sql_run_releases_session_advisory_locks() {
+    let e = env(|_| {}).await;
+    let res = unique("sqllock");
+    let reader = e.secret("sql-reader", Some("mw_sql_reader"));
+    let config = json!({
+        "database_url": reader,
+        "schema": "facts",
+        "operations": [{ "name": "lock", "sql": "SELECT query_to_xml('select pg_advisory_lock(424242)', true, true, '')::text AS x" }]
+    });
+    e.create_resource(&res, "sql", config).await;
+    e.grant(&res, "sql.query").await;
+    let (s, v) = e
+        .call("POST", &format!("/_mw/api/v1/sql/{res}/lock"), &[], json!({}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+          WHERE l.locktype = 'advisory' AND l.classid = 0 AND l.objid = 424242 AND a.usename = 'mw_sql_reader'",
+    )
+    .fetch_one(e.db())
+    .await
+    .unwrap();
+    assert_eq!(held, 0, "advisory lock outlived the run");
 }
 
 /// The reader password: must never appear in an API response.
@@ -288,4 +316,33 @@ async fn ac05_corpus_and_document_scope_filter_before_ranking_and_mismatch_fails
         (StatusCode::UNPROCESSABLE_ENTITY, Some("unsupported_capability"))
     );
     assert_eq!(e.rec.total(), dispatched);
+}
+
+/// A vector store gets the same database address check as a SQL resource: the metadata service
+/// is refused before any connection, with the fixed answer.
+#[tokio::test]
+async fn vector_pool_refuses_the_metadata_address() {
+    let e = env(|_| {}).await;
+    let res = unique("vec");
+    let imds = e.secret_value("imds-url", "postgres://reader:pw@169.254.169.254:5432/vectors");
+    e.create_resource(&res, "vector", json!({ "database_url": imds, "schema": "vec" }))
+        .await;
+    let (s, v) = e
+        .call(
+            "GET",
+            &format!("/api/v1/admin/resources/{res}/corpora"),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str(), v["error"]["message"].as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("unavailable"),
+            Some("The database address is not allowed.")
+        ),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("169.254"), "{v}");
 }

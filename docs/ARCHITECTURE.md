@@ -145,9 +145,14 @@ values never enter the DB, API responses, logs or audit. Disabling a resource bl
 and drops its pool/client; in-flight work keeps its deadline.
 
 SQL: operator-defined named operations with typed parameters (`text`, `int`, `bool`, `date`) bound
-as parameters, executed in a `READ ONLY` transaction with `statement_timeout`, under a resource role
-that can only read approved views. Rows and bytes are capped; exceeding a cap truncates with
-`truncated: true`.
+as parameters, on one of three engines (`engine`: `postgres`, the default, `mysql` for MySQL and
+MariaDB, or `sqlserver`). Each runs under its own read-only guard and time limit (PostgreSQL and
+MySQL: a `READ ONLY` transaction; SQL Server: an always-rolled-back transaction, a read-only
+statement check at save, and a client-enforced deadline), under a resource login that can only
+read approved views. Rows and bytes are capped; exceeding a cap truncates with `truncated: true`.
+Database hosts on link-local or metadata addresses are refused. Operators browse a resource's
+schema and dry-run operations from the console. Engines, guards, value mapping and the operator
+routes: `SQL.md`.
 
 Vector: corpora belong to a vector resource and record `embedding_model`, `model_version`,
 `dimension`. Search needs the `vector.search` grants plus app and user corpus grants
@@ -165,8 +170,9 @@ provider inside the request timeout, while a generate stream is bounded by the m
 
 Connections: a model resource either names a connection (`/api/v1/admin/connections`, which
 holds the protocol, endpoint, region, credential reference and network policy) or keeps inline
-`provider` fields. Routes, presets, the OpenAI-compatible adapter and the egress policy are in
-`CONNECTIONS.md`.
+`provider` fields (the inline `http_fixture` test provider only with `dev_fixture_providers`).
+Routes and presets are in `CONNECTIONS.md`, protocol adapters in `ADAPTERS.md`, and the egress
+policy (connections and SQL databases) in `EGRESS.md`.
 
 Paid operation lifecycle (all in PostgreSQL, one owner task per request):
 `reserved -> dispatched -> settled | released_no_charge | unresolved`. Reservation is a

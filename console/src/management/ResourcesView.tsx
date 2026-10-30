@@ -12,6 +12,7 @@ import { Empty, Show } from '../components/State.tsx';
 import { ConnectionsView } from './ConnectionsView.tsx';
 import { ResourceCard } from './ResourceCard.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
+import { SqlResourceForm } from './SqlResourceForm.tsx';
 import { ConnectionsFailed, ModelResourceForm } from './ModelResourceForm.tsx';
 import { GROUPS, groupFor, providerOf, type Group } from './catalog.ts';
 
@@ -88,9 +89,9 @@ function GroupList({ group }: { group: Group }) {
                 {failedNotice}
                 <div class="toolbar">
                   <label class="field field-narrow" for={filterId}>
-                    <span>Provider</span>
+                    <span>{group.kind === 'sql' ? 'Engine' : 'Provider'}</span>
                     <select id={filterId} value={provider} onChange={(e) => setProvider(e.currentTarget.value)}>
-                      <option value={ALL}>All providers</option>
+                      <option value={ALL}>{group.kind === 'sql' ? 'All engines' : 'All providers'}</option>
                       {providers.map((p) => (
                         <option key={p} value={p}>
                           {p}
@@ -135,6 +136,8 @@ function GroupList({ group }: { group: Group }) {
             {...(catalog.status === 'ok' && catalog.data.connectionsFailed ? { retryConnections: reload } : {})}
             onDone={reload}
           />
+        ) : group.kind === 'sql' ? (
+          <SqlResourceForm onDone={reload} />
         ) : (
           <ResourceForm kind={group.kind} onDone={reload} />
         )}

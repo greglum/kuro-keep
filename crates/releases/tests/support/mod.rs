@@ -101,6 +101,8 @@ pub async fn env(apps: &[(&str, &str)]) -> Env {
             end_session_endpoint: None,
         },
         dev_insecure_cookies: false,
+        dev_fixture_providers: false,
+        experimental_sqlserver: false,
         limits,
         bootstrap_operators: vec![],
     };

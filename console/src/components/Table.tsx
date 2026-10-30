@@ -6,6 +6,8 @@ import type { ComponentChildren } from 'preact';
 
 export interface Column<T> {
   label: string;
+  /** Defaults to the label; set it when labels can repeat (SQL result columns). */
+  key?: string;
   cell: (row: T) => ComponentChildren;
   /** The cell that names the row: a row header, and the card's title on narrow screens. */
   head?: boolean;
@@ -32,7 +34,7 @@ export function DataTable<T>({
         <thead>
           <tr>
             {columns.map((c) => (
-              <th scope="col" key={c.label}>
+              <th scope="col" key={c.key ?? c.label}>
                 {c.hiddenLabel ? <span class="visually-hidden">{c.label}</span> : c.label}
               </th>
             ))}
@@ -43,12 +45,12 @@ export function DataTable<T>({
             <tr key={rowKey(row, i)}>
               {columns.map((c) =>
                 c.head ? (
-                  <th scope="row" key={c.label} class="cell-head">
+                  <th scope="row" key={c.key ?? c.label} class="cell-head">
                     {c.cell(row)}
                   </th>
                 ) : (
                   <td
-                    key={c.label}
+                    key={c.key ?? c.label}
                     data-label={c.actions || c.hiddenLabel ? undefined : c.label}
                     class={c.actions ? 'cell-actions' : undefined}
                   >

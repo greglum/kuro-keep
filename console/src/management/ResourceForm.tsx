@@ -10,7 +10,8 @@ import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Resource, type ResourceKind } from '../lib/types.ts';
 import { ActionStatus } from '../components/State.tsx';
 
-const REF = /^(env:[A-Za-z_][A-Za-z0-9_]*|file:\/\S+)$/;
+/** A secret reference: `env:NAME` or `file:/path`, never the value. */
+export const REF = /^(env:[A-Za-z_][A-Za-z0-9_]*|file:\/\S+)$/;
 const NEEDS_DB: Record<ResourceKind, boolean> = { sql: true, vector: true, model: false };
 
 /** The stored config with each `{ref, set}` view turned back into its reference string. */

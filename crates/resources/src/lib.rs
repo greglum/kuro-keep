@@ -9,6 +9,7 @@ mod admin_connections;
 mod admin_corpus;
 mod admin_ledger;
 mod admin_resources;
+mod admin_sql;
 mod app_api;
 mod config;
 mod connection;
@@ -21,7 +22,7 @@ mod loader;
 mod model;
 mod paid;
 mod requests;
-mod sql_exec;
+mod sql;
 mod state;
 mod vector;
 
@@ -86,6 +87,14 @@ fn router(state: state::State) -> Router<Kernel> {
         .route(
             &format!("{admin}/resources/{{id}}/corpora"),
             get(admin_resources::corpora),
+        )
+        .route(
+            &format!("{admin}/resources/{{id}}/schema"),
+            get(admin_sql::browse),
+        )
+        .route(
+            &format!("{admin}/resources/{{id}}/dry-run"),
+            post(admin_sql::dry_run),
         )
         .route(
             &format!("{admin}/corpus-grants"),

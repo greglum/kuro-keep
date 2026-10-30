@@ -149,7 +149,12 @@ fn type_matches(ty: &str, v: &Value) -> bool {
 /// `1` (and the reverse).
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        // Integers compare exactly: two distinct large integers can share one f64.
+        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64(), x.as_u64(), y.as_u64()) {
+            (Some(p), Some(q), ..) => p == q,
+            (.., Some(p), Some(q)) => p == q,
+            _ => x.as_f64() == y.as_f64(),
+        },
         (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
         (Value::Object(x), Value::Object(y)) => {
             x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q)))
@@ -274,6 +279,10 @@ mod tests {
             "undeclared keys pass an open object"
         );
         assert!(!valid(&open, &json!({ "a": "yes" })));
+        // 2^53 + 1 and 2^53 are one f64; enum members still compare exactly.
+        let big = json!({ "type": "integer", "enum": [9_007_199_254_740_993_i64] });
+        assert!(!valid(&big, &json!(9_007_199_254_740_992_i64)));
+        assert!(valid(&big, &json!(9_007_199_254_740_993_i64)));
     }
 
     #[test]

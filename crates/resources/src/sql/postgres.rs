@@ -1,5 +1,7 @@
-//! Named SQL execution: typed bound parameters, a `READ ONLY` transaction with a local
-//! `statement_timeout` and search path, rows streamed and capped by count and bytes.
+//! PostgreSQL: typed bound parameters, a `READ ONLY` transaction with a local
+//! `statement_timeout` and search path, rows streamed and capped by count and bytes. After the
+//! rollback the session's advisory locks and settings are reset before the connection returns
+//! to the pool.
 //!
 //! Cancellation: if the handler is dropped (client gone), hits its deadline or truncates, the
 //! connection is closed instead of returned to the pool and `pg_cancel_backend` is sent for its
@@ -14,79 +16,8 @@ use sqlx::{Column, PgPool, Postgres, Row, TypeInfo, pool::PoolConnection, postgr
 use time::format_description::well_known::Rfc3339;
 use tokio::time::{Duration, Instant, timeout_at};
 
-use crate::config::{ParamType, SqlConfig, SqlOperation};
-
-pub struct Limits {
-    pub max_rows: usize,
-    pub max_bytes: usize,
-    pub timeout_ms: u64,
-}
-
-pub struct Output {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
-    pub truncated: bool,
-}
-
-enum Bound {
-    Text(Option<String>),
-    Int(Option<i64>),
-    Bool(Option<bool>),
-    Date(Option<time::Date>),
-}
-
-/// Validate request params against the operation's declaration, in placeholder order.
-fn bind_params(op: &SqlOperation, params: &Map<String, Value>) -> ApiResult<Vec<Bound>> {
-    if let Some(unknown) = params.keys().find(|k| !op.params.iter().any(|p| &p.name == *k)) {
-        return Err(ApiError::validation(format!("unknown parameter {unknown}")));
-    }
-    op.params
-        .iter()
-        .map(|p| {
-            let v = params.get(&p.name).filter(|v| !v.is_null());
-            if v.is_none() && p.required {
-                return Err(ApiError::validation(format!("parameter {} is required", p.name)));
-            }
-            let wrong = || ApiError::validation(format!("parameter {} has the wrong type or range", p.name));
-            Ok(match p.ty {
-                ParamType::Text => Bound::Text(match v {
-                    None => None,
-                    Some(Value::String(s)) if s.chars().count() <= p.max_len.unwrap_or(0) => Some(s.clone()),
-                    _ => return Err(wrong()),
-                }),
-                ParamType::Int => Bound::Int(match v {
-                    None => None,
-                    Some(x) => {
-                        let n = x.as_i64().ok_or_else(wrong)?;
-                        if p.min.is_some_and(|m| n < m) || p.max.is_some_and(|m| n > m) {
-                            return Err(wrong());
-                        }
-                        Some(n)
-                    }
-                }),
-                ParamType::Bool => Bound::Bool(match v {
-                    None => None,
-                    Some(x) => Some(x.as_bool().ok_or_else(wrong)?),
-                }),
-                ParamType::Date => Bound::Date(match v {
-                    None => None,
-                    Some(Value::String(s)) => Some(parse_date(s).ok_or_else(wrong)?),
-                    _ => return Err(wrong()),
-                }),
-            })
-        })
-        .collect()
-}
-
-fn parse_date(s: &str) -> Option<time::Date> {
-    let mut it = s.splitn(3, '-');
-    let (y, m, d) = (
-        it.next()?.parse().ok()?,
-        it.next()?.parse::<u8>().ok()?,
-        it.next()?.parse().ok()?,
-    );
-    time::Date::from_calendar_date(y, time::Month::try_from(m).ok()?, d).ok()
-}
+use super::{Bound, Limits, Output, bind_params, timed_out};
+use crate::config::SqlOperation;
 
 /// Closes the connection and cancels its backend unless the statement finished cleanly.
 struct Guard {
@@ -124,7 +55,7 @@ fn db_error(e: sqlx::Error) -> ApiError {
         let code = d.code().map(|c| c.into_owned()).unwrap_or_default();
         tracing::warn!(sqlstate = %code, "sql resource statement failed");
         if code == "57014" {
-            return ApiError::with_message(Code::UpstreamFailed, "The query exceeded its time limit.");
+            return timed_out();
         }
         return ApiError::new(Code::UpstreamFailed);
     }
@@ -133,7 +64,7 @@ fn db_error(e: sqlx::Error) -> ApiError {
 
 pub async fn run(
     pool: &PgPool,
-    cfg: &SqlConfig,
+    schema: &str,
     op: &SqlOperation,
     params: &Map<String, Value>,
     l: Limits,
@@ -166,9 +97,11 @@ pub async fn run(
         .map_err(db_error)?;
     g.clean = false;
     // Both values are validated (integer, lowercase identifier), so formatting is safe here.
+    // `standard_conforming_strings` is pinned to the quoting the statement lexer assumes: a
+    // backslash escapes only inside `E'...'`.
     let setup = format!(
-        "SET LOCAL statement_timeout = {}; SET LOCAL search_path = {}",
-        l.timeout_ms, cfg.schema
+        "SET LOCAL statement_timeout = {}; SET LOCAL search_path = {}; SET LOCAL standard_conforming_strings = on",
+        l.timeout_ms, schema
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
         .execute(&mut **c)
@@ -184,34 +117,22 @@ pub async fn run(
             Bound::Date(v) => q.bind(v),
         };
     }
-    let mut out = Output {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        truncated: false,
-    };
+    let mut out = Output::default();
     let mut bytes = 0usize;
     {
         let mut stream = q.fetch(&mut **c);
         loop {
-            let next = timeout_at(deadline, stream.next()).await.map_err(|_| {
-                ApiError::with_message(Code::UpstreamFailed, "The query exceeded its time limit.")
-            })?;
+            let next = timeout_at(deadline, stream.next())
+                .await
+                .map_err(|_| timed_out())?;
             let Some(row) = next else { break };
             let row = row.map_err(db_error)?;
-            if out.rows.len() == l.max_rows {
-                out.truncated = true;
-                break;
-            }
             if out.columns.is_empty() {
                 out.columns = row.columns().iter().map(|c| c.name().to_owned()).collect();
             }
-            let cells = cells(&row)?;
-            bytes += serde_json::to_string(&cells).map(|s| s.len()).unwrap_or(0);
-            if bytes > l.max_bytes {
-                out.truncated = true;
+            if !out.push(cells(&row)?, &mut bytes, &l) {
                 break;
             }
-            out.rows.push(cells);
         }
     }
     if !out.truncated {
@@ -219,6 +140,18 @@ pub async fn run(
             .execute(&mut **c)
             .await
             .map_err(db_error)?;
+        // A query can take a session advisory lock through a function that runs SQL text
+        // (`query_to_xml('select pg_advisory_lock(1)', ...)`, `ts_stat`), and the lock outlives
+        // the rollback. Release it, and any session setting, before the connection goes back
+        // to the pool. `RESET ALL` keeps the connect-time parameters and sqlx's prepared
+        // statements (`DISCARD ALL` would drop them). If either fails, the connection is closed.
+        if let Err(e) = sqlx::raw_sql("SELECT pg_advisory_unlock_all(); RESET ALL")
+            .execute(&mut **c)
+            .await
+        {
+            tracing::warn!(kind = %crate::state::db_kind(&e), "sql resource session reset failed; closing the connection");
+            c.close_on_drop();
+        }
         g.clean = true;
     }
     Ok(out)
