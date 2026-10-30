@@ -10,7 +10,13 @@ use std::collections::VecDeque;
 use futures::StreamExt;
 use serde_json::Value;
 
-use super::{EventStream, ProviderError, ProviderEvent, body_error};
+use super::{EventStream, Native, ProviderError, ProviderEvent, body_error};
+
+/// OpenAI usage details kept as native values.
+const OPENAI_USAGE: &[&str] = &[
+    "prompt_tokens_details.cached_tokens",
+    "completion_tokens_details.reasoning_tokens",
+];
 
 pub type Item = Result<ProviderEvent, ProviderError>;
 
@@ -65,7 +71,8 @@ const NORMAL_FINISH: &[&str] = &[
     "stop_sequence",
 ];
 
-/// Events in one line, in order: delta, finish failure, usage, done.
+/// Events in one line, in order: delta, finish failure or native finish reason, native usage,
+/// usage, done.
 pub fn parse_line(line: &[u8]) -> Vec<Item> {
     let Ok(text) = std::str::from_utf8(line) else {
         return vec![Err(ProviderError::ambiguous("provider event is not UTF-8"))];
@@ -92,14 +99,16 @@ pub fn parse_line(line: &[u8]) -> Vec<Item> {
     {
         out.push(Ok(ProviderEvent::Delta(text.to_owned())));
     }
-    if let Some(reason) = choice["finish_reason"].as_str()
-        && !NORMAL_FINISH.contains(&reason)
-    {
-        out.push(Err(ProviderError::ambiguous("provider finished with an error")));
-        return out;
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        if !NORMAL_FINISH.contains(&reason) {
+            out.push(Err(ProviderError::ambiguous("provider finished with an error")));
+            return out;
+        }
+        out.extend(Native::finish(reason).map(|n| Ok(ProviderEvent::Native(n))));
     }
     let usage = &v["usage"];
     if !usage.is_null() {
+        out.extend(Native::counts(usage, OPENAI_USAGE).map(|n| Ok(ProviderEvent::Native(n))));
         out.push(
             match (
                 usage["prompt_tokens"].as_i64(),
@@ -160,7 +169,10 @@ pub fn events_with(resp: reqwest::Response, cap: usize, dialect: impl Dialect) -
                 return None;
             }
             if let Some(item) = r.pending.pop_front() {
-                r.finished = !matches!(item, Ok(ProviderEvent::Delta(_) | ProviderEvent::Usage { .. }));
+                r.finished = !matches!(
+                    item,
+                    Ok(ProviderEvent::Delta(_) | ProviderEvent::Usage { .. } | ProviderEvent::Native(_))
+                );
                 return Some((item, r));
             }
             if let Some(pos) = r.buf.iter().position(|b| *b == b'\n') {
@@ -222,8 +234,19 @@ mod tests {
             vec![ProviderEvent::Delta("Hi".into())]
         );
         assert_eq!(
-            ok(r#"data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#),
-            vec![ProviderEvent::Usage { input: 5, output: 2 }]
+            ok(
+                r#"data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":1}}}"#
+            ),
+            vec![
+                Native::event(
+                    None,
+                    &[
+                        ("completion_tokens_details.reasoning_tokens", 1),
+                        ("prompt_tokens_details.cached_tokens", 4)
+                    ]
+                ),
+                ProviderEvent::Usage { input: 5, output: 2 }
+            ]
         );
         // Some servers put usage on the last content chunk.
         assert_eq!(
@@ -232,13 +255,18 @@ mod tests {
             ),
             vec![
                 ProviderEvent::Delta(".".into()),
+                Native::event(Some("length"), &[]),
                 ProviderEvent::Usage { input: 1, output: 3 }
             ]
         );
         assert_eq!(ok("data: [DONE]"), vec![ProviderEvent::Done]);
         for legacy in ["eos_token", "stop_sequence"] {
             let line = format!(r#"data: {{"choices":[{{"delta":{{}},"finish_reason":"{legacy}"}}]}}"#);
-            assert!(ok(&line).is_empty(), "TGI {legacy} is a normal finish");
+            assert_eq!(
+                ok(&line),
+                vec![Native::event(Some(legacy), &[])],
+                "TGI {legacy} is a normal finish"
+            );
         }
         assert!(ok(": keep-alive").is_empty());
         assert!(ok("event: message").is_empty());

@@ -14,7 +14,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    AuthHeader, EmbedRequest, EmbedResult, EventStream, GenerateRequest, HttpWire, ProviderError,
+    AuthHeader, EmbedRequest, EmbedResult, EventStream, GenerateRequest, HttpWire, Native, ProviderError,
     ProviderEvent, Role, auth, gemini_embed,
     sse::{self, Dialect, Item},
 };
@@ -106,6 +106,15 @@ fn body(req: &GenerateRequest) -> Value {
     if let Some(system) = &req.system {
         body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
     }
+    // Admission checked the option against the resource's flags and its documented range.
+    if let Some(tc) = req
+        .provider_options
+        .as_ref()
+        .and_then(|o| o.gemini.as_ref())
+        .and_then(|o| o.thinking_config)
+    {
+        body["generationConfig"]["thinkingConfig"] = json!(tc);
+    }
     // Decisions: JSON output held to the schema. `responseJsonSchema` is documented on both the
     // Gemini API and Vertex AI v1 (see DECISIONS.md). The schema arrives without `maxLength`;
     // Gemini's copy also keeps `enum` only where Gemini documents it. The middleware enforces both.
@@ -187,7 +196,14 @@ impl Dialect for Events {
                 return out;
             }
             self.finished = true;
+            out.extend(Native::finish(reason).map(|n| Ok(ProviderEvent::Native(n))));
         }
+        let paths = &[
+            "cachedContentTokenCount",
+            "thoughtsTokenCount",
+            "toolUsePromptTokenCount",
+        ];
+        out.extend(Native::counts(&v["usageMetadata"], paths).map(|n| Ok(ProviderEvent::Native(n))));
         if let Some(u) = usage(&v["usageMetadata"], self.finished) {
             self.keep_larger(u);
         }
@@ -226,6 +242,8 @@ mod tests {
             vec![
                 ProviderEvent::Delta("Hi".into()),
                 ProviderEvent::Delta(" there".into()),
+                Native::event(Some("STOP"), &[]),
+                Native::event(None, &[("thoughtsTokenCount", 3)]),
                 ProviderEvent::Usage { input: 5, output: 5 },
                 ProviderEvent::Done,
             ]

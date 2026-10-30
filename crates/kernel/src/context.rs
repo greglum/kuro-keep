@@ -89,7 +89,10 @@ pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next
     let id = Uuid::now_v7();
     let host = host_of(req.headers());
     let Some(origin) = host.as_deref().and_then(|h| kernel.config.origin(h)) else {
-        return ApiError::new(Code::UnknownOrigin).request(id).into_response();
+        return ApiError::new(Code::UnknownOrigin)
+            .request(id)
+            .fix("Use a host name this deployment serves; an operator configures origins.")
+            .into_response();
     };
     let peer = req
         .extensions()
@@ -162,7 +165,8 @@ impl<S: Send + Sync> FromRequestParts<S> for ManagementSession {
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
         let session = session_of(parts).ok_or_else(|| ApiError::new(Code::Unauthenticated))?;
         if session.kind != SessionKind::Management {
-            return Err(ApiError::new(Code::Forbidden));
+            return Err(ApiError::new(Code::Forbidden)
+                .fix("Call this route on the management origin with a management session."));
         }
         Ok(Self(session))
     }
@@ -176,7 +180,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Operator {
     async fn from_request_parts(parts: &mut Parts, s: &S) -> Result<Self, Self::Rejection> {
         let ManagementSession(session) = ManagementSession::from_request_parts(parts, s).await?;
         if !session.principal.is_operator {
-            return Err(ApiError::new(Code::Forbidden));
+            return Err(ApiError::new(Code::Forbidden)
+                .fix("This route needs an operator; ask an operator to make you one."));
         }
         Ok(Self(session))
     }

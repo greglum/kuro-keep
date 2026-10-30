@@ -28,26 +28,41 @@ use tokio::{sync::mpsc, time::sleep_until};
 
 use crate::{
     accounting::cost_micros,
+    body::Keys,
+    capabilities::{self, ProviderOptions, provider_options},
     config::ResourceConfig,
     ledger::{self, Terminal},
-    model::{GenerateRequest, Message, ProviderEvent},
+    model::{GenerateRequest, Message, Native, ProviderEvent},
     paid::{self, Spec, Ticket},
     requests::{self, Ask},
     state::State,
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GenerateBody {
     #[serde(default)]
     pub system: Option<String>,
     pub messages: Vec<Message>,
     pub max_tokens: u32,
+    /// Namespaced provider options; left out of the serialized body when absent, so the input
+    /// hash of a body without them is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_options: Option<ProviderOptions>,
 }
+
+/// The keys a generate body may carry; anything else is `unsupported_option`.
+const KEYS: Keys = Keys::Obj(&[
+    ("system", Keys::Any),
+    ("messages", Keys::Any),
+    ("max_tokens", Keys::Any),
+    ("provider_options", provider_options::KEYS),
+]);
 
 /// Events buffered per client. A full buffer for longer than `stall` cancels the stream.
 const BUFFER: usize = 16;
 
+#[utoipa::path(post, path = "/_mw/api/v1/models/{resource}/generate", tag = "models", params(("resource" = String, Path), ("Idempotency-Key" = String, Header, description = "v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = GenerateBody, responses((status = 200, description = "Server-sent events: start, delta*, usage (with native), then done (finish_reason, native) or error", content_type = "text/event-stream", body = String), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn handler(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -82,6 +97,7 @@ pub async fn handler(
         max_tokens: parsed.max_tokens,
         request_hash: ticket.request_hash.clone(),
         response_schema: None,
+        provider_options: parsed.provider_options,
     };
     let (tx, rx) = mpsc::channel::<Event>(BUFFER);
     let start = json!({
@@ -109,22 +125,33 @@ async fn admit(
     body: &Bytes,
 ) -> ApiResult<(paid::Paid, GenerateBody, requests::Admitted)> {
     let limits = &state.kernel.config.limits;
-    let parsed: GenerateBody =
-        serde_json::from_slice(body).map_err(|_| ApiError::validation("invalid generate body"))?;
+    let parsed: GenerateBody = crate::body::parse(body, &KEYS, "generate")?;
     let chars: usize = parsed
         .messages
         .iter()
         .map(|m| m.content.chars().count())
         .sum::<usize>()
         + parsed.system.as_ref().map_or(0, |s| s.chars().count());
-    if parsed.messages.is_empty()
-        || parsed.messages.len() > limits.model_max_items
-        || chars > limits.model_max_input_chars
-    {
-        return Err(ApiError::validation("too many messages or too much input"));
+    if parsed.messages.is_empty() || parsed.messages.len() > limits.model_max_items {
+        return Err(ApiError::validation("too many messages or too much input")
+            .field("/messages")
+            .fix(format!("Send 1 to {} messages.", limits.model_max_items)));
+    }
+    if chars > limits.model_max_input_chars {
+        return Err(ApiError::validation("too many messages or too much input")
+            .field("/messages")
+            .fix(format!(
+                "Keep system and message text within {} characters in all.",
+                limits.model_max_input_chars
+            )));
     }
     if parsed.max_tokens == 0 || parsed.max_tokens > limits.model_max_output_tokens {
-        return Err(ApiError::validation("max_tokens is outside the allowed range"));
+        return Err(ApiError::validation("max_tokens is outside the allowed range")
+            .field("/max_tokens")
+            .fix(format!(
+                "Use a max_tokens from 1 to {}.",
+                limits.model_max_output_tokens
+            )));
     }
     let spec = Spec {
         resource: ask.resource,
@@ -133,7 +160,10 @@ async fn admit(
         input_chars: chars,
         max_tokens: parsed.max_tokens,
     };
-    let (paid, admitted) = paid::admit(state, ask, headers, spec).await?;
+    let (options, max_tokens) = (parsed.provider_options.as_ref(), parsed.max_tokens);
+    let check =
+        |m: &crate::config::ModelConfig, shape| capabilities::check_generate(m, shape, options, max_tokens);
+    let (paid, admitted) = paid::admit(state, ask, headers, spec, check).await?;
     Ok((paid, parsed, admitted))
 }
 
@@ -209,7 +239,7 @@ async fn own(
             return;
         }
     };
-    let (usage, end, deltas) = drive(&state, &t, req, &tx).await;
+    let (usage, end, deltas, native) = drive(&state, &t, req, &tx).await;
     drop(slot);
     // After dispatch intent, only the provider's own proof can release without charge. Usage
     // settles only a stream that ended with `Done`: usage seen before a failure, disconnect or
@@ -226,38 +256,54 @@ async fn own(
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
     }
-    requests::finish(db, id, end.outcome()).await;
-    if send(&state, &tx, event("usage", terminal.usage())).await.is_ok() {
+    requests::finish_native(db, id, end.outcome(), native.finish_reason.as_deref()).await;
+    let mut usage = terminal.usage();
+    let native_json = native.to_json();
+    if let Some(n) = &native_json {
+        usage["native"] = n.clone();
+    }
+    if send(&state, &tx, event("usage", usage)).await.is_ok() {
         let last = match end {
-            End::Done => event("done", json!({})),
+            End::Done => {
+                let mut done = json!({});
+                if let Some(r) = native.normalized() {
+                    done["finish_reason"] = json!(r);
+                }
+                if let Some(n) = native_json {
+                    done["native"] = n;
+                }
+                event("done", done)
+            }
             other => event("error", json!({ "code": other.outcome() })),
         };
         let _ = send(&state, &tx, last).await;
     }
 }
 
-type Driven = (Option<(i64, i64)>, End, usize);
+/// Usage, how the stream ended, deltas sent, and the provider's native values.
+type Driven = (Option<(i64, i64)>, End, usize, Native);
 
 async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sender<Event>) -> Driven {
     let mut stream = tokio::select! {
         // Dispatch intent is committed: a client leaving now, even before the provider
         // answers, may have caused a charge, so it is `unresolved`, never released.
-        _ = tx.closed() => return (None, End::Disconnected, 0),
+        _ = tx.closed() => return (None, End::Disconnected, 0, Native::default()),
         r = t.provider.generate(req) => match r {
             Ok(s) => s,
-            Err(e) => return (None, End::Failed { no_charge: e.no_charge_proof }, 0),
+            Err(e) => return (None, End::Failed { no_charge: e.no_charge_proof }, 0, Native::default()),
         },
-        _ = sleep_until(t.deadline) => return (None, End::Deadline, 0),
-        _ = state.shutdown.cancelled() => return (None, End::Shutdown, 0),
+        _ = sleep_until(t.deadline) => return (None, End::Deadline, 0, Native::default()),
+        _ = state.shutdown.cancelled() => return (None, End::Shutdown, 0, Native::default()),
     };
     let mut usage = None;
     let mut deltas = 0usize;
+    let mut native = Native::default();
     loop {
         let next = tokio::select! {
             biased;
-            _ = state.shutdown.cancelled() => return (usage, End::Shutdown, deltas),
-            _ = tx.closed() => return (usage, End::Disconnected, deltas),
-            _ = sleep_until(t.deadline) => return (usage, End::Deadline, deltas),
+            _ = state.shutdown.cancelled() => return (usage, End::Shutdown, deltas, native),
+            _ = tx.closed() => return (usage, End::Disconnected, deltas, native),
+            _ = sleep_until(t.deadline) => return (usage, End::Deadline, deltas, native),
             ev = stream.next() => ev,
         };
         match next {
@@ -265,12 +311,13 @@ async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sende
                 deltas += 1;
                 match send(state, tx, event("delta", json!({ "text": text }))).await {
                     Ok(()) => {}
-                    Err(SendErr::Closed) => return (usage, End::Disconnected, deltas),
-                    Err(SendErr::Stalled) => return (usage, End::SlowClient, deltas),
+                    Err(SendErr::Closed) => return (usage, End::Disconnected, deltas, native),
+                    Err(SendErr::Stalled) => return (usage, End::SlowClient, deltas, native),
                 }
             }
             Some(Ok(ProviderEvent::Usage { input, output })) => usage = Some((input, output)),
-            Some(Ok(ProviderEvent::Done)) => return (usage, End::Done, deltas),
+            Some(Ok(ProviderEvent::Native(n))) => native.merge(n),
+            Some(Ok(ProviderEvent::Done)) => return (usage, End::Done, deltas, native),
             Some(Err(e)) => {
                 return (
                     usage,
@@ -278,9 +325,10 @@ async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sende
                         no_charge: e.no_charge_proof,
                     },
                     deltas,
+                    native,
                 );
             }
-            None => return (usage, End::EndedEarly, deltas),
+            None => return (usage, End::EndedEarly, deltas, native),
         }
     }
 }

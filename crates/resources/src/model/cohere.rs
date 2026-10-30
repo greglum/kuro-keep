@@ -17,7 +17,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    AuthHeader, EmbedPurpose, EmbedRequest, EmbedResult, EventStream, GenerateRequest, HttpWire,
+    AuthHeader, EmbedPurpose, EmbedRequest, EmbedResult, EventStream, GenerateRequest, HttpWire, Native,
     ProviderError, ProviderEvent, Role, auth, embed_cap, read_capped,
     sse::{self, Dialect, Item},
 };
@@ -111,6 +111,8 @@ fn embed_result(v: &Value, inputs: usize, dims: usize) -> Result<EmbedResult, Pr
     Ok(EmbedResult {
         vectors,
         input_tokens,
+        native: Native::counts(&v["meta"], &["billed_units.input_tokens", "tokens.input_tokens"])
+            .unwrap_or_default(),
     })
 }
 
@@ -138,6 +140,10 @@ impl Dialect for Events {
                     return vec![Err(ProviderError::ambiguous("provider finished with an error"))];
                 }
                 let mut out = Vec::new();
+                let reason = d["finish_reason"].as_str().unwrap_or_default();
+                out.extend(Native::finish(reason).map(|n| Ok(ProviderEvent::Native(n))));
+                let paths = &["tokens.input_tokens", "tokens.output_tokens", "cached_tokens"];
+                out.extend(Native::counts(&d["usage"], paths).map(|n| Ok(ProviderEvent::Native(n))));
                 let billed = &d["usage"]["billed_units"];
                 if !billed.is_null() {
                     out.push(
@@ -196,6 +202,8 @@ mod tests {
             out,
             vec![
                 ProviderEvent::Delta("LL".into()),
+                Native::event(Some("MAX_TOKENS"), &[]),
+                Native::event(None, &[("tokens.input_tokens", 71), ("tokens.output_tokens", 26)]),
                 ProviderEvent::Usage { input: 5, output: 26 },
                 ProviderEvent::Done,
             ]

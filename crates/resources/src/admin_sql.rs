@@ -54,6 +54,7 @@ fn browse_limits(kernel: &Kernel) -> Limits {
 }
 
 /// `GET /admin/resources/{id}/schema`.
+#[utoipa::path(get, path = "/api/v1/admin/resources/{id}/schema", tag = "resources", params(("id" = String, Path)), responses((status = 200, description = "Tables and columns through the resource login", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn browse(
     AxState(state): AxState<State>,
     _op: Operator,
@@ -76,6 +77,7 @@ pub struct DryRunBody {
 }
 
 /// `POST /admin/resources/{id}/dry-run`.
+#[utoipa::path(post, path = "/api/v1/admin/resources/{id}/dry-run", tag = "resources", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "At most 20 rows of one named operation", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn dry_run(
     AxState(state): AxState<State>,
     ctx: RequestCtx,

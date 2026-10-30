@@ -73,9 +73,11 @@ rebuilds the kernel when a migration file changes.
 
 ## Errors
 
-JSON body `{"error": {"code": "...", "message": "...", "request_id": "..."}}`. Stable codes:
+JSON body `{"error": {"code": "...", "message": "...", "request_id": "...", "field": "...",
+"fix": "..."}}`, `field` and `fix` optional ([HTTP-ROUTES.md](HTTP-ROUTES.md)). Stable codes:
 `unauthenticated` 401, `forbidden` 403, `app_context_mismatch` 403, `csrf_failed` 403,
 `not_found` 404, `unknown_origin` 421, `validation_failed` 422, `unsupported_capability` 422,
+`unsupported_option` 422 (an option outside the resource's capability matrix),
 `decision_invalid` 422 (a decision's answer failed its contract), `conflict` 409,
 `idempotency_conflict` 409, `key_expired` 422, `allowance_exhausted` 429,
 `overloaded` 503, `storage_pressure` 503, `egress_budget_exhausted` 503, `upstream_failed` 502,

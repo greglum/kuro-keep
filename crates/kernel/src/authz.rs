@@ -99,8 +99,52 @@ pub async fn authorize(
             operation,
             resource_revision,
         }),
-        None => Err(ApiError::new(Code::Forbidden)),
+        None => Err(missing_grant(conn, principal_id, app_id, resource_id, operation).await?),
     }
+}
+
+/// Why `authorize` refused, read only on refusal. A caller without access to the app, or asking
+/// about a resource this app has no grant of any kind on, learns nothing more than `forbidden`
+/// (so resource ids cannot be probed). Otherwise the fix names the missing grant and operation.
+async fn missing_grant(
+    conn: &mut PgConnection,
+    principal_id: Uuid,
+    app_id: &str,
+    resource_id: &str,
+    operation: Operation,
+) -> Result<ApiError, ApiError> {
+    let row: Option<(bool, bool, bool)> = sqlx::query_as(
+        r#"
+        SELECT EXISTS (SELECT 1 FROM app_resource_grants WHERE app_id = $2 AND resource_id = $3 AND operation = $4),
+               EXISTS (SELECT 1 FROM user_resource_grants WHERE principal_id = $1 AND resource_id = $3 AND operation = $4),
+               EXISTS (SELECT 1 FROM resources WHERE id = $3 AND enabled AND kind = $5)
+          FROM apps a
+          JOIN user_app_access ua ON ua.app_id = a.id AND ua.principal_id = $1
+         WHERE a.id = $2 AND a.enabled
+           AND EXISTS (SELECT 1 FROM app_resource_grants WHERE app_id = $2 AND resource_id = $3)
+        "#,
+    )
+    .bind(principal_id)
+    .bind(app_id)
+    .bind(resource_id)
+    .bind(operation.as_str())
+    .bind(operation.kind())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let op = operation.as_str();
+    let fix = match row {
+        Some((false, _, _)) => {
+            format!("Ask an operator for an app grant (app_resource) of {op} on this resource.")
+        }
+        Some((true, false, _)) => {
+            format!("Ask an operator for a user grant (user_resource) of {op} on this resource for you.")
+        }
+        Some((true, true, false)) => {
+            "The resource is disabled or does not serve this operation; ask an operator.".to_owned()
+        }
+        _ => return Ok(ApiError::new(Code::Forbidden)),
+    };
+    Ok(ApiError::new(Code::Forbidden).fix(fix))
 }
 
 /// User-app access alone, for launching protected app content.

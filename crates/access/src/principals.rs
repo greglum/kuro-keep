@@ -106,6 +106,7 @@ pub async fn bootstrap_operator(kernel: &Kernel, issuer: &str, subject: &str) ->
     run.await.map_err(|e| format!("cannot bootstrap operator: {e}"))
 }
 
+#[utoipa::path(get, path = "/api/v1/me", tag = "session", responses((status = 200, description = "Principal, operator flag, publisher apps and CSRF token", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn me(
     State(st): State<AccessState>,
     ManagementSession(s): ManagementSession,
@@ -129,6 +130,7 @@ pub(crate) struct ListQuery {
     cursor: Option<Uuid>,
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/principals", tag = "principals", responses((status = 200, description = "Paged principals", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn list(
     State(st): State<AccessState>,
     _op: Operator,
@@ -158,6 +160,7 @@ pub(crate) struct PrincipalPatch {
 }
 
 /// Change the operator flag. Removing the last operator is refused.
+#[utoipa::path(patch, path = "/api/v1/admin/principals/{id}", tag = "principals", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The updated principal", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn update(
     State(st): State<AccessState>,
     ctx: RequestCtx,

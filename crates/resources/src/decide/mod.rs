@@ -37,8 +37,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     accounting::cost_micros,
+    body::Keys,
     ledger::{self, Terminal},
-    model::{GenerateRequest, ProviderEvent},
+    model::{GenerateRequest, Native, ProviderEvent},
     paid::{self, Spec, Ticket},
     requests::{self, Ask},
     state::State,
@@ -48,7 +49,7 @@ use crate::{
 /// keeping, so it fails the contract (it is still settled).
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct DecideBody {
     input: String,
@@ -56,6 +57,7 @@ struct DecideBody {
     context: Option<String>,
 }
 
+#[utoipa::path(post, path = "/_mw/api/v1/models/{resource}/decide", tag = "models", params(("resource" = String, Path), ("Idempotency-Key" = String, Header, description = "v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = DecideBody, responses((status = 200, description = "The typed result with usage", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn handler(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -78,11 +80,16 @@ pub async fn handler(
 }
 
 async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) -> ApiResult<Response> {
-    let parsed: DecideBody =
-        serde_json::from_slice(body).map_err(|_| ApiError::validation("invalid decide body"))?;
+    const KEYS: Keys = Keys::Obj(&[("input", Keys::Any), ("context", Keys::Any)]);
+    let parsed: DecideBody = crate::body::parse(body, &KEYS, "decide")?;
     let chars = parsed.input.chars().count() + parsed.context.as_ref().map_or(0, |c| c.chars().count());
-    if parsed.input.trim().is_empty() || chars > state.kernel.config.limits.model_max_input_chars {
-        return Err(ApiError::validation("input is empty or too long"));
+    let max = state.kernel.config.limits.model_max_input_chars;
+    if parsed.input.trim().is_empty() || chars > max {
+        return Err(ApiError::validation("input is empty or too long")
+            .field("/input")
+            .fix(format!(
+                "Send a non-empty input; input and context together within {max} characters."
+            )));
     }
     let spec = Spec {
         resource: ask.resource,
@@ -92,18 +99,27 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         // Set from the resource's decide configuration at reservation.
         max_tokens: 0,
     };
-    let (paid, _) = paid::admit(state, ask, headers, spec).await?;
+    let (paid, _) = paid::admit(state, ask, headers, spec, |_, _| Ok(())).await?;
     let ticket = match paid.ticket(&state.kernel.db, ask.ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return Ok(duplicate),
     };
     let id = ticket.request_id;
-    let (result, terminal) = run(state, ticket, parsed).await?;
-    Ok(Json(json!({ "request_id": id, "result": result, "usage": terminal.usage() })).into_response())
+    let (result, terminal, native) = run(state, ticket, parsed).await?;
+    let mut usage = terminal.usage();
+    let mut body = json!({ "request_id": id, "result": result });
+    if let Some(n) = native.to_json() {
+        usage["native"] = n;
+    }
+    if let Some(r) = native.normalized() {
+        body["finish_reason"] = json!(r);
+    }
+    body["usage"] = usage;
+    Ok(Json(body).into_response())
 }
 
 /// Spawn the owner and wait for it. Dropping this future cancels the owner only before dispatch.
-async fn run(state: &State, t: Ticket, body: DecideBody) -> ApiResult<(Value, Terminal)> {
+async fn run(state: &State, t: Ticket, body: DecideBody) -> ApiResult<(Value, Terminal, Native)> {
     let gone = CancellationToken::new();
     let _caller = gone.clone().drop_guard();
     let (otx, orx) = oneshot::channel();
@@ -129,7 +145,7 @@ async fn own(
     t: Ticket,
     body: DecideBody,
     gone: CancellationToken,
-) -> ApiResult<(Value, Terminal)> {
+) -> ApiResult<(Value, Terminal, Native)> {
     let db = &state.kernel.db;
     let id = t.request_id;
     // Admission refuses a revision without a decide configuration; if one gets here anyway, the
@@ -151,8 +167,10 @@ async fn own(
         max_tokens: d.max_tokens(state.kernel.config.limits.model_max_output_tokens),
         request_hash: t.request_hash.clone(),
         response_schema: Some(d.response_schema()),
+        provider_options: None,
     };
-    let (usage, end, text) = drive(&state, &t, req).await;
+    let (usage, end, text, native) = drive(&state, &t, req).await;
+    let native_finish = native.finish_reason.as_deref();
     // As in generate: only a stream that ended `Done` settles, and only the provider's proof
     // that nothing was sent releases without charge.
     let terminal = match (usage, &end) {
@@ -176,35 +194,44 @@ async fn own(
     let code = match end {
         End::Done => match text.as_deref().and_then(|text| contract::parse(&d, text)) {
             Some(result) => {
-                requests::finish(db, id, "ok").await;
-                return Ok((result, terminal));
+                requests::finish_native(db, id, "ok", native_finish).await;
+                return Ok((result, terminal, native));
             }
             None => Code::DecisionInvalid,
         },
         End::Shutdown => Code::Unavailable,
         _ => Code::UpstreamFailed,
     };
-    requests::finish(db, id, code.as_str()).await;
-    Err(ApiError::new(code).request(id))
+    requests::finish_native(db, id, code.as_str(), native_finish).await;
+    let err = ApiError::new(code).request(id);
+    Err(match code {
+        Code::DecisionInvalid => err.fix(
+            "The answer was charged but did not match the output contract; retry, or ask an operator to raise decide.max_tokens or simplify the contract.",
+        ),
+        _ => err,
+    })
 }
 
 /// Collect the answer text (`None` once it passes `MAX_ANSWER_BYTES`) and the last usage.
-async fn drive(state: &State, t: &Ticket, req: GenerateRequest) -> (Option<(i64, i64)>, End, Option<String>) {
+type Driven = (Option<(i64, i64)>, End, Option<String>, Native);
+
+async fn drive(state: &State, t: &Ticket, req: GenerateRequest) -> Driven {
     let mut text = Some(String::new());
     let mut stream = tokio::select! {
         r = t.provider.generate(req) => match r {
             Ok(s) => s,
-            Err(e) => return (None, End::Failed { no_charge: e.no_charge_proof }, text),
+            Err(e) => return (None, End::Failed { no_charge: e.no_charge_proof }, text, Native::default()),
         },
-        _ = sleep_until(t.deadline) => return (None, End::Deadline, text),
-        _ = state.shutdown.cancelled() => return (None, End::Shutdown, text),
+        _ = sleep_until(t.deadline) => return (None, End::Deadline, text, Native::default()),
+        _ = state.shutdown.cancelled() => return (None, End::Shutdown, text, Native::default()),
     };
     let mut usage = None;
+    let mut native = Native::default();
     loop {
         let next = tokio::select! {
             biased;
-            _ = state.shutdown.cancelled() => return (usage, End::Shutdown, text),
-            _ = sleep_until(t.deadline) => return (usage, End::Deadline, text),
+            _ = state.shutdown.cancelled() => return (usage, End::Shutdown, text, native),
+            _ = sleep_until(t.deadline) => return (usage, End::Deadline, text, native),
             ev = stream.next() => ev,
         };
         match next {
@@ -217,7 +244,8 @@ async fn drive(state: &State, t: &Ticket, req: GenerateRequest) -> (Option<(i64,
                     });
             }
             Some(Ok(ProviderEvent::Usage { input, output })) => usage = Some((input, output)),
-            Some(Ok(ProviderEvent::Done)) => return (usage, End::Done, text),
+            Some(Ok(ProviderEvent::Native(n))) => native.merge(n),
+            Some(Ok(ProviderEvent::Done)) => return (usage, End::Done, text, native),
             Some(Err(e)) => {
                 return (
                     usage,
@@ -225,9 +253,10 @@ async fn drive(state: &State, t: &Ticket, req: GenerateRequest) -> (Option<(i64,
                         no_charge: e.no_charge_proof,
                     },
                     text,
+                    native,
                 );
             }
-            None => return (usage, End::EndedEarly, text),
+            None => return (usage, End::EndedEarly, text, native),
         }
     }
 }

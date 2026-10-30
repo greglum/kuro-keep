@@ -158,3 +158,23 @@ async fn failures_after_sending_are_unresolved_and_refusals_release() {
     conformance::refused_releases(&e, gemini_api(&e, "http://127.0.0.1:1"), model(), true).await;
     conformance::refused_releases(&e, vertex(&e, "http://127.0.0.1:1"), model(), true).await;
 }
+
+#[tokio::test]
+async fn thinking_config_goes_into_generation_config_when_enabled() {
+    let e = ready().await;
+    let (origin, rec) = vendor_server().await;
+    let mut cfg = model();
+    cfg["generate"]["provider_options"] = json!(["thinkingConfig"]);
+    let res = e.connected_model(gemini_api(&e, &origin), cfg).await;
+    let body = json!({ "max_tokens": 16, "messages": [{ "role": "user", "content": "hi" }],
+                       "provider_options": { "gemini": { "thinkingConfig": { "thinkingLevel": "HIGH" } } } });
+    let (s, events, _) = e.generate_body(&res, body).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(events.last().map(|(n, _)| n.as_str()), Some("done"), "{events:?}");
+    let done = &events.last().unwrap().1;
+    assert_eq!(done["native"]["finish_reason"], "STOP", "{done}");
+    assert_eq!(
+        rec.all()[0].body["generationConfig"]["thinkingConfig"],
+        json!({ "thinkingLevel": "HIGH" })
+    );
+}

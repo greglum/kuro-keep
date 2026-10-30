@@ -60,7 +60,9 @@ impl Fixture {
                         let item = parse_line(&line);
                         let stop = !matches!(
                             item,
-                            Some(Ok(ProviderEvent::Delta(_) | ProviderEvent::Usage { .. }))
+                            Some(Ok(ProviderEvent::Delta(_)
+                                | ProviderEvent::Usage { .. }
+                                | ProviderEvent::Native(_)))
                         );
                         match item {
                             Some(it) => return Some((it, (bytes, buf, stop, budget))),
@@ -117,6 +119,7 @@ impl Fixture {
         Ok(EmbedResult {
             vectors,
             input_tokens,
+            native: super::Native::default(),
         })
     }
 }

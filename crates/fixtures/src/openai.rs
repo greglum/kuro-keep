@@ -206,7 +206,9 @@ async fn chat(
             return;
         }
         if usage {
-            let u = json!({ "prompt_tokens": input_tokens, "completion_tokens": words.len(), "total_tokens": input_tokens + words.len() as u64 });
+            // Usage details as OpenAI sends them (native values in the middleware's events).
+            let u = json!({ "prompt_tokens": input_tokens, "completion_tokens": words.len(), "total_tokens": input_tokens + words.len() as u64,
+                            "prompt_tokens_details": { "cached_tokens": 0 }, "completion_tokens_details": { "reasoning_tokens": 0 } });
             if tx.send(data(json!({ "choices": [], "usage": u }))).await.is_err() {
                 return;
             }

@@ -70,6 +70,7 @@ pub(crate) struct ListQuery {
     cursor: Option<String>,
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/apps", tag = "apps", responses((status = 200, description = "Paged apps", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn list(
     State(st): State<AccessState>,
     _op: Operator,
@@ -114,6 +115,7 @@ fn default_enabled() -> bool {
     true
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/apps", tag = "apps", request_body = serde_json::Value, responses((status = 201, description = "The created app", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn create(
     State(st): State<AccessState>,
     ctx: RequestCtx,
@@ -185,6 +187,7 @@ pub(crate) struct AppPatch {
     header_policy: Option<Map<String, Value>>,
 }
 
+#[utoipa::path(patch, path = "/api/v1/admin/apps/{app}", tag = "apps", params(("app" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The updated app", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn update(
     State(st): State<AccessState>,
     ctx: RequestCtx,

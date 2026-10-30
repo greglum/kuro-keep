@@ -14,6 +14,19 @@ operations) uses `cursor`. Not paged: `GET /admin/resources/{id}/schema` (bounde
 `GET /admin/corpus-grants` (at most 1000 rows, no cursor), and `GET /admin/resources/{id}/corpora`
 (every corpus). `GET /admin/grants` requires `type`; there is no list of every grant type at once.
 
+Errors share one body: `{"error": {code, message, request_id, field?, fix?}}`. `field` is a JSON
+pointer (RFC 6901) to the request body field at fault (`/max_tokens`,
+`/provider_options/anthropic/thinking/budget_tokens`, `/params/day`); it is absent for headers and
+path parts, which `fix` names instead. `fix` is one fixed sentence of what to do: which grant is
+missing (app or user, and the operation; a caller with no access to the app, or naming a resource
+the app holds no grant on, gets plain `forbidden`), which allowance limit was reached
+(`token_limit`, `cost_limit_micros`, `max_concurrent`, or no allowance), how to form or renew an
+`Idempotency-Key`, an egress budget or endpoint refusal, or a `decision_invalid` retry. Neither
+ever carries secrets, SQL values, provider bodies or model text. Codes are stable; round 4 adds
+`422 unsupported_option` (an option outside the resource's capability matrix,
+[CAPABILITIES.md](CAPABILITIES.md)). Generated OpenAPI documents: `GET /api/v1/admin/openapi.json`
+(operator surface, operators) and `GET /_mw/api/v1/openapi.json` (app surface, app sessions).
+
 Management origin, prefix `/api/v1` (all need a management session; mutations need CSRF):
 
 | Route | Who | Purpose |
@@ -29,11 +42,13 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `GET, POST /admin/connections`; `PATCH /admin/connections/{id}` | operator | Model provider connections. Items and answers are the connection with its secret shown only as `{ref, set}`; an existing id is `409`, an unknown one `404`. Fields, presets and rules: [CONNECTIONS.md](CONNECTIONS.md) |
 | `GET /admin/resources/{id}/schema` | operator | SQL resources: `{engine, schema, tables: [{name, kind, columns: [{name, type, nullable}]}], truncated, warnings}` for the current revision; bounded and read through the resource login ([SQL.md](SQL.md)) |
 | `POST /admin/resources/{id}/dry-run` `{operation, params?, config?}` | operator | Run one named operation from the current revision, or from a proposed SQL `config` (validated, never saved or cached), at most 20 rows: `{operation, engine, revision, columns, rows, truncated, elapsed_ms}` (`revision` null for a proposed config). Audited as `resource.dry_run` with parameter names only ([SQL.md](SQL.md)) |
+| `GET /admin/resources/{id}/capabilities` | operator | Model resources: `{id, revision, capabilities, available_provider_options}`, the current revision's capability matrix per operation and the provider options its connection's preset could enable ([CAPABILITIES.md](CAPABILITIES.md)). Not the `capabilities` operation list on resource rows |
+| `GET /admin/openapi.json` | operator | The operator surface's OpenAPI document |
 | `GET /admin/resources/{id}/corpora` | operator | `{items: [{id, title, embedding_resource, embedding_model, model_version, dimension, documents, chunks}]}` |
 | `GET /admin/corpus-grants?resource=`; `POST, DELETE` `{type, resource, corpus, app?, principal?, document?}` | operator | `type` `app` needs `app`; `user` needs `principal`; `document` needs `principal` and `document`. List items carry the same fields plus `granted_at`; changes answer `{type, app, principal, document, changed}` |
 | `GET /admin/principals`; `PATCH /admin/principals/{id}` `{is_operator}` | operator | Items `{id, issuer, subject, display_name, is_operator, last_login_at}`; the last operator cannot be removed |
 | `GET /admin/grants?type=&principal_id=&app_id=&resource_id=`; `POST, DELETE` `{type, principal_id?, app_id?, resource_id?, operation?}` | operator | `type`: `user_app` and `publisher` take `principal_id, app_id`; `app_resource` takes `app_id, resource_id, operation`; `user_resource` takes `principal_id, resource_id, operation`. Create answers `201 {created: true}` or `200 {created: false}`; delete answers `204` or `404` |
-| `GET /admin/requests?app=` | operator | Items `{id, app_id, release, principal_id, resource_id, resource_revision, operation, outcome, started_at, duration_ms, billing_state}`, newest first |
+| `GET /admin/requests?app=` | operator | Items `{id, app_id, release, principal_id, resource_id, resource_revision, operation, outcome, started_at, duration_ms, billing_state, native_finish_reason}`, newest first |
 | `GET /admin/usage?app=` | operator | `{items}`, one usage summary per app |
 | `GET /admin/budgets/{app}`; `PUT` `{token_limit, cost_limit_micros?, max_concurrent}` | operator | Allowances (`max_concurrent` at least 1). PUT answers `{app_id, budget: {token_limit, cost_limit_micros, max_concurrent}}` |
 | `GET /admin/operations?state=` (default `unresolved`) | operator | Paid operations in that state, newest first |
@@ -46,12 +61,13 @@ App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need 
 
 | Route | Purpose |
 | --- | --- |
-| `GET /app` | `{app: {id, display_name, active_release}, release, principal: {id, display_name}, csrf_token, resources}`. Each resource lists the operations all three grants allow; SQL resources add `sql_operations` (`name`, `description`, typed `params`; never the statement), vector resources add `corpora` (`id`, `name`) granted to both app and user, and decision models add `decide_output`, the output kind: `{kind: label, labels}`, `{kind: score}` or `{kind: json}` (never the operator's schema or descriptions) |
+| `GET /app` | `{app: {id, display_name, active_release}, release, principal: {id, display_name}, csrf_token, resources}`. Each resource lists the operations all three grants allow; SQL resources add `sql_operations` (`name`, `description`, typed `params`; never the statement), vector resources add `corpora` (`id`, `name`) granted to both app and user, decision models add `decide_output`, the output kind: `{kind: label, labels}`, `{kind: score}` or `{kind: json}` (never the operator's schema or descriptions), and model resources add `capabilities`, the matrix of the granted operations ([CAPABILITIES.md](CAPABILITIES.md)). A SQL or model resource whose stored revision fails a save rule, or whose connection cannot be read, is left out of the list (logged); calls to it still fail closed |
+| `GET /openapi.json` | The app surface's OpenAPI document |
 | `POST /sql/{resource}/{operation}` `{params}` | Named SQL read on the resource's engine: `{columns: [name], rows: [[value]], truncated, request_id}`. Value mapping per engine: [SQL.md](SQL.md) |
 | `POST /vector/{resource}/search` (`Idempotency-Key`) `{corpus, query, k, filters}` | Corpus search: `{corpus, matches: [{document_id, title, source_ref, chunk, text, score}], usage, request_id}` |
-| `POST /models/{resource}/generate` (SSE, `Idempotency-Key`) `{system?, messages: [{role, content}], max_tokens}` | Streamed generation. `role` is `user` or `assistant`; the system prompt goes in `system`. Events: `start`, `delta`, `usage` (`{input_tokens, output_tokens, cost_micros, state}`), then `done` or `error` |
-| `POST /models/{resource}/embed` (`Idempotency-Key`) `{inputs, purpose?}` | Embeddings: `{request_id, model, embeddings, usage}`. `purpose` is `document` (default) or `query`; Cohere and Gemini embed the two differently ([ADAPTERS.md](ADAPTERS.md)) |
-| `POST /models/{resource}/decide` (`Idempotency-Key`) `{input, context?}` | One typed decision (`model.decide`): `{request_id, result, usage}`. `result` is a label (string), a score (number in [0, 1]) or JSON matching the resource's schema. An answer outside the contract is still charged and answers `422 decision_invalid` without the model's text; a provider failure is `502 upstream_failed`. Contract and billing: [DECISIONS.md](DECISIONS.md) |
+| `POST /models/{resource}/generate` (SSE, `Idempotency-Key`) `{system?, messages: [{role, content}], max_tokens, provider_options?}` | Streamed generation. `role` is `user` or `assistant`; the system prompt goes in `system`; `provider_options` only as the resource's matrix allows. Events: `start`, `delta`, `usage` (`{input_tokens, output_tokens, cost_micros, state, native?}`), then `done` (`{finish_reason?, native?}`) or `error` |
+| `POST /models/{resource}/embed` (`Idempotency-Key`) `{inputs, purpose?, dimensions?}` | Embeddings: `{request_id, model, embeddings, usage}` (`usage.native` where the provider reports counts). `dimensions`, if sent, must equal the resource's. `purpose` is `document` (default) or `query`; Cohere and Gemini embed the two differently ([ADAPTERS.md](ADAPTERS.md)) |
+| `POST /models/{resource}/decide` (`Idempotency-Key`) `{input, context?}` | One typed decision (`model.decide`): `{request_id, result, finish_reason?, usage}` (`usage.native` as for generate). `result` is a label (string), a score (number in [0, 1]) or JSON matching the resource's schema. An answer outside the contract is still charged and answers `422 decision_invalid` without the model's text; a provider failure is `502 upstream_failed`. Contract and billing: [DECISIONS.md](DECISIONS.md) |
 | `GET /requests/{id}`; `GET /usage` | Caller's own request status and the app's period usage |
 
 Also on app origins: `/_mw/auth/login|callback|logout`, and `/_mw/operator`, which redirects to the

@@ -13,6 +13,7 @@ mod files;
 mod hash;
 mod headers;
 mod manifest;
+pub mod openapi;
 pub mod pack;
 mod preview;
 mod routing;

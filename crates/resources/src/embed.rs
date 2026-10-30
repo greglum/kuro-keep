@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     accounting::cost_micros,
+    body::Keys,
+    capabilities,
     ledger::{self, Terminal},
     model::{EmbedPurpose, EmbedRequest, EmbedResult},
     paid::{self, Spec, Ticket},
@@ -29,14 +31,23 @@ use crate::{
     state::State,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct EmbedBody {
     inputs: Vec<String>,
     /// `document` (the default) or `query`.
     #[serde(default)]
     purpose: EmbedPurpose,
+    /// Accepted only when it equals the resource's dimensions (a caller's assertion).
+    #[serde(default)]
+    dimensions: Option<u32>,
 }
+
+const KEYS: Keys = Keys::Obj(&[
+    ("inputs", Keys::Any),
+    ("purpose", Keys::Any),
+    ("dimensions", Keys::Any),
+]);
 
 pub struct Embedded {
     pub result: EmbedResult,
@@ -120,6 +131,7 @@ async fn own(
     }
 }
 
+#[utoipa::path(post, path = "/_mw/api/v1/models/{resource}/embed", tag = "models", params(("resource" = String, Path), ("Idempotency-Key" = String, Header, description = "v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = EmbedBody, responses((status = 200, description = "Embeddings with usage (and usage.native)", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn handler(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -142,15 +154,19 @@ pub async fn handler(
 }
 
 async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) -> ApiResult<Response> {
-    let parsed: EmbedBody =
-        serde_json::from_slice(body).map_err(|_| ApiError::validation("invalid embed body"))?;
+    let parsed: EmbedBody = crate::body::parse(body, &KEYS, "embed")?;
     let chars: usize = parsed.inputs.iter().map(|s| s.chars().count()).sum();
     let limits = &state.kernel.config.limits;
     if parsed.inputs.is_empty()
         || parsed.inputs.len() > limits.model_max_items
         || chars > limits.model_max_input_chars
     {
-        return Err(ApiError::validation("too many inputs or too much input"));
+        return Err(ApiError::validation("too many inputs or too much input")
+            .field("/inputs")
+            .fix(format!(
+                "Send 1 to {} inputs within {} characters in all.",
+                limits.model_max_items, limits.model_max_input_chars
+            )));
     }
     let spec = Spec {
         resource: ask.resource,
@@ -159,7 +175,11 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         input_chars: chars,
         max_tokens: 0,
     };
-    let (paid, _) = paid::admit(state, ask, headers, spec).await?;
+    let dims = parsed.dimensions;
+    let (paid, _) = paid::admit(state, ask, headers, spec, |m, _| {
+        capabilities::check_embed(m, dims)
+    })
+    .await?;
     let ticket = match paid.ticket(&state.kernel.db, ask.ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return Ok(duplicate),
@@ -167,11 +187,15 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
     let id = ticket.request_id;
     let model_name = ticket.model.embed.as_ref().map(|e| e.model.clone());
     let out = run(state, ticket, parsed.inputs, parsed.purpose, true).await?;
+    let mut usage = out.terminal.usage();
+    if let Some(n) = out.result.native.to_json() {
+        usage["native"] = n;
+    }
     Ok(Json(json!({
         "request_id": id,
         "model": model_name,
         "embeddings": out.result.vectors,
-        "usage": out.terminal.usage(),
+        "usage": usage,
     }))
     .into_response())
 }

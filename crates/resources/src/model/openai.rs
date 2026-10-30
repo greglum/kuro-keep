@@ -9,8 +9,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    AuthHeader, EmbedRequest, EmbedResult, EventStream, GenerateRequest, OpenAiWire, ProviderError, Role,
-    embed_cap, read_capped, send_error, sse, status_error,
+    AuthHeader, EmbedRequest, EmbedResult, EventStream, GenerateRequest, Native, OpenAiWire, ProviderError,
+    Role, embed_cap, read_capped, send_error, sse, status_error,
 };
 
 pub struct OpenAi {
@@ -109,6 +109,15 @@ fn chat_body(req: &GenerateRequest, max_completion_tokens: bool, structured: boo
         "stream_options": { "include_usage": true },
     });
     body[cap] = json!(req.max_tokens);
+    // Admission checked the option against the resource's flags and the preset.
+    if let Some(effort) = req
+        .provider_options
+        .as_ref()
+        .and_then(|o| o.openai_compatible.as_ref())
+        .and_then(|o| o.reasoning_effort)
+    {
+        body["reasoning_effort"] = json!(effort);
+    }
     if let (true, Some(rs)) = (structured, &req.response_schema) {
         body["response_format"] = json!({
             "type": "json_schema",
@@ -147,6 +156,7 @@ fn embed_result(v: &Value, inputs: usize, dims: usize) -> Result<EmbedResult, Pr
     Ok(EmbedResult {
         vectors,
         input_tokens,
+        native: Native::counts(&v["usage"], &["prompt_tokens", "total_tokens"]).unwrap_or_default(),
     })
 }
 

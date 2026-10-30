@@ -219,7 +219,7 @@ fn anthropic(s: &Script) -> Vec<Bytes> {
     let mut out = vec![
         event(
             "message_start",
-            json!({ "type": "message_start", "message": { "id": "msg_fixture", "type": "message", "role": "assistant", "content": [], "stop_reason": null, "usage": usage(json!({ "input_tokens": s.input, "output_tokens": 1 })) } }),
+            json!({ "type": "message_start", "message": { "id": "msg_fixture", "type": "message", "role": "assistant", "content": [], "stop_reason": null, "usage": usage(json!({ "input_tokens": s.input, "output_tokens": 1, "cache_read_input_tokens": 0 })) } }),
         ),
         event(
             "content_block_start",

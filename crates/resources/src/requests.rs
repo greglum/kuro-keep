@@ -100,14 +100,21 @@ pub async fn refused(db: &PgPool, ask: &Ask<'_>, e: ApiError) -> ApiError {
 
 /// Close a request row once. `outcome` is `ok` or a stable error code.
 pub async fn finish(db: &PgPool, id: Uuid, outcome: &str) {
+    finish_native(db, id, outcome, None).await;
+}
+
+/// As `finish`, also recording the provider's own finish reason (a plain token of at most 64
+/// characters, checked by `model::Native::finish`).
+pub async fn finish_native(db: &PgPool, id: Uuid, outcome: &str, native_finish: Option<&str>) {
     let r = sqlx::query(
         "UPDATE resource_requests
-            SET outcome = $2, finished_at = now(),
+            SET outcome = $2, finished_at = now(), native_finish_reason = $3,
                 duration_ms = (extract(epoch FROM now() - started_at) * 1000)::bigint
           WHERE id = $1 AND outcome = 'started'",
     )
     .bind(id)
     .bind(outcome)
+    .bind(native_finish)
     .execute(db)
     .await;
     if let Err(e) = r {

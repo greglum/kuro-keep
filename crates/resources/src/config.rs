@@ -121,6 +121,10 @@ pub struct ModelConfig {
 #[serde(deny_unknown_fields)]
 pub struct GenerateModel {
     pub model: String,
+    /// Capability flags: the provider options this model accepts, by name
+    /// (`capabilities::provider_options`). Checked against the connection preset on save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_options: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +317,15 @@ fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
     }
     if c.generate.as_ref().is_some_and(|g| g.model.is_empty()) {
         return Err(bad("generate needs a model"));
+    }
+    if c.provider.is_some()
+        && c.generate
+            .as_ref()
+            .is_some_and(|g| !g.provider_options.is_empty())
+    {
+        return Err(bad(
+            "generate.provider_options needs a connection; inline providers take none",
+        ));
     }
     if c.pricing
         .is_some_and(|p| p.input_micros_per_mtok < 0 || p.output_micros_per_mtok < 0)

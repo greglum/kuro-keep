@@ -11,6 +11,9 @@ use uuid::Uuid;
 
 use crate::config::Pricing;
 
+const KEY_WINDOW_FIX: &str =
+    "The key's time is outside the accepted window; make a new key with the current Unix time.";
+
 pub struct IdemKey {
     pub raw: String,
     pub issued: i64,
@@ -18,30 +21,31 @@ pub struct IdemKey {
 
 /// Parse `v1.<unix_seconds>.<random>` and enforce the age window and future skew.
 pub fn parse_key(header: Option<&str>, kernel: &Kernel, now: i64) -> ApiResult<IdemKey> {
-    let raw = header.ok_or_else(|| ApiError::validation("Idempotency-Key header is required"))?;
+    let key_fix =
+        "Send an Idempotency-Key header of the form v1.<unix_seconds>.<16-128 URL-safe characters>.";
+    let raw =
+        header.ok_or_else(|| ApiError::validation("Idempotency-Key header is required").fix(key_fix))?;
     let mut parts = raw.splitn(3, '.');
     let (Some("v1"), Some(secs), Some(random)) = (parts.next(), parts.next(), parts.next()) else {
-        return Err(ApiError::validation(
-            "Idempotency-Key must be v1.<unix_seconds>.<random>",
-        ));
+        return Err(ApiError::validation("Idempotency-Key must be v1.<unix_seconds>.<random>").fix(key_fix));
     };
     let issued: i64 = secs
         .parse()
-        .map_err(|_| ApiError::validation("Idempotency-Key time is invalid"))?;
+        .map_err(|_| ApiError::validation("Idempotency-Key time is invalid").fix(key_fix))?;
     let random_ok = (16..=128).contains(&random.len())
         && random
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     if !random_ok {
-        return Err(ApiError::validation(
-            "Idempotency-Key random part needs 16-128 URL-safe characters",
-        ));
+        return Err(
+            ApiError::validation("Idempotency-Key random part needs 16-128 URL-safe characters").fix(key_fix),
+        );
     }
     let l = &kernel.config.limits;
     let window = i64::try_from(l.idempotency_window_secs).unwrap_or(i64::MAX);
     let skew = i64::try_from(l.idempotency_future_skew_secs).unwrap_or(i64::MAX);
     if issued < now.saturating_sub(window) || issued > now.saturating_add(skew) {
-        return Err(ApiError::new(Code::KeyExpired));
+        return Err(ApiError::new(Code::KeyExpired).fix(KEY_WINDOW_FIX));
     }
     Ok(IdemKey {
         raw: raw.to_owned(),
@@ -104,12 +108,13 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
         return Err(ApiError::with_message(
             Code::AllowanceExhausted,
             "No allowance is configured for this app.",
-        ));
+        )
+        .fix("Ask an operator to set this app's allowance (PUT /api/v1/admin/budgets/{app})."));
     };
 
     let window = i64::try_from(kernel.config.limits.idempotency_window_secs).unwrap_or(i64::MAX);
     let expires = OffsetDateTime::from_unix_timestamp(r.key.issued.saturating_add(window))
-        .map_err(|_| ApiError::new(Code::KeyExpired))?;
+        .map_err(|_| ApiError::new(Code::KeyExpired).fix(KEY_WINDOW_FIX))?;
     let inserted = sqlx::query(
         "INSERT INTO idempotency_keys (app_id, principal_id, key_hash, request_hash, request_id, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
@@ -134,7 +139,9 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
         .fetch_one(&mut *conn)
         .await?;
         if hash != r.request_hash {
-            return Err(ApiError::new(Code::IdempotencyConflict));
+            return Err(ApiError::new(Code::IdempotencyConflict).fix(
+                "This key was used for a different request; send a new Idempotency-Key, or resend the original body unchanged.",
+            ));
         }
         let state: Option<String> =
             sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1")
@@ -176,15 +183,21 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
     .fetch_one(&mut *conn)
     .await?;
     if open >= i64::from(max_concurrent) {
-        return Err(ApiError::new(Code::Overloaded));
+        return Err(ApiError::new(Code::Overloaded).fix(
+            "The app is at its max_concurrent limit of open paid operations; retry when one finishes.",
+        ));
     }
     if used_tokens.saturating_add(r.est_tokens) > token_limit {
-        return Err(ApiError::new(Code::AllowanceExhausted));
+        return Err(ApiError::new(Code::AllowanceExhausted).fix(
+            "The app's token_limit for this month is used up; lower max_tokens or the input, or ask an operator to raise it.",
+        ));
     }
     if let (Some(limit), Some(cost)) = (cost_limit, est_cost)
         && used_cost.saturating_add(cost) > limit
     {
-        return Err(ApiError::new(Code::AllowanceExhausted));
+        return Err(ApiError::new(Code::AllowanceExhausted).fix(
+            "The app's cost_limit_micros for this month is used up; lower max_tokens or the input, or ask an operator to raise it.",
+        ));
     }
     sqlx::query(
         "INSERT INTO paid_operations

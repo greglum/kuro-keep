@@ -151,6 +151,7 @@ async fn an_answer_outside_the_contract_is_settled_and_refused_without_its_text(
     let (s, v) = decide(&e, &res, json!({ "input": r#"[[reply]]{"result":"eggs"}"# })).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert_eq!(v["error"]["code"], "decision_invalid");
+    assert!(v["error"]["fix"].is_string(), "agent-actionable: {v}");
     assert!(
         !v.to_string().contains("eggs"),
         "the model's text is never echoed: {v}"

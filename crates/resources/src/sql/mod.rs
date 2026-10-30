@@ -181,16 +181,24 @@ pub(crate) enum Bound {
 /// Validate request params against the operation's declaration, in placeholder order.
 pub(crate) fn bind_params(op: &SqlOperation, params: &Map<String, Value>) -> ApiResult<Vec<Bound>> {
     if let Some(unknown) = params.keys().find(|k| !op.params.iter().any(|p| &p.name == *k)) {
-        return Err(ApiError::validation(format!("unknown parameter {unknown}")));
+        return Err(ApiError::validation(format!("unknown parameter {unknown}"))
+            .field(format!("/params/{}", crate::body::escape(unknown)))
+            .fix("Remove this parameter; GET /_mw/api/v1/app lists each operation's params."));
     }
     op.params
         .iter()
         .map(|p| {
             let v = params.get(&p.name).filter(|v| !v.is_null());
             if v.is_none() && p.required {
-                return Err(ApiError::validation(format!("parameter {} is required", p.name)));
+                return Err(ApiError::validation(format!("parameter {} is required", p.name))
+                    .field(format!("/params/{}", crate::body::escape(&p.name)))
+                    .fix("Send this required parameter."));
             }
-            let wrong = || ApiError::validation(format!("parameter {} has the wrong type or range", p.name));
+            let wrong = || {
+                ApiError::validation(format!("parameter {} has the wrong type or range", p.name))
+                    .field(format!("/params/{}", crate::body::escape(&p.name)))
+                    .fix("Send a value of the parameter's declared type within its limits (see GET /_mw/api/v1/app).")
+            };
             Ok(match p.ty {
                 ParamType::Text => Bound::Text(match v {
                     None => None,

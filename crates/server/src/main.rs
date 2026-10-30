@@ -4,6 +4,7 @@ mod admission;
 mod cli;
 mod health;
 mod management_headers;
+mod openapi;
 mod origin_paths;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
@@ -89,6 +90,7 @@ pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle), String> {
     let limits = &kernel.config.limits;
     let bounded = Router::new()
         .merge(health::router())
+        .merge(openapi::router())
         .merge(access::init(kernel.clone()).await?)
         .merge(resources::init(kernel.clone()).await?)
         .layer(RequestBodyLimitLayer::new(limits.request_body_bytes as usize))

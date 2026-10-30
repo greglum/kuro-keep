@@ -86,6 +86,7 @@ pub(crate) fn staged_body(app: &str, release: &str, digest: &str, extracted: &Ex
     })
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/apps/{app}/releases", tag = "releases", params(("app" = String, Path)), request_body(content = String, content_type = "application/gzip", description = "A tar or gzip release archive"), responses((status = 201, description = "The validated release", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn upload(
     State(st): State<Arc<Shared>>,
     ctx: RequestCtx,

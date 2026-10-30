@@ -17,7 +17,9 @@ use aws_sdk_bedrockruntime::{
 };
 use serde_json::{Value, json};
 
-use super::{EmbedRequest, EmbedResult, EventStream, GenerateRequest, ProviderError, ProviderEvent, Role};
+use super::{
+    EmbedRequest, EmbedResult, EventStream, GenerateRequest, Native, ProviderError, ProviderEvent, Role,
+};
 
 pub struct Bedrock {
     client: Client,
@@ -107,13 +109,23 @@ impl Bedrock {
             .send()
             .await
             .map_err(classify)?;
-        let stream = futures::stream::unfold(Some(out.stream), |rx| async move {
+        // `next`: an event held back because one stream item became two.
+        let start = (Some(out.stream), None::<ProviderEvent>);
+        let stream = futures::stream::unfold(start, |(rx, next)| async move {
             let mut rx = rx?;
+            if let Some(ev) = next {
+                return Some((Ok(ev), (Some(rx), None)));
+            }
             loop {
                 match rx.recv().await {
                     Ok(Some(ConverseStreamOutput::ContentBlockDelta(d))) => {
                         if let Some(ContentBlockDelta::Text(t)) = d.delta {
-                            return Some((Ok(ProviderEvent::Delta(t)), Some(rx)));
+                            return Some((Ok(ProviderEvent::Delta(t)), (Some(rx), None)));
+                        }
+                    }
+                    Ok(Some(ConverseStreamOutput::MessageStop(m))) => {
+                        if let Some(n) = Native::finish(m.stop_reason.as_str()) {
+                            return Some((Ok(ProviderEvent::Native(n)), (Some(rx), None)));
                         }
                     }
                     Ok(Some(ConverseStreamOutput::Metadata(m))) => {
@@ -122,13 +134,26 @@ impl Bedrock {
                                 input: i64::from(u.input_tokens),
                                 output: i64::from(u.output_tokens),
                             };
-                            return Some((Ok(ev), Some(rx)));
+                            let counts = [
+                                ("cacheReadInputTokens", u.cache_read_input_tokens),
+                                ("cacheWriteInputTokens", u.cache_write_input_tokens),
+                            ];
+                            let mut native = Native::default();
+                            for (k, v) in counts {
+                                if let Some(v) = v.filter(|v| *v >= 0) {
+                                    native.usage.insert(k, i64::from(v));
+                                }
+                            }
+                            if native.usage.is_empty() {
+                                return Some((Ok(ev), (Some(rx), None)));
+                            }
+                            return Some((Ok(ProviderEvent::Native(native)), (Some(rx), Some(ev))));
                         }
                     }
                     // Metadata (usage) follows MessageStop, so the end is the stream's end.
                     Ok(Some(_)) => {}
-                    Ok(None) => return Some((Ok(ProviderEvent::Done), None)),
-                    Err(e) => return Some((Err(classify(e)), None)),
+                    Ok(None) => return Some((Ok(ProviderEvent::Done), (None, None))),
+                    Err(e) => return Some((Err(classify(e)), (None, None))),
                 }
             }
         });
@@ -170,6 +195,7 @@ impl Bedrock {
         Ok(EmbedResult {
             vectors,
             input_tokens: tokens,
+            native: Native::default(),
         })
     }
 }
@@ -204,6 +230,7 @@ mod tests {
             max_tokens: 64,
             request_hash: "h".into(),
             response_schema: None,
+            provider_options: None,
         };
         let built = Bedrock::converse_request(&client, &req);
         let input = built.as_input();

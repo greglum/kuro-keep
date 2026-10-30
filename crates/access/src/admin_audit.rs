@@ -20,6 +20,7 @@ pub(crate) struct AuditQuery {
     outcome: Option<String>,
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/audit", tag = "audit", responses((status = 200, description = "Paged audit events", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn list(
     State(st): State<AccessState>,
     _op: Operator,

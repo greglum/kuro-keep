@@ -68,7 +68,7 @@ pre-deploy query for stored revisions a rule change may refuse: [SQL-STATEMENTS.
 
 | Engine | Driver | Guard per run |
 | --- | --- | --- |
-| PostgreSQL | sqlx | `BEGIN READ ONLY`, `SET LOCAL statement_timeout`, `SET LOCAL search_path`, `SET LOCAL standard_conforming_strings = on`, statement, `ROLLBACK`, then `SELECT pg_advisory_unlock_all(); RESET ALL` (a session advisory lock taken through `query_to_xml` or `ts_stat` outlives the rollback). If that reset fails, the connection is closed instead of returned to the pool |
+| PostgreSQL | sqlx | `BEGIN READ ONLY`, `SET LOCAL statement_timeout`, `SET LOCAL search_path`, `SET LOCAL standard_conforming_strings = on`, statement, `ROLLBACK`, then `SELECT pg_catalog.pg_advisory_unlock_all(); RESET ALL` (a session advisory lock taken through `query_to_xml` or `ts_stat` outlives the rollback). If that reset fails, the connection is closed instead of returned to the pool |
 | MySQL | sqlx (`mysql`) | `SET SESSION MAX_EXECUTION_TIME` (ms), `innodb_lock_wait_timeout` (s, rounded up, at least 1), `time_zone = '+00:00'`, the pinned `sql_mode`, `USE schema`, `START TRANSACTION READ ONLY`, statement, `ROLLBACK`. `READ ONLY` refuses writes but not DDL, so the statement rules are part of the guard |
 | MariaDB | sqlx (`mysql`) | Same, with `max_statement_time` (seconds) in place of `MAX_EXECUTION_TIME`; chosen when `VERSION()` contains `MariaDB` |
 | SQL Server | tiberius 0.13.0 | `SET LOCK_TIMEOUT` (ms), `SET XACT_ABORT ON`, `SET IMPLICIT_TRANSACTIONS OFF`, `BEGIN TRANSACTION`, statement, `IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION` |

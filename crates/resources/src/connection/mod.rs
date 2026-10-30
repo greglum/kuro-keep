@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 pub use settings::{Auth, AuthKind, Preset, Protocol, Settings, supports};
 
 use crate::{
+    capabilities::Shape,
     config::{ModelConfig, ProviderKind, is_region},
     egress,
     model::{HttpWire, OpenAiWire, Wire},
@@ -113,6 +114,7 @@ pub async fn check_resource(
             return Err(bad(format!("connection {id:?} does not support {cap}")));
         }
     }
+    crate::capabilities::check_flags(model, Shape::of(model, Some(&row))).map_err(bad)?;
     if model.pricing.is_none() && !pricing_exempt(&row.settings()).await {
         return Err(bad(PRICING_RULE));
     }
@@ -168,7 +170,7 @@ pub async fn resolve(
     conn: &mut sqlx::PgConnection,
     model: &ModelConfig,
     fixtures: bool,
-) -> Result<Wire, ApiError> {
+) -> Result<(Wire, Shape), ApiError> {
     fixture_allowed(model, fixtures)?;
     let Some(id) = &model.connection else {
         return match model.provider {
@@ -176,14 +178,15 @@ pub async fn resolve(
                 if model.pricing.is_none() {
                     return Err(unpriced());
                 }
-                Ok(Wire::Bedrock {
+                let wire = Wire::Bedrock {
                     region: region_ok(model.region.as_deref())?,
-                })
+                };
+                Ok((wire, Shape::Bedrock))
             }
             Some(ProviderKind::HttpFixture) => {
                 let endpoint = model.endpoint.clone().unwrap_or_default();
                 egress_ok(&endpoint, true, false)?;
-                Ok(Wire::Fixture { endpoint })
+                Ok((Wire::Fixture { endpoint }, Shape::Fixture))
             }
             None => Err(ApiError::internal("model resource has no provider")),
         };
@@ -210,7 +213,7 @@ pub async fn resolve(
     if exempt && !pricing_exempt(&row.settings()).await {
         return Err(unpriced());
     }
-    Ok(wire(&row, exempt))
+    Ok((wire(&row, exempt), Shape::of(model, Some(&row))))
 }
 
 /// Why an inline fixture resource is refused when `dev_fixture_providers` is off.
@@ -231,6 +234,7 @@ pub fn fixture_allowed(model: &ModelConfig, allowed: bool) -> Result<(), ApiErro
 fn unpriced() -> ApiError {
     tracing::error!("unpriced model call refused: the connection is not pricing-exempt");
     ApiError::with_message(Code::Unavailable, UNPRICED_CALL)
+        .fix("Ask an operator to set pricing on this model resource.")
 }
 
 /// A stored Bedrock region that fails validation is `unavailable`; the value is never logged.
@@ -251,6 +255,7 @@ fn egress_ok(url: &str, allow_private: bool, credential: bool) -> Result<(), Api
         .map_err(|e| {
             tracing::error!(cause = e.0, "stored model endpoint fails the egress policy");
             ApiError::new(Code::Unavailable)
+                .fix("The model connection's endpoint fails the egress policy; ask an operator to fix the connection.")
         })
 }
 

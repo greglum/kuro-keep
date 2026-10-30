@@ -61,6 +61,7 @@ pub async fn embed(g: &Gemini, req: EmbedRequest) -> Result<EmbedResult, Provide
     Ok(EmbedResult {
         vectors,
         input_tokens,
+        native: super::Native::counts(&v["usageMetadata"], &["promptTokenCount"]).unwrap_or_default(),
     })
 }
 
@@ -100,6 +101,7 @@ async fn vertex(g: &Gemini, req: EmbedRequest) -> Result<EmbedResult, ProviderEr
     Ok(EmbedResult {
         vectors,
         input_tokens,
+        native: super::Native::default(),
     })
 }
 

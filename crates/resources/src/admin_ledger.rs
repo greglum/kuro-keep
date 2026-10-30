@@ -26,6 +26,7 @@ pub struct RequestsQuery {
     cursor: Option<Uuid>,
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/requests", tag = "ledger", responses((status = 200, description = "Paged request records", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn requests(
     AxState(state): AxState<State>,
     _op: Operator,
@@ -37,7 +38,8 @@ pub async fn requests(
                   'id', q.id, 'app_id', q.app_id, 'release', q.release, 'principal_id', q.principal_id,
                   'resource_id', q.resource_id, 'resource_revision', q.resource_revision,
                   'operation', q.operation, 'outcome', q.outcome, 'started_at', q.started_at,
-                  'duration_ms', q.duration_ms, 'billing_state', p.state)
+                  'duration_ms', q.duration_ms, 'billing_state', p.state,
+                  'native_finish_reason', q.native_finish_reason)
            FROM resource_requests q LEFT JOIN paid_operations p ON p.request_id = q.id
           WHERE ($1::text IS NULL OR q.app_id = $1) AND ($2::uuid IS NULL OR q.id < $2)
           ORDER BY q.id DESC LIMIT $3",
@@ -60,6 +62,7 @@ pub struct UsageQuery {
     app: Option<String>,
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/usage", tag = "ledger", responses((status = 200, description = "Usage per app", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn usage(
     AxState(state): AxState<State>,
     _op: Operator,
@@ -80,6 +83,7 @@ pub async fn usage(
     Ok(Json(json!({ "items": items })))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/budgets/{app}", tag = "ledger", params(("app" = String, Path)), responses((status = 200, description = "The app allowance", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn get_budget(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -105,6 +109,7 @@ pub struct BudgetBody {
     max_concurrent: i32,
 }
 
+#[utoipa::path(put, path = "/api/v1/admin/budgets/{app}", tag = "ledger", params(("app" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The app allowance", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn put_budget(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -159,6 +164,7 @@ pub struct OperationsQuery {
     cursor: Option<Uuid>,
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/operations", tag = "ledger", responses((status = 200, description = "Paid operations in a state", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn operations(
     AxState(state): AxState<State>,
     _op: Operator,
@@ -195,6 +201,7 @@ pub struct ReconcileBody {
 }
 
 /// Move one `unresolved` operation to `settled` (with usage) or `released_no_charge`.
+#[utoipa::path(post, path = "/api/v1/admin/operations/{id}/reconcile", tag = "ledger", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The reconciled state", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn reconcile(
     AxState(state): AxState<State>,
     ctx: RequestCtx,

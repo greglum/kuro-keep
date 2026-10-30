@@ -11,6 +11,8 @@ mod admin_ledger;
 mod admin_resources;
 mod admin_sql;
 mod app_api;
+mod body;
+mod capabilities;
 mod config;
 mod connection;
 mod decide;
@@ -20,6 +22,7 @@ mod generate;
 mod ledger;
 mod loader;
 mod model;
+pub mod openapi;
 mod paid;
 mod requests;
 mod sql;
@@ -83,6 +86,10 @@ fn router(state: state::State) -> Router<Kernel> {
         .route(
             &format!("{admin}/resources/{{id}}/revisions"),
             post(admin_resources::revise),
+        )
+        .route(
+            &format!("{admin}/resources/{{id}}/capabilities"),
+            get(capabilities::admin),
         )
         .route(
             &format!("{admin}/resources/{{id}}/corpora"),

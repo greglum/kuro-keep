@@ -111,3 +111,25 @@ async fn failures_after_sending_are_unresolved_and_refusals_release() {
     conformance::unresolved(&e, &res, &cases, &|| rec.total()).await;
     conformance::refused_releases(&e, connection(&e, "http://127.0.0.1:1"), model(), false).await;
 }
+
+#[tokio::test]
+async fn thinking_goes_out_top_level_when_the_resource_enables_it() {
+    let e = env(|l| {
+        l.model_timeout_secs = 2;
+        l.request_timeout_secs = 10;
+        l.model_max_output_tokens = 4096;
+    })
+    .await;
+    e.budget(1_000_000, Some(1_000_000_000), 50).await;
+    let (origin, rec) = vendor_server().await;
+    let mut cfg = model();
+    cfg["generate"]["provider_options"] = json!(["thinking"]);
+    let res = e.connected_model(connection(&e, &origin), cfg).await;
+    let thinking = json!({ "type": "enabled", "budget_tokens": 1024 });
+    let body = json!({ "max_tokens": 2048, "messages": [{ "role": "user", "content": "hi" }],
+                       "provider_options": { "anthropic": { "thinking": thinking } } });
+    let (s, events, _) = e.generate_body(&res, body).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(events.last().map(|(n, _)| n.as_str()), Some("done"), "{events:?}");
+    assert_eq!(rec.all()[0].body["thinking"], thinking);
+}

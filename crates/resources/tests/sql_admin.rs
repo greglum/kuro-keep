@@ -31,15 +31,27 @@ async fn schema_browse_and_dry_run_are_operator_tools_audited_without_values() {
     let base = format!("/api/v1/admin/resources/{res}");
 
     // Stored revisions without `engine` are PostgreSQL; new ones say so.
-    let (_, v) = e
-        .call("GET", "/api/v1/admin/resources?limit=200", &[], Value::Null)
-        .await;
-    let item = v["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["id"] == res.as_str())
-        .unwrap();
+    // Ids are random and the suite shares one database, so page until the resource appears.
+    let mut cursor = String::new();
+    let item = loop {
+        let (_, v) = e
+            .call(
+                "GET",
+                &format!("/api/v1/admin/resources?limit=200{cursor}"),
+                &[],
+                Value::Null,
+            )
+            .await;
+        if let Some(i) = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == res.as_str())
+        {
+            break i.clone();
+        }
+        cursor = format!("&cursor={}", v["cursor"].as_str().expect("resource listed"));
+    };
     assert_eq!(item["config"]["engine"], "postgres");
 
     // Schema: only what the reader may see (the views, not the base tables).

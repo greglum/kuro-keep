@@ -11,6 +11,7 @@ name = "middleware"
 path = "src/main.rs"
 
 [dependencies]
+utoipa.workspace = true
 kernel.workspace = true
 access.workspace = true
 releases.workspace = true

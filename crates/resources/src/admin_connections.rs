@@ -60,6 +60,7 @@ fn check_name(name: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/connections", tag = "connections", responses((status = 200, description = "Paged connections, secrets as {ref, set}", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn list(
     AxState(state): AxState<State>,
     _op: Operator,
@@ -110,6 +111,7 @@ fn yes() -> bool {
     true
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/connections", tag = "connections", request_body = serde_json::Value, responses((status = 200, description = "The connection", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn create(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -208,6 +210,7 @@ impl PatchBody {
     }
 }
 
+#[utoipa::path(patch, path = "/api/v1/admin/connections/{id}", tag = "connections", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The connection", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn patch(
     AxState(state): AxState<State>,
     ctx: RequestCtx,

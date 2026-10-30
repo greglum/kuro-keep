@@ -61,6 +61,7 @@ async fn check_connection(
     }
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/resources", tag = "resources", responses((status = 200, description = "Paged resources", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn list(
     AxState(state): AxState<State>,
     _op: Operator,
@@ -106,6 +107,7 @@ fn yes() -> bool {
     true
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/resources", tag = "resources", request_body = serde_json::Value, responses((status = 200, description = "The resource, config redacted", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn create(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -163,6 +165,7 @@ pub struct PatchBody {
     display_name: Option<String>,
 }
 
+#[utoipa::path(patch, path = "/api/v1/admin/resources/{id}", tag = "resources", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The resource", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn patch(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -218,6 +221,7 @@ pub struct RevisionBody {
     expected_revision: Option<i32>,
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/resources/{id}/revisions", tag = "resources", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The new revision", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn revise(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -271,6 +275,7 @@ pub async fn revise(
     }
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/resources/{id}/corpora", tag = "resources", params(("id" = String, Path)), responses((status = 200, description = "Corpora of a vector resource", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn corpora(
     AxState(state): AxState<State>,
     ctx: RequestCtx,

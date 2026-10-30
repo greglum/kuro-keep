@@ -1,0 +1,23 @@
+//! This crate's operator routes in the OpenAPI document (the server crate merges the crates).
+
+use utoipa::OpenApi;
+
+#[derive(OpenApi)]
+#[openapi(paths(
+    crate::principals::me,
+    crate::principals::list,
+    crate::principals::update,
+    crate::admin_apps::list,
+    crate::admin_apps::create,
+    crate::admin_apps::update,
+    crate::admin_grants::list,
+    crate::admin_grants::create,
+    crate::admin_grants::remove,
+    crate::admin_audit::list,
+))]
+struct Operator;
+
+/// Operator routes (`/api/v1/*`) served by this crate.
+pub fn operator() -> utoipa::openapi::OpenApi {
+    Operator::openapi()
+}

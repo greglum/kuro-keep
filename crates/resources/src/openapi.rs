@@ -1,0 +1,52 @@
+//! This crate's routes in the OpenAPI documents: the operator surface (`/api/v1/*`) and the app
+//! surface (`/_mw/api/v1/*`). The server crate merges the crates and serves both.
+
+use utoipa::OpenApi;
+
+#[derive(OpenApi)]
+#[openapi(paths(
+    crate::admin_connections::list,
+    crate::admin_connections::create,
+    crate::admin_connections::patch,
+    crate::admin_resources::list,
+    crate::admin_resources::create,
+    crate::admin_resources::patch,
+    crate::admin_resources::revise,
+    crate::admin_resources::corpora,
+    crate::capabilities::admin,
+    crate::admin_sql::browse,
+    crate::admin_sql::dry_run,
+    crate::admin_corpus::list,
+    crate::admin_corpus::grant,
+    crate::admin_corpus::revoke,
+    crate::admin_ledger::requests,
+    crate::admin_ledger::usage,
+    crate::admin_ledger::get_budget,
+    crate::admin_ledger::put_budget,
+    crate::admin_ledger::operations,
+    crate::admin_ledger::reconcile,
+))]
+struct Operator;
+
+#[derive(OpenApi)]
+#[openapi(paths(
+    crate::app_api::app_info,
+    crate::app_api::sql,
+    crate::vector::handler,
+    crate::generate::handler,
+    crate::embed::handler,
+    crate::decide::handler,
+    crate::app_api::request_status,
+    crate::app_api::usage,
+))]
+struct App;
+
+/// Operator routes (`/api/v1/*`) served by this crate.
+pub fn operator() -> utoipa::openapi::OpenApi {
+    Operator::openapi()
+}
+
+/// App routes (`/_mw/api/v1/*`) served by this crate.
+pub fn app() -> utoipa::openapi::OpenApi {
+    App::openapi()
+}

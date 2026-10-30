@@ -187,7 +187,9 @@ async fn finish(
         return ctx.err(Code::NotFound).into_response();
     };
     if metered && !st.egress.try_consume(&m.app, planned.body_bytes).await {
-        return ctx.err(Code::EgressBudgetExhausted).into_response();
+        return ctx.err(Code::EgressBudgetExhausted)
+            .fix("This site reached its monthly transfer budget; try again next month or ask an operator to raise it.")
+            .into_response();
     }
     let mut response = planned.response;
     if m.cross_origin_resource.iter().any(|f| f == key) {

@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     accounting::{IdemKey, Reservation, Reserve, estimate_tokens, parse_key, request_hash, reserve},
+    capabilities::Shape,
     config::{ModelConfig, ResourceConfig, load_revision, model_timeout},
     connection,
     ledger::{self, Terminal},
@@ -110,15 +111,15 @@ pub struct Spec<'a> {
 }
 
 /// Inside the caller's transaction: authorize `spec.op` on its resource for this app and
-/// user, check the capability (and `check`, before anything is reserved), build the provider
-/// client, then reserve. The caller commits only when this returns `Ok`.
+/// user, check the capability, resolve the connection, run `check` on the request's options,
+/// build the provider client, then reserve. The caller commits only when this returns `Ok`.
 pub async fn reserve_in(
     conn: &mut PgConnection,
     state: &State,
     ask: &Ask<'_>,
     key: &IdemKey,
     spec: Spec<'_>,
-    check: impl FnOnce(&ModelConfig) -> ApiResult<()>,
+    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
     queue: OwnedSemaphorePermit,
 ) -> ApiResult<Paid> {
     let snap = authorize(conn, ask.principal, ask.app, spec.resource, spec.op).await?;
@@ -130,7 +131,6 @@ pub async fn reserve_in(
     if !caps.iter().any(|c| c == spec.op.as_str()) {
         return Err(ApiError::new(Code::UnsupportedCapability));
     }
-    check(model)?;
     // A decision's output cap and prompt come from the resource, so its estimate is known only
     // once the revision is loaded. A decide call on a revision without a decide configuration
     // is refused here, before anything is reserved.
@@ -142,7 +142,9 @@ pub async fn reserve_in(
         (Operation::ModelDecide, None) => return Err(ApiError::new(Code::UnsupportedCapability)),
         _ => (spec.max_tokens, spec.input_chars),
     };
-    let wire = connection::resolve(conn, model, state.kernel.config.dev_fixture_providers).await?;
+    let (wire, shape) = connection::resolve(conn, model, state.kernel.config.dev_fixture_providers).await?;
+    // Request options against this resource's capability matrix, before anything is reserved.
+    check(model, shape)?;
     let provider = state
         .model_client(
             spec.resource,
@@ -179,18 +181,20 @@ pub async fn reserve_in(
     })
 }
 
-/// Generate and embed: gate, key, then one transaction that records the request and reserves.
+/// Generate, embed and decide: gate, key, then one transaction that records the request, checks
+/// the request's options (`check`) and reserves.
 pub async fn admit(
     state: &State,
     ask: &Ask<'_>,
     headers: &HeaderMap,
     spec: Spec<'_>,
+    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
 ) -> ApiResult<(Paid, Admitted)> {
     let queue = gate(state)?;
     let key = key(state, headers)?;
     let mut tx = state.kernel.db.begin().await?;
     let admitted = requests::admit_in(&mut tx, ask).await?;
-    let paid = reserve_in(&mut tx, state, ask, &key, spec, |_| Ok(()), queue).await?;
+    let paid = reserve_in(&mut tx, state, ask, &key, spec, check, queue).await?;
     tx.commit().await?;
     Ok((paid, admitted))
 }

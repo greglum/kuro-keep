@@ -53,6 +53,7 @@ fn random_token() -> String {
     hex::encode(rand::random::<[u8; 32]>())
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/previews", tag = "releases", request_body = serde_json::Value, responses((status = 200, description = "A one-time preview URL", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn create(
     State(st): State<Arc<Shared>>,
     ctx: RequestCtx,
@@ -307,7 +308,7 @@ async fn file(
         return Err(ctx.err(Code::NotFound));
     };
     if metered && !st.egress.try_consume(app, planned.body_bytes).await {
-        return Err(ctx.err(Code::EgressBudgetExhausted));
+        return Err(ctx.err(Code::EgressBudgetExhausted).fix("This site reached its monthly transfer budget; try again next month or ask an operator to raise it."));
     }
     let mut r = planned.response;
     headers::release_tag(&mut r, app, release);

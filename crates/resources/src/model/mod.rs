@@ -10,10 +10,12 @@ pub mod cohere;
 pub mod gemini;
 mod gemini_embed;
 pub mod http_fixture;
+mod native;
 pub mod openai;
 mod sse;
 
 pub use auth::AuthHeader;
+pub use native::Native;
 
 use std::{pin::Pin, time::Duration};
 
@@ -26,7 +28,12 @@ use crate::{connection::Auth, egress};
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     Delta(String),
-    Usage { input: i64, output: i64 },
+    Usage {
+        input: i64,
+        output: i64,
+    },
+    /// Provider-native finish reason and usage counts, merged by the caller (later wins).
+    Native(Native),
     Done,
 }
 
@@ -57,14 +64,14 @@ impl ProviderError {
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub role: Role,
     pub content: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     User,
@@ -81,6 +88,9 @@ pub struct GenerateRequest {
     /// A decision's answer schema. Adapters with native structured output send it (OpenAI-compatible
     /// presets that allow it, Gemini); the others rely on the prompt.
     pub response_schema: Option<ResponseSchema>,
+    /// Provider options checked at admission against the resource's capability matrix; each
+    /// adapter sends only its own namespace.
+    pub provider_options: Option<crate::capabilities::ProviderOptions>,
 }
 
 /// A JSON Schema the answer must match. `strict` is OpenAI's strict mode, set only for schemas it
@@ -101,7 +111,7 @@ pub struct EmbedRequest {
 
 /// What the vectors are for. Cohere (`input_type`) and Gemini (task type) embed queries and
 /// documents differently; the OpenAI-compatible protocol, Bedrock and the fixture ignore it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbedPurpose {
     /// Text stored for search: corpus chunks, and app embed calls by default.
@@ -115,6 +125,8 @@ pub enum EmbedPurpose {
 pub struct EmbedResult {
     pub vectors: Vec<Vec<f32>>,
     pub input_tokens: i64,
+    /// Provider usage counts as sent (fixed field lists), where the protocol reports any.
+    pub native: Native,
 }
 
 /// Where a model resource's requests go: an inline provider or a resolved connection.

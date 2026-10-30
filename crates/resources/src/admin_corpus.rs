@@ -30,6 +30,7 @@ pub struct ListQuery {
     resource: Option<String>,
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/corpus-grants", tag = "corpus-grants", responses((status = 200, description = "Corpus grants of a resource", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn list(
     AxState(state): AxState<State>,
     _op: Operator,
@@ -53,6 +54,7 @@ pub async fn list(
     Ok(Json(json!({ "items": rows })))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/corpus-grants", tag = "corpus-grants", request_body = serde_json::Value, responses((status = 200, description = "The change", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn grant(
     state: AxState<State>,
     ctx: RequestCtx,
@@ -62,6 +64,7 @@ pub async fn grant(
     change(state, ctx, op, body, true).await
 }
 
+#[utoipa::path(delete, path = "/api/v1/admin/corpus-grants", tag = "corpus-grants", request_body = serde_json::Value, responses((status = 200, description = "The change", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn revoke(
     state: AxState<State>,
     ctx: RequestCtx,

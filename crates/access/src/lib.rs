@@ -6,6 +6,7 @@ mod admin_audit;
 mod admin_grants;
 mod login;
 mod oidc;
+pub mod openapi;
 mod principals;
 mod ratelimit;
 mod session;

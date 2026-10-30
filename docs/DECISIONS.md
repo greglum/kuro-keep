@@ -73,6 +73,10 @@ enforces it against the full stored schema:
   `responseJsonSchema` without deprecation, so the adapter uses the field both accept.
 - **Anthropic, Cohere, Bedrock** and the inline fixture: the prompt alone carries the contract.
 
+A decision takes no provider options (its body is `{input, context?}`; any other key is
+`422 unsupported_option`). Its response adds `finish_reason` (normalized) and `usage.native` (the
+provider's finish reason and usage counts), as generate does ([CAPABILITIES.md](CAPABILITIES.md)).
+
 Apps learn a decision's output kind from `GET /_mw/api/v1/app` (`decide_output`): `{kind}`, plus
 `labels` for a label decision. The JSON schema and its descriptions are operator text and stay on
 the management API.

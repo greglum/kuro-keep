@@ -30,7 +30,7 @@ use crate::{
     state::{Client, State, db_kind},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchBody {
     corpus: String,
@@ -40,7 +40,7 @@ struct SearchBody {
     filters: Filters,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct Filters {
     /// Optional narrowing to these document ids. It can only remove matches.
@@ -95,6 +95,7 @@ fn compatible(meta: &CorpusMeta, m: &ModelConfig) -> ApiResult<()> {
     }
 }
 
+#[utoipa::path(post, path = "/_mw/api/v1/vector/{resource}/search", tag = "vector", params(("resource" = String, Path), ("Idempotency-Key" = String, Header, description = "v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = SearchBody, responses((status = 200, description = "Matches with usage", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn handler(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -122,11 +123,20 @@ pub async fn handler(
 
 async fn search(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) -> ApiResult<Response> {
     let limits = &state.kernel.config.limits;
-    let b: SearchBody =
-        serde_json::from_slice(body).map_err(|_| ApiError::validation("invalid search body"))?;
+    let b: SearchBody = crate::body::parse(body, &crate::body::Keys::Any, "search")?;
     let chars = b.query.chars().count();
-    if b.corpus.is_empty() || b.corpus.len() > 64 || chars == 0 || chars > limits.model_max_input_chars {
-        return Err(ApiError::validation("corpus and query are required and bounded"));
+    if b.corpus.is_empty() || b.corpus.len() > 64 {
+        return Err(ApiError::validation("corpus and query are required and bounded")
+            .field("/corpus")
+            .fix("Send a corpus id of 1-64 characters from GET /_mw/api/v1/app."));
+    }
+    if chars == 0 || chars > limits.model_max_input_chars {
+        return Err(ApiError::validation("corpus and query are required and bounded")
+            .field("/query")
+            .fix(format!(
+                "Send a query of 1-{} characters.",
+                limits.model_max_input_chars
+            )));
     }
     let queue = paid::gate(state)?;
     let key = paid::key(state, headers)?;
@@ -148,7 +158,9 @@ async fn search(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
     .fetch_one(&mut *tx)
     .await?;
     if !granted {
-        return Err(ApiError::new(Code::Forbidden));
+        return Err(ApiError::new(Code::Forbidden)
+            .field("/corpus")
+            .fix("Ask an operator for app and user corpus grants on this corpus."));
     }
     let restricted: Vec<String> = sqlx::query_scalar(
         "SELECT document_id FROM document_grants WHERE principal_id = $1 AND resource_id = $2 AND corpus = $3",
@@ -172,7 +184,9 @@ async fn search(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         .unwrap_or(limits.vector_max_matches)
         .min(limits.vector_max_matches);
     if b.k == 0 || b.k > max_k {
-        return Err(ApiError::validation(format!("k must be 1-{max_k}")));
+        return Err(ApiError::validation(format!("k must be 1-{max_k}"))
+            .field("/k")
+            .fix(format!("Use a k from 1 to {max_k}.")));
     }
 
     // The query embedding is authorized as `model.embed` for this app and user, and checked
@@ -188,7 +202,16 @@ async fn search(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         input_chars: chars,
         max_tokens: 0,
     };
-    let paid = paid::reserve_in(&mut tx, state, ask, &key, spec, |m| compatible(&meta, m), queue).await?;
+    let paid = paid::reserve_in(
+        &mut tx,
+        state,
+        ask,
+        &key,
+        spec,
+        |m, _| compatible(&meta, m),
+        queue,
+    )
+    .await?;
     tx.commit().await?;
     let ticket = match paid.ticket(db, ask.ctx.id).await {
         Ok(t) => t,

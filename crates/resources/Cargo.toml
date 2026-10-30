@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+utoipa.workspace = true
 kernel.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["net"] }
@@ -16,6 +17,8 @@ tokio-util = { workspace = true, features = ["rt", "compat"] }
 sqlx = { workspace = true, features = ["mysql", "tls-rustls-aws-lc-rs"] }
 serde.workspace = true
 serde_json.workspace = true
+# JSON pointers for app body refusals (already in the tree through axum).
+serde_path_to_error = "0.1.20"
 tracing.workspace = true
 uuid.workspace = true
 time.workspace = true

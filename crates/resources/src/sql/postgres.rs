@@ -145,7 +145,8 @@ pub async fn run(
         // the rollback. Release it, and any session setting, before the connection goes back
         // to the pool. `RESET ALL` keeps the connect-time parameters and sqlx's prepared
         // statements (`DISCARD ALL` would drop them). If either fails, the connection is closed.
-        if let Err(e) = sqlx::raw_sql("SELECT pg_advisory_unlock_all(); RESET ALL")
+        // Schema-qualified, so a function the login's search path finds first cannot stand in.
+        if let Err(e) = sqlx::raw_sql("SELECT pg_catalog.pg_advisory_unlock_all(); RESET ALL")
             .execute(&mut **c)
             .await
         {

@@ -46,6 +46,7 @@ async fn authorize(st: &Shared, ctx: &RequestCtx, s: &ManagementSession, app: &s
     }
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/apps/{app}/releases", tag = "releases", params(("app" = String, Path)), responses((status = 200, description = "Active release and paged uploads", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn list(
     State(st): State<Arc<Shared>>,
     ctx: RequestCtx,
@@ -112,6 +113,7 @@ pub struct Activate {
     expected_version: i64,
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/apps/{app}/activate", tag = "releases", params(("app" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The active release and version", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn activate(
     State(st): State<Arc<Shared>>,
     ctx: RequestCtx,
@@ -211,6 +213,7 @@ pub(crate) async fn app_head(k: &Kernel, app: &str) -> ApiResult<Value> {
     }))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/apps/{app}/releases/{release}/retire", tag = "releases", params(("app" = String, Path), ("release" = String, Path)), responses((status = 200, description = "The retired release", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn retire(
     State(st): State<Arc<Shared>>,
     ctx: RequestCtx,

@@ -25,13 +25,14 @@ use crate::{
     state::{Client, State},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct SqlBody {
     #[serde(default)]
     params: Map<String, Value>,
 }
 
+#[utoipa::path(post, path = "/_mw/api/v1/sql/{resource}/{operation}", tag = "sql", params(("resource" = String, Path), ("operation" = String, Path)), request_body = SqlBody, responses((status = 200, description = "Columns and rows", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn sql(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -46,12 +47,9 @@ pub async fn sql(
         resource: &resource,
         op: Operation::SqlQuery,
     };
-    let parsed: SqlBody = match serde_json::from_slice(&body) {
+    let parsed: SqlBody = match crate::body::parse(&body, &crate::body::Keys::Any, "sql") {
         Ok(b) => b,
-        Err(_) => {
-            let e = ApiError::validation("invalid sql body");
-            return requests::refused(&state.kernel.db, &ask, e).await.into_response();
-        }
+        Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
     };
     let admitted = match requests::admit(&state.kernel.db, &ask).await {
         Ok(a) => a,
@@ -101,6 +99,7 @@ async fn run_sql(
 /// may call through this app (all three grants, resource enabled). SQL resources list their
 /// named operations and typed parameters, never the statement or the credential; vector
 /// resources list only the corpora granted to both the app and the user.
+#[utoipa::path(get, path = "/_mw/api/v1/app", tag = "app", responses((status = 200, description = "The app, release, principal, CSRF token and granted resources with their capabilities", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn app_info(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -134,7 +133,15 @@ pub async fn app_info(
         let mut entry =
             json!({ "id": id, "kind": kind, "display_name": display_name, "operations": operations });
         let granted = |op: Operation| operations.iter().any(|o| o == op.as_str());
-        if granted(Operation::SqlQuery) || granted(Operation::ModelDecide) {
+        let model_ops: Vec<Operation> = [
+            Operation::ModelGenerate,
+            Operation::ModelEmbed,
+            Operation::ModelDecide,
+        ]
+        .into_iter()
+        .filter(|op| granted(*op))
+        .collect();
+        if granted(Operation::SqlQuery) || !model_ops.is_empty() {
             // A stored revision that fails a save rule (logged by `try_load_revision`) leaves this
             // resource out of the listing; calls to it still fail closed. Database errors answer.
             let Some((_, config, _)) = try_load_revision(&mut conn, &id, revision).await? else {
@@ -146,8 +153,17 @@ pub async fn app_info(
                     entry["sql_operations"] = cfg.operations.iter().map(sql_operation_view).collect();
                 }
                 // The output kind (and labels), so a client can render the result by kind.
-                ResourceConfig::Model(m) if granted(Operation::ModelDecide) => {
-                    if let Some(d) = m.decide {
+                // The capability matrix of the granted operations, and a decision's output kind
+                // (and labels), so a client can build requests and render results by kind.
+                ResourceConfig::Model(m) => {
+                    // A connection that cannot be read leaves this resource out, like a bad revision.
+                    let Ok(shape) = crate::capabilities::shape_of(&mut conn, &m).await else {
+                        tracing::warn!(resource = %id, revision, "resource left out of the app listing");
+                        continue;
+                    };
+                    let limits = &state.kernel.config.limits;
+                    entry["capabilities"] = crate::capabilities::matrix(&m, shape, limits, &model_ops);
+                    if let Some(d) = m.decide.filter(|_| granted(Operation::ModelDecide)) {
                         entry["decide_output"] = d.app_view();
                     }
                 }
@@ -226,6 +242,7 @@ async fn corpus_titles(
 }
 
 /// The caller's own request on this app. Another principal's id is `not_found`.
+#[utoipa::path(get, path = "/_mw/api/v1/requests/{id}", tag = "requests", params(("id" = String, Path)), responses((status = 200, description = "The caller's own request status", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn request_status(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -264,6 +281,7 @@ pub async fn request_row(db: &PgPool, id: Uuid, scope: Option<(&str, Uuid)>) -> 
     Ok(row)
 }
 
+#[utoipa::path(get, path = "/_mw/api/v1/usage", tag = "requests", responses((status = 200, description = "The app's period usage", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn usage(
     AxState(state): AxState<State>,
     ctx: RequestCtx,

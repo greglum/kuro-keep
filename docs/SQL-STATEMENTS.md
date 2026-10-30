@@ -93,9 +93,15 @@ A query can still change its session through functions. A `SET` through `set_con
 the rollback. A session advisory lock is not: `query_to_xml('select pg_advisory_lock(42)', ...)`
 and `ts_stat('select pg_advisory_lock(43)')` run SQL text, every login may `EXECUTE` both by
 default, and the lock outlives the `ROLLBACK` (checked live on PostgreSQL 17 and 18). So after
-the rollback each run sends `SELECT pg_advisory_unlock_all(); RESET ALL`, and closes the
+the rollback each run sends `SELECT pg_catalog.pg_advisory_unlock_all(); RESET ALL`
+(schema-qualified, so no function earlier on the search path can stand in), and closes the
 connection instead of returning it to the pool if that fails. A lock is held only while its run
-lasts, so no word list for advisory functions is kept. `setseed()` leaves its seed on the pooled
+lasts, so no word list for advisory functions is kept. Two consequences for operators: an
+operation an operator writes can still take an advisory lock for its own run, so two runs (or a
+run and another client of the same database) that lock the same key wait on each other until the
+statement timeout; and revoking `EXECUTE` on the advisory functions from the reader login makes
+the unlock itself fail, so every run closes its connection instead of reusing it (correct, but
+each run then pays a new connection). `setseed()` leaves its seed on the pooled
 connection; it is harmless, since it only changes what a later `random()` returns.
 
 Other server functions (`pg_read_file`, `dblink_exec`, `lo_import`) are left to the login's

@@ -256,6 +256,7 @@ async fn change(
     Ok(affected > 0)
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/grants", tag = "grants", request_body = serde_json::Value, responses((status = 201, description = "Created (`200 {created: false}` when it existed)", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn create(
     State(st): State<AccessState>,
     ctx: RequestCtx,
@@ -271,6 +272,7 @@ pub(crate) async fn create(
     Ok((status, Json(json!({ "created": created }))))
 }
 
+#[utoipa::path(delete, path = "/api/v1/admin/grants", tag = "grants", request_body = serde_json::Value, responses((status = 204, description = "Removed"), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn remove(
     State(st): State<AccessState>,
     ctx: RequestCtx,
@@ -292,6 +294,7 @@ pub(crate) struct ListQuery {
     cursor: Option<String>,
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/grants", tag = "grants", responses((status = 200, description = "Paged grants of one type", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub(crate) async fn list(
     State(st): State<AccessState>,
     _op: Operator,

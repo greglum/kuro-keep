@@ -14,7 +14,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    AuthHeader, EventStream, GenerateRequest, HttpWire, ProviderError, ProviderEvent, Role, auth,
+    AuthHeader, EventStream, GenerateRequest, HttpWire, Native, ProviderError, ProviderEvent, Role, auth,
     sse::{self, Dialect, Item},
 };
 
@@ -85,6 +85,15 @@ fn body(req: &GenerateRequest) -> Value {
     if let Some(system) = &req.system {
         body["system"] = json!(system);
     }
+    // Admission checked the option against the resource's flags and `budget_tokens < max_tokens`.
+    if let Some(thinking) = req
+        .provider_options
+        .as_ref()
+        .and_then(|o| o.anthropic.as_ref())
+        .and_then(|o| o.thinking)
+    {
+        body["thinking"] = json!(thinking);
+    }
     body
 }
 
@@ -97,6 +106,16 @@ fn input_tokens(usage: &Value) -> Option<i64> {
         .map(|k| sse::count(&usage[*k]).unwrap_or(0))
         .sum::<i64>();
     Some(base.saturating_add(extra))
+}
+
+/// Anthropic usage details kept as native values.
+fn native_usage(usage: &Value) -> Option<Item> {
+    let paths = &[
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens_details.thinking_tokens",
+    ];
+    Native::counts(usage, paths).map(|n| Ok(ProviderEvent::Native(n)))
 }
 
 #[derive(Default)]
@@ -114,8 +133,9 @@ impl Dialect for Events {
         };
         match v["type"].as_str().unwrap_or_default() {
             "message_start" => {
-                self.input = input_tokens(&v["message"]["usage"]);
-                Vec::new()
+                let usage = &v["message"]["usage"];
+                self.input = input_tokens(usage);
+                native_usage(usage).into_iter().collect()
             }
             "content_block_delta" if v["delta"]["type"] == "text_delta" => {
                 match v["delta"]["text"].as_str() {
@@ -124,19 +144,22 @@ impl Dialect for Events {
                 }
             }
             "message_delta" => {
-                if let Some(reason) = v["delta"]["stop_reason"].as_str()
-                    && !NORMAL_STOP.contains(&reason)
-                {
-                    return vec![Err(ProviderError::ambiguous("provider finished with an error"))];
+                let mut out = Vec::new();
+                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                    if !NORMAL_STOP.contains(&reason) {
+                        return vec![Err(ProviderError::ambiguous("provider finished with an error"))];
+                    }
+                    out.extend(Native::finish(reason).map(|n| Ok(ProviderEvent::Native(n))));
                 }
                 let usage = &v["usage"];
+                out.extend(native_usage(usage));
                 if let Some(out) = sse::count(&usage["output_tokens"]) {
                     self.output = Some(out);
                 }
                 if let Some(input) = input_tokens(usage) {
                     self.input = Some(input);
                 }
-                Vec::new()
+                out
             }
             "message_stop" => {
                 let mut out = Vec::new();
@@ -167,19 +190,22 @@ mod tests {
     fn maps_text_usage_and_stop() {
         let out = run(&[
             "event: message_start",
-            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":25,"output_tokens":1}}}"#,
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":25,"output_tokens":1,"cache_read_input_tokens":0}}}"#,
             r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
             r#"data: {"type":"ping"}"#,
             r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#,
             r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"x"}}"#,
-            r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":15}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":15,"output_tokens_details":{"thinking_tokens":4}}}"#,
             r#"data: {"type":"message_stop"}"#,
         ]);
         let ok: Vec<_> = out.into_iter().map(|r| r.expect("ok")).collect();
         assert_eq!(
             ok,
             vec![
+                Native::event(None, &[("cache_read_input_tokens", 0)]),
                 ProviderEvent::Delta("Hi".into()),
+                Native::event(Some("refusal"), &[]),
+                Native::event(None, &[("output_tokens_details.thinking_tokens", 4)]),
                 ProviderEvent::Usage {
                     input: 25,
                     output: 15
