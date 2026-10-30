@@ -3,7 +3,7 @@
 //! Every condition sits in the filter's `must`; visibility is one nested filter whose `should`
 //! holds the public match and the granted ids, so at least one must hold. Answer:
 //! `result.points[]` with `score` and `payload`. Auth: the `api-key` header or a bearer token.
-//! Sources: SEARCH.md.
+//! Sources: docs/SEARCH-STORES.md.
 
 use serde_json::{Value, json};
 

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)] // Test setup failures should panic.
-//! `search.query` on the vector-store adapters (Qdrant, OpenSearch, Elasticsearch, Chroma)
-//! against the protocol fixture, through the app route: the credential header each store takes,
+//! `search.query` on the vector-store adapters (Qdrant, OpenSearch, Elasticsearch, Chroma,
+//! Weaviate, Milvus, Pinecone, Redis) against the protocol fixtures, through the app route: the credential header each store takes,
 //! visibility sent inside the store query (so a restricted document appears only with its
 //! grant), typed filters sent as data, unsupported filter ops refused before anything is
 //! spent, declared metadata only, and a store that ignores the filter failing the search.
@@ -8,7 +8,11 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{Env, connections::store_server, env, key, unique};
+use common::{
+    Env,
+    connections::{redis_server, store_server},
+    env, key, unique,
+};
 use serde_json::{Value, json};
 
 const CHROMA_ID: &str = "3f2c1a9e-6b7d-4e8f-9a0b-1c2d3e4f5a6b";
@@ -18,11 +22,12 @@ struct Store {
     auth: (&'static str, &'static str),
     /// The header the store saw, and its value.
     header: (&'static str, &'static str),
-    /// Where the visibility filter sits in the recorded request body.
+    /// Where the visibility filter sits in the recorded request body (`""`: the whole body, for
+    /// stores whose values travel as parameters beside the filter).
     filter_at: &'static str,
 }
 
-const STORES: [Store; 4] = [
+const STORES: [Store; 8] = [
     Store {
         protocol: "qdrant",
         auth: ("api_key_header", "qdrant-key"),
@@ -47,6 +52,30 @@ const STORES: [Store; 4] = [
         header: ("x-chroma-token", "chroma-secret-value"),
         filter_at: "/where",
     },
+    Store {
+        protocol: "weaviate",
+        auth: ("bearer", "weaviate-key"),
+        header: ("authorization", "Bearer weaviate-key"),
+        filter_at: "/where",
+    },
+    Store {
+        protocol: "milvus",
+        auth: ("bearer", "reader:milvus-pw"),
+        header: ("authorization", "Bearer reader:milvus-pw"),
+        filter_at: "",
+    },
+    Store {
+        protocol: "pinecone",
+        auth: ("api_key_header", "pinecone-key"),
+        header: ("api-key", "pinecone-key"),
+        filter_at: "/filter",
+    },
+    Store {
+        protocol: "redis",
+        auth: ("basic", "reader:redis-pw"),
+        header: ("auth", "reader redis-pw"),
+        filter_at: "",
+    },
 ];
 
 fn mapping(protocol: &str, corpus: &str, emb: &str, collection: &str) -> Value {
@@ -63,7 +92,19 @@ fn mapping(protocol: &str, corpus: &str, emb: &str, collection: &str) -> Value {
         c["fields"]["text"] = json!("body");
         c["vector_field"] = json!("embedding");
     }
+    if protocol == "pinecone" {
+        c.as_object_mut().unwrap().remove("vector_field");
+    }
     c
+}
+
+/// The fixture for a store: Redis speaks RESP on its own listener.
+async fn server(s: &Store) -> (String, std::sync::Arc<common::store_fixture::Recorder>) {
+    if s.protocol == "redis" {
+        redis_server().await
+    } else {
+        store_server().await
+    }
 }
 
 /// A store connection, a vector resource on it with one corpus, an embedding resource, and every
@@ -132,7 +173,7 @@ async fn every_store_filters_visibility_in_the_query_and_answers_one_shape() {
     let e = env(|_| {}).await;
     e.budget(1_000_000, None, 10).await;
     for s in &STORES {
-        let (origin, rec) = store_server().await;
+        let (origin, rec) = server(s).await;
         let (res, corpus) = setup(&e, s, &origin, "docs").await;
         let q =
             |filter: Value| json!({ "corpus": corpus, "query": "salary bands", "k": 5, "filter": filter });
@@ -166,8 +207,15 @@ async fn every_store_filters_visibility_in_the_query_and_answers_one_shape() {
             s.protocol
         );
         let seen = rec.all();
-        let sent = &seen[0];
-        assert_eq!(sent.header(s.header.0), Some(s.header.1), "{}", s.protocol);
+        assert!(
+            seen.iter().any(|x| x.header(s.header.0) == Some(s.header.1)),
+            "{}: credential",
+            s.protocol
+        );
+        let sent = seen.last().unwrap();
+        if s.protocol == "pinecone" {
+            assert_eq!(sent.header("x-pinecone-api-version"), Some("2026-07"));
+        }
         let filter = sent
             .body
             .pointer(s.filter_at)
@@ -234,9 +282,15 @@ async fn every_store_filters_visibility_in_the_query_and_answers_one_shape() {
 async fn a_store_that_ignores_the_filter_or_fails_is_upstream_failed() {
     let e = env(|_| {}).await;
     e.budget(1_000_000, None, 10).await;
-    let (origin, _) = store_server().await;
-    for collection in ["leaky", "broken"] {
-        let (res, corpus) = setup(&e, &STORES[0], &origin, collection).await;
+    for (s, collection) in [
+        (&STORES[0], "leaky"),
+        (&STORES[0], "broken"),
+        (&STORES[6], "broken"),
+        (&STORES[7], "leaky"),
+        (&STORES[7], "broken"),
+    ] {
+        let (origin, _) = server(s).await;
+        let (res, corpus) = setup(&e, s, &origin, collection).await;
         let (status, v) = search(&e, &res, json!({ "corpus": corpus, "query": "salary", "k": 3 })).await;
         assert_eq!(
             (status, v["error"]["code"].as_str()),

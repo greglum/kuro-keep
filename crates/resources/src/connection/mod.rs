@@ -290,9 +290,8 @@ fn wire(row: &Row, exempt: bool) -> Result<Wire, ApiError> {
             vertex: row.preset == Some(Preset::VertexAi),
         },
         Protocol::Cohere => Wire::Cohere(http_wire(row, base_url, reach)),
-        Protocol::Qdrant | Protocol::Opensearch | Protocol::Elasticsearch | Protocol::Chroma => {
-            return Err(ApiError::new(Code::Unavailable));
-        }
+        // Vector stores serve no model capability.
+        _ => return Err(ApiError::new(Code::Unavailable)),
     })
 }
 

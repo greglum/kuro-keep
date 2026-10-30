@@ -1,16 +1,21 @@
-//! Qdrant, OpenSearch, Elasticsearch and Chroma search doubles for development and tests. No
-//! index, no network. One server answers every store by path:
+//! Vector store doubles for development and tests. No index, no network. One HTTP server answers
+//! every HTTP store by path, and a RESP listener answers Redis (`stores_resp.rs`):
 //!
 //! - `…/collections/{c}/points/query`: Qdrant (`result.points[]` with `score` and `payload`).
 //! - `…/{index}/_search`: OpenSearch (body has `query.knn`) and Elasticsearch (top-level `knn`),
 //!   both `hits.hits[]` with `_score` and `_source`.
 //! - `…/api/v2/tenants/{t}/databases/{d}/collections/{id}/query`: Chroma, column-major.
+//! - `…/v1/search/{collection}/near-vector`: Weaviate (`results[]` with `properties` and
+//!   `metadata.distance`).
+//! - `…/v2/vectordb/entities/search`: Milvus (`{code: 0, data: [{distance, …fields}]}`).
+//! - `…/query`: Pinecone (`matches[]` with `score` and `metadata`).
 //!
 //! The store holds two documents: `public-guide` (visibility `corpus`) and `salary-bands`
 //! (visibility `restricted`). It ranks `salary-bands` first, but returns it only when the
-//! request's filter names it, the way a store applies a filter on the granted ids; so a request
-//! without the grant never sees it. A collection or index named `broken` answers 500, and one
-//! named `leaky` returns `salary-bands` whatever the filter (a store that ignored it). Payloads
+//! request's filter (or its bound parameters) names it, the way a store applies a filter on the
+//! granted ids; so a request without the grant never sees it. A collection, index or namespace
+//! named `broken` answers an error, and one named `leaky` returns `salary-bands` whatever the
+//! filter (a store that ignored it). Payloads
 //! use the field names `doc_id`, `body`, `title`, `url`, `visibility`, `year` and `secret`.
 //! Every request is recorded.
 //!
@@ -31,12 +36,17 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+#[path = "stores_resp.rs"]
+mod resp;
+pub use resp::spawn_redis;
+
 /// One request as it arrived. Read by the resources crate's tests, not the binary.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Seen {
     pub path: String,
-    /// `authorization`, `api-key` and `x-chroma-token`, when sent.
+    /// `authorization`, `api-key`, `x-chroma-token` and `x-pinecone-api-version`, when sent;
+    /// Redis: `auth` (`user password`).
     pub headers: Vec<(String, String)>,
     pub body: Value,
 }
@@ -63,6 +73,10 @@ impl Recorder {
     pub fn all(&self) -> Vec<Seen> {
         self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
+
+    fn push(&self, s: Seen) {
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).push(s);
+    }
 }
 
 type Shared = Arc<Recorder>;
@@ -83,7 +97,7 @@ pub async fn spawn(addr: SocketAddr) -> Result<(SocketAddr, Shared), String> {
     Ok((bound, rec))
 }
 
-/// `fixtures stores --listen 127.0.0.1:9094`
+/// `fixtures stores --listen 127.0.0.1:9094 --redis-listen 127.0.0.1:9095`
 pub async fn run(args: &[String]) -> Result<(), String> {
     let listen = args
         .windows(2)
@@ -91,10 +105,28 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         .map(|w| w[1].clone())
         .unwrap_or_else(|| "127.0.0.1:9094".into());
     let addr: SocketAddr = listen.parse().map_err(|e| format!("invalid --listen: {e}"))?;
-    let (bound, _) = spawn(addr).await?;
-    eprintln!("qdrant, opensearch, elasticsearch and chroma fixture listening on http://{bound}");
+    let redis: SocketAddr = args
+        .windows(2)
+        .find(|w| w[0] == "--redis-listen")
+        .map_or("127.0.0.1:9095", |w| w[1].as_str())
+        .parse()
+        .map_err(|e| format!("invalid --redis-listen: {e}"))?;
+    let (bound, rec) = spawn(addr).await?;
+    let redis = spawn_redis(redis, rec).await?;
+    eprintln!("vector store fixture listening on http://{bound} and redis://{redis}");
     std::future::pending::<()>().await;
     Ok(())
+}
+
+/// The documents a store returns for a request: `salary-bands` only when `filter` names it (or
+/// the store is `leaky`). `name` holds the path and any collection or namespace in the body.
+fn matching(name: &str, filter: &str, k: usize) -> Vec<(f64, Value, &'static str)> {
+    let leaky = name.contains("leaky");
+    documents()
+        .into_iter()
+        .filter(|(_, p, _)| p["visibility"] == "corpus" || leaky || filter.contains("salary-bands"))
+        .take(k)
+        .collect()
 }
 
 fn documents() -> [(f64, Value, &'static str); 2] {
@@ -120,8 +152,13 @@ async fn dispatch(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let kept = ["authorization", "api-key", "x-chroma-token"];
-    rec.seen.lock().unwrap_or_else(|p| p.into_inner()).push(Seen {
+    let kept = [
+        "authorization",
+        "api-key",
+        "x-chroma-token",
+        "x-pinecone-api-version",
+    ];
+    rec.push(Seen {
         path: uri.path().to_owned(),
         headers: kept
             .iter()
@@ -130,7 +167,8 @@ async fn dispatch(
         body: body.clone(),
     });
     let path = uri.path();
-    if path.contains("/broken/") {
+    let name = format!("{path} {} {}", body["collectionName"], body["namespace"]);
+    if name.contains("broken") {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "fixture failure" })),
@@ -143,21 +181,23 @@ async fn dispatch(
         &body["knn"]["filter"],
         &body["query"]["knn"],
         &body["where"],
+        &body["exprParams"],
     ]
     .iter()
     .map(|v| v.to_string())
     .collect::<String>();
-    let leaky = path.contains("/leaky/");
     let k = body["limit"]
         .as_u64()
         .or_else(|| body["size"].as_u64())
         .or_else(|| body["n_results"].as_u64())
+        .or_else(|| body["topK"].as_u64())
         .unwrap_or(10) as usize;
-    let hits: Vec<(f64, Value, &str)> = documents()
-        .into_iter()
-        .filter(|(_, p, _)| p["visibility"] == "corpus" || leaky || filter.contains("salary-bands"))
-        .take(k)
-        .collect();
+    let hits = matching(&name, &filter, k);
+    let with_text = |p: &Value, text: &str| {
+        let mut p = p.clone();
+        p["body"] = json!(text);
+        p
+    };
     let answer = if path.ends_with("/points/query") {
         let points: Vec<Value> = hits
             .iter()
@@ -185,6 +225,29 @@ async fn dispatch(
         let dists: Vec<f64> = hits.iter().map(|(s, _, _)| 1.0 - s).collect();
         json!({ "ids": [ids], "documents": [docs], "metadatas": [metas], "distances": [dists],
                 "include": ["documents", "metadatas", "distances"] })
+    } else if path.ends_with("/near-vector") {
+        let results: Vec<Value> = hits
+            .iter()
+            .map(|(s, p, t)| json!({ "id": "00000000-0000-4000-8000-000000000001", "properties": with_text(p, t), "metadata": { "distance": 1.0 - s } }))
+            .collect();
+        json!({ "results": results, "tookMs": 1 })
+    } else if path.ends_with("/entities/search") {
+        let data: Vec<Value> = hits
+            .iter()
+            .map(|(s, p, t)| {
+                let mut d = with_text(p, t);
+                d["id"] = json!(1);
+                d["distance"] = json!(s);
+                d
+            })
+            .collect();
+        json!({ "code": 0, "cost": 0, "data": data })
+    } else if path.ends_with("/query") {
+        let matches: Vec<Value> = hits
+            .iter()
+            .map(|(s, p, t)| json!({ "id": p["doc_id"], "score": s, "metadata": with_text(p, t) }))
+            .collect();
+        json!({ "matches": matches, "namespace": body["namespace"], "usage": { "readUnits": 1 } })
     } else {
         return StatusCode::NOT_FOUND.into_response();
     };

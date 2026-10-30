@@ -21,6 +21,10 @@ pub fn adapter(p: Protocol) -> &'static str {
         Protocol::Opensearch => "opensearch",
         Protocol::Elasticsearch => "elasticsearch",
         Protocol::Chroma => "chroma",
+        Protocol::Weaviate => "weaviate",
+        Protocol::Milvus => "milvus",
+        Protocol::Pinecone => "pinecone",
+        Protocol::Redis => "redis",
         _ => "unknown",
     }
 }
@@ -64,7 +68,8 @@ pub fn matrix(cfg: &VectorConfig, adapter: &str, limits: &Limits) -> Value {
             },
             "tier": "vector",
             "adapter": adapter,
-            "filter_ops": { "string": ops(Kind::String), "number": ops(Kind::Number), "bool": ops(Kind::Bool) },
+            "filter_ops": { "string": ops(Kind::String), "number": ops(Kind::Number),
+                            "integer": ops(Kind::Integer), "bool": ops(Kind::Bool) },
             "max_in_values": super::filter::MAX_IN,
         }
     })

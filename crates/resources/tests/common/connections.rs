@@ -28,12 +28,22 @@ pub async fn vendor_server() -> (String, Arc<VendorRecorder>) {
     (format!("http://{addr}"), rec)
 }
 
-/// A fresh Qdrant, OpenSearch, Elasticsearch and Chroma fixture on 127.0.0.1.
+/// A fresh HTTP vector store fixture (Qdrant, OpenSearch, Elasticsearch, Chroma, Weaviate, Milvus,
+/// Pinecone) on 127.0.0.1.
 pub async fn store_server() -> (String, Arc<store_fixture::Recorder>) {
     let (addr, rec) = store_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
         .expect("store fixture");
     (format!("http://{addr}"), rec)
+}
+
+/// A fresh Redis (RESP) fixture on 127.0.0.1. Returns its `redis://` origin and recorder.
+pub async fn redis_server() -> (String, Arc<store_fixture::Recorder>) {
+    let rec = Arc::new(store_fixture::Recorder::default());
+    let addr = store_fixture::spawn_redis("127.0.0.1:0".parse().expect("addr"), rec.clone())
+        .await
+        .expect("redis fixture");
+    (format!("redis://{addr}"), rec)
 }
 
 /// A port nothing listens on: bound, then released.

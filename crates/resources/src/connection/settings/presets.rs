@@ -92,7 +92,7 @@ pub(super) fn rules(p: Preset) -> PresetRules {
             auth: &[Bearer],
             ..base
         },
-        // Vector stores: self-hosted or managed, so no default endpoint (ADAPTERS.md, "Vector stores").
+        // Vector stores: self-hosted or managed, so no default endpoint (SEARCH-STORES.md).
         Preset::Qdrant => PresetRules {
             protocol: Protocol::Qdrant,
             auth: &[None, ApiKeyHeader, Bearer],
@@ -113,6 +113,30 @@ pub(super) fn rules(p: Preset) -> PresetRules {
             protocol: Protocol::Chroma,
             auth: &[None, ApiKeyHeader, Bearer],
             default_header: Some("x-chroma-token"),
+            ..store(base)
+        },
+        Preset::Weaviate => PresetRules {
+            protocol: Protocol::Weaviate,
+            auth: &[None, Bearer],
+            ..store(base)
+        },
+        // A token is `user:password` or an API key, sent as a bearer token either way.
+        Preset::Milvus => PresetRules {
+            protocol: Protocol::Milvus,
+            auth: &[None, Bearer],
+            ..store(base)
+        },
+        // The base URL is the index host; every request needs the key.
+        Preset::Pinecone => PresetRules {
+            protocol: Protocol::Pinecone,
+            auth: &[ApiKeyHeader],
+            default_header: Some("api-key"),
+            ..store(base)
+        },
+        // `basic` is `AUTH user password` on the connection (`search/resp.rs`).
+        Preset::Redis => PresetRules {
+            protocol: Protocol::Redis,
+            auth: &[None, Basic],
             ..store(base)
         },
     }
@@ -186,6 +210,11 @@ pub(super) fn check_vertex(base_url: &str) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::{Auth, Settings};
+
+    fn secret() -> Option<kernel::secret::SecretRef> {
+        kernel::secret::SecretRef::try_from("env:TEST_KEY".to_owned()).ok()
+    }
 
     #[test]
     fn presets_narrow_capabilities() {
@@ -235,5 +264,68 @@ mod tests {
         ] {
             assert!(check_vertex(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn search_presets_fill_headers_and_scope_scheme_auth() {
+        let key = |kind| Auth {
+            kind,
+            secret: secret(),
+            header: None,
+        };
+        let store = |protocol, preset, auth| Settings {
+            protocol,
+            preset: Some(preset),
+            base_url: Some("https://search.example.com".into()),
+            region: None,
+            api_version: None,
+            auth,
+            allow_private_network: false,
+        };
+        let mut q = store(Protocol::Qdrant, Preset::Qdrant, key(AuthKind::ApiKeyHeader));
+        q.normalize().expect("qdrant");
+        assert_eq!(q.auth.header.as_deref(), Some("api-key"));
+        let mut c = store(Protocol::Chroma, Preset::Chroma, key(AuthKind::ApiKeyHeader));
+        c.normalize().expect("chroma");
+        assert_eq!(c.auth.header.as_deref(), Some("x-chroma-token"));
+        store(
+            Protocol::Elasticsearch,
+            Preset::Elasticsearch,
+            key(AuthKind::ApiKey),
+        )
+        .normalize()
+        .expect("elasticsearch api key");
+        store(Protocol::Opensearch, Preset::Opensearch, key(AuthKind::Basic))
+            .normalize()
+            .expect("opensearch basic");
+        for (protocol, preset, kind) in [
+            (Protocol::Opensearch, Preset::Opensearch, AuthKind::ApiKey),
+            (Protocol::Qdrant, Preset::Qdrant, AuthKind::Basic),
+        ] {
+            assert!(
+                store(protocol, preset, key(kind)).normalize().is_err(),
+                "{protocol:?} {kind:?}"
+            );
+        }
+        let mut bare = store(Protocol::Qdrant, Preset::Qdrant, key(AuthKind::Basic));
+        bare.preset = None;
+        assert!(
+            bare.normalize().is_err(),
+            "basic is scoped by protocol, not only by preset"
+        );
+        let mut p = store(Protocol::Pinecone, Preset::Pinecone, key(AuthKind::ApiKeyHeader));
+        p.normalize().expect("pinecone");
+        assert_eq!(p.auth.header.as_deref(), Some("api-key"));
+        let mut r = store(Protocol::Redis, Preset::Redis, key(AuthKind::Basic));
+        assert!(r.normalize().is_err(), "redis takes a redis:// or rediss:// URL");
+        r.base_url = Some("rediss://cache.example.com:6380".into());
+        r.normalize().expect("redis with AUTH over TLS");
+        r.base_url = Some("redis://cache.internal:6379".into());
+        r.allow_private_network = true;
+        assert!(r.normalize().is_err(), "AUTH needs rediss");
+        let mut plain = store(Protocol::Opensearch, Preset::Opensearch, key(AuthKind::Basic));
+        plain.base_url = Some("http://search.internal:9200".into());
+        plain.allow_private_network = true;
+        assert!(plain.normalize().is_err(), "a credential needs https");
     }
 }

@@ -158,7 +158,8 @@ routes: `SQL.md`.
 
 Vector: corpora belong to a vector resource and record `embedding_model`, `model_version`,
 `dimension`. The vectors live in pgvector (the resource's own schema, loaded offline) or in a
-vector store reached through a search connection (Qdrant, OpenSearch, Elasticsearch, Chroma),
+vector store reached through a search connection (Qdrant, OpenSearch, Elasticsearch, Chroma,
+Weaviate, Milvus, Pinecone, Redis),
 whose corpora the resource maps onto collections or indexes. `search.query` searches either
 ([SEARCH.md](SEARCH.md)); the original pgvector route keeps `vector.search`. Search needs the
 operation's grants plus app and user corpus grants

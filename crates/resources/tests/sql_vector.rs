@@ -296,17 +296,24 @@ async fn ac05_corpus_and_document_scope_filter_before_ranking_and_mismatch_fails
     // shape, and document_id as its only filter field.
     let legacy = ids(&v);
     // Migration 2005 backfills `search.query` from every `vector.search` grant and adds it to
-    // pgvector revisions stored before it: store this revision as an old one did, rerun the
-    // migration (it is idempotent), and the existing grants and revision serve the new route.
+    // pgvector revisions stored before it: store this revision as an old one did, replay the
+    // migration's backfill statements (idempotent), and the existing grants and revision serve
+    // the new route. Only the INSERT and UPDATE statements run: replaying 2005's constraint
+    // changes would reset the connection protocol check to 2005's list and drop the protocols
+    // later migrations (2006) add, in the test database every suite shares.
     sqlx::query("UPDATE resource_revisions SET capabilities = ARRAY['vector.search'] WHERE resource_id = $1")
         .bind(&vec_res)
         .execute(e.db())
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!("../../../migrations/2005_search_query.sql"))
-        .execute(e.db())
-        .await
-        .unwrap();
+    let backfill = backfill_statements(include_str!("../../../migrations/2005_search_query.sql"));
+    assert_eq!(backfill.len(), 3, "two grant backfills and the revision update");
+    for stmt in backfill {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(stmt))
+            .execute(e.db())
+            .await
+            .unwrap();
+    }
     let query = format!("/_mw/api/v1/search/{vec_res}/query");
     let (s, q) = e
         .call(
@@ -400,4 +407,19 @@ async fn vector_pool_refuses_the_metadata_address() {
         "{v}"
     );
     assert!(!v.to_string().contains("169.254"), "{v}");
+}
+
+/// The data statements of a migration (`INSERT` and `UPDATE`), without its comments and schema
+/// changes, so a test replays the backfill alone.
+fn backfill_statements(sql: &str) -> Vec<String> {
+    let code: String = sql
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    code.split(';')
+        .map(str::trim)
+        .filter(|s| s.starts_with("INSERT") || s.starts_with("UPDATE"))
+        .map(str::to_owned)
+        .collect()
 }

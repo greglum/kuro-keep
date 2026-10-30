@@ -278,7 +278,7 @@ function EndpointFields({ spec, existing, formId }: { spec: PresetSpec; existing
           required={!spec.defaultBaseUrl}
           autocomplete="off"
           spellcheck={false}
-          placeholder={spec.defaultBaseUrl ?? spec.baseUrlShape ?? 'https://llm.example.com/v1'}
+          placeholder={spec.defaultBaseUrl ?? spec.baseUrlShape ?? spec.urlPlaceholder ?? 'https://llm.example.com/v1'}
           defaultValue={existing?.base_url ?? ''}
         />
         <small>
@@ -289,7 +289,7 @@ function EndpointFields({ spec, existing, formId }: { spec: PresetSpec; existing
               lowercase IDs.{' '}
             </>
           )}
-          Must be https unless private network access is on.
+          {spec.schemeNote ?? 'Must be https unless private network access is on.'}
         </small>
       </label>
       {showVersion && (

@@ -26,24 +26,39 @@ function editableConfig(r: Resource | undefined): Record<string, unknown> {
   return out;
 }
 
-/** A starting corpus mapping for a new store resource; docs/SEARCH.md describes each field. */
-const STORE_TEMPLATE = {
-  corpora: [
-    {
-      id: 'handbook',
-      title: 'Handbook',
-      collection: 'handbook',
-      vector_field: 'embedding',
-      embedding_resource: 'embedding-model',
-      embedding_model: 'model-name',
-      model_version: '1',
-      dimension: 1024,
-      fields: { document: 'doc_id', text: 'text', title: 'title', source: 'url' },
-      visibility: { field: { name: 'visibility', public: 'corpus' } },
-      metadata: [{ name: 'year', type: 'number' }],
-    },
-  ],
+/** Stores whose corpora need `vector_field`; Qdrant and Weaviate take it only for a named vector. */
+const NEEDS_VECTOR_FIELD: ReadonlySet<string> = new Set(['opensearch', 'elasticsearch', 'milvus', 'redis']);
+/** A placeholder collection per store where the generic name would not save. */
+const COLLECTION: Partial<Record<string, string>> = {
+  chroma: '00000000-0000-0000-0000-000000000000',
+  pinecone: '__default__',
+  weaviate: 'Handbook',
 };
+
+/** A starting corpus mapping for a new store resource on `protocol`, shaped so it passes that
+ * store's save rules; docs/SEARCH.md describes each field. */
+function storeTemplate(protocol: string | undefined): Record<string, unknown> {
+  const fields: Record<string, string> = { document: 'doc_id', text: 'text', title: 'title', source: 'url' };
+  // Chroma returns its stored document as the text.
+  if (protocol === 'chroma') delete fields['text'];
+  return {
+    corpora: [
+      {
+        id: 'handbook',
+        title: 'Handbook',
+        collection: (protocol && COLLECTION[protocol]) ?? 'handbook',
+        ...(protocol && NEEDS_VECTOR_FIELD.has(protocol) ? { vector_field: 'embedding' } : {}),
+        embedding_resource: 'embedding-model',
+        embedding_model: 'model-name',
+        model_version: '1',
+        dimension: 1024,
+        fields,
+        visibility: { field: { name: 'visibility', public: 'corpus' } },
+        metadata: [{ name: 'year', type: 'number' }],
+      },
+    ],
+  };
+}
 
 type Store = 'pgvector' | 'connection';
 const NO_CONNECTIONS: Connection[] = [];
@@ -66,6 +81,8 @@ export function ResourceForm({
   const storedConnection = typeof existing?.config?.['connection'] === 'string' ? existing.config['connection'] : '';
   const [store, setStore] = useState<Store>(storedConnection ? 'connection' : 'pgvector');
   const stores = connections.filter((c) => supports(c, 'search.query'));
+  const [connId, setConnId] = useState(storedConnection);
+  const protocol = stores.find((c) => c.id === connId)?.protocol;
   const needsDb = NEEDS_DB[kind] && (kind !== 'vector' || store === 'pgvector');
   const usesStore = kind === 'vector' && store === 'connection';
   const [state, run] = useAction(
@@ -151,20 +168,23 @@ export function ResourceForm({
           </label>
           <label>
             <input type="radio" name="store" checked={store === 'connection'} onChange={() => setStore('connection')} /> A vector
-            store through a search connection (Qdrant, OpenSearch, Elasticsearch, Chroma)
+            store through a search connection (Qdrant, OpenSearch, Elasticsearch, Chroma, Weaviate, Milvus, Pinecone, Redis)
           </label>
         </fieldset>
       )}
       {usesStore && (
         <label class="field">
           <span>Search connection</span>
-          <select name="connection" required defaultValue={storedConnection}>
+          <select name="connection" required value={connId} onChange={(e) => setConnId(e.currentTarget.value)}>
             <option value="">Choose a connection</option>
             {stores.map((c) => (
               <option key={c.id} value={c.id}>
-                {c.display_name} ({c.protocol})
+                {c.display_name} ({c.protocol}){c.enabled ? '' : ', disabled'}
               </option>
             ))}
+            {storedConnection && !stores.some((c) => c.id === storedConnection) && (
+              <option value={storedConnection}>{storedConnection} (saved; not in the loaded connections)</option>
+            )}
           </select>
           <small>
             {stores.length === 0
@@ -198,15 +218,15 @@ export function ResourceForm({
       <label class="field">
         <span>Settings (JSON)</span>
         <textarea
-          key={usesStore && !existing ? 'store' : 'plain'}
+          key={usesStore && !existing ? `store-${protocol ?? ''}` : 'plain'}
           name="config"
           rows={usesStore ? 16 : 8}
           spellcheck={false}
-          defaultValue={JSON.stringify(usesStore && !existing ? STORE_TEMPLATE : editableConfig(existing), null, 2)}
+          defaultValue={JSON.stringify(usesStore && !existing ? storeTemplate(protocol) : editableConfig(existing), null, 2)}
         />
         <small>
           {usesStore
-            ? 'Each corpus names its collection or index, the embedding resource and model its vectors were made with, the fields that hold the document id, text, title and source, where visibility is stored, and the metadata apps may filter on. Saving creates a new revision.'
+            ? `Each corpus names its collection or index, the embedding resource and model its vectors were made with, the fields that hold the document id, text, title and source, where visibility is stored, and the metadata apps may filter on.${protocol === 'chroma' ? ' A Chroma collection is its id: replace the zero UUID with yours.' : ''}${protocol === 'pinecone' ? ' A Pinecone collection is a namespace; __default__ is the default one.' : ''} Saving creates a new revision.`
             : 'Limits, timeouts, model names and named operations. The server works out which operations the resource offers from these settings. Saving creates a new revision; requests record the revision they used.'}
         </small>
       </label>

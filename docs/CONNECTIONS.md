@@ -29,8 +29,8 @@ update records the changed field names and, when `base_url` changes, its old and
 ## Protocols and presets
 
 Protocols: `openai_compatible`, `anthropic`, `gemini`, `cohere` and `bedrock` (a region;
-credentials from the host role), and the search stores `qdrant`, `opensearch`, `elasticsearch` and
-`chroma` (below). Every protocol but `bedrock` needs a `base_url` that passes the
+credentials from the host role), and the search stores `qdrant`, `opensearch`, `elasticsearch`,
+`chroma`, `weaviate`, `milvus`, `pinecone` and `redis` (below). Every protocol but `bedrock` needs a `base_url` that passes the
 egress policy ([EGRESS.md](EGRESS.md)) and takes no `region`; `api_version` applies to `openai_compatible` and
 `anthropic` only. A connection that sends a credential (auth kind not `none`) needs an `https`
 `base_url` whatever `allow_private_network` says, except to a loopback IP literal
@@ -98,10 +98,24 @@ preset of the same name, with no default `base_url` (self-hosted or managed):
 | `opensearch` | `none`, `basic`, `bearer` | |
 | `elasticsearch` | `api_key`, `basic`, `bearer`, `none` | |
 | `chroma` | `none`, `api_key_header`, `bearer` | `x-chroma-token` |
+| `weaviate` | `none`, `bearer` | |
+| `milvus` | `none`, `bearer` (`user:password` or an API key) | |
+| `pinecone` | `api_key_header` | `api-key` |
+| `redis` | `none`, `basic` | |
 
 Two auth kinds exist for these stores only. `basic` sends `Authorization: Basic` with the base64 of
-the referenced secret, which holds `user:password`; `api_key` sends `Authorization: ApiKey` with the
-referenced secret, Elasticsearch's encoded API key. Either on another protocol is refused. The https
+the referenced secret, which holds `user:password` (on `redis`, the same secret is sent as `AUTH
+user password`; use `default` as the user for a plain `requirepass`); `api_key` sends
+`Authorization: ApiKey` with the referenced secret, Elasticsearch's encoded API key. `basic` on a
+protocol other than `opensearch`, `elasticsearch` and `redis`, or `api_key` on one other than
+`elasticsearch`, is refused.
+
+A Pinecone connection's `base_url` is one index's host (`https://{index}-{project}.svc.{env}.pinecone.io`);
+corpora name its namespaces. A Redis connection's `base_url` is `rediss://host[:port]` (TLS; port
+6379 by default) or `redis://host[:port]`, with no path, database number or user: `rediss` is
+`https` and `redis` is `http` under the rules above, so `redis://` needs `allow_private_network`,
+and with a credential only a loopback IP literal. Redis TLS verifies the server against the
+platform's roots; a private CA bundle (Redis Cloud's `redis_ca.pem`) is not offered. The https
 rule for credentials, the egress policy and the scoped secret references apply as for model
 connections. AWS SigV4 (Amazon OpenSearch Service) is not supported. A search client is built per
 request, so an edit or a rotated key applies to the next search. Corpus mapping: [SEARCH.md](SEARCH.md).

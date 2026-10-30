@@ -24,6 +24,10 @@ export interface PresetSpec {
   defaultApiVersion?: string;
   /** The base URL's required shape, shown as help and checked before saving. */
   baseUrlShape?: string;
+  /** An example base URL when the preset has no default. */
+  urlPlaceholder?: string;
+  /** The transport rule shown under the base URL, when it is not the https one. */
+  schemeNote?: string;
   /** Said beside the key reference: how the provider's credential behaves. */
   keyNote?: string;
   auth: AuthKind[];
@@ -230,6 +234,62 @@ export const PRESETS: PresetSpec[] = [
     hint: 'A Chroma server (HTTP API v2). Corpora name collections by id.',
   },
   {
+    id: 'weaviate',
+    label: 'Weaviate',
+    protocol: 'weaviate',
+    preset: 'weaviate',
+    auth: ['bearer', 'none'],
+    defaultAuth: 'bearer',
+    generate: false,
+    embed: false,
+    search: true,
+    keyNote: 'The API key is sent as a bearer token.',
+    hint: 'A Weaviate server, 1.39.8 or later, through its REST search API (a Weaviate preview). Corpora name collections.',
+  },
+  {
+    id: 'milvus',
+    label: 'Milvus',
+    protocol: 'milvus',
+    preset: 'milvus',
+    auth: ['bearer', 'none'],
+    defaultAuth: 'bearer',
+    generate: false,
+    embed: false,
+    search: true,
+    urlPlaceholder: 'https://milvus.example.com:19530',
+    keyNote: 'The reference holds user:password or an API key, sent as a bearer token.',
+    hint: 'A Milvus 3.0 or later server through its REST API v2 (filters use exprParams). Corpora name collections.',
+  },
+  {
+    id: 'pinecone',
+    label: 'Pinecone',
+    protocol: 'pinecone',
+    preset: 'pinecone',
+    auth: ['api_key_header'],
+    defaultAuth: 'api_key_header',
+    defaultHeader: 'api-key',
+    generate: false,
+    embed: false,
+    search: true,
+    urlPlaceholder: 'https://my-index-abc123.svc.us-east-1-aws.pinecone.io',
+    hint: 'One Pinecone index: the base URL is its host. Corpora name namespaces (__default__ for the default).',
+  },
+  {
+    id: 'redis',
+    label: 'Redis',
+    protocol: 'redis',
+    preset: 'redis',
+    auth: ['basic', 'none'],
+    defaultAuth: 'basic',
+    generate: false,
+    embed: false,
+    search: true,
+    urlPlaceholder: 'rediss://cache.example.com:6380',
+    schemeNote: 'Use rediss:// (TLS); redis:// needs private network access, and with a password only a loopback IP.',
+    keyNote: 'The reference holds user:password, sent as AUTH (use default as the user for a plain password).',
+    hint: 'Redis 8 or Redis Stack with a vector index (FT.SEARCH). Corpora name indexes.',
+  },
+  {
     id: 'bedrock',
     label: 'Amazon Bedrock',
     protocol: 'bedrock',
@@ -267,6 +327,10 @@ const PLAIN: Partial<Record<ConnectionProtocol, PresetId>> = {
   opensearch: 'opensearch',
   elasticsearch: 'elasticsearch',
   chroma: 'chroma',
+  weaviate: 'weaviate',
+  milvus: 'milvus',
+  pinecone: 'pinecone',
+  redis: 'redis',
 };
 
 /** The preset a stored connection was made from. */

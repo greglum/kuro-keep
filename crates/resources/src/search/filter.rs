@@ -1,7 +1,7 @@
 //! The search filter language: a list of terms, ANDed, each `{field, op, value}`. Fields are the
 //! ones the corpus declares (`document_id` plus its metadata), with a declared type; ops are
-//! `eq` and `in` on strings, numbers and booleans (`in` not on booleans) and `gt`, `gte`, `lt`,
-//! `lte` on numbers. Anything else is `422 unsupported_option` at the term's pointer, a value of
+//! `eq` and `in` on strings, numbers, integers and booleans (`in` not on booleans) and `gt`,
+//! `gte`, `lt`, `lte` on numbers and integers. Anything else is `422 unsupported_option` at the term's pointer, a value of
 //! the wrong type `422 validation_failed`. Adapters translate checked terms into their own filter
 //! syntax with the values as JSON data or bound parameters, never spliced into query text, and
 //! with the operator's store key, never the caller's string.
@@ -24,6 +24,9 @@ pub struct Term {
 pub enum Kind {
     String,
     Number,
+    /// A whole number. Stores that type numbers (Weaviate's `int` and `number` properties) need
+    /// to know which one a field is; elsewhere it filters like `number`.
+    Integer,
     Bool,
 }
 
@@ -67,7 +70,7 @@ impl Kind {
     pub fn ops(self) -> &'static [Op] {
         match self {
             Self::String => &[Op::Eq, Op::In],
-            Self::Number => &[Op::Eq, Op::In, Op::Gt, Op::Gte, Op::Lt, Op::Lte],
+            Self::Number | Self::Integer => &[Op::Eq, Op::In, Op::Gt, Op::Gte, Op::Lt, Op::Lte],
             Self::Bool => &[Op::Eq],
         }
     }
@@ -76,6 +79,7 @@ impl Kind {
         match (self, v) {
             (Self::String, Value::String(s)) => (1..=MAX_STRING).contains(&s.chars().count()),
             (Self::Number, Value::Number(_)) | (Self::Bool, Value::Bool(_)) => true,
+            (Self::Integer, Value::Number(n)) => n.is_i64() || n.is_u64(),
             _ => false,
         }
     }
@@ -146,6 +150,7 @@ pub fn check(terms: &[Term], declared: &[Declared], at: &str) -> ApiResult<Vec<C
             let kind = match d.kind {
                 Kind::String => "string of 1-256 characters",
                 Kind::Number => "number",
+                Kind::Integer => "whole number",
                 Kind::Bool => "boolean",
             };
             let shape = if op == Op::In {
@@ -188,6 +193,11 @@ mod tests {
                 name: "draft".into(),
                 kind: Kind::Bool,
                 key: "draft".into(),
+            },
+            Declared {
+                name: "pages".into(),
+                kind: Kind::Integer,
+                key: "pages".into(),
             },
         ]
     }
@@ -235,6 +245,10 @@ mod tests {
             ),
             (
                 json!([{ "field": "year", "op": "eq", "value": "2020" }]),
+                ("validation_failed", "/filter/0/value"),
+            ),
+            (
+                json!([{ "field": "pages", "op": "gte", "value": 1.5 }]),
                 ("validation_failed", "/filter/0/value"),
             ),
             (

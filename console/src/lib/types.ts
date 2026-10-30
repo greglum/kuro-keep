@@ -95,8 +95,17 @@ export function credentialsOf(r: Resource): [string, CredentialView][] {
 }
 
 /** Search stores, reached by search resources (`search.query`), never by model resources. */
-export type StoreProtocol = 'qdrant' | 'opensearch' | 'elasticsearch' | 'chroma';
-export const STORE_PROTOCOLS: StoreProtocol[] = ['qdrant', 'opensearch', 'elasticsearch', 'chroma'];
+export type StoreProtocol = 'qdrant' | 'opensearch' | 'elasticsearch' | 'chroma' | 'weaviate' | 'milvus' | 'pinecone' | 'redis';
+export const STORE_PROTOCOLS: StoreProtocol[] = [
+  'qdrant',
+  'opensearch',
+  'elasticsearch',
+  'chroma',
+  'weaviate',
+  'milvus',
+  'pinecone',
+  'redis',
+];
 export type ConnectionProtocol = 'openai_compatible' | 'bedrock' | 'anthropic' | 'gemini' | 'cohere' | StoreProtocol;
 export type ConnectionPreset =
   | 'openai'
@@ -110,7 +119,8 @@ export type ConnectionPreset =
   | 'vertex_ai'
   | 'cohere'
   | StoreProtocol;
-/** `basic` and `api_key` (Elasticsearch's `Authorization: ApiKey`) apply to search stores only. */
+/** `basic` and `api_key` (Elasticsearch's `Authorization: ApiKey`) apply to search stores only;
+ * Redis sends `basic` as `AUTH user password`. */
 export type AuthKind = 'none' | 'bearer' | 'api_key_header' | 'basic' | 'api_key';
 
 /** How a model resource reaches a provider. The secret is a reference shown as `{ref, set}`. */
@@ -258,7 +268,7 @@ export interface AppResource {
 
 /** A filter field a corpus declares: its type and the ops it takes. */
 export interface FilterField {
-  type: 'string' | 'number' | 'bool';
+  type: 'string' | 'number' | 'integer' | 'bool';
   ops: string[];
 }
 

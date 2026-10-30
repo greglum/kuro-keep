@@ -87,6 +87,41 @@ fn check_v6(ip: Ipv6Addr, allow_private: bool) -> Result<(), Refused> {
 /// connect time by [`Pinned`].
 pub fn check_url(raw: &str, allow_private: bool, credential: bool) -> Result<Url, Refused> {
     let url = Url::parse(raw).map_err(|_| Refused("base_url must be an absolute URL"))?;
+    check_parsed(url, allow_private, credential)
+}
+
+/// [`check_url`] for a Redis endpoint: `rediss://host[:port]` stands for https and
+/// `redis://host[:port]` for http, under the same rules; no path, database number or user.
+/// Hostnames are checked at connect time by the Redis adapter, which resolves through
+/// [`Reach::check_all`] and connects only to a checked address.
+pub fn check_redis_url(raw: &str, allow_private: bool, credential: bool) -> Result<Url, Refused> {
+    let url = Url::parse(raw).map_err(|_| Refused("base_url must be an absolute URL"))?;
+    let scheme = match url.scheme() {
+        "rediss" => "https",
+        "redis" => "http",
+        _ => return Err(Refused("a redis base_url is redis:// or rediss://")),
+    };
+    if !matches!(url.path(), "" | "/") {
+        return Err(Refused("a redis base_url has no path or database number"));
+    }
+    // `url` parses the host of a non-special scheme such as `redis://` as an opaque domain, even
+    // `127.0.0.1` or `169.254.169.254`. Moving the host into an `http` URL parses IP literals as
+    // addresses, so `check_parsed` checks them; do not check `url`'s host directly.
+    let mut as_http =
+        Url::parse("http://placeholder/").map_err(|_| Refused("base_url must be an absolute URL"))?;
+    as_http
+        .set_scheme(scheme)
+        .and_then(|()| as_http.set_host(url.host_str()).map_err(|_| ()))
+        .map_err(|()| Refused("base_url needs a host"))?;
+    let _ = as_http.set_username(url.username());
+    let _ = as_http.set_password(url.password());
+    as_http.set_query(url.query());
+    as_http.set_fragment(url.fragment());
+    check_parsed(as_http, allow_private, credential)?;
+    Ok(url)
+}
+
+fn check_parsed(url: Url, allow_private: bool, credential: bool) -> Result<Url, Refused> {
     let loopback = match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
@@ -343,6 +378,29 @@ mod tests {
         assert!(check_url("https://user:pw@api.example.com/", false, false).is_err());
         assert!(check_url("https://api.example.com/v1?x=1", false, false).is_err());
         assert!(check_url("ftp://api.example.com/", true, false).is_err());
+    }
+
+    #[test]
+    fn redis_urls_follow_the_same_rules() {
+        assert!(check_redis_url("rediss://cache.example.com:6380", false, true).is_ok());
+        assert!(check_redis_url("redis://10.0.0.5:6379", true, false).is_ok());
+        assert!(
+            check_redis_url("redis://127.0.0.1:6379", true, true).is_ok(),
+            "loopback literal"
+        );
+        for bad in [
+            "redis://10.0.0.5:6379/2",
+            "rediss://user:pw@cache.example.com",
+            "rediss://169.254.169.254:6379",
+            "https://cache.example.com",
+        ] {
+            assert!(check_redis_url(bad, true, false).is_err(), "{bad}");
+        }
+        assert!(check_redis_url("redis://cache.example.com:6379", false, false).is_err());
+        assert!(
+            check_redis_url("redis://cache.internal:6379", true, true).is_err(),
+            "AUTH needs TLS"
+        );
     }
 
     #[test]

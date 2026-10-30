@@ -4,7 +4,7 @@
 //! option pre-filters). Filters outside the k-NN clause would apply after it, so none is sent
 //! there. Visibility is a nested `bool` with `should` and `minimum_should_match: 1` inside the
 //! outer `bool.filter`, so it can never become optional. Answer: `hits.hits[]` with `_score` and
-//! `_source` (only the corpus's fields). Sources: SEARCH.md.
+//! `_source` (only the corpus's fields). Sources: docs/SEARCH-STORES.md.
 
 use serde_json::{Value, json};
 

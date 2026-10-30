@@ -13,10 +13,15 @@ pub mod chroma;
 pub mod config;
 pub mod elastic;
 pub mod filter;
+pub mod milvus;
 pub mod pgvector;
+pub mod pinecone;
 pub mod qdrant;
+mod redis;
+mod resp;
 pub mod store;
 pub mod view;
+pub mod weaviate;
 
 use axum::{
     Json,

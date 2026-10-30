@@ -25,6 +25,11 @@ pub enum Protocol {
     Opensearch,
     Elasticsearch,
     Chroma,
+    Weaviate,
+    Milvus,
+    Pinecone,
+    /// Redis query engine (Redis 8, Redis Stack): RESP over TCP, not HTTP (`search/redis.rs`).
+    Redis,
 }
 
 impl Protocol {
@@ -32,7 +37,14 @@ impl Protocol {
     pub fn is_store(self) -> bool {
         matches!(
             self,
-            Self::Qdrant | Self::Opensearch | Self::Elasticsearch | Self::Chroma
+            Self::Qdrant
+                | Self::Opensearch
+                | Self::Elasticsearch
+                | Self::Chroma
+                | Self::Weaviate
+                | Self::Milvus
+                | Self::Pinecone
+                | Self::Redis
         )
     }
 }
@@ -55,6 +67,10 @@ pub enum Preset {
     Opensearch,
     Elasticsearch,
     Chroma,
+    Weaviate,
+    Milvus,
+    Pinecone,
+    Redis,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +81,8 @@ pub enum AuthKind {
     Bearer,
     ApiKeyHeader,
     /// `Authorization: Basic base64(secret)`, the secret being `user:password` (OpenSearch,
-    /// Elasticsearch native users). Search connections only.
+    /// Elasticsearch native users). Redis sends the same secret as `AUTH user password`.
+    /// Search connections only.
     Basic,
     /// `Authorization: ApiKey <secret>`, the secret being Elasticsearch's encoded API key.
     /// Elasticsearch connections only.
@@ -179,16 +196,26 @@ impl Settings {
                     .as_deref()
                     .ok_or_else(|| bad("base_url is required"))?;
                 let credential = self.auth.kind != AuthKind::None;
-                egress::check_url(raw, self.allow_private_network, credential).map_err(|e| bad(e.0))?;
+                let check = if self.protocol == Protocol::Redis {
+                    egress::check_redis_url
+                } else {
+                    egress::check_url
+                };
+                check(raw, self.allow_private_network, credential).map_err(|e| bad(e.0))?;
                 if self.region.is_some() {
                     return Err(bad("region applies to bedrock only"));
                 }
             }
         }
         let scheme = matches!(self.auth.kind, AuthKind::Basic | AuthKind::ApiKey);
-        if scheme && !matches!(self.protocol, Protocol::Opensearch | Protocol::Elasticsearch) {
+        if scheme
+            && !matches!(
+                self.protocol,
+                Protocol::Opensearch | Protocol::Elasticsearch | Protocol::Redis
+            )
+        {
             return Err(bad(
-                "basic and api_key auth apply to opensearch and elasticsearch connections only",
+                "basic and api_key auth apply to opensearch, elasticsearch and redis connections only",
             ));
         }
         if self.auth.kind == AuthKind::ApiKey && self.protocol != Protocol::Elasticsearch {
@@ -415,58 +442,5 @@ mod tests {
         c.protocol = Protocol::Cohere;
         c.normalize().expect("cohere preset");
         assert_eq!(c.base_url.as_deref(), Some("https://api.cohere.com"));
-    }
-
-    #[test]
-    fn search_presets_fill_headers_and_scope_scheme_auth() {
-        let key = |kind| Auth {
-            kind,
-            secret: secret(),
-            header: None,
-        };
-        let store = |protocol, preset, auth| Settings {
-            protocol,
-            preset: Some(preset),
-            base_url: Some("https://search.example.com".into()),
-            region: None,
-            api_version: None,
-            auth,
-            allow_private_network: false,
-        };
-        let mut q = store(Protocol::Qdrant, Preset::Qdrant, key(AuthKind::ApiKeyHeader));
-        q.normalize().expect("qdrant");
-        assert_eq!(q.auth.header.as_deref(), Some("api-key"));
-        let mut c = store(Protocol::Chroma, Preset::Chroma, key(AuthKind::ApiKeyHeader));
-        c.normalize().expect("chroma");
-        assert_eq!(c.auth.header.as_deref(), Some("x-chroma-token"));
-        store(
-            Protocol::Elasticsearch,
-            Preset::Elasticsearch,
-            key(AuthKind::ApiKey),
-        )
-        .normalize()
-        .expect("elasticsearch api key");
-        store(Protocol::Opensearch, Preset::Opensearch, key(AuthKind::Basic))
-            .normalize()
-            .expect("opensearch basic");
-        for (protocol, preset, kind) in [
-            (Protocol::Opensearch, Preset::Opensearch, AuthKind::ApiKey),
-            (Protocol::Qdrant, Preset::Qdrant, AuthKind::Basic),
-        ] {
-            assert!(
-                store(protocol, preset, key(kind)).normalize().is_err(),
-                "{protocol:?} {kind:?}"
-            );
-        }
-        let mut bare = store(Protocol::Qdrant, Preset::Qdrant, key(AuthKind::Basic));
-        bare.preset = None;
-        assert!(
-            bare.normalize().is_err(),
-            "basic is scoped by protocol, not only by preset"
-        );
-        let mut plain = store(Protocol::Opensearch, Preset::Opensearch, key(AuthKind::Basic));
-        plain.base_url = Some("http://search.internal:9200".into());
-        plain.allow_private_network = true;
-        assert!(plain.normalize().is_err(), "a credential needs https");
     }
 }

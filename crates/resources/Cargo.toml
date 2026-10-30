@@ -10,7 +10,7 @@ publish.workspace = true
 utoipa.workspace = true
 kernel.workspace = true
 axum.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "io-util"] }
 tokio-util = { workspace = true, features = ["rt", "compat"] }
 # MySQL and MariaDB SQL resources, and TLS (rustls, aws-lc-rs as reqwest and tiberius use) for
 # resource databases: MySQL 8 `caching_sha2_password` needs TLS (or RSA, not enabled) to sign in.
@@ -31,6 +31,11 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["rustls",
 aws-config = { version = "=1.13.0", default-features = false, features = ["default-https-client", "rt-tokio", "behavior-version-latest"] }
 aws-sdk-bedrockruntime = { version = "=1.152.0", default-features = false, features = ["default-https-client", "rt-tokio", "behavior-version-latest"] }
 rustix = { version = "1.1.5", features = ["fs"] }
+# Redis search connections: TLS over the egress-checked socket the adapter opens itself
+# (search/resp.rs). Already in the tree through reqwest and the AWS SDK; same versions and provider.
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls-platform-verifier = "=0.7.1"
 # SQL Server SQL resources (TDS 7.3+, TLS through rustls). No pool of its own: see sql/mssql_pool.rs.
 tiberius = { version = "=0.13.0", default-features = false, features = ["tds73", "rustls", "time"] }
 

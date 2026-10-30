@@ -15,17 +15,21 @@ pub struct StoreCorpus {
     /// The corpus id apps send and corpus grants name.
     pub id: String,
     pub title: String,
-    /// Qdrant collection name, OpenSearch or Elasticsearch index name, Chroma collection id (UUID).
+    /// Qdrant, Weaviate or Milvus collection, OpenSearch, Elasticsearch or Redis index, Chroma
+    /// collection id (UUID), Pinecone namespace.
     pub collection: String,
-    /// Chroma only: the tenant and database in the collection's path (Chroma's defaults when unset).
+    /// Chroma: the tenant and database in the collection's path (Chroma's defaults when unset).
+    /// Weaviate: the tenant of a multi-tenant collection. Milvus: the database (`dbName`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
-    /// The vector field (OpenSearch, Elasticsearch: required) or named vector (Qdrant: optional).
+    /// The vector field (OpenSearch, Elasticsearch, Milvus, Redis: required) or named vector
+    /// (Qdrant, Weaviate: optional). Pinecone and Chroma take none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_field: Option<String>,
-    /// Qdrant only: the collection's distance, which sets the score direction in the trace.
+    /// Qdrant, Milvus, Pinecone: the collection's metric, which sets the score direction in the
+    /// trace (`dot` is Milvus `IP` and Pinecone `dotproduct`; `euclid` is `L2` and `euclidean`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<Metric>,
     /// The embedding resource that embeds queries, and the model, version and dimension the
@@ -104,10 +108,16 @@ pub fn is_field(s: &str) -> bool {
 /// `_` and `-`, starting with a letter or digit. No wildcard, comma or `_all`, so it names one
 /// collection or index.
 fn is_segment(s: &str) -> bool {
+    !s.contains(':') && is_redis_index(s)
+}
+
+/// [`is_segment`] that also takes `:`, common in Redis index names. Redis only: `FT.SEARCH` takes
+/// the index as its own argument, never in a URL (`check_for`).
+fn is_redis_index(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
         && s.len() <= 128
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
 }
 
 fn is_uuid(s: &str) -> bool {
@@ -120,6 +130,9 @@ fn is_uuid(s: &str) -> bool {
             }
         })
 }
+
+/// Pinecone's name for an index's default namespace (Pinecone only, `check_for`).
+pub const PINECONE_DEFAULT: &str = "__default__";
 
 /// The corpus id form apps send: 1-64 letters, digits, `-` or `_`.
 pub fn is_corpus_id(s: &str) -> bool {
@@ -166,7 +179,7 @@ fn check_corpus(c: &StoreCorpus) -> Result<(), String> {
     if !is_corpus_id(&c.id) || c.title.is_empty() || c.title.len() > 200 {
         return Err("id must be 1-64 letters, digits, '-' or '_', and title 1-200 characters".into());
     }
-    if !is_segment(&c.collection) {
+    if !is_redis_index(&c.collection) && c.collection != PINECONE_DEFAULT {
         return Err("collection must be one name of letters, digits, '.', '_' or '-'".into());
     }
     for s in [&c.tenant, &c.database].into_iter().flatten() {
@@ -180,22 +193,12 @@ fn check_corpus(c: &StoreCorpus) -> Result<(), String> {
     if !is_connection_id(&c.embedding_resource) {
         return Err("embedding_resource must be a resource id".into());
     }
-    let f = &c.fields;
-    let named = [
-        Some(&f.document),
-        f.text.as_ref(),
-        f.title.as_ref(),
-        f.source.as_ref(),
-    ];
-    let vis = match &c.visibility {
-        Visibility::Field { name, public } if public.is_empty() || public.len() > 64 => {
-            return Err("visibility.field.public must be 1-64 characters".into());
-        }
-        Visibility::Field { name, .. } => Some(name),
-        Visibility::AllCorpus => None,
-    };
-    let all = named.into_iter().flatten().chain(vis).chain(&c.vector_field);
-    for name in all.chain(c.metadata.iter().map(|m| &m.name)) {
+    if let Visibility::Field { public, .. } = &c.visibility
+        && (public.is_empty() || public.len() > 64)
+    {
+        return Err("visibility.field.public must be 1-64 characters".into());
+    }
+    for name in names(c) {
         if !is_field(name) {
             return Err(format!(
                 "{name:?} is not a field name (letters, digits, '_' and '.')"
@@ -226,8 +229,11 @@ pub fn check_for(c: &VectorConfig, protocol: crate::connection::Protocol) -> Res
     for corpus in &c.corpora {
         let id = &corpus.id;
         match protocol {
-            P::Opensearch | P::Elasticsearch if corpus.vector_field.is_none() => {
+            P::Opensearch | P::Elasticsearch | P::Milvus | P::Redis if corpus.vector_field.is_none() => {
                 return Err(format!("corpus {id:?}: this store needs vector_field"));
+            }
+            P::Pinecone if corpus.vector_field.is_some() => {
+                return Err(format!("corpus {id:?}: Pinecone takes no vector_field"));
             }
             P::Chroma if !is_uuid(&corpus.collection) => {
                 return Err(format!("corpus {id:?}: a Chroma collection is its id (a UUID)"));
@@ -243,15 +249,60 @@ pub fn check_for(c: &VectorConfig, protocol: crate::connection::Protocol) -> Res
             }
             _ => {}
         }
-        let chroma_path = corpus.tenant.is_some() || corpus.database.is_some();
-        if chroma_path && protocol != P::Chroma {
-            return Err(format!("corpus {id:?}: tenant and database apply to Chroma only"));
+        if corpus.collection.contains(':') && protocol != P::Redis {
+            return Err(format!("corpus {id:?}: only a Redis index name may contain ':'"));
         }
-        if corpus.metric.is_some() && protocol != P::Qdrant {
-            return Err(format!("corpus {id:?}: metric applies to Qdrant only"));
+        if corpus.collection == PINECONE_DEFAULT && protocol != P::Pinecone {
+            return Err(format!(
+                "corpus {id:?}: {PINECONE_DEFAULT} names Pinecone's default namespace only"
+            ));
+        }
+        if corpus.tenant.is_some() && !matches!(protocol, P::Chroma | P::Weaviate) {
+            return Err(format!(
+                "corpus {id:?}: tenant applies to Chroma and Weaviate only"
+            ));
+        }
+        if corpus.database.is_some() && !matches!(protocol, P::Chroma | P::Milvus) {
+            return Err(format!(
+                "corpus {id:?}: database applies to Chroma and Milvus only"
+            ));
+        }
+        if corpus.metric.is_some() && !matches!(protocol, P::Qdrant | P::Milvus | P::Pinecone) {
+            return Err(format!(
+                "corpus {id:?}: metric applies to Qdrant, Milvus and Pinecone only"
+            ));
+        }
+        // These stores take a flat name: Weaviate's nested filters are a server preview, Milvus
+        // reaches JSON keys as `f["k"]`, Pinecone metadata is flat, Redis attributes are aliases.
+        let flat = matches!(protocol, P::Weaviate | P::Milvus | P::Pinecone | P::Redis);
+        if flat && names(corpus).any(|n| n.contains('.')) {
+            return Err(format!("corpus {id:?}: this store takes field names without '.'"));
+        }
+        if protocol == P::Redis && names(corpus).any(|n| n == super::redis::SCORE) {
+            return Err(format!("corpus {id:?}: {} is reserved", super::redis::SCORE));
         }
     }
     Ok(())
+}
+
+/// Every store field name a corpus mapping uses.
+fn names(c: &StoreCorpus) -> impl Iterator<Item = &String> {
+    let f = &c.fields;
+    let vis = match &c.visibility {
+        Visibility::Field { name, .. } => Some(name),
+        Visibility::AllCorpus => None,
+    };
+    [
+        Some(&f.document),
+        f.text.as_ref(),
+        f.title.as_ref(),
+        f.source.as_ref(),
+        vis,
+        c.vector_field.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(c.metadata.iter().map(|m| &m.name))
 }
 
 /// Check a store vector resource's connection when a revision is saved: it exists, is a vector
@@ -344,6 +395,15 @@ pub(crate) mod tests {
         .expect("parses");
         assert!(check(&mixed).is_err(), "one form only");
         assert!(check_for(&ok, crate::connection::Protocol::Qdrant).is_ok());
+        let mut colon = corpus();
+        colon["collection"] = json!("idx:docs");
+        let colon = cfg(vec![colon]).expect("parses");
+        check(&colon).expect("':' passes the generic rule");
+        assert!(check_for(&colon, crate::connection::Protocol::Redis).is_ok());
+        assert!(
+            check_for(&colon, crate::connection::Protocol::Qdrant).is_err(),
+            "':' in a URL path segment is Redis only"
+        );
         assert!(
             check_for(&ok, crate::connection::Protocol::Chroma).is_err(),
             "chroma takes a uuid and no text field"

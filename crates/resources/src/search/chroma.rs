@@ -5,7 +5,7 @@
 //! answer is column-major: `ids[0][i]`, `documents[0][i]`, `metadatas[0][i]`, `distances[0][i]`
 //! (lower is closer). The text is the stored document; the id, title, source, visibility and
 //! metadata come from the record's metadata. Auth: `x-chroma-token` or a bearer token.
-//! Sources: SEARCH.md.
+//! Sources: docs/SEARCH-STORES.md.
 
 use serde_json::{Value, json};
 

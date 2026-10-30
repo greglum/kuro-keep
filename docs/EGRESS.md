@@ -2,8 +2,12 @@
 
 Which addresses the middleware may connect to on an operator's behalf. Requests never choose a
 destination: model and search connections and SQL databases are operator-set. Search connections
-(Qdrant, OpenSearch, Elasticsearch, Chroma) follow the model connection rules below, checked on
-save and again before each search, with the same pinned resolver. Code: `crates/resources/src/egress.rs`
+(Qdrant, OpenSearch, Elasticsearch, Chroma, Weaviate, Milvus, Pinecone, Redis) follow the model
+connection rules below, checked on save and again before each search, with the same pinned
+resolver. Redis is not HTTP: its `rediss://` and `redis://` URLs are checked as `https` and `http`,
+and its connection (`search/resp.rs`) resolves the host itself, checks every address with the same
+rule and connects only to a checked address. MongoDB is deferred because its driver resolves
+hosts itself and cannot be held to these rules. Code: `crates/resources/src/egress.rs`
 (model connections) and `crates/resources/src/sql/host.rs` (SQL databases).
 
 ## Model connections

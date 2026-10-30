@@ -1,11 +1,12 @@
 # Search: the `search.query` contract
 
 One operation searches every store, so "answer with sources" works the same on any of them.
-Round 5a ships the vector tier: the middleware embeds the query (an accounted `model.embed`) and the
+Round 5 ships the vector tier: the middleware embeds the query (an accounted `model.embed`) and the
 store ranks. Stores: pgvector (the middleware's own), Qdrant, OpenSearch k-NN, Elasticsearch kNN and
-Chroma. Code: `crates/resources/src/search/` (`mod.rs` routes and flow, `filter.rs`, `config.rs`
-corpus mapping, `store.rs`, `qdrant.rs`, `elastic.rs`, `chroma.rs`, `pgvector.rs`, `view.rs`).
-Wire details and sources per store: [ADAPTERS.md](ADAPTERS.md), "Vector stores".
+Chroma (5a), and Weaviate, Milvus, Pinecone and Redis (5b). Code: `crates/resources/src/search/`
+(`mod.rs` routes and flow, `filter.rs`, `config.rs` corpus mapping, `store.rs`, one file per
+store, `resp.rs` the Redis connection, `pgvector.rs`, `view.rs`). Wire details, sources and live
+checks per store: [SEARCH-STORES.md](SEARCH-STORES.md).
 
 ## Route and body
 
@@ -35,8 +36,10 @@ Answer:
 ```
 
 - Results come in the store's order. Scores are the store's own (pgvector `1 - cosine distance`,
-  OpenSearch and Elasticsearch `_score`, Qdrant `score`, Chroma distance) and are never converted.
-  `trace.score_order` says which way they point (`unknown` for a Qdrant corpus without `metric`).
+  OpenSearch and Elasticsearch `_score`, Qdrant and Pinecone `score`, Chroma, Weaviate, Milvus and
+  Redis distance) and are never converted. `trace.score_order` says which way they point
+  (`lower_is_better` for Chroma, Weaviate and Redis; from `metric` on Qdrant, Milvus and Pinecone,
+  `unknown` without it, and on Pinecone for any metric but `cosine` and `dot`).
   Rank by position, not by comparing scores across resources.
 - `source.chunk` is pgvector's chunk number; stores keep chunks as records, so it is `null`.
 - `metadata` holds only the fields the corpus declares, and only string, number and boolean values.
@@ -59,6 +62,12 @@ score}], usage}`) and its `vector.search` grants, on pgvector resources only. It
 as `search.query`. A store resource answers it with `422 unsupported_capability`. Existing apps
 need no change.
 
+Idempotency across the 5a upgrade: the `Idempotency-Key` header format is unchanged, but 5a
+changed what the stored request hash covers on this route (it now includes the operation name and
+the typed filter terms, where earlier releases hashed `filters.documents` as written). A request first sent
+before the upgrade and retried after it with the same key answers `409 idempotency_conflict`
+instead of replaying, until the key expires. Retry such a request with a new key.
+
 Migration `2005_search_query.sql` adds `search.query` to the stored capabilities of every
 existing pgvector revision (admission checks them), and a `search.query` grant beside every
 existing `vector.search` app and user grant (same app or person and resource; additive, `ON CONFLICT DO
@@ -75,6 +84,7 @@ A list of terms, ANDed. Each names a field the corpus declares, an op and a valu
 | --- | --- | --- |
 | `string` | `eq`, `in` | a string of 1-256 characters; `in`: a list of 1-64 |
 | `number` | `eq`, `in`, `gt`, `gte`, `lt`, `lte` | a JSON number; `in`: a list of 1-64 |
+| `integer` | `eq`, `in`, `gt`, `gte`, `lt`, `lte` | a whole JSON number; `in`: a list of 1-64 |
 | `bool` | `eq` | `true` or `false` |
 
 Every corpus declares `document_id` (string). A store corpus adds its declared `metadata` fields;
@@ -85,8 +95,14 @@ an op the field's type does not take is `unsupported_option` at `/filter/{i}/op`
 the wrong type is `validation_failed` at `/filter/{i}/value`. `GET /_mw/api/v1/app` lists each
 corpus's fields as `filters: {name: {type, ops}}`.
 
+`integer` exists for stores that type numbers: Weaviate refuses a `number` value on an `int`
+property and the reverse, so declare Weaviate `int` properties as `integer`. Elsewhere it filters
+like `number`.
+
 Values always travel as data: JSON values in the store's filter object, or bound parameters for
-pgvector. Field names come from the operator's mapping, never from the request.
+pgvector, Milvus (`exprParams`) and Redis (`PARAMS`), whose filters are query text. That text holds
+only operator-checked field names, operators and parameter names, never a value. Field names come
+from the operator's mapping, never from the request.
 
 ## Visibility
 
@@ -102,6 +118,18 @@ Restricted documents are filtered inside the store query, before ranking, never 
   hits break visibility, the fixed filter or `document_id` terms, but app metadata terms would go
   unapplied, so use only `faiss` or `lucene` indexes.
 - Chroma: `where` with `$or` of the public match and `$in` of the granted ids.
+- Weaviate: `where` with an `Or` of the public `Equal` and one `Equal` per granted id, inside the
+  outer `And`. Weaviate pre-filters.
+- Milvus: `(visibility == {p} or doc in {g})` ANDed into the `filter`, the values in `exprParams`.
+  Milvus filters before the vector search.
+- Pinecone: `filter` with `$or` of the public `$eq` and `$in` of the granted ids. Pinecone
+  filters before scoring.
+- Redis: `(@visibility:{$p} | @doc:{$g0 | …})` in the KNN pre-filter, the values in `PARAMS`.
+  TAG matching folds case unless the attribute is `CASESENSITIVE`: make the id and visibility
+  attributes `CASESENSITIVE`, or the hit check below fails searches whose matches differ in case.
+
+Every store above expresses visibility inside its own query before ranking, so no store refuses
+restricted documents.
 
 A user with no document grants sends the public match alone. Every store hit is checked on its
 returned payload: a hit that is neither public nor granted, or that fails the operator's fixed
@@ -134,12 +162,18 @@ A vector resource takes either the pgvector form (`database_url`, `schema`) or t
 }
 ```
 
-- `collection`: the Qdrant collection, the OpenSearch or Elasticsearch index (one name: no
-  wildcard or comma), or the Chroma collection id (a UUID). Chroma also takes `tenant` and
-  `database` (default `default_tenant` and `default_database`).
-- `vector_field`: required on OpenSearch and Elasticsearch; Qdrant's named vector (optional);
-  not taken by Chroma. `metric` is Qdrant's collection distance (`cosine`, `dot`, `euclid`,
-  `manhattan`) and sets `score_order`.
+- `collection`: the Qdrant, Weaviate or Milvus collection, the OpenSearch, Elasticsearch or Redis
+  index (one name: no wildcard or comma), the Chroma collection id (a UUID), or the Pinecone
+  namespace (`__default__` for the default one; the connection's base URL is the index host).
+  Chroma also takes `tenant` and `database` (default `default_tenant` and `default_database`);
+  Weaviate takes `tenant` (a multi-tenant collection); Milvus takes `database` (`dbName`).
+- `vector_field`: required on OpenSearch, Elasticsearch, Milvus and Redis; the named vector on
+  Qdrant and Weaviate (optional); not taken by Chroma or Pinecone. `metric` is the collection's
+  distance on Qdrant, Milvus and Pinecone (`cosine`, `dot` for Milvus `IP` and Pinecone
+  `dotproduct`, `euclid` for `L2` and `euclidean`, `manhattan`) and sets `score_order`.
+- Weaviate, Milvus, Pinecone and Redis take field names without `.`: nested filters are a Weaviate
+  preview, Milvus reaches JSON keys another way, Pinecone metadata is flat, and Redis attributes
+  are aliases. Redis reserves `__mw_distance`.
 - `embedding_*` and `dimension` record how the store's vectors were made. Every search checks
   them against the embedding resource before it reserves anything.
 - `fields`: payload keys for the document id (what document grants name), text, title and
@@ -148,13 +182,18 @@ A vector resource takes either the pgvector form (`database_url`, `schema`) or t
   corpus-visible; any other needs a document grant), or `"all_corpus"` (every document in the
   collection is visible to anyone with the corpus grants; document grants have no effect).
 - `metadata`: the fields apps may filter on and receive, with their types. Nothing else in the
-  payload is requested or returned.
+  payload is requested or returned, except on Pinecone, whose `/query` returns all of a record's
+  metadata: the middleware reads the mapped fields and drops the rest, but the rest crosses the
+  network to the middleware.
 - `fixed_filter`: operator terms ANDed onto every search of the corpus (a tenant, say), under the
   same rules as app terms, and checked again on every returned hit.
 
 The store must index the visibility and id fields for exact matches (Qdrant `keyword` payload
-index, OpenSearch and Elasticsearch `keyword` fields); a `text` field is analyzed and would not
-match exactly. The middleware does not ingest into stores: operators load collections with the
+index, OpenSearch and Elasticsearch `keyword` fields, Weaviate `text` with `field` tokenization,
+Milvus VARCHAR, Redis `TAG CASESENSITIVE`, Pinecone string metadata); an analyzed or tokenized text
+field would not match exactly. A field that the hit check reads (visibility or a fixed-filter
+field) with a `.` in its name fails the search when a hit holds both the flat key and the nested
+path, since the store may have filtered on the other one. The middleware does not ingest into stores: operators load collections with the
 store's own tools. `GET /api/v1/admin/resources/{id}/corpora` lists a store resource's mapping
 (without counts); the server's `load-corpus` command refuses a store resource.
 
@@ -172,13 +211,18 @@ granted) and at `GET /api/v1/admin/resources/{id}/capabilities`:
                  "k": { "type": "integer", "minimum": 1, "maximum": 20 },
                  "filter": { "type": "array", "maxItems": 16, "items": { "required": ["field", "op", "value"] } } },
     "tier": "vector", "adapter": "qdrant",
-    "filter_ops": { "string": ["eq", "in"], "number": ["eq", "in", "gt", "gte", "lt", "lte"], "bool": ["eq"] },
+    "filter_ops": { "string": ["eq", "in"], "number": ["eq", "in", "gt", "gte", "lt", "lte"],
+                    "integer": ["eq", "in", "gt", "gte", "lt", "lte"], "bool": ["eq"] },
     "max_in_values": 64 } }
 ```
 
-## Not in 5a
+## Not in round 5 so far
 
 Managed retrieval (Azure AI Search, Bedrock Knowledge Bases, Vertex AI Search) is round 5c; it will
-answer the same shape with `trace.tier: "managed"`. Weaviate, Milvus, Pinecone, Redis and MongoDB
-Atlas are round 5b. Hybrid and keyword search, reranking, vendor passthrough options, ingestion into
-stores, and OpenSearch with AWS SigV4 are not offered.
+answer the same shape with `trace.tier: "managed"`. MongoDB Atlas Vector Search is deferred: it
+has no HTTP query API, and the `mongodb` driver resolves hosts itself, so it cannot be held to the
+egress rules; a loopback SOCKS5 egress proxy is the documented future route
+([SEARCH-STORES.md](SEARCH-STORES.md)). Milvus needs 3.0 or later (filter templating over REST);
+on 2.6, filtered searches fail with `502`. Hybrid and keyword search, reranking, vendor
+passthrough options, ingestion into stores, OpenSearch with AWS SigV4, Weaviate GraphQL, Redis JSON
+indexes (unverified) and custom CA bundles for Redis TLS are not offered.
