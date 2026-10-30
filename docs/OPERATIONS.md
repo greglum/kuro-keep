@@ -105,13 +105,32 @@ the host cannot replace or delete objects) with SHA-256 checksums S3 verifies, t
 root over files the container writes, so root never opens the set on the host: it reads each file
 through the container (`cat` as the container user, so a symlink resolves inside the container,
 never to a host file) into a root-only directory under `state/`, and checks, hashes and uploads
-only that copy, capped at half the data volume's free space (at most 8 GiB per file). It keeps the two newest local sets by deleting only real directories named
-exactly like a stamp, passed NUL-separated. The script stops itself after 30 minutes
-(`timeout`), so a hung run cannot hold the promotion lock.
+only that copy, capped at half the data volume's free space (at most 8 GiB per file). It keeps
+the two newest local sets by deleting only real directories named exactly like a stamp, passed
+NUL-separated, from inside `data/backups` after checking it is a real directory at its own path;
+if `data/backups` or `data` is a symlink, the script refuses to prune and exits non-zero. That happens after the set is uploaded and
+the metric sent, so the freshness alarm stays quiet: only `systemctl status mw-backup.service`
+and the journal show it, and a schema-change promotion that called the backup stops. The
+script stops itself after 30 minutes (`timeout`), so a hung run cannot hold the promotion lock; a
+stopped run removes its copy, and the next run removes any `state/backup-upload.*` directory a
+killed run left behind.
 
-Freshness: the deployment's backup-freshness alarm (on the `BackupSucceeded` metric) emails when no verified set arrived
-in two days. To check by hand: `systemctl status mw-backup.timer mw-backup.service` on the host,
-or `aws s3 ls s3://<bucket>/backups/ | tail -n 3`. A failed backup never counts as success.
+Free space: a run needs room on the data volume for the new set in `data/backups/` (written by
+`middleware backup`) plus a copy of its largest file in `state/`, one file at a time. Each copy
+must fit in half the free space left at that moment, and never more than 8 GiB. So the volume
+needs free space of at least the set's size plus twice the size of `artifacts.tar`, usually its
+largest file. Check with `df -h /srv/middleware` and `du -sh /srv/middleware/data/backups/*`.
+
+Freshness: the deployment's backup-freshness alarm (on the `BackupSucceeded` metric) emails when
+no verified set arrived in two days. To check by hand: `systemctl status mw-backup.timer
+mw-backup.service` on the host (or `journalctl -u mw-backup.service`), or
+`aws s3 ls s3://<bucket>/backups/ | tail -n 3`. A failed backup never counts as success. If the
+log says `artifacts.tar is larger than N bytes; nothing more uploaded`, the set was written and
+verified on the host but not copied off it: `recovery-manifest.json` and `control.dump` may be in
+S3 under that stamp, but the set is incomplete and no metric was sent, so the alarm is right. Free
+space on the data volume (remove old releases or artifacts), or grow it, then run the backup by
+hand. If artifacts.tar is above 8 GiB, the cap in `deploy/host/backup.sh` has to change in a
+release; do not copy the set off by hand as root.
 
 ## Routine checks
 

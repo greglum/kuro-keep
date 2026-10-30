@@ -4,7 +4,8 @@
 #   2. each file to s3://$BACKUP_BUCKET/backups/<UTC stamp>/ with If-None-Match: * (create only)
 #      and a SHA-256 checksum S3 verifies on receipt;
 #   3. the BackupSucceeded metric that the freshness alarm watches.
-# Any failure exits non-zero and skips the metric. Called daily by mw-backup.timer, and by
+# Any failure before the metric exits non-zero and skips it; a refused prune after the metric
+# exits non-zero with the set already uploaded. Called daily by mw-backup.timer, and by
 # apply-release.sh (holding the promotion lock, MW_LOCK_HELD=1) before a schema change.
 #
 # site.env must set BACKUP_BUCKET and BACKUP_REGION.
@@ -16,6 +17,11 @@ set -euo pipefail
 if [[ -z ${MW_BACKUP_DEADLINE:-} ]]; then
   MW_BACKUP_DEADLINE=1 exec timeout --kill-after=60 30m bash "$0" "$@"
 fi
+
+# `timeout` ends the run with SIGTERM (SIGKILL 60 s later). Bash may skip the EXIT trap on a fatal
+# signal, so turn TERM and INT into an ordinary exit and the copy below is removed.
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 ROOT=/srv/middleware
 die() { echo "backup: $*" >&2; exit 1; }
@@ -29,6 +35,11 @@ if [[ -z ${MW_LOCK_HELD:-} ]]; then
   exec 9>"$ROOT/state/promote.lock"
   flock -n 9 || die "a promotion or another backup holds the lock; not running concurrently"
 fi
+
+# A run killed outright (SIGKILL) leaves its copy behind; with the lock held no other run owns
+# one. `state/` is root-only, and only real directories named like mktemp's are removed.
+find "$ROOT/state" -mindepth 1 -maxdepth 1 -type d -name 'backup-upload.??????' -print0 \
+  | xargs -0r rm -rf --
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 in_container=/var/lib/middleware/backups/$stamp
@@ -72,10 +83,19 @@ done
 aws cloudwatch put-metric-data --region "$region" --namespace Middleware \
   --metric-name BackupSucceeded --value 1 || die "uploaded, but the freshness metric failed"
 
-# Keep the two newest sets on the host; S3 holds the history. The container user can create
-# entries here, so only real directories (not symlinks) named exactly like a stamp are pruned,
-# and names travel NUL-separated so none can be split into another path.
-find "$ROOT/data/backups" -mindepth 1 -maxdepth 1 -type d \
-  -name '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z' -print0 \
-  | sort -z | head -z -n -2 | xargs -0r rm -rf --
+# Keep the two newest sets on the host; S3 holds the history. The container owns data/, so it
+# could swap data/backups (or data) for a symlink to a host path at any moment. The prune
+# therefore refuses a symlink, enters the directory once, confirms the physical path, and then
+# works only on names relative to that directory: a later swap of the path cannot redirect it.
+# Only real directories (not symlinks) named exactly like a stamp are pruned, names travel
+# NUL-separated, and `rm -rf` never follows a symlink it meets inside.
+backups=$ROOT/data/backups
+(
+  [[ -d $backups && ! -L $backups ]] || die "$backups is missing or a symlink; not pruning"
+  cd -P -- "$backups" || die "cannot enter $backups; not pruning"
+  [[ $(pwd -P) == "$backups" ]] || die "$backups resolves elsewhere; not pruning"
+  find . -mindepth 1 -maxdepth 1 -type d \
+    -name '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z' -print0 \
+    | sort -z | head -z -n -2 | xargs -0r rm -rf --
+)
 echo "backup: s3://$bucket/backups/$stamp verified and uploaded"
