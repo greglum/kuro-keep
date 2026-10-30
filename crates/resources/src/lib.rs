@@ -5,11 +5,14 @@
 //! and `shutdown` after the HTTP server stops accepting.
 
 mod accounting;
+mod admin_connections;
 mod admin_corpus;
 mod admin_ledger;
 mod admin_resources;
 mod app_api;
 mod config;
+mod connection;
+mod egress;
 mod embed;
 mod generate;
 mod ledger;
@@ -59,6 +62,14 @@ fn router(state: state::State) -> Router<Kernel> {
     let admin = "/api/v1/admin";
     let app = "/_mw/api/v1";
     Router::new()
+        .route(
+            &format!("{admin}/connections"),
+            get(admin_connections::list).post(admin_connections::create),
+        )
+        .route(
+            &format!("{admin}/connections/{{id}}"),
+            patch(admin_connections::patch),
+        )
         .route(
             &format!("{admin}/resources"),
             get(admin_resources::list).post(admin_resources::create),

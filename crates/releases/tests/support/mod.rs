@@ -90,6 +90,7 @@ pub async fn env(apps: &[(&str, &str)]) -> Env {
         staging_dir: dir.path().join("staging"),
         console_dir: dir.path().join("console"),
         console_base_path: "/".into(),
+        connection_secrets_dir: dir.path().join("connections"),
         origins,
         trusted_proxies: vec![],
         oidc: OidcConfig {

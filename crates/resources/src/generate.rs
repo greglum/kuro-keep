@@ -210,15 +210,17 @@ async fn own(
     };
     let (usage, end, deltas) = drive(&state, &t, req, &tx).await;
     drop(slot);
-    // After dispatch intent, only the provider's own proof can release without charge.
+    // After dispatch intent, only the provider's own proof can release without charge. Usage
+    // settles only a stream that ended with `Done`: usage seen before a failure, disconnect or
+    // deadline may not be the provider's final count.
     let terminal = match (usage, end) {
-        (Some((input, output)), _) => Terminal::Settled {
+        (Some((input, output)), End::Done) => Terminal::Settled {
             input,
             output,
             cost: t.model.pricing.map(|p| cost_micros(&p, input, output)),
         },
         (None, End::Failed { no_charge: true }) if deltas == 0 => Terminal::NoCharge,
-        (None, end) => Terminal::Unresolved(end.reason()),
+        (_, end) => Terminal::Unresolved(end.reason()),
     };
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
@@ -277,7 +279,6 @@ async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sende
                     deltas,
                 );
             }
-            None if usage.is_some() => return (usage, End::Done, deltas),
             None => return (usage, End::EndedEarly, deltas),
         }
     }

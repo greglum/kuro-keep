@@ -9,13 +9,14 @@ export function when(value: string | number | null | undefined): string {
 }
 
 /**
- * A person as an operator should read them: the display name, which anyone can set at their
- * identity provider, beside the subject that identifies them, and the issuer when more than one
- * is in use. Two people with the same name never look the same.
+ * A person as an operator should read them: the subject that identifies them first, with the issuer
+ * when more than one is in use, then the display name, which anyone can set at their identity
+ * provider. Putting the subject first means a display name that contains parentheses or another
+ * person's subject can never read as the identifier. Two people with the same name never look the same.
  */
 export function personLabel(p: { display_name?: string | null; subject: string; issuer: string }, withIssuer: boolean): string {
   const id = withIssuer ? `${p.subject} at ${p.issuer}` : p.subject;
-  return p.display_name && p.display_name !== p.subject ? `${p.display_name} (${id})` : id;
+  return p.display_name && p.display_name !== p.subject ? `${id} · ${p.display_name}` : id;
 }
 
 /** Whether people sign in through more than one issuer, so labels must name it. */

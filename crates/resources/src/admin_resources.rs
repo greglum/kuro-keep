@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     config::{ResourceConfig, load_revision, redact},
+    connection,
     state::{Client, State},
     vector,
 };
@@ -37,6 +38,14 @@ async fn refused(
     let detail = json!({ "code": e.code.as_str() });
     audit::refused(db, actor, ctx.id, action, ("resource", target), detail).await;
     e
+}
+
+/// A model resource that names a connection: it exists and serves every declared capability.
+async fn check_connection(conn: &mut sqlx::PgConnection, cfg: &ResourceConfig) -> Result<(), ApiError> {
+    match cfg {
+        ResourceConfig::Model(m) => connection::check_resource(conn, m, &cfg.capabilities()).await,
+        _ => Ok(()),
+    }
 }
 
 pub async fn list(
@@ -98,6 +107,7 @@ pub async fn create(
             return Err(ApiError::validation("display_name is required"));
         }
         let mut tx = db.begin().await?;
+        check_connection(&mut tx, &cfg).await?;
         let inserted = sqlx::query(
             "INSERT INTO resources (id, kind, display_name, enabled, current_revision) VALUES ($1, $2, $3, $4, 1)
              ON CONFLICT (id) DO NOTHING",
@@ -216,6 +226,7 @@ pub async fn revise(
             return Err(ApiError::new(Code::Conflict));
         }
         let cfg = ResourceConfig::parse(&kind, b.config.clone())?;
+        check_connection(&mut tx, &cfg).await?;
         let next = current + 1;
         sqlx::query(
             "INSERT INTO resource_revisions (resource_id, revision, config, capabilities, created_by) VALUES ($1, $2, $3, $4, $5)",

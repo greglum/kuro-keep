@@ -25,10 +25,11 @@ use uuid::Uuid;
 use crate::{
     accounting::{IdemKey, Reservation, Reserve, estimate_tokens, parse_key, request_hash, reserve},
     config::{ModelConfig, ResourceConfig, load_revision, model_timeout},
+    connection,
     ledger::{self, Terminal},
     model::Provider,
     requests::{self, Admitted, Ask},
-    state::{Client, State},
+    state::State,
 };
 
 /// Refuse new paid work when shutting down, when the bounded queue is full, or when the
@@ -130,9 +131,15 @@ pub async fn reserve_in(
         return Err(ApiError::new(Code::UnsupportedCapability));
     }
     check(model)?;
-    let Client::Model(provider) = state.client(spec.resource, revision, &cfg).await? else {
-        return Err(ApiError::internal("model resource built a non-model client"));
-    };
+    let wire = connection::resolve(conn, model).await?;
+    let provider = state
+        .model_client(
+            spec.resource,
+            revision,
+            &wire,
+            model_timeout(&state.kernel, model),
+        )
+        .await?;
     let hash = request_hash(key, spec.op.as_str(), &spec.input_hash, spec.resource, revision);
     let r = Reserve {
         request_id: ask.ctx.id,

@@ -7,6 +7,10 @@ artifacts_dir = "/var/lib/middleware/artifacts"
 staging_dir = "/var/lib/middleware/staging"
 console_dir = "/app/console"
 console_base_path = "/"
+# Model provider connection credentials: file: refs must sit in this directory (and env: refs
+# must be MW_CONN_*). Keep it apart from /run/secrets so a connection can never send the control
+# database URL or the OIDC secret to its endpoint. No paid connection exists on the host yet.
+connection_secrets_dir = "/etc/middleware/connections"
 # Only the Caddy container (compose.yaml, network `edge`) may set X-Forwarded-For/Proto.
 trusted_proxies = ["192.168.240.2/32"]
 

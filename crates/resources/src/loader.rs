@@ -11,7 +11,7 @@ use sqlx::postgres::PgPoolOptions;
 
 use crate::{
     config::{ProviderKind, ResourceConfig, is_ident, load_revision, model_timeout},
-    model::{EmbedRequest, Provider},
+    model::{EmbedRequest, Provider, Wire},
     vector::vector_literal,
 };
 
@@ -116,10 +116,21 @@ pub async fn load_corpus(
         })
         .collect();
     if !missing.is_empty() {
-        if model.provider != ProviderKind::HttpFixture {
-            return Err("chunks without embeddings can only be embedded by an http_fixture provider".into());
-        }
-        let provider = Provider::build(&model, model_timeout(kernel, &model)).await?;
+        // Only the inline fixture: a connection may reach a paid provider outside the ledger.
+        let (Some(ProviderKind::HttpFixture), Some(endpoint)) = (model.provider, model.endpoint.clone())
+        else {
+            return Err(
+                "chunks without embeddings can only be embedded by an inline http_fixture provider".into(),
+            );
+        };
+        let wire = Wire::Fixture { endpoint };
+        let provider = Provider::build(
+            &wire,
+            model_timeout(kernel, &model),
+            &kernel.config.connection_secrets_dir,
+        )
+        .await
+        .map_err(|_| "cannot build the fixture client")?;
         for batch in missing.chunks(32) {
             let inputs = batch
                 .iter()

@@ -9,8 +9,8 @@ Each crate exposes `pub async fn init(kernel: Kernel) -> Result<axum::Router<Ker
 JSON bodies only, except release upload. Paged lists take `limit` (default 50, clamped to 1-200)
 and an opaque `cursor`, and answer `{items, <next>}` where `<next>` is null on the last page. The
 name of the next-page key differs by crate: `access` (apps, principals, grants, audit) and
-`releases` (release list) use `next_cursor`; `resources` (resources, requests, operations) uses
-`cursor`. Not paged: `GET /admin/usage` (one row per app, at most 200 apps),
+`releases` (release list) use `next_cursor`; `resources` (resources, connections, requests,
+operations) uses `cursor`. Not paged: `GET /admin/usage` (one row per app, at most 200 apps),
 `GET /admin/corpus-grants` (at most 1000 rows, no cursor), and `GET /admin/resources/{id}/corpora`
 (every corpus). `GET /admin/grants` requires `type`; there is no list of every grant type at once.
 
@@ -26,6 +26,7 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `POST /admin/apps/{app}/releases/{release}/retire` | operator or publisher | Retire a validated, non-active release: `{app, release, state: "retired"}` |
 | `GET, POST /admin/resources`; `PATCH /admin/resources/{id}` `{enabled?, display_name?}` | operator | Resource registry. Create `{id, kind, display_name, config, enabled?}` answers `{id, kind, current_revision: 1, config}` (config redacted); an existing id is `409` |
 | `POST /admin/resources/{id}/revisions` `{config, expected_revision?}` | operator | New config revision: `{id, current_revision, capabilities, config}`; a stale `expected_revision` is `409` |
+| `GET, POST /admin/connections`; `PATCH /admin/connections/{id}` | operator | Model provider connections. Items and answers are the connection with its secret shown only as `{ref, set}`; an existing id is `409`, an unknown one `404`. Fields, presets and rules: [CONNECTIONS.md](CONNECTIONS.md) |
 | `GET /admin/resources/{id}/corpora` | operator | `{items: [{id, title, embedding_resource, embedding_model, model_version, dimension, documents, chunks}]}` |
 | `GET /admin/corpus-grants?resource=`; `POST, DELETE` `{type, resource, corpus, app?, principal?, document?}` | operator | `type` `app` needs `app`; `user` needs `principal`; `document` needs `principal` and `document`. List items carry the same fields plus `granted_at`; changes answer `{type, app, principal, document, changed}` |
 | `GET /admin/principals`; `PATCH /admin/principals/{id}` `{is_operator}` | operator | Items `{id, issuer, subject, display_name, is_operator, last_login_at}`; the last operator cannot be removed |

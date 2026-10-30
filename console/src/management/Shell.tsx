@@ -3,7 +3,17 @@
  * Views are shown by role, but every action is still checked by the server; hiding a link is
  * a convenience, not the boundary.
  */
-import { ApiError, request, requestAll, runtime, rememberSession, setCsrfToken, signOut, takeEndedSession } from '../lib/api.ts';
+import {
+  ApiError,
+  nextCursor,
+  request,
+  runtime,
+  rememberSession,
+  setCsrfToken,
+  signOut,
+  takeEndedSession,
+  type Page,
+} from '../lib/api.ts';
 import { useLoad } from '../lib/hooks.ts';
 import { href, useRoute } from '../lib/router.ts';
 import type { Me, PaidOperation } from '../lib/types.ts';
@@ -17,6 +27,8 @@ import { WorkbenchView } from './WorkbenchView.tsx';
 import { OperationsView } from './OperationsView.tsx';
 
 const PRODUCT = 'Middleware console';
+/** The largest page the server sends; the nav count reads one page at most. */
+const NAV_LIMIT = 200;
 
 const VIEWS = [
   { id: 'overview', label: 'Overview', operatorOnly: true },
@@ -118,13 +130,15 @@ function MainNav({
   operator: boolean;
 }) {
   // Unresolved charges are the one thing that needs an operator wherever they are, so the count
-  // rides on the Operations link. Reloaded on each view change.
+  // rides on the Operations link. One bounded request per view change, never a page walk: a full
+  // page with a next cursor reads as "200+".
   const [unresolved] = useLoad(`nav-unresolved-${current}`, (signal) =>
     operator
-      ? requestAll<PaidOperation>('/admin/operations', { signal, query: { state: 'unresolved' } })
-      : Promise.resolve({ data: { items: [] as PaidOperation[] }, requestId: '' }),
+      ? request<Page<PaidOperation>>('/admin/operations', { signal, query: { state: 'unresolved', limit: NAV_LIMIT } })
+      : Promise.resolve({ data: { items: [] as PaidOperation[] } as Page<PaidOperation>, requestId: '' }),
   );
   const count = unresolved.status === 'ok' ? unresolved.data.items.length : 0;
+  const more = unresolved.status === 'ok' && nextCursor(unresolved.data) !== null;
   return (
     <nav class="mainnav" aria-label="Console">
       <ul>
@@ -134,7 +148,7 @@ function MainNav({
               {v.label}
               {v.id === 'operations' && count > 0 && (
                 <span class="count count-alert">
-                  {count}
+                  {more ? `${NAV_LIMIT}+` : count}
                   <span class="visually-hidden"> unresolved</span>
                 </span>
               )}

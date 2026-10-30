@@ -80,6 +80,24 @@ export function credentialsOf(r: Resource): [string, CredentialView][] {
   );
 }
 
+export type ConnectionProtocol = 'openai_compatible' | 'bedrock';
+export type ConnectionPreset = 'openai' | 'azure_openai' | 'ollama' | 'vllm' | 'hf_tgi' | 'hf_tei';
+export type AuthKind = 'none' | 'bearer' | 'api_key_header';
+
+/** How a model resource reaches a provider. The secret is a reference shown as `{ref, set}`. */
+export interface Connection {
+  id: string;
+  display_name: string;
+  protocol: ConnectionProtocol;
+  preset: ConnectionPreset | null;
+  base_url: string | null;
+  region: string | null;
+  api_version: string | null;
+  auth: { kind: AuthKind; header?: string | null; secret?: CredentialView | null };
+  allow_private_network: boolean;
+  enabled: boolean;
+}
+
 export interface Corpus {
   id: string;
   title?: string;

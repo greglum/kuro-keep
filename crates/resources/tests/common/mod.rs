@@ -5,8 +5,11 @@
 
 #![allow(dead_code)]
 
+pub mod connections;
 #[path = "../../../fixtures/src/model.rs"]
 pub mod model_fixture;
+#[path = "../../../fixtures/src/openai.rs"]
+pub mod openai_fixture;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -114,6 +117,7 @@ database_url = "file:{secret}"
 artifacts_dir = "{dir}"
 staging_dir = "{dir}"
 console_dir = "{dir}"
+connection_secrets_dir = "{dir}"
 dev_insecure_cookies = true
 [oidc]
 issuer = "http://localhost:9090"

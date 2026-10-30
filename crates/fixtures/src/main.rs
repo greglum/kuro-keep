@@ -5,9 +5,10 @@
 
 mod model;
 mod oidc;
+mod openai;
 
 fn usage() -> ! {
-    eprintln!("usage: fixtures <oidc|model> [flags]");
+    eprintln!("usage: fixtures <oidc|model|openai> [flags]");
     std::process::exit(2)
 }
 
@@ -20,6 +21,7 @@ async fn main() {
     let result = match command.as_str() {
         "oidc" => oidc::run(rest).await,
         "model" => model::run(rest).await,
+        "openai" => openai::run(rest).await,
         _ => usage(),
     };
     if let Err(e) = result {

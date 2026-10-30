@@ -17,7 +17,7 @@ export interface RuntimeConfig {
   apiBase: string;
   /** Path the console's index.html is served from, starting and ending with `/`. */
   basePath: string;
-  /** Management origin, for the app-mode "Operator console" link. Empty when unknown. */
+  /** Management origin (`https` only), for app-mode links to the console. Empty when unknown or not `https`. */
   managementOrigin: string;
   /** Path the console is served from on the management origin (its `basePath` there). Defaults to `/`. */
   managementBasePath: string;
@@ -38,11 +38,13 @@ function cleanApi(value: unknown, fallback: string): string {
   return value.replace(/\/+$/, '');
 }
 
-function cleanOrigin(value: unknown): string {
+/** An origin from config.json. The management origin must be `https`; it carries the operator's session. */
+function cleanOrigin(value: unknown, httpsOnly = false): string {
   if (typeof value !== 'string' || value === '') return '';
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : '';
+    if (url.protocol === 'https:' || (!httpsOnly && url.protocol === 'http:')) return url.origin;
+    return '';
   } catch {
     return '';
   }
@@ -77,7 +79,7 @@ export function parseConfig(raw: Record<string, unknown>): RuntimeConfig {
     mode,
     apiBase: cleanApi(raw['apiBase'], mode === 'app' ? APP_API : MANAGEMENT_API),
     basePath: cleanPath(raw['basePath'], documentBase()),
-    managementOrigin: cleanOrigin(raw['managementOrigin']),
+    managementOrigin: cleanOrigin(raw['managementOrigin'], true),
     managementBasePath: cleanPath(raw['managementBasePath'], '/'),
     workbench,
   };

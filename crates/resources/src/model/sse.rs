@@ -1,0 +1,226 @@
+//! Server-sent events from an OpenAI-compatible `chat/completions` stream, mapped to provider
+//! events. Each `data:` line holds one chunk: `choices[0].delta.content` becomes a delta and
+//! `usage` (sent last when `stream_options.include_usage` is set) becomes usage. `[DONE]` ends
+//! the stream. Other SSE fields and comments are ignored. Usage is never synthesized: a stream
+//! that ends without it is recorded `unresolved` by the caller.
+
+use std::collections::VecDeque;
+
+use futures::StreamExt;
+use serde_json::Value;
+
+use super::{EventStream, ProviderError, ProviderEvent, body_error};
+
+/// Finish reasons that end a choice normally, including TGI's legacy `eos_token` and
+/// `stop_sequence`. Anything else (an `error` or `abort` some servers send) means the provider
+/// failed after it accepted the request.
+const NORMAL_FINISH: &[&str] = &[
+    "stop",
+    "length",
+    "content_filter",
+    "tool_calls",
+    "function_call",
+    "eos_token",
+    "stop_sequence",
+];
+
+/// Events in one line, in order: delta, finish failure, usage, done.
+pub fn parse_line(line: &[u8]) -> Vec<Result<ProviderEvent, ProviderError>> {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return vec![Err(ProviderError::ambiguous("provider event is not UTF-8"))];
+    };
+    let Some(data) = text.trim().strip_prefix("data:") else {
+        return Vec::new();
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return vec![Ok(ProviderEvent::Done)];
+    }
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
+        return vec![Err(ProviderError::ambiguous("invalid provider event"))];
+    };
+    if !v["error"].is_null() || v["object"] == "error" {
+        return vec![Err(ProviderError::ambiguous(
+            "provider reported an error mid-stream",
+        ))];
+    }
+    let mut out = Vec::new();
+    let choice = &v["choices"][0];
+    if let Some(text) = choice["delta"]["content"].as_str()
+        && !text.is_empty()
+    {
+        out.push(Ok(ProviderEvent::Delta(text.to_owned())));
+    }
+    if let Some(reason) = choice["finish_reason"].as_str()
+        && !NORMAL_FINISH.contains(&reason)
+    {
+        out.push(Err(ProviderError::ambiguous("provider finished with an error")));
+        return out;
+    }
+    let usage = &v["usage"];
+    if !usage.is_null() {
+        out.push(
+            match (
+                usage["prompt_tokens"].as_i64(),
+                usage["completion_tokens"].as_i64(),
+            ) {
+                (Some(input), Some(output)) if input >= 0 && output >= 0 => {
+                    Ok(ProviderEvent::Usage { input, output })
+                }
+                _ => Err(ProviderError::ambiguous("provider usage without token counts")),
+            },
+        );
+    }
+    out
+}
+
+/// Lines longer than this are refused rather than buffered without bound.
+pub(super) const MAX_LINE: usize = 1 << 20;
+
+/// Most bytes one stream may carry: 4 KiB per output token (a chunk carries at least one, plus
+/// its JSON envelope) and 64 KiB for the opening and closing chunks, never more than 16 MiB.
+pub fn stream_cap(max_tokens: u32) -> usize {
+    (64usize << 10)
+        .saturating_add((max_tokens as usize).saturating_mul(4 << 10))
+        .min(16 << 20)
+}
+
+struct Reader<S> {
+    bytes: S,
+    buf: Vec<u8>,
+    pending: VecDeque<Result<ProviderEvent, ProviderError>>,
+    finished: bool,
+    /// Bytes still allowed; a stream past its cap is ambiguous (the request arrived).
+    budget: usize,
+}
+
+/// The event stream for a successful response. Ends after `Done`, the first error, the end of
+/// the body, or `cap` bytes.
+pub fn events(resp: reqwest::Response, cap: usize) -> EventStream {
+    let reader = Reader {
+        bytes: resp.bytes_stream(),
+        buf: Vec::new(),
+        pending: VecDeque::new(),
+        finished: false,
+        budget: cap,
+    };
+    Box::pin(futures::stream::unfold(reader, |mut r| async move {
+        loop {
+            if r.finished {
+                return None;
+            }
+            if let Some(item) = r.pending.pop_front() {
+                r.finished = !matches!(item, Ok(ProviderEvent::Delta(_) | ProviderEvent::Usage { .. }));
+                return Some((item, r));
+            }
+            if let Some(pos) = r.buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = r.buf.drain(..=pos).collect();
+                r.pending.extend(parse_line(&line));
+                continue;
+            }
+            if r.buf.len() > MAX_LINE {
+                r.finished = true;
+                return Some((Err(ProviderError::ambiguous("provider event too large")), r));
+            }
+            match r.bytes.next().await {
+                Some(Ok(chunk)) if chunk.len() > r.budget => {
+                    r.finished = true;
+                    return Some((Err(ProviderError::ambiguous("provider stream too large")), r));
+                }
+                Some(Ok(chunk)) => {
+                    r.budget -= chunk.len();
+                    r.buf.extend_from_slice(&chunk);
+                }
+                Some(Err(e)) => {
+                    r.finished = true;
+                    return Some((Err(body_error(&e)), r));
+                }
+                None => {
+                    // A last line without a newline still counts.
+                    let rest = std::mem::take(&mut r.buf);
+                    r.pending.extend(parse_line(&rest));
+                    if r.pending.is_empty() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(line: &str) -> Vec<ProviderEvent> {
+        parse_line(line.as_bytes())
+            .into_iter()
+            .map(|r| r.expect("ok event"))
+            .collect()
+    }
+
+    #[test]
+    fn maps_deltas_usage_and_done() {
+        assert_eq!(
+            ok(r#"data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}"#),
+            vec![ProviderEvent::Delta("Hi".into())]
+        );
+        assert_eq!(
+            ok(r#"data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#),
+            vec![ProviderEvent::Usage { input: 5, output: 2 }]
+        );
+        // Some servers put usage on the last content chunk.
+        assert_eq!(
+            ok(
+                r#"data: {"choices":[{"delta":{"content":"."},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":3}}"#
+            ),
+            vec![
+                ProviderEvent::Delta(".".into()),
+                ProviderEvent::Usage { input: 1, output: 3 }
+            ]
+        );
+        assert_eq!(ok("data: [DONE]"), vec![ProviderEvent::Done]);
+        for legacy in ["eos_token", "stop_sequence"] {
+            let line = format!(r#"data: {{"choices":[{{"delta":{{}},"finish_reason":"{legacy}"}}]}}"#);
+            assert!(ok(&line).is_empty(), "TGI {legacy} is a normal finish");
+        }
+        assert!(ok(": keep-alive").is_empty());
+        assert!(ok("event: message").is_empty());
+        assert!(ok(r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#).is_empty());
+    }
+
+    #[test]
+    fn errors_and_bad_finishes_are_ambiguous() {
+        for line in [
+            r#"data: {"error":{"message":"overloaded"}}"#,
+            r#"data: {"object":"error","message":"model failed","code":500}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"error"}]}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":"x"}}"#,
+            "data: {not json",
+        ] {
+            let out = parse_line(line.as_bytes());
+            let err = out.iter().find_map(|r| r.as_ref().err()).expect("an error");
+            assert!(!err.no_charge_proof, "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_past_its_cap_is_ambiguous() {
+        use futures::StreamExt;
+        let chunk = r#"data: {"choices":[{"delta":{"content":"word "}}]}"#;
+        let body = format!("{chunk}\n\n").repeat(100);
+        let resp = |b: String| reqwest::Response::from(axum::http::Response::new(b));
+        let all: Vec<_> = events(resp(body.clone()), body.len()).collect().await;
+        assert!(
+            all.iter().all(Result::is_ok),
+            "a stream within its cap is read whole"
+        );
+        let capped: Vec<_> = events(resp(body), 1024).collect().await;
+        let err = capped
+            .last()
+            .and_then(|r| r.as_ref().err())
+            .expect("over the cap fails");
+        assert!(!err.no_charge_proof, "too large is ambiguous, never not_sent");
+        assert!(stream_cap(u32::MAX) == 16 << 20 && stream_cap(16) > 64 << 10);
+    }
+}

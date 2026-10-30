@@ -41,13 +41,20 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
   const ops = operationsOf(resource);
   const op: Operation | undefined = ops.includes(operation as Operation) ? (operation as Operation) : ops[0];
   const needsCorpus = g.resource && resource?.kind === 'vector';
+  // The answer carries the resource it was loaded for. On the render after the resource changes,
+  // the previous list is still loaded, and it must never pair a corpus with the new resource.
   const [corpora] = useLoad(`grant-corpora-${needsCorpus ? resourceId : ''}`, (signal) =>
     needsCorpus
-      ? request<{ items: Corpus[] }>(`/admin/resources/${encodeURIComponent(resourceId)}/corpora`, { signal })
-      : Promise.resolve({ data: { items: [] as Corpus[] }, requestId: '' }),
+      ? request<{ items: Corpus[] }>(`/admin/resources/${encodeURIComponent(resourceId)}/corpora`, { signal }).then((r) => ({
+          data: { resourceId, items: r.data.items },
+          requestId: r.requestId,
+        }))
+      : Promise.resolve({ data: { resourceId: '', items: [] as Corpus[] }, requestId: '' }),
   );
-  const corpusList = corpora.status === 'ok' ? corpora.data.items : [];
-  const chosenCorpus = corpusList.find((c) => c.id === corpus) ?? corpusList[0];
+  const corporaFresh = corpora.status === 'ok' && corpora.data.resourceId === resourceId;
+  const corpusList = corporaFresh ? corpora.data.items : [];
+  // No default: the operator chooses the corpus.
+  const chosenCorpus = corpusList.find((c) => c.id === corpus);
   const many = manyIssuers(options.principals);
 
   const steps = planGrants({
@@ -60,7 +67,7 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
     resources: options.resources,
     manyIssuers: many,
   });
-  const corporaReady = !needsCorpus || corpora.status === 'ok';
+  const corporaReady = !needsCorpus || (corporaFresh && chosenCorpus !== undefined);
 
   const [state, run, reset] = useAction(async (list: Step[]) => {
     let requestId = '';
@@ -138,7 +145,15 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
           {g.resource && (
             <label class="field">
               <span>Resource</span>
-              <select name="resource" value={resourceId} onChange={(e) => setResourceId(e.currentTarget.value)} required>
+              <select
+                name="resource"
+                value={resourceId}
+                onChange={(e) => {
+                  setResourceId(e.currentTarget.value);
+                  setCorpus('');
+                }}
+                required
+              >
                 <option value="">Choose a resource</option>
                 {options.resources.map((r) => (
                   <option key={r.id} value={r.id}>
@@ -171,16 +186,21 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
           {needsCorpus && (
             <label class="field">
               <span>Corpus</span>
-              {corpora.status === 'loading' ? (
+              {corpora.status === 'error' ? (
+                <select disabled>
+                  <option>Corpora did not load</option>
+                </select>
+              ) : !corporaFresh ? (
                 <select disabled>
                   <option>Loading corpora…</option>
                 </select>
               ) : corpusList.length === 0 ? (
                 <select disabled>
-                  <option>{corpora.status === 'error' ? 'Corpora did not load' : 'No corpora loaded'}</option>
+                  <option>No corpora loaded</option>
                 </select>
               ) : (
-                <select name="corpus" value={chosenCorpus?.id ?? ''} onChange={(e) => setCorpus(e.currentTarget.value)}>
+                <select name="corpus" value={chosenCorpus?.id ?? ''} onChange={(e) => setCorpus(e.currentTarget.value)} required>
+                  <option value="">Choose a corpus</option>
                   {corpusList.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.title ? `${c.title} (${c.id})` : c.id}
@@ -197,14 +217,18 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
             <>
               <p>Grant puts these in place (any that already exist stay as they are):</p>
               <ul>
-                {steps.map((s) => (
-                  <li key={s.text}>{s.text}</li>
+                {steps.map((s, i) => (
+                  <li key={i}>{s.text}</li>
                 ))}
               </ul>
               {needsCorpus && <p class="small">Search also embeds the query, so the corpus’s embedding model is granted too.</p>}
             </>
           ) : (
-            <p>{needsCorpus && corpora.status === 'loading' ? 'Loading corpora…' : 'Choose each field to see the grants.'}</p>
+            <p>
+              {needsCorpus && !corporaFresh && corpora.status !== 'error'
+                ? 'Loading corpora…'
+                : 'Choose each field to see the grants.'}
+            </p>
           )}
         </div>
         <div class="form-actions grant-submit">

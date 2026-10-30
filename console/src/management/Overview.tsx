@@ -25,6 +25,7 @@ import { ActivateButton } from './ActivateButton.tsx';
 import { loadReleases, readyRelease, type ReleaseList } from './releaseStatus.ts';
 import { auditLabel, outcomeBadge } from './Records.tsx';
 import { loadUsage, share, tokensUsed } from './Usage.tsx';
+import { resourceHref } from './catalog.ts';
 
 interface Fleet {
   apps: App[];
@@ -210,8 +211,8 @@ function NeedsYou({
         items.push(
           <li key={`cred-${r.id}`} class="attention-alert">
             <span>
-              <a href={href('resources', r.kind)}>{r.display_name}</a> can’t reach its {missing.map(([n]) => n).join(', ')}: the
-              reference does not resolve on the server.
+              <a href={resourceHref(r)}>{r.display_name}</a> can’t reach its {missing.map(([n]) => n).join(', ')}: the reference
+              does not resolve on the server.
             </span>
           </li>,
         );

@@ -13,8 +13,8 @@ use tokio::sync::Semaphore;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    config::{ResourceConfig, model_timeout},
-    model::Provider,
+    config::ResourceConfig,
+    model::{Provider, Wire},
 };
 
 #[derive(Clone)]
@@ -23,9 +23,12 @@ pub enum Client {
     Model(Arc<Provider>),
 }
 
+/// Clients by (resource, revision), with the wire a model client was built for.
+type Cache = HashMap<(String, i32), (Client, Option<Wire>)>;
+
 pub struct Shared {
     pub kernel: Kernel,
-    clients: Mutex<HashMap<(String, i32), Client>>,
+    clients: Mutex<Cache>,
     /// Admitted model work: running plus queued (`model_max_concurrency + model_queue_depth`).
     pub queue: Arc<Semaphore>,
     /// Running model calls (`model_max_concurrency`).
@@ -56,7 +59,7 @@ impl Shared {
         })
     }
 
-    /// Client for one revision. Built lazily; pools connect on first use.
+    /// Pool for one SQL or vector revision. Built lazily; pools connect on first use.
     pub async fn client(
         &self,
         resource: &str,
@@ -64,34 +67,82 @@ impl Shared {
         cfg: &ResourceConfig,
     ) -> Result<Client, ApiError> {
         let key = (resource.to_owned(), revision);
-        if let Some(c) = self.lock().get(&key) {
+        if let Some((c, _)) = self.lock().get(&key) {
             return Ok(c.clone());
         }
         let client = match cfg {
             ResourceConfig::Sql(c) => Client::Pool(pool(&self.kernel, &c.database_url)?),
             ResourceConfig::Vector(c) => Client::Pool(pool(&self.kernel, &c.database_url)?),
-            ResourceConfig::Model(m) => Client::Model(Arc::new(
-                Provider::build(m, model_timeout(&self.kernel, m))
-                    .await
-                    .map_err(ApiError::internal)?,
-            )),
+            ResourceConfig::Model(_) => {
+                return Err(ApiError::internal("model clients come from model_client"));
+            }
         };
-        let mut map = self.lock();
-        // A newer revision already cached means this one was retired; serve without caching.
-        let newer = map.keys().any(|(id, rev)| id == resource && *rev > revision);
-        if !newer {
-            map.entry(key).or_insert_with(|| client.clone());
-        }
-        Ok(client)
+        Ok(self.store(key, client, None))
     }
 
-    /// Drop cached clients for a resource after disable or revision. In-flight work keeps its
-    /// own handle and finishes within its deadline; pools close once their connections return.
+    /// Provider for one model revision and the wire it resolved to at admission. A cached
+    /// client built for a different wire (its connection was edited) is replaced.
+    pub async fn model_client(
+        &self,
+        resource: &str,
+        revision: i32,
+        wire: &Wire,
+        timeout: Duration,
+    ) -> Result<Arc<Provider>, ApiError> {
+        let key = (resource.to_owned(), revision);
+        if let Some((Client::Model(p), Some(w))) = self.lock().get(&key)
+            && w == wire
+        {
+            return Ok(p.clone());
+        }
+        let provider =
+            Arc::new(Provider::build(wire, timeout, &self.kernel.config.connection_secrets_dir).await?);
+        match self.store(key, Client::Model(provider.clone()), Some(wire.clone())) {
+            Client::Model(kept) => Ok(kept),
+            Client::Pool(_) => Ok(provider),
+        }
+    }
+
+    /// Cache a client built outside the lock and return the one to use. When a racing build
+    /// already cached one for the same wire (always, for a pool), the first stays and the new
+    /// one is dropped (a pool is closed); a model client built for a different wire replaces it.
+    fn store(&self, key: (String, i32), client: Client, wire: Option<Wire>) -> Client {
+        use std::collections::hash_map::Entry;
+        let (dropped, kept) = {
+            let mut map = self.lock();
+            // A newer revision already cached means this one was retired; serve without caching.
+            if map.keys().any(|(id, rev)| *id == key.0 && *rev > key.1) {
+                return client;
+            }
+            match map.entry(key) {
+                Entry::Occupied(e) if e.get().1 == wire => (client, e.get().0.clone()),
+                Entry::Occupied(mut e) => {
+                    e.insert((client.clone(), wire));
+                    return client;
+                }
+                Entry::Vacant(e) => {
+                    e.insert((client.clone(), wire));
+                    return client;
+                }
+            }
+        };
+        if let Client::Pool(p) = dropped {
+            self.tracker.spawn(async move { p.close().await });
+        }
+        kept
+    }
+
+    /// Drop cached clients for a resource after disable, revision or an edit of its
+    /// connection. In-flight work keeps its own handle and finishes within its deadline; pools
+    /// close once their connections return.
     pub fn retire(&self, resource: &str) {
         let retired: Vec<Client> = {
             let mut map = self.lock();
             let keys: Vec<_> = map.keys().filter(|(id, _)| id == resource).cloned().collect();
-            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            keys.into_iter()
+                .filter_map(|k| map.remove(&k))
+                .map(|(c, _)| c)
+                .collect()
         };
         for client in retired {
             if let Client::Pool(p) = client {
@@ -100,7 +151,7 @@ impl Shared {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, i32), Client>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.clients.lock().unwrap_or_else(|p| p.into_inner())
     }
 }

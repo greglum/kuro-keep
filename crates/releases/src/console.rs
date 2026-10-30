@@ -23,6 +23,7 @@ pub fn runtime_config(kernel: &Kernel) -> serde_json::Value {
         "authBase": format!("{management}/auth"),
         "basePath": c.console_base_path,
         "managementOrigin": management,
+        "managementBasePath": c.console_base_path,
     })
 }
 

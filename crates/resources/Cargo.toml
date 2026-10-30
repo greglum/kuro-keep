@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 kernel.workspace = true
 axum.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["rt"] }
 sqlx.workspace = true
 serde.workspace = true

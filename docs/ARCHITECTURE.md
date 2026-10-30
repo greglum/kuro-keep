@@ -18,7 +18,7 @@ describes.
 | `crates/releases` | Artifact staging, validation, activation, rollback, release-pinned serving, public egress guard |
 | `crates/resources` | SQL, vector and model resources, admission/accounting, SSE, reconciliation, app resource API |
 | `crates/server` | Binary: router assembly, startup checks, bounded shutdown, health/readiness, CLI |
-| `crates/fixtures` | Binary: protocol-faithful local OIDC issuer and deterministic model provider (dev/test only) |
+| `crates/fixtures` | Binary: protocol-faithful local OIDC issuer, deterministic model provider, and OpenAI-compatible provider (dev/test only) |
 | `console/` | Portable operator console (Vite + Preact), also the Workbench app release |
 | `migrations/` | SQLx migrations. `0001` kernel, `1xxx` access/releases, `2xxx` resources |
 | `deploy/` | Dockerfiles, Compose, Caddy, Kubernetes manifests |
@@ -158,6 +158,11 @@ Models: `generate` (SSE) and `embed`. Provider SDK retries are disabled. SSE eve
 (`input_tokens`, `output_tokens`, `cost_micros`, `state`), then exactly one `done` or `error`
 (`code`). `model_timeout_secs` must be below `request_timeout_secs`: embed and search wait for the
 provider inside the request timeout, while a generate stream is bounded by the model deadline.
+
+Connections: a model resource either names a connection (`/api/v1/admin/connections`, which
+holds the protocol, endpoint, region, credential reference and network policy) or keeps inline
+`provider` fields. Routes, presets, the OpenAI-compatible adapter and the egress policy are in
+`CONNECTIONS.md`.
 
 Paid operation lifecycle (all in PostgreSQL, one owner task per request):
 `reserved -> dispatched -> settled | released_no_charge | unresolved`. Reservation is a

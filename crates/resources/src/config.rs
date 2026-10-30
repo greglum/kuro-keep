@@ -72,10 +72,17 @@ pub enum ProviderKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
-    pub provider: ProviderKind,
-    /// Bedrock region. Credentials come from the default chain (the instance role).
+    /// Inline provider (the original form). Exactly one of `provider` and `connection` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    /// A connection id (`/admin/connections`): protocol, endpoint and credential live there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    /// Inline Bedrock region. Credentials come from the default chain (the instance role).
+    #[serde(default)]
     pub region: Option<String>,
-    /// Fixture base URL, operator-configured. Requests never supply destinations.
+    /// Inline fixture base URL, operator-configured. Requests never supply destinations.
+    #[serde(default)]
     pub endpoint: Option<String>,
     pub generate: Option<GenerateModel>,
     pub embed: Option<EmbedModel>,
@@ -248,12 +255,35 @@ fn placeholders(sql: &str) -> Vec<usize> {
     out
 }
 
+/// Connection and resource ids share one form: `^[a-z][a-z0-9-]{1,39}$`.
+pub fn is_connection_id(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some('a'..='z'))
+        && (2..=40).contains(&s.len())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
     if c.generate.is_none() && c.embed.is_none() {
         return Err(bad("a model resource needs generate or embed"));
     }
-    match c.provider {
-        ProviderKind::Bedrock => {
+    match (c.provider, &c.connection) {
+        (None, Some(id)) => {
+            // The connection's existence and capabilities are checked against the database
+            // when the revision is saved (`connection::check_resource`).
+            if !is_connection_id(id) {
+                return Err(bad("connection must be a connection id"));
+            }
+            if c.region.is_some() || c.endpoint.is_some() {
+                return Err(bad("a resource with a connection takes no region or endpoint"));
+            }
+        }
+        (Some(_), Some(_)) | (None, None) => {
+            return Err(bad(
+                "a model resource needs exactly one of provider and connection",
+            ));
+        }
+        (Some(ProviderKind::Bedrock), None) => {
             let region = c.region.as_deref().unwrap_or("");
             if region.is_empty()
                 || !region
@@ -263,18 +293,13 @@ fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
                 return Err(bad("bedrock needs a region"));
             }
         }
-        ProviderKind::HttpFixture => {
-            let url = c
+        (Some(ProviderKind::HttpFixture), None) => {
+            // Checked as a private network: local hosts pass, link-local and metadata never do.
+            let endpoint = c
                 .endpoint
                 .as_deref()
-                .and_then(|e| url::Url::parse(e).ok())
                 .ok_or_else(|| bad("http_fixture needs an endpoint URL"))?;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
-                return Err(bad("endpoint must be http(s) without credentials"));
-            }
+            crate::egress::check_url(endpoint, true).map_err(|e| bad(e.0))?;
         }
     }
     if let Some(e) = &c.embed

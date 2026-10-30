@@ -20,6 +20,11 @@ pub struct Config {
     pub console_dir: PathBuf,
     #[serde(default = "default_base_path")]
     pub console_base_path: String,
+    /// The only directory whose files a connection may use as a credential (`file:` refs).
+    /// Connections reach operator-chosen hosts, so their secrets are scoped away from the
+    /// control database and OIDC secrets. Environment refs must be `env:MW_CONN_*`.
+    #[serde(default = "default_connection_secrets_dir")]
+    pub connection_secrets_dir: PathBuf,
     pub origins: Vec<OriginConfig>,
     #[serde(default)]
     pub trusted_proxies: Vec<IpNet>,
@@ -166,6 +171,10 @@ fn default_base_path() -> String {
     "/".into()
 }
 
+fn default_connection_secrets_dir() -> PathBuf {
+    "/etc/middleware/connections".into()
+}
+
 fn default_scopes() -> Vec<String> {
     vec!["openid".into(), "email".into()]
 }
@@ -236,6 +245,9 @@ impl Config {
         }
         if !self.console_base_path.starts_with('/') || !self.console_base_path.ends_with('/') {
             return invalid("console_base_path must start and end with '/'".into());
+        }
+        if !self.connection_secrets_dir.is_absolute() {
+            return invalid("connection_secrets_dir must be an absolute path".into());
         }
         let local_issuer = self.dev_insecure_cookies && self.oidc.issuer.starts_with("http://");
         if !self.oidc.issuer.starts_with("https://") && !local_issuer {
