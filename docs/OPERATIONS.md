@@ -101,7 +101,13 @@ or with `middleware release-activate`.
 a schema change. Each run writes `middleware backup`, checks it with `middleware verify-backup`,
 uploads the three files to `s3://<bucket>/backups/<UTC stamp>/` create-only (`If-None-Match: *`;
 the host cannot replace or delete objects) with SHA-256 checksums S3 verifies, then writes the
-`BackupSucceeded` metric. Sets live 21 days, then 21 more as noncurrent versions.
+`BackupSucceeded` metric. Sets live 21 days, then 21 more as noncurrent versions. The script runs as
+root over files the container writes, so root never opens the set on the host: it reads each file
+through the container (`cat` as the container user, so a symlink resolves inside the container,
+never to a host file) into a root-only directory under `state/`, and checks, hashes and uploads
+only that copy, capped at half the data volume's free space (at most 8 GiB per file). It keeps the two newest local sets by deleting only real directories named
+exactly like a stamp, passed NUL-separated. The script stops itself after 30 minutes
+(`timeout`), so a hung run cannot hold the promotion lock.
 
 Freshness: the deployment's backup-freshness alarm (on the `BackupSucceeded` metric) emails when no verified set arrived
 in two days. To check by hand: `systemctl status mw-backup.timer mw-backup.service` on the host,

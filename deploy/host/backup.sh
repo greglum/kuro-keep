@@ -10,6 +10,13 @@
 # site.env must set BACKUP_BUCKET and BACKUP_REGION.
 set -euo pipefail
 
+# A hung dump, container read or upload must not hold the promotion lock forever: the whole run
+# stops after 30 minutes. Kept here, not in the systemd unit, so changing it ships with a release
+# instead of replacing the instance (user data changes replace it).
+if [[ -z ${MW_BACKUP_DEADLINE:-} ]]; then
+  MW_BACKUP_DEADLINE=1 exec timeout --kill-after=60 30m bash "$0" "$@"
+fi
+
 ROOT=/srv/middleware
 die() { echo "backup: $*" >&2; exit 1; }
 setting() { sed -n "s/^$1=//p" "$ROOT/site.env" | tail -n1; }
@@ -25,28 +32,50 @@ fi
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 in_container=/var/lib/middleware/backups/$stamp
-local_dir=$ROOT/data/backups/$stamp
 compose=(docker compose --project-directory "$ROOT" -f "$ROOT/current/compose.yaml")
 
 # The single quotes are intended: "$1" expands inside the container's shell, not here.
 # shellcheck disable=SC2016
 "${compose[@]}" exec -T middleware sh -c \
-  'middleware backup "$1" && middleware verify-backup "$1"' sh "$in_container" \
+  'middleware backup "$1" && middleware verify-backup "$1"' sh "$in_container" </dev/null \
   || die "backup or its verification failed; nothing uploaded"
 
+# The container user writes the set, so on the host any of its files could be a symlink to a
+# root-only host file by the time root reads it. Root therefore never opens the set on the
+# host: each file is read through the container (`cat` runs as the container user, so a symlink
+# resolves inside the container's filesystem and its permissions) into a root-only directory,
+# and only that copy is checked, hashed and uploaded. The copy sits on the data volume, not
+# /tmp, because artifacts.tar can be larger than the tmpfs.
+# The container controls what `cat` returns (a link to /dev/zero reads forever), so each copy is
+# capped at half the free space on the data volume, at most 8 GiB, and refused when it is larger.
+copy=$(mktemp -d "$ROOT/state/backup-upload.XXXXXX")
+trap 'rm -rf -- "$copy"' EXIT
 for f in recovery-manifest.json control.dump artifacts.tar; do
-  [[ -s $local_dir/$f ]] || die "missing $local_dir/$f"
-  sum=$(openssl dgst -sha256 -binary "$local_dir/$f" | base64)
+  avail=$(df --output=avail -B1 "$copy" | tail -n1)
+  cap=$(( avail / 2 < 8589934592 ? avail / 2 : 8589934592 ))
+  if ! "${compose[@]}" exec -T middleware cat -- "$in_container/$f" </dev/null \
+    | head -c $((cap + 1)) >"$copy/$f"; then
+    (( $(stat -c %s "$copy/$f") <= cap )) || die "$f is larger than $cap bytes; nothing more uploaded"
+    die "cannot read $f through the container"
+  fi
+  (( $(stat -c %s "$copy/$f") <= cap )) || die "$f is larger than $cap bytes; nothing more uploaded"
+  [[ -s $copy/$f ]] || die "$f is empty"
+  sum=$(openssl dgst -sha256 -binary "$copy/$f" | base64)
   got=$(aws s3api put-object --region "$region" --bucket "$bucket" \
-    --key "backups/$stamp/$f" --body "$local_dir/$f" --if-none-match '*' \
+    --key "backups/$stamp/$f" --body "$copy/$f" --if-none-match '*' \
     --checksum-algorithm SHA256 --checksum-sha256 "$sum" \
     --query ChecksumSHA256 --output text) || die "upload of $f failed"
   [[ $got == "$sum" ]] || die "S3 checksum for $f is $got, expected $sum"
+  rm -f -- "$copy/$f"
 done
 
 aws cloudwatch put-metric-data --region "$region" --namespace Middleware \
   --metric-name BackupSucceeded --value 1 || die "uploaded, but the freshness metric failed"
 
-# Keep the two newest sets on the host; S3 holds the history.
-find "$ROOT/data/backups" -mindepth 1 -maxdepth 1 -type d | sort | head -n -2 | xargs -r rm -rf --
+# Keep the two newest sets on the host; S3 holds the history. The container user can create
+# entries here, so only real directories (not symlinks) named exactly like a stamp are pruned,
+# and names travel NUL-separated so none can be split into another path.
+find "$ROOT/data/backups" -mindepth 1 -maxdepth 1 -type d \
+  -name '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z' -print0 \
+  | sort -z | head -z -n -2 | xargs -0r rm -rf --
 echo "backup: s3://$bucket/backups/$stamp verified and uploaded"
