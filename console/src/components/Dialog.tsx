@@ -36,7 +36,10 @@ export function Dialog({
       aria-labelledby={titleId}
       onClose={() => {
         onClose();
-        if (openerRef.current instanceof HTMLElement) openerRef.current.focus();
+        // The opener can be gone (its row was removed); land on the page heading instead.
+        const opener = openerRef.current;
+        if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+        else document.querySelector<HTMLElement>('main h1')?.focus();
       }}
     >
       <h2 id={titleId}>{title}</h2>

@@ -1,10 +1,10 @@
 import { useState } from 'preact/hooks';
-import { request, type Page as ListPage } from '../lib/api.ts';
+import { request, requestAll } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
-import type { Corpus, Resource, ResourceKind } from '../lib/types.ts';
+import { credentialsOf, type Corpus, type Resource, type ResourceKind } from '../lib/types.ts';
 import { Page, Section, SubNav } from '../components/Page.tsx';
-import { ActionStatus, Empty, Show } from '../components/State.tsx';
-import { Dialog } from '../components/Dialog.tsx';
+import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
+import { InlineConfirm } from '../components/Controls.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
 
 const KINDS: { id: ResourceKind; label: string; intro: string }[] = [
@@ -30,12 +30,10 @@ export function ResourcesView({ route }: { route: string[] }) {
 }
 
 function KindList({ kind }: { kind: ResourceKind }) {
-  const [list, reload] = useLoad(`resources-${kind}`, (signal) =>
-    request<ListPage<Resource>>('/admin/resources', { signal, query: { kind, limit: 200 } }),
-  );
+  const [list, reload] = useLoad(`resources-${kind}`, (signal) => requestAll<Resource>('/admin/resources', { signal }));
   return (
     <>
-      <Section title="Registered">
+      <Section title="Registered" panel={false}>
         <Show load={list} label="Loading resources">
           {(page) => {
             const items = page.items.filter((r) => r.kind === kind);
@@ -55,15 +53,17 @@ function KindList({ kind }: { kind: ResourceKind }) {
           }}
         </Show>
       </Section>
-      <Section title="Add a resource">
+      <details class="disclosure">
+        <summary>Add a {kind.toUpperCase()} resource</summary>
         <ResourceForm kind={kind} onDone={reload} />
-      </Section>
+      </details>
     </>
   );
 }
 
 function ResourceCard({ resource: r, onChange }: { resource: Resource; onChange: () => void }) {
   const [editing, setEditing] = useState(false);
+  const [saved, setSaved] = useState('');
   const [toggle, runToggle] = useAction(
     (enabled: boolean) =>
       request<Resource>(`/admin/resources/${encodeURIComponent(r.id)}`, { method: 'PATCH', body: { enabled } }),
@@ -86,51 +86,80 @@ function ResourceCard({ resource: r, onChange }: { resource: Resource; onChange:
           <dt>Operations</dt>
           <dd>{r.capabilities.length ? r.capabilities.map((c) => <code key={c}>{c} </code>) : 'None'}</dd>
         </div>
-        {r.credentials &&
-          Object.entries(r.credentials).map(([name, c]) => (
-            <div key={name}>
-              <dt>Credential {name}</dt>
-              <dd>
-                <code>{c.ref}</code>{' '}
-                <span class={`badge ${c.set ? 'badge-ok' : 'badge-bad'}`}>{c.set ? 'Resolves' : 'Missing'}</span>
-              </dd>
-            </div>
-          ))}
+        {credentialsOf(r).map(([name, c]) => (
+          <div key={name}>
+            <dt>{name === 'database_url' ? 'Database' : name}</dt>
+            <dd>
+              <code>{c.ref}</code>{' '}
+              <span class={`badge ${c.set ? 'badge-ok' : 'badge-bad'}`}>{c.set ? 'Resolves' : 'Does not resolve'}</span>
+            </dd>
+          </div>
+        ))}
       </dl>
       {r.kind === 'vector' && <Corpora resourceId={r.id} />}
       <div class="form-actions">
-        <button type="button" class="button button-small" onClick={() => setEditing(true)}>
-          New revision
-        </button>
         <button
           type="button"
           class="button button-small"
-          disabled={toggle.status === 'pending'}
-          onClick={() => void runToggle(!r.enabled)}
+          aria-expanded={editing}
+          aria-controls={`rev-${r.id}`}
+          onClick={() => {
+            setSaved('');
+            setEditing(!editing);
+          }}
         >
-          {r.enabled ? 'Disable' : 'Enable'}
+          {editing ? 'Close' : 'New revision'}
+          <span class="visually-hidden"> of {r.display_name}</span>
         </button>
+        {r.enabled ? (
+          <InlineConfirm
+            label={
+              <>
+                Disable<span class="visually-hidden"> {r.display_name}</span>
+              </>
+            }
+            confirm="Disable"
+            busy={toggle.status === 'pending'}
+            onConfirm={() => void runToggle(false)}
+          >
+            New work is refused.
+          </InlineConfirm>
+        ) : (
+          <button
+            type="button"
+            class="button button-small"
+            disabled={toggle.status === 'pending'}
+            onClick={() => void runToggle(true)}
+          >
+            Enable<span class="visually-hidden"> {r.display_name}</span>
+          </button>
+        )}
       </div>
       {!r.enabled && <p class="small">Disabled resources refuse new work. Requests already running keep their deadline.</p>}
       <ActionStatus state={toggle} pending="Saving" />
-      <Dialog open={editing} title={`New revision of ${r.id}`} onClose={() => setEditing(false)}>
-        <ResourceForm
-          kind={r.kind}
-          existing={r}
-          onDone={() => {
-            setEditing(false);
-            onChange();
-          }}
-          onCancel={() => setEditing(false)}
-        />
-      </Dialog>
+      <Announce text={saved} />
+      {editing && (
+        <div id={`rev-${r.id}`} class="card-form">
+          <h4 class="card-form-title">New revision</h4>
+          <ResourceForm
+            kind={r.kind}
+            existing={r}
+            onDone={(rev) => {
+              setEditing(false);
+              setSaved(`Saved revision ${rev}. New requests use it.`);
+              onChange();
+            }}
+            onCancel={() => setEditing(false)}
+          />
+        </div>
+      )}
     </article>
   );
 }
 
 function Corpora({ resourceId }: { resourceId: string }) {
   const [list] = useLoad(`corpora-${resourceId}`, (signal) =>
-    request<ListPage<Corpus>>(`/admin/resources/${encodeURIComponent(resourceId)}/corpora`, { signal }),
+    request<{ items: Corpus[] }>(`/admin/resources/${encodeURIComponent(resourceId)}/corpora`, { signal }),
   );
   return (
     <details class="corpora">
@@ -154,13 +183,13 @@ function Corpora({ resourceId }: { resourceId: string }) {
                   {page.items.map((c) => (
                     <tr key={c.id}>
                       <th scope="row">
-                        {c.name ?? c.id} {c.name && <code class="dim">{c.id}</code>}
+                        {c.title ?? c.id} {c.title && <code class="dim">{c.id}</code>}
                       </th>
                       <td>
                         <code>{c.embedding_model}</code> <span class="dim">{c.model_version}</span>
                       </td>
                       <td>{c.dimension}</td>
-                      <td>{c.document_count ?? ''}</td>
+                      <td>{c.documents ?? ''}</td>
                     </tr>
                   ))}
                 </tbody>

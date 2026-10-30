@@ -1,0 +1,56 @@
+/** Release list reading shared by the overview and an app's page. */
+import { request, requestAll, type Page } from '../lib/api.ts';
+import type { Release } from '../lib/types.ts';
+
+export interface ReleaseList {
+  items: Release[];
+  active_release: string | null;
+  release_version: number;
+}
+
+export const stateLabel: Record<Release['state'], string> = {
+  staged: 'Staged',
+  validated: 'Ready',
+  retired: 'Retired',
+  rejected: 'Rejected',
+};
+
+const appPath = (appId: string) => `/admin/apps/${encodeURIComponent(appId)}`;
+
+/** Every upload, newest first, with the app's active release and version as the first page read them. */
+export async function loadReleases(appId: string, signal: AbortSignal): Promise<{ data: ReleaseList; requestId: string }> {
+  const head: Omit<ReleaseList, 'items'>[] = [];
+  const all = await requestAll<Release, ReleaseList & Page<Release>>(`${appPath(appId)}/releases`, { signal }, (page) => {
+    if (head.length === 0) head.push({ active_release: page.active_release, release_version: page.release_version });
+  });
+  const first = head[0] ?? { active_release: null, release_version: 0 };
+  return { data: { ...first, items: all.data.items }, requestId: all.requestId };
+}
+
+export function activeOf(list: ReleaseList): Release | undefined {
+  return list.items.find((r) => r.release === list.active_release);
+}
+
+/** Older than the active release: activating it is a rollback. */
+export function isRollback(list: ReleaseList, r: Release): boolean {
+  const active = activeOf(list);
+  return Boolean(active?.created_at && r.created_at && r.created_at < active.created_at);
+}
+
+/** The newest validated release that is newer than the live one: the next thing to publish. */
+export function readyRelease(list: ReleaseList): Release | null {
+  const active = activeOf(list);
+  return list.items
+    .filter((r) => r.state === 'validated' && r.release && r.release !== list.active_release)
+    .filter((r) => !active?.created_at || (r.created_at ?? 0) > active.created_at)
+    .reduce<Release | null>((best, r) => (!best || (r.created_at ?? 0) > (best.created_at ?? 0) ? r : best), null);
+}
+
+/** Activation carries the version the list was read at, so two operators cannot overwrite each other. */
+export function activate(appId: string, release: string, expected_version: number) {
+  return request<unknown>(`${appPath(appId)}/activate`, { method: 'POST', body: { release, expected_version } });
+}
+
+export function retire(appId: string, release: string) {
+  return request<Release>(`${appPath(appId)}/releases/${encodeURIComponent(release)}/retire`, { method: 'POST' });
+}

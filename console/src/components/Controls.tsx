@@ -1,0 +1,156 @@
+/**
+ * Small controls shared by several views: copy to clipboard, and a two-step inline confirmation
+ * for changes that can be undone (activate, roll back). Changes that cannot be undone use Dialog.
+ */
+import type { ComponentChildren } from 'preact';
+import { useEffect, useId, useRef, useState } from 'preact/hooks';
+import { ago, isoOf, when } from '../lib/format.ts';
+
+export function CopyButton({ text, label, small = true }: { text: string; label: string; small?: boolean }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  useEffect(() => {
+    if (state === 'idle') return;
+    const t = setTimeout(() => setState('idle'), 2000);
+    return () => clearTimeout(t);
+  }, [state]);
+  return (
+    <>
+      <button
+        type="button"
+        class={`button${small ? ' button-small' : ''}`}
+        onClick={() =>
+          navigator.clipboard.writeText(text).then(
+            () => setState('copied'),
+            () => setState('failed'),
+          )
+        }
+      >
+        {state === 'copied' ? 'Copied' : label}
+      </button>
+      <span class="visually-hidden" role="status">
+        {state === 'copied' ? 'Copied to the clipboard' : state === 'failed' ? 'The browser blocked the clipboard' : ''}
+      </span>
+    </>
+  );
+}
+
+/** Controls in a row that can take focus back when the one that had it goes away. */
+const FOCUSABLE = 'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled)';
+
+/**
+ * First press arms the action, second press runs it. Escape or Cancel disarms. Focus moves to the
+ * confirm button, which the confirm text describes, so Enter or Space confirms without hunting
+ * for it. After confirming, the confirm button stays until the action stops being busy; then
+ * focus returns to the opener, or to the row's next control if the opener stays disabled. A row
+ * that goes away with the change leaves focus to the view's own announcement.
+ */
+export function InlineConfirm({
+  label,
+  confirm,
+  onConfirm,
+  busy,
+  disabled,
+  children,
+}: {
+  label: ComponentChildren;
+  confirm: ComponentChildren;
+  onConfirm: () => void;
+  busy?: boolean;
+  disabled?: boolean;
+  children?: ComponentChildren;
+}) {
+  const [phase, setPhase] = useState<'idle' | 'armed' | 'sent'>('idle');
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const openerRef = useRef<HTMLButtonElement>(null);
+  const rowRef = useRef<Element | null>(null);
+  const textId = useId();
+  const restore = () =>
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active && active !== document.body && active.isConnected) return;
+      const opener = openerRef.current;
+      if (opener?.isConnected && !opener.disabled) {
+        opener.focus();
+        return;
+      }
+      const row = rowRef.current;
+      if (row?.isConnected) row.querySelector<HTMLElement>(FOCUSABLE)?.focus();
+    });
+  useEffect(() => {
+    if (phase === 'armed') confirmRef.current?.focus();
+  }, [phase]);
+  useEffect(() => {
+    if (phase !== 'sent' || busy) return;
+    setPhase('idle');
+    restore();
+  }, [phase, busy]);
+  if (phase === 'idle')
+    return (
+      <button
+        ref={openerRef}
+        type="button"
+        class="button button-small"
+        disabled={disabled || busy}
+        onClick={() => setPhase('armed')}
+      >
+        {label}
+      </button>
+    );
+  const disarm = () => {
+    setPhase('idle');
+    restore();
+  };
+  const onEscape = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && phase === 'armed') disarm();
+  };
+  const sent = phase === 'sent';
+  return (
+    <span class="confirm">
+      {children && (
+        <span class="confirm-text" id={textId}>
+          {children}
+        </span>
+      )}
+      <button
+        ref={confirmRef}
+        type="button"
+        class="button button-small button-primary"
+        aria-describedby={children ? textId : undefined}
+        aria-disabled={sent || undefined}
+        onKeyDown={onEscape}
+        onClick={() => {
+          if (sent) return;
+          rowRef.current = confirmRef.current?.closest('tr, li') ?? confirmRef.current?.parentElement?.parentElement ?? null;
+          setPhase('sent');
+          onConfirm();
+        }}
+      >
+        {sent ? label : confirm}
+      </button>
+      {!sent && (
+        <button type="button" class="button button-small button-quiet" onKeyDown={onEscape} onClick={disarm}>
+          Cancel
+        </button>
+      )}
+    </span>
+  );
+}
+
+/** Relative time ("5 minutes ago") with the exact time as its title and machine value. */
+export function Time({ value }: { value: string | number | null | undefined }) {
+  if (value == null || value === '') return null;
+  return (
+    <time dateTime={isoOf(value)} title={when(value)}>
+      {ago(value)}
+    </time>
+  );
+}
+
+/** Ctrl+Enter or Cmd+Enter in a textarea submits its form, as in most chat and query tools. */
+export function submitOnModEnter(e: KeyboardEvent): void {
+  if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey)) return;
+  const form = (e.currentTarget as HTMLElement | null)?.closest('form');
+  if (!form) return;
+  e.preventDefault();
+  form.requestSubmit();
+}

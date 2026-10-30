@@ -1,6 +1,7 @@
 import { useState } from 'preact/hooks';
 import type { AppResource } from '../lib/types.ts';
 import { Empty } from '../components/State.tsx';
+import { submitOnModEnter } from '../components/Controls.tsx';
 import { StreamView } from './StreamView.tsx';
 import { useStream } from './useStream.ts';
 
@@ -56,7 +57,7 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
     <>
       <h2>Generate text</h2>
       <p class="small">
-        Each run is a new paid call with its own idempotency key. A stopped or broken answer is not resumed or retried.
+        Each run is a new paid call. A stopped or broken answer is kept as it arrived; it is not resumed or retried.
       </p>
       <form
         class="form"
@@ -69,15 +70,18 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
           });
         }}
       >
-        <ModelSelect models={models} value={selected} onChange={setModel} />
         <label class="field">
           <span>Prompt</span>
-          <textarea name="prompt" rows={5} required maxLength={20000} />
+          <textarea name="prompt" rows={5} required maxLength={20000} onKeyDown={submitOnModEnter} aria-describedby="gen-keys" />
+          <small id="gen-keys">Ctrl+Enter or ⌘+Enter runs it.</small>
         </label>
-        <MaxTokens />
+        <div class="form-row">
+          <ModelSelect models={models} value={selected} onChange={setModel} />
+          <MaxTokens />
+        </div>
         <div class="form-actions">
           <button class="button button-primary" type="submit" disabled={busy}>
-            Generate
+            {busy ? 'Generating…' : 'Generate'}
           </button>
           {busy && (
             <button class="button" type="button" onClick={cancel}>

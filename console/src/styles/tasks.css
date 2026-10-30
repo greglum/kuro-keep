@@ -1,0 +1,241 @@
+/* Task surfaces: upload, grant form, unresolved charges, resource cards and the dialog. */
+
+/* Upload. The file input covers the zone, so clicks and drops both land on it. */
+.upload {
+  margin-bottom: calc(var(--stack-y) * 1.5);
+}
+.dropzone {
+  position: relative;
+  display: grid;
+  gap: 0.25rem;
+  padding: 1.25rem 1.5rem;
+  border: 1.5px dashed var(--input);
+  border-radius: var(--card-radius);
+  background: var(--card);
+  cursor: pointer;
+  transition: border-color var(--duration-fast) var(--ease-out);
+}
+.dropzone:hover,
+.dropzone.is-over {
+  border-color: var(--primary);
+}
+.dropzone:focus-within {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+.dropzone.is-busy {
+  cursor: progress;
+}
+.dropzone-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: inherit;
+}
+.dropzone-title {
+  font-weight: 600;
+  color: var(--primary);
+}
+.dropzone-sub {
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+}
+.progress-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin-top: 0.75rem;
+}
+.progress-line progress {
+  flex: 1 1 12rem;
+}
+
+/* Grant form. */
+.grant-form {
+  max-width: none;
+}
+.goals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.goals > legend {
+  margin-bottom: 0.5rem;
+}
+.goal {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0 1rem 0 0.875rem;
+  border: 1px solid var(--border);
+  border-radius: 980px;
+  cursor: pointer;
+  font-size: 0.875rem;
+}
+.goal:hover {
+  border-color: var(--input);
+}
+.goal:has(input:checked) {
+  border-color: var(--primary);
+  color: var(--foreground);
+  font-weight: 500;
+}
+.goal-help {
+  margin: -0.25rem 0 0;
+}
+.grant-submit {
+  gap: 0.5rem 1rem;
+}
+.grant-summary {
+  color: var(--muted-foreground);
+}
+.grant-summary p {
+  margin: 0;
+}
+.grant-summary ul {
+  margin: 0.25rem 0 0.5rem;
+  padding-left: 1.25rem;
+  color: var(--foreground);
+}
+
+/* Unresolved charges. */
+.ops {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.op {
+  padding: 1rem 1.25rem;
+  border-radius: var(--card-radius);
+  background: var(--card);
+  box-shadow: var(--shadow-sm);
+  border-left: 3px solid var(--destructive);
+}
+.op-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+  margin-bottom: 0.5rem;
+}
+.op-title {
+  margin: 0;
+  font-weight: 500;
+}
+.op-meta {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+}
+.op-amount {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.reconcile {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+/* Resource cards. */
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  gap: 1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.card {
+  height: 100%;
+  padding: 1.25rem;
+  border-radius: var(--card-radius);
+  background: var(--card);
+  box-shadow: var(--shadow-sm);
+}
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+  align-items: start;
+}
+.card-form {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+.card-form-title {
+  margin-bottom: 0.75rem;
+}
+.facts {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+}
+.facts div {
+  display: grid;
+  grid-template-columns: minmax(7rem, auto) 1fr;
+  gap: 0.75rem;
+}
+.facts dt {
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+}
+.facts dd {
+  margin: 0;
+}
+.facts-inline {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+.facts-inline div {
+  grid-template-columns: 1fr;
+  gap: 0.125rem;
+}
+.corpora {
+  margin: 0.75rem 0;
+}
+.corpora summary {
+  cursor: pointer;
+  min-height: 2.75rem;
+  display: flex;
+  align-items: center;
+}
+.pager {
+  justify-content: flex-end;
+}
+
+/* Native dialog, kept for changes that cannot be undone. */
+.dialog {
+  overscroll-behavior: contain;
+  width: min(32rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+  padding: 1.5rem;
+  border: 0;
+  border-radius: var(--card-radius);
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: var(--shadow-md);
+}
+.dialog::backdrop {
+  background: rgb(0 0 0 / 0.5);
+}
+
+@media (max-width: 40rem) {
+  .facts div {
+    grid-template-columns: 1fr;
+    gap: 0.125rem;
+  }
+  .field-narrow {
+    max-width: none;
+  }
+}

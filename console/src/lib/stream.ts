@@ -7,11 +7,11 @@
 import { apiUrl, errorFrom, idempotencyKey, mutationHeaders } from './api.ts';
 
 export interface StreamUsage {
-  input_tokens?: number;
-  output_tokens?: number;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
   /** reserved, dispatched, settled, released_no_charge or unresolved. */
-  billing_state?: string;
-  cost_micros?: number;
+  state?: string;
+  cost_micros?: number | null;
 }
 
 export interface StreamState {
@@ -73,9 +73,16 @@ function json(data: string): Record<string, unknown> {
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
+/** `POST /models/{resource}/generate`. The system prompt is top level; messages are user or assistant. */
+export interface GenerateBody {
+  system?: string;
+  messages: { role: 'user' | 'assistant'; content: string }[];
+  max_tokens: number;
+}
+
 export async function streamGenerate(
   resource: string,
-  body: { messages: { role: string; content: string }[]; max_tokens: number },
+  body: GenerateBody,
   signal: AbortSignal,
   onUpdate: (s: StreamState) => void,
 ): Promise<StreamState> {

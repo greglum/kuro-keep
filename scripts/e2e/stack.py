@@ -202,7 +202,8 @@ def sign_in(origin: str, subject: str, *, app: bool = False) -> Session:
     # limits.login_starts_burst for the same reason.
     for _ in range(6):
         p = subprocess.run(args, capture_output=True, text=True, timeout=60)  # noqa: S603 - fixed local script
-        if p.returncode == 0 or "did not redirect" not in p.stderr:
+        # The callback shares the per-client sign-in bucket, so it can be refused (503) too.
+        if p.returncode == 0 or not any(m in p.stderr for m in ("did not redirect", "HTTP 503")):
             break
         time.sleep(3)
     if p.returncode != 0:

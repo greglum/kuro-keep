@@ -8,7 +8,9 @@ function asApiError(err: unknown): ApiError {
   return new ApiError(0, 'unavailable', 'Something went wrong while reading the answer. Try again.', '');
 }
 
-/** Load data once per `key`, with a reload. Aborts the previous load when the key changes. */
+/** Load data once per `key`, with a reload. Aborts the previous load when the key changes. A reload
+ *  of the same key keeps showing the current data until the new answer arrives, so forms and
+ *  notices on the page survive it. */
 export function useLoad<T>(
   key: string,
   fn: (signal: AbortSignal) => Promise<{ data: T; requestId: string }>,
@@ -16,12 +18,15 @@ export function useLoad<T>(
   const [state, setState] = useState<Load<T>>({ status: 'loading' });
   const [tick, setTick] = useState(0);
   const fnRef = useRef(fn);
+  const keyRef = useRef(key);
   useLayoutEffect(() => {
     fnRef.current = fn;
   });
   useEffect(() => {
     const ctrl = new AbortController();
-    setState({ status: 'loading' });
+    const sameKey = keyRef.current === key;
+    keyRef.current = key;
+    setState((s) => (sameKey && s.status === 'ok' ? s : { status: 'loading' }));
     fnRef.current(ctrl.signal).then(
       (r) => {
         if (!ctrl.signal.aborted) setState({ status: 'ok', data: r.data, requestId: r.requestId });

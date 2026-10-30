@@ -21,7 +21,18 @@ export interface App {
   public_url?: string;
 }
 
-export type ReleaseState = 'staged' | 'validated' | 'active' | 'retired' | 'rejected';
+/** Upload states. The live release is `apps.active_release`, not a state: it stays `validated`. */
+export type ReleaseState = 'staged' | 'validated' | 'retired' | 'rejected';
+
+/** `POST /admin/apps/{app}/releases` answers 201 with this; a rejected archive is an error instead. */
+export interface StagedRelease {
+  app: string;
+  release: string;
+  state: 'validated';
+  file_count: number;
+  unpacked_bytes: number;
+  archive_sha256: string;
+}
 
 /** One upload as `GET /admin/apps/{app}/releases` lists it. Times are Unix seconds. */
 export interface Release {
@@ -29,6 +40,7 @@ export interface Release {
   /** Null only when a rejected archive named no readable release id. */
   release: string | null;
   state: ReleaseState;
+  /** True for the app's active release. */
   active?: boolean;
   created_at?: number | null;
   validated_at?: number | null;
@@ -55,18 +67,29 @@ export interface Resource {
   display_name: string;
   enabled: boolean;
   current_revision: number;
+  /** Derived by the server from the config. */
   capabilities: string[];
+  /** Redacted: a `database_url` reference comes back as `{ref, set}`, never its value. */
   config?: Record<string, unknown>;
-  credentials?: Record<string, CredentialView>;
+}
+
+/** Credential references inside a redacted config, with whether each resolves on the server. */
+export function credentialsOf(r: Resource): [string, CredentialView][] {
+  return Object.entries(r.config ?? {}).flatMap(([k, v]) =>
+    v && typeof v === 'object' && 'ref' in v && 'set' in v ? [[k, v as CredentialView]] : [],
+  );
 }
 
 export interface Corpus {
   id: string;
-  name?: string;
+  title?: string;
+  /** The model resource that embeds this corpus's queries; search needs `model.embed` on it. */
+  embedding_resource: string;
   embedding_model: string;
   model_version: string;
   dimension: number;
-  document_count?: number;
+  documents?: number;
+  chunks?: number;
 }
 
 export interface Principal {
@@ -89,75 +112,74 @@ export interface Grant {
   granted_at?: string;
 }
 
-export interface CorpusGrant {
-  principal_id: string;
-  resource_id: string;
-  corpus_id: string;
-  granted_at?: string;
-}
-
+/** One request's metadata. `outcome` is `ok` or an error code such as `forbidden`. */
 export interface RequestRecord {
   id: string;
-  at: string;
+  started_at: string;
   app_id?: string | null;
   release?: string | null;
   principal_id?: string | null;
-  route?: string;
-  status: number;
-  latency_ms?: number;
   resource_id?: string | null;
+  resource_revision?: number | null;
   operation?: string | null;
+  outcome: string;
+  duration_ms?: number | null;
   billing_state?: string | null;
 }
 
+/** One app's budget period: its limits beside what is settled, open and unresolved. */
 export interface UsageRow {
   app_id: string;
-  requests: number;
-  input_tokens: number;
-  output_tokens: number;
-  settled_micros: number;
-  reserved_micros: number;
-  unresolved_micros: number;
-}
-
-export interface Usage {
-  period: { start: string; end: string };
-  apps: UsageRow[];
+  period: string;
+  token_limit: number | null;
+  cost_limit_micros: number | null;
+  max_concurrent: number | null;
+  settled_tokens: number;
+  settled_cost_micros: number;
+  open_tokens: number;
+  unresolved_tokens: number;
+  unresolved_count: number;
 }
 
 export interface Budget {
   app_id: string;
-  max_requests: number | null;
-  max_concurrency: number | null;
-  max_tokens: number | null;
-  max_cost_micros: number | null;
+  token_limit: number;
+  cost_limit_micros: number | null;
+  max_concurrent: number;
+  period?: string;
+  updated_at?: string;
 }
 
+/** A paid operation, keyed by its request ID. Estimates are what admission reserved. */
 export interface PaidOperation {
-  id: string;
   request_id: string;
   app_id: string;
   resource_id: string;
   operation: string;
   state: string;
-  reserved_micros: number;
-  created_at: string;
+  principal_id?: string | null;
+  est_tokens?: number | null;
+  est_cost_micros?: number | null;
+  reserved_at?: string | null;
+  dispatched_at?: string | null;
+  unresolved_reason?: string | null;
 }
 
 export interface AuditEvent {
   id: number;
   at: string;
-  actor_principal: string | null;
+  actor: string | null;
   action: string;
   target_kind: string;
   target_id: string;
-  outcome: 'success' | 'refused' | 'failed';
+  outcome: 'success' | 'refused';
   request_id: string | null;
 }
 
 export interface Preview {
   url: string;
-  expires_at?: string;
+  /** Seconds until the one-time link expires. */
+  expires_in: number;
 }
 
 /* App mode. */

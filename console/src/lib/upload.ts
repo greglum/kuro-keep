@@ -1,6 +1,7 @@
 /**
  * Release upload. XHR, not fetch, because only XHR reports upload progress. The body is the raw
- * archive; the server stages and validates it and answers with the release record.
+ * archive; the server stages and validates it and answers 201 with a StagedRelease. An archive it
+ * rejects comes back as an error envelope, never as a 2xx body.
  */
 import { ApiError, apiUrl, mutationHeaders } from './api.ts';
 

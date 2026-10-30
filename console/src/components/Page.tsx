@@ -4,7 +4,19 @@ import { href } from '../lib/router.ts';
 
 /** One h1 per view. Focus moves to it when the view changes, so keyboard and screen reader
  *  users land on the new content. */
-export function Page({ title, intro, children }: { title: string; intro?: ComponentChildren; children: ComponentChildren }) {
+export function Page({
+  title,
+  intro,
+  back,
+  actions,
+  children,
+}: {
+  title: string;
+  intro?: ComponentChildren;
+  back?: { href: string; label: string };
+  actions?: ComponentChildren;
+  children: ComponentChildren;
+}) {
   const ref = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     document.title = `${title} · Middleware`;
@@ -13,9 +25,17 @@ export function Page({ title, intro, children }: { title: string; intro?: Compon
   return (
     <>
       <header class="page-head">
-        <h1 ref={ref} tabIndex={-1}>
-          {title}
-        </h1>
+        {back && (
+          <a class="back" href={back.href}>
+            <span aria-hidden="true">←</span> {back.label}
+          </a>
+        )}
+        <div class="page-title">
+          <h1 ref={ref} tabIndex={-1}>
+            {title}
+          </h1>
+          {actions && <div class="page-actions">{actions}</div>}
+        </div>
         {intro && <div class="page-intro">{intro}</div>}
       </header>
       {children}
@@ -33,7 +53,7 @@ export function SubNav({
   label: string;
   base: string;
   current: string;
-  items: { id: string; label: string }[];
+  items: { id: string; label: string; count?: number | undefined }[];
 }) {
   return (
     <nav class="subnav" aria-label={label}>
@@ -42,6 +62,7 @@ export function SubNav({
           <li key={item.id}>
             <a href={href(base, item.id)} aria-current={item.id === current ? 'page' : undefined}>
               {item.label}
+              {item.count ? <span class="count">{item.count}</span> : null}
             </a>
           </li>
         ))}
@@ -50,10 +71,27 @@ export function SubNav({
   );
 }
 
-export function Section({ title, children, id }: { title: string; children: ComponentChildren; id?: string }) {
+/** A titled group. `panel` puts it on a card; plain sections sit on the sheet. */
+export function Section({
+  title,
+  children,
+  id,
+  panel = true,
+  aside,
+}: {
+  title: string;
+  children: ComponentChildren;
+  id?: string;
+  panel?: boolean;
+  aside?: ComponentChildren;
+}) {
+  const hid = id ?? slug(title);
   return (
-    <section class="panel" aria-labelledby={id ?? slug(title)}>
-      <h2 id={id ?? slug(title)}>{title}</h2>
+    <section class={panel ? 'panel' : 'group'} aria-labelledby={hid}>
+      <div class="section-head">
+        <h2 id={hid}>{title}</h2>
+        {aside && <div class="section-aside">{aside}</div>}
+      </div>
       {children}
     </section>
   );

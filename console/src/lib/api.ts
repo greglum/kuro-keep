@@ -55,19 +55,67 @@ export function runtime(): RuntimeConfig {
 }
 
 /** Sign-in URL on this origin. `return_to` is a relative path; the hash route is kept separately. */
-export function signInUrl(): string {
+export function signInHref(): string {
   const c = runtime();
+  const login = c.mode === 'app' ? '/_mw/auth/login' : '/auth/login';
+  return `${login}?return_to=${encodeURIComponent(c.basePath)}`;
+}
+
+/** Keep the current view so sign-in returns to it. Call when sign-in starts, not on render. */
+export function saveReturnHash(): void {
   try {
     sessionStorage.setItem('mw-return-hash', location.hash);
   } catch {
     // Storage can be blocked; the console then opens on its first view after sign-in.
   }
-  const login = c.mode === 'app' ? '/_mw/auth/login' : '/auth/login';
-  return `${login}?return_to=${encodeURIComponent(c.basePath)}`;
+}
+
+export function signIn(): void {
+  saveReturnHash();
+  location.assign(signInHref());
 }
 
 export function signOutPath(): string {
   return runtime().mode === 'app' ? '/_mw/auth/logout' : '/auth/logout';
+}
+
+/**
+ * Whether this browser had a session here before. The server answers 401 the same way for "never
+ * signed in" and "session ended", so the console remembers a successful session check and, when a
+ * later load finds no session, signs in again instead of showing the signed-out page. The flag is
+ * cleared before the redirect, so a failed sign-in lands on the signed-out page, never in a loop.
+ */
+const SEEN = 'mw-had-session';
+
+export function rememberSession(): void {
+  try {
+    localStorage.setItem(SEEN, '1');
+  } catch {
+    // Without storage an ended session shows the signed-out page instead.
+  }
+}
+
+export function takeEndedSession(): boolean {
+  try {
+    const seen = localStorage.getItem(SEEN) === '1';
+    localStorage.removeItem(SEEN);
+    return seen;
+  } catch {
+    return false;
+  }
+}
+
+export async function signOut(): Promise<void> {
+  try {
+    localStorage.removeItem(SEEN);
+  } catch {
+    // Nothing stored.
+  }
+  try {
+    await fetch(signOutPath(), { method: 'POST', credentials: 'same-origin', headers: mutationHeaders() });
+  } finally {
+    location.reload();
+  }
 }
 
 /** Restore the hash route saved before sign-in, once. */
@@ -78,6 +126,26 @@ export function restoreReturnHash(): void {
     if (saved && saved.startsWith('#/') && location.hash === '') location.replace(saved);
   } catch {
     // Nothing saved or storage blocked.
+  }
+}
+
+/**
+ * Fetch a fresh CSRF token from the session check (GET /me or GET /app). A mutation refused with
+ * `csrf_failed` was refused before it did anything, so it is safe to refresh and send it once more.
+ */
+export async function refreshCsrf(): Promise<boolean> {
+  try {
+    const res = await fetch(apiUrl(runtime().mode === 'app' ? '/app' : '/me'), {
+      credentials: 'same-origin',
+      headers: { accept: 'application/json' },
+    });
+    if (!res.ok) return false;
+    const body = (await res.json()) as { csrf_token?: string };
+    if (!body.csrf_token) return false;
+    csrfToken = body.csrf_token;
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -124,7 +192,7 @@ export function apiUrl(path: string, query?: RequestOptions['query']): string {
   return qs ? `${url}?${qs}` : url;
 }
 
-export async function request<T>(path: string, opts: RequestOptions = {}): Promise<ApiResult<T>> {
+export async function request<T>(path: string, opts: RequestOptions = {}, retried = false): Promise<ApiResult<T>> {
   const method = opts.method ?? 'GET';
   const headers: Record<string, string> = { accept: 'application/json', ...opts.headers };
   if (method !== 'GET') Object.assign(headers, mutationHeaders());
@@ -142,7 +210,11 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     throw new ApiError(0, 'unavailable', 'The server could not be reached. Check the connection and try again.', '');
   }
-  if (!res.ok) throw await errorFrom(res);
+  if (!res.ok) {
+    const err = await errorFrom(res);
+    if (err.code === 'csrf_failed' && !retried && (await refreshCsrf())) return request<T>(path, opts, true);
+    throw err;
+  }
   const requestId = res.headers.get('x-mw-request-id') ?? '';
   if (res.status === 204) return { data: undefined as T, requestId };
   const data = (await res.json()) as T & { request_id?: string };
@@ -152,5 +224,41 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
 /** Paged list shape every list route answers with. */
 export interface Page<T> {
   items: T[];
+  /** Access and releases name the next page `next_cursor`; resources and the ledger name it `cursor`. */
   next_cursor?: string | null;
+  cursor?: string | null;
+}
+
+export function nextCursor(page: Page<unknown>): string | null {
+  return page.next_cursor ?? page.cursor ?? null;
+}
+
+/** Every list the console reads whole stops here (200 rows a page) and says so. */
+const MAX_PAGES = 50;
+
+/** A whole list, read page by page. `truncated` is true when it stopped at MAX_PAGES. */
+export interface AllItems<T> {
+  items: T[];
+  truncated: boolean;
+}
+
+/** Read every page of a list route, following its next cursor with the largest page the server allows. */
+export async function requestAll<T, P extends Page<T> = Page<T>>(
+  path: string,
+  opts: { signal?: AbortSignal; query?: RequestOptions['query'] } = {},
+  onPage?: (page: P) => void,
+): Promise<ApiResult<AllItems<T>>> {
+  const items: T[] = [];
+  let cursor: string | undefined;
+  let requestId = '';
+  for (let i = 0; i < MAX_PAGES; i += 1) {
+    const r = await request<P>(path, { ...opts, query: { ...opts.query, limit: 200, cursor } });
+    requestId ||= r.requestId;
+    items.push(...r.data.items);
+    onPage?.(r.data);
+    const next = nextCursor(r.data);
+    if (!next || next === cursor) return { data: { items, truncated: false }, requestId };
+    cursor = next;
+  }
+  return { data: { items, truncated: true }, requestId };
 }

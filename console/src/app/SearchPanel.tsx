@@ -50,7 +50,7 @@ export function CorpusSelect({
 }
 
 /** Matches with their sources, numbered so an answer can cite them. */
-export function Matches({ matches }: { matches: VectorMatch[] }) {
+export function Matches({ matches, idPrefix }: { matches: VectorMatch[]; idPrefix?: string }) {
   if (matches.length === 0)
     return (
       <Empty>
@@ -59,12 +59,16 @@ export function Matches({ matches }: { matches: VectorMatch[] }) {
     );
   return (
     <ol class="matches">
-      {matches.map((m) => (
-        <li key={`${m.document_id}/${m.chunk}`}>
+      {matches.map((m, i) => (
+        <li
+          key={`${m.document_id}/${m.chunk}`}
+          id={idPrefix ? `${idPrefix}-${i + 1}` : undefined}
+          tabIndex={idPrefix ? -1 : undefined}
+        >
           <p class="match-source">
             <strong>{m.title || m.document_id}</strong>
             <span class="dim"> · {m.source_ref}</span>
-            <span class="dim"> · score {m.score.toFixed(3)}</span>
+            <span class="dim"> · match {m.score.toFixed(3)}</span>
           </p>
           <blockquote>{m.text}</blockquote>
         </li>
@@ -87,7 +91,7 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
     <>
       <h2>Search a corpus</h2>
       <p class="small">
-        Only documents you are allowed to see are ranked. Searching embeds your query, which counts against the app’s allowance.
+        Only documents you may see are ranked. Each search embeds your query, which counts against the app’s allowance.
       </p>
       <form
         class="form"
@@ -97,22 +101,36 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
           void run(choice, String(f.get('q') ?? '').trim(), Number(f.get('k') ?? 5));
         }}
       >
-        <CorpusSelect choices={choices} value={choice} onChange={setChoice} />
-        <label class="field">
-          <span>Query</span>
-          <input name="q" type="search" required maxLength={2000} autocomplete="off" />
-        </label>
-        <label class="field field-narrow">
-          <span>Matches</span>
-          <input name="k" type="number" min={1} max={20} step={1} defaultValue="5" />
-        </label>
-        <div class="form-actions">
+        <div class="searchbar">
+          <label class="field">
+            <span>Query</span>
+            <input name="q" type="search" required maxLength={2000} autocomplete="off" enterKeyHint="search" />
+          </label>
           <button class="button button-primary" type="submit" disabled={state.status === 'pending'}>
-            Search
+            {state.status === 'pending' ? 'Searching…' : 'Search'}
           </button>
         </div>
+        <div class="form-row">
+          <CorpusSelect choices={choices} value={choice} onChange={setChoice} />
+          <label class="field field-narrow">
+            <span>Matches</span>
+            <input name="k" type="number" min={1} max={20} step={1} defaultValue="5" />
+          </label>
+        </div>
       </form>
-      <ActionStatus state={state} pending="Searching" success={(r) => <Matches matches={r.matches} />} />
+      <ActionStatus
+        state={state}
+        pending="Searching"
+        announce={(r) => `${r.matches.length} ${r.matches.length === 1 ? 'match' : 'matches'}`}
+        success={(r) => (
+          <>
+            <p class="result-count">
+              {r.matches.length} {r.matches.length === 1 ? 'match' : 'matches'}
+            </p>
+            <Matches matches={r.matches} />
+          </>
+        )}
+      />
     </>
   );
 }

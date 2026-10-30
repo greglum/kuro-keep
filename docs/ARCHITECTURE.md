@@ -107,7 +107,9 @@ digest or size mismatch, a `release` id already used for the app.
 }
 ```
 
-States: `staged -> validated -> (active | retired)` or `staged -> rejected`. Files are extracted
+Upload states: `staged -> validated -> retired` or `staged -> rejected`. Live is not a state: the
+active release is `apps.active_release`, and it stays `validated` (the release list marks it with
+`active: true`). Only a validated, non-active release can be retired. Files are extracted
 into a staging directory, verified, then renamed into `artifacts/<app>/<release>/` and made
 read-only. Activation is `UPDATE apps SET active_release = $new, release_version = release_version + 1
 WHERE id = $app AND release_version = $expected`; a stale `expected` returns `409 conflict`.
@@ -212,54 +214,4 @@ was marked `unresolved`. Otherwise only an operator reconciliation (with a reaso
 
 ## HTTP routes
 
-Each crate exposes `pub async fn init(kernel: Kernel) -> Result<axum::Router<Kernel>, String>`
-(its own state attached with `with_state`), plus `pub async fn prune(kernel: &Kernel)` for retention.
-`releases` alone installs the router fallback that serves console files, app releases and previews.
-JSON bodies only, except release upload. Lists take `limit` (default 50, clamped to 1-200) and an opaque `cursor`.
-
-Management origin, prefix `/api/v1` (all need a management session; mutations need CSRF):
-
-| Route | Who | Purpose |
-| --- | --- | --- |
-| `GET /me` | any | Principal, `is_operator`, publisher apps, `csrf_token` |
-| `GET, POST /admin/apps`; `PATCH /admin/apps/{app}` | operator | App registry, enablement, header policy |
-| `GET /admin/apps/{app}/releases`; `POST` (tar body) | operator or app publisher | Stage and validate a release. List items: `{upload_id, release, state, active, reason, file_count, unpacked_bytes, uploaded_by, created_at, validated_at, retired_at}` (times in Unix seconds; `release` is null only for a rejected archive whose manifest named no valid id) |
-| `POST /admin/apps/{app}/activate` `{release, expected_version}` | operator or publisher | Activate or roll back |
-| `POST /admin/apps/{app}/releases/{release}/retire` | operator or publisher | Retire a non-active release |
-| `GET, POST /admin/resources`; `PATCH /admin/resources/{id}`; `POST /admin/resources/{id}/revisions` | operator | Resource registry and versioned config |
-| `GET /admin/resources/{id}/corpora` | operator | Loaded corpora and embedding metadata |
-| `GET, POST, DELETE /admin/corpus-grants` (`type`: `app`, `user`, `document`) | operator | Corpus and restricted-document grants |
-| `GET /admin/principals`; `PATCH /admin/principals/{id}` | operator | Known principals, operator flag |
-| `GET, POST, DELETE /admin/grants` (`type`: `user_app`, `app_resource`, `user_resource`, `publisher`) | operator | Grants |
-| `GET /admin/requests`, `GET /admin/usage`, `GET, PUT /admin/budgets/{app}` | operator | Request metadata, usage, allowances |
-| `GET /admin/operations?state=unresolved`; `POST /admin/operations/{id}/reconcile` | operator | Reconciliation with reason |
-| `GET /admin/audit` | operator | Audit events |
-| `POST /admin/previews` `{app, release}` | operator | One-time preview URL on the preview origin |
-| `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` (no `/api/v1` prefix) | any | OIDC |
-
-App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need CSRF):
-
-| Route | Purpose |
-| --- | --- |
-| `GET /app` | `{app: {id, display_name, active_release}, release, principal: {id, display_name}, csrf_token, resources}`. Each resource lists the operations all three grants allow; SQL resources add `sql_operations` (`name`, `description`, typed `params`; never the statement), vector resources add `corpora` (`id`, `name`) granted to both app and user |
-| `POST /sql/{resource}/{operation}` `{params}` | Named SQL read: `{columns: [name], rows: [[value]], truncated, request_id}` |
-| `POST /vector/{resource}/search` (`Idempotency-Key`) `{corpus, query, k, filters}` | Corpus search: `{corpus, matches: [{document_id, title, source_ref, chunk, text, score}], usage, request_id}` |
-| `POST /models/{resource}/generate` (SSE, `Idempotency-Key`) `{messages, max_tokens}` | Streamed generation |
-| `POST /models/{resource}/embed` (`Idempotency-Key`) `{inputs}` | Embeddings |
-| `GET /requests/{id}`; `GET /usage` | Caller's own request status and the app's period usage |
-
-Also on app origins: `/_mw/auth/login|callback|logout`, and `/_mw/operator`, which redirects to the
-management origin. Public apps never need a session to read files.
-
-Preview origin: `GET /_preview/{token}` exchanges a one-time token (60 s, single use, bound to the
-operator principal, app and release) for a preview session, then serves only that release's files.
-It has no API routes and refuses service-worker scripts. Responses carry a restrictive CSP
-(`connect-src 'none'`, `form-action 'none'`, `sandbox` without forms or popups and without
-`allow-top-navigation`, so a framed preview cannot navigate the console; a top-level document can
-still navigate itself, `frame-ancestors` set to the management origin). Framed in the console the
-document is an opaque origin (`sandbox allow-scripts`); a top-level visit (`Sec-Fetch-Dest:
-document`) adds `allow-same-origin`, because a top-level opaque document sends no cookie on its
-own subresource requests. Top-level previews of different releases therefore share the preview
-origin's storage, so the token exchange's `302` sends `Clear-Site-Data: "storage", "cache"` and
-each preview starts empty. The preview cookie is `HttpOnly`, so scripts still cannot read it or
-call anything.
+The route table and request and response shapes are in [HTTP-ROUTES.md](HTTP-ROUTES.md).

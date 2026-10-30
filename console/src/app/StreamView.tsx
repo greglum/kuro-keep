@@ -3,28 +3,73 @@
  * error, or cut off without a terminal event. Text received so far stays visible in every case,
  * with the billing state the server reported.
  */
+import type { ComponentChildren } from 'preact';
 import { billing, count, dollars } from '../lib/format.ts';
 import type { StreamState } from '../lib/stream.ts';
+import { CopyButton } from '../components/Controls.tsx';
 
 const ending: Record<StreamState['phase'], string> = {
   idle: '',
-  streaming: 'Streaming the answer…',
-  done: 'Finished.',
-  cancelled: 'Stopped. The text below is what arrived before you stopped it.',
-  error: 'The answer stopped with an error. The text below is what arrived first.',
-  cut_off: 'The connection ended before the answer finished. The text below is what arrived.',
+  streaming: 'Receiving the answer',
+  done: 'Finished',
+  cancelled: 'Stopped. This is what arrived before you stopped it.',
+  error: 'Stopped by an error. This is what arrived first.',
+  cut_off: 'The connection ended before the answer finished. This is what arrived.',
 };
 
-export function StreamView({ s, label }: { s: StreamState; label: string }) {
+/** Turn "[2]" into a link to source 2, when the sources are on the page. */
+function cite(text: string, sources: number, prefix: string): ComponentChildren {
+  if (!sources) return text;
+  return text.split(/(\[\d+\])/).map((part, i) => {
+    const m = /^\[(\d+)\]$/.exec(part);
+    const n = m ? Number(m[1]) : 0;
+    return n >= 1 && n <= sources ? (
+      <a key={i} class="cite" href={`#${prefix}-${n}`} aria-label={`source ${n}`}>
+        {part}
+      </a>
+    ) : (
+      part
+    );
+  });
+}
+
+export function StreamView({
+  s,
+  label,
+  sources = 0,
+  sourcePrefix = 'src',
+}: {
+  s: StreamState;
+  label: string;
+  sources?: number;
+  sourcePrefix?: string;
+}) {
   if (s.phase === 'idle') return null;
-  const partial = s.phase !== 'done' && s.phase !== 'streaming';
+  const streaming = s.phase === 'streaming';
+  const partial = s.phase !== 'done' && !streaming;
   return (
     <div class="stream">
-      <p class={`stream-status ${partial ? 'is-partial' : ''}`} role="status">
-        {ending[s.phase]}
-      </p>
-      <div class="stream-text" aria-label={label} aria-live="polite" aria-busy={s.phase === 'streaming'}>
-        {s.text || (s.phase === 'streaming' ? '' : <span class="dim">No text arrived.</span>)}
+      <div class="stream-head">
+        <p class={`stream-status is-${s.phase}`}>
+          {streaming && <span class="pulse" aria-hidden="true" />}
+          <span role="status">{ending[s.phase]}</span>
+          {streaming && s.text && (
+            <span class="dim" aria-hidden="true">
+              {' '}
+              · {count(s.text.length)} characters
+            </span>
+          )}
+        </p>
+        {!streaming && s.text && <CopyButton text={s.text} label="Copy text" />}
+      </div>
+      <div class={`stream-text${partial ? ' is-partial' : ''}`} aria-label={label} aria-live="polite" aria-busy={streaming}>
+        {s.text ? (
+          cite(s.text, sources, sourcePrefix)
+        ) : streaming ? (
+          <span class="dim">Waiting for the first words…</span>
+        ) : (
+          <span class="dim">No text arrived.</span>
+        )}
       </div>
       {s.error && (
         <div class="notice notice-error">
@@ -39,13 +84,7 @@ export function StreamView({ s, label }: { s: StreamState; label: string }) {
       <dl class="facts facts-inline">
         <div>
           <dt>Billing</dt>
-          <dd>
-            {s.usage?.billing_state
-              ? billing(s.usage.billing_state)
-              : s.phase === 'streaming'
-                ? 'Pending'
-                : 'Not reported. Check the request status.'}
-          </dd>
+          <dd>{s.usage?.state ? billing(s.usage.state) : streaming ? 'Pending' : 'Not reported. Check the request status.'}</dd>
         </div>
         {s.usage && (
           <div>
@@ -66,7 +105,7 @@ export function StreamView({ s, label }: { s: StreamState; label: string }) {
         )}
         <div>
           <dt>Request</dt>
-          <dd>{s.requestId ? <code>{s.requestId}</code> : <span class="dim">Not assigned</span>}</dd>
+          <dd>{s.requestId ? <code>{s.requestId}</code> : <span class="dim">Not assigned yet</span>}</dd>
         </div>
       </dl>
     </div>

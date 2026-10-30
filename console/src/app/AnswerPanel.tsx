@@ -9,6 +9,7 @@ import { useRef, useState } from 'preact/hooks';
 import { ApiError } from '../lib/api.ts';
 import type { AppResource, SqlResult, VectorResult } from '../lib/types.ts';
 import { Empty, ErrorNotice, RequestId } from '../components/State.tsx';
+import { submitOnModEnter } from '../components/Controls.tsx';
 import { runSearch, runSql } from './calls.ts';
 import { readParams, sqlChoices, SqlChoiceFields, SqlTable, type SqlChoice } from './SqlPanel.tsx';
 import { corpusChoices, CorpusSelect, Matches, type CorpusChoice } from './SearchPanel.tsx';
@@ -119,10 +120,8 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       }
       if (signal.aborted) return;
       await start(selectedModel, {
-        messages: [
-          { role: 'system', content: SYSTEM },
-          { role: 'user', content: compose(question, facts, sqlChoice?.op.name ?? '', found) },
-        ],
+        system: SYSTEM,
+        messages: [{ role: 'user', content: compose(question, facts, sqlChoice?.op.name ?? '', found) }],
         max_tokens: maxTokens,
       });
     } finally {
@@ -139,8 +138,8 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
     <>
       <h2>Answer with sources</h2>
       <p class="small">
-        Three governed calls in order: SQL facts (optional), a corpus search, then a streamed answer that cites the numbered
-        matches. A citation shows where text came from; it does not prove the answer is right.
+        Three calls in order: SQL facts (optional), a corpus search, then a streamed answer that cites the numbered sources. A
+        citation shows where text came from; it does not prove the answer is right.
       </p>
       <form
         class="form"
@@ -151,7 +150,15 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       >
         <label class="field">
           <span>Question</span>
-          <textarea name="question" rows={3} required maxLength={2000} />
+          <textarea
+            name="question"
+            rows={3}
+            required
+            maxLength={2000}
+            onKeyDown={submitOnModEnter}
+            aria-describedby="answer-keys"
+          />
+          <small id="answer-keys">Ctrl+Enter or ⌘+Enter asks it.</small>
         </label>
         {sqlChoice && (
           <fieldset class="field">
@@ -165,13 +172,17 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
             )}
           </fieldset>
         )}
-        <CorpusSelect choices={corpora} value={corpus} onChange={setCorpus} />
-        <label class="field field-narrow">
-          <span>Sources to use</span>
-          <input name="k" type="number" min={1} max={10} step={1} defaultValue="5" />
-        </label>
-        <ModelSelect models={models} value={selectedModel} onChange={setModel} />
-        <MaxTokens />
+        <div class="form-row">
+          <CorpusSelect choices={corpora} value={corpus} onChange={setCorpus} />
+          <label class="field field-narrow">
+            <span>Sources to use</span>
+            <input name="k" type="number" min={1} max={10} step={1} defaultValue="5" />
+          </label>
+        </div>
+        <div class="form-row">
+          <ModelSelect models={models} value={selectedModel} onChange={setModel} />
+          <MaxTokens />
+        </div>
         {problem && (
           <p class="field-error" role="alert">
             {problem}
@@ -179,7 +190,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
         )}
         <div class="form-actions">
           <button class="button button-primary" type="submit" disabled={running}>
-            Answer
+            {running ? 'Answering…' : 'Answer'}
           </button>
           {running && (
             <button class="button" type="button" onClick={stop}>
@@ -188,31 +199,69 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
           )}
         </div>
       </form>
-      <div aria-live="polite">
-        <StepBlock title="1. SQL facts" step={sqlStep}>
-          {(d) => <SqlTable result={d} caption="SQL facts" />}
-        </StepBlock>
-        <StepBlock title="2. Sources" step={searchStep}>
-          {(d) => <Matches matches={d.matches} />}
-        </StepBlock>
-      </div>
+      {(sqlStep.status !== 'idle' || searchStep.status !== 'idle') && (
+        <ol class="progress-steps" aria-label="Progress" aria-live="polite">
+          <li class={`is-${sqlStep.status}`}>
+            SQL facts <span class="step-state">{stepWord(sqlStep.status)}</span>
+          </li>
+          <li class={`is-${searchStep.status}`}>
+            Sources <span class="step-state">{stepWord(searchStep.status)}</span>
+          </li>
+          <li class={`is-${streamWord(s.phase).cls}`}>
+            Answer <span class="step-state">{streamWord(s.phase).word}</span>
+          </li>
+        </ol>
+      )}
       {s.phase !== 'idle' && (
         <section class="step" aria-labelledby="answer-step">
-          <h3 id="answer-step">3. Answer</h3>
-          <StreamView s={s} label="Answer" />
+          <h3 id="answer-step">Answer</h3>
+          <StreamView
+            s={s}
+            label="Answer"
+            sources={searchStep.status === 'ok' ? searchStep.data.matches.length : 0}
+            sourcePrefix="answer-src"
+          />
         </section>
       )}
+      <div>
+        <StepBlock title="Sources" step={searchStep}>
+          {(d) => <Matches matches={d.matches} idPrefix="answer-src" />}
+        </StepBlock>
+        <StepBlock title="SQL facts" step={sqlStep}>
+          {(d) => <SqlTable result={d} caption="SQL facts" />}
+        </StepBlock>
+      </div>
     </>
   );
 }
 
+function stepWord(status: Step<unknown>['status']): string {
+  return { idle: 'waiting', skipped: 'skipped', running: 'running', stopped: 'stopped', ok: 'done', error: 'failed' }[status];
+}
+
+function streamWord(phase: string): { word: string; cls: string } {
+  switch (phase) {
+    case 'streaming':
+      return { word: 'streaming', cls: 'running' };
+    case 'done':
+      return { word: 'done', cls: 'ok' };
+    case 'cancelled':
+      return { word: 'stopped', cls: 'stopped' };
+    case 'error':
+      return { word: 'failed', cls: 'error' };
+    case 'cut_off':
+      return { word: 'cut off', cls: 'error' };
+    default:
+      return { word: 'waiting', cls: 'idle' };
+  }
+}
+
 function StepBlock<T>({ title, step, children }: { title: string; step: Step<T>; children: (d: T) => ComponentChildren }) {
-  if (step.status === 'idle') return null;
+  if (step.status === 'idle' || step.status === 'skipped') return null;
   const id = `step-${title.replace(/\W+/g, '-')}`;
   return (
     <section class="step" aria-labelledby={id}>
       <h3 id={id}>{title}</h3>
-      {step.status === 'skipped' && <p class="dim">Skipped.</p>}
       {step.status === 'stopped' && <p class="dim">Stopped before this step finished.</p>}
       {step.status === 'running' && <p class="state state-loading">Running…</p>}
       {step.status === 'error' && <ErrorNotice error={step.error} />}

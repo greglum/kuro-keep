@@ -8,6 +8,21 @@ export function when(value: string | number | null | undefined): string {
   return Number.isNaN(d.getTime()) ? String(value) : dateFormat.format(d);
 }
 
+/**
+ * A person as an operator should read them: the display name, which anyone can set at their
+ * identity provider, beside the subject that identifies them, and the issuer when more than one
+ * is in use. Two people with the same name never look the same.
+ */
+export function personLabel(p: { display_name?: string | null; subject: string; issuer: string }, withIssuer: boolean): string {
+  const id = withIssuer ? `${p.subject} at ${p.issuer}` : p.subject;
+  return p.display_name && p.display_name !== p.subject ? `${p.display_name} (${id})` : id;
+}
+
+/** Whether people sign in through more than one issuer, so labels must name it. */
+export function manyIssuers(people: { issuer: string }[]): boolean {
+  return new Set(people.map((p) => p.issuer)).size > 1;
+}
+
 export function count(value: number | null | undefined): string {
   return value == null ? '' : numberFormat.format(value);
 }
@@ -51,4 +66,28 @@ export function billing(state: string | null | undefined): string {
     default:
       return state ?? '';
   }
+}
+
+const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+
+/** "5 minutes ago" for the last week, the full date after that. */
+export function ago(value: string | number | null | undefined): string {
+  if (value == null || value === '') return '';
+  const d = new Date(typeof value === 'number' ? value * 1000 : value);
+  const t = d.getTime();
+  if (Number.isNaN(t)) return String(value);
+  const s = Math.round((t - Date.now()) / 1000);
+  const abs = Math.abs(s);
+  if (abs < 45) return relative.format(0, 'second');
+  if (abs < 3600) return relative.format(Math.round(s / 60), 'minute');
+  if (abs < 86400) return relative.format(Math.round(s / 3600), 'hour');
+  if (abs < 7 * 86400) return relative.format(Math.round(s / 86400), 'day');
+  return dateFormat.format(d);
+}
+
+/** A time element with the relative text and the exact time on hover and for assistive tech. */
+export function isoOf(value: string | number | null | undefined): string {
+  if (value == null || value === '') return '';
+  const d = new Date(typeof value === 'number' ? value * 1000 : value);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
 }

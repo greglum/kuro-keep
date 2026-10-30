@@ -13,19 +13,19 @@ export function WorkbenchView() {
       intro={
         <p>
           The Workbench runs SQL operations, corpus searches and model answers as an ordinary app, under the same grants and
-          allowances as any other app. It opens on its own origin with its own sign-in.
+          allowances as any other. It opens on its own origin with its own sign-in.
         </p>
       }
     >
       {wb ? (
         <>
-          <p>
+          <p class="page-cta">
             <a class="button button-primary" href={wb.url} target="_blank" rel="noopener noreferrer">
               Open the Workbench
               <span class="visually-hidden"> (opens in a new tab)</span>
             </a>
           </p>
-          <Section title="Recent Workbench requests">
+          <Section title="Recent Workbench requests" panel={false}>
             <RequestsTable app={wb.app} limit={20} label="Recent Workbench requests" />
           </Section>
         </>

@@ -1,171 +1,188 @@
 /**
- * Usage in the current budget period beside each app's allowance. Reserved and unresolved money
- * counts against the allowance until settled or reconciled, so it is shown, not hidden.
+ * Usage in the current budget period beside each app's allowance. Admission counts open and
+ * unresolved token estimates against the token limit until they settle, so they are shown, not
+ * hidden. The allowance form opens in place under the table.
  */
-import { useState } from 'preact/hooks';
-import { request } from '../lib/api.ts';
-import { count, dollars, when } from '../lib/format.ts';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { request, type Page as ListPage } from '../lib/api.ts';
+import { count, dollars } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
-import type { Budget, Usage, UsageRow } from '../lib/types.ts';
+import type { Budget, UsageRow } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
-import { ActionStatus, Empty, Show } from '../components/State.tsx';
-import { Dialog } from '../components/Dialog.tsx';
+import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
+import { DataTable } from '../components/Table.tsx';
 
-function limitText(used: number, limit: number | null | undefined, fmt: (n: number) => string): string {
-  return limit == null ? `${fmt(used)} (no limit)` : `${fmt(used)} of ${fmt(limit)}`;
+export const tokensUsed = (r: UsageRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
+
+/** The larger of the token and cost shares of the allowance, or null with no limit. */
+export function share(r: UsageRow): number | null {
+  const parts = [
+    r.token_limit ? tokensUsed(r) / r.token_limit : null,
+    r.cost_limit_micros ? r.settled_cost_micros / r.cost_limit_micros : null,
+  ].filter((x): x is number => x != null);
+  return parts.length ? Math.max(...parts) : null;
+}
+
+const of = (used: string, limit: string | null) => (limit == null ? `${used} (no limit)` : `${used} of ${limit}`);
+
+export function loadUsage(signal: AbortSignal) {
+  return request<ListPage<UsageRow>>('/admin/usage', { signal });
 }
 
 export function UsagePanel() {
-  const [usage, reload] = useLoad('usage', async (signal) => {
-    const u = await request<Usage>('/admin/usage', { signal });
-    const budgets = await Promise.all(
-      u.data.apps.map((a) =>
-        request<Budget>(`/admin/budgets/${encodeURIComponent(a.app_id)}`, { signal }).then(
-          (b) => b.data,
-          () => null,
-        ),
-      ),
-    );
-    return { data: { usage: u.data, budgets }, requestId: u.requestId };
-  });
-  const [editing, setEditing] = useState<{ row: UsageRow; budget: Budget | null } | null>(null);
+  const [usage, reload] = useLoad('usage', loadUsage);
+  const [editing, setEditing] = useState<UsageRow | null>(null);
+  const [saved, setSaved] = useState('');
   return (
-    <Section title="Usage and allowances">
-      <Show load={usage} label="Loading usage">
-        {({ usage: u, budgets }) => (
+    <Section title="Usage and allowances" panel={false}>
+      <Announce text={saved} />
+      <Show load={usage} label="Loading usage" retry={reload}>
+        {(page) => (
           <>
-            <p>
-              Period {when(u.period.start)} to {when(u.period.end)}.
+            <p class="small">
+              Monthly periods, in UTC. Open and unresolved estimates count against the token limit until they settle.
             </p>
-            {u.apps.length === 0 ? (
+            {page.items.length === 0 ? (
               <Empty>
-                <p>No usage recorded this period.</p>
+                <p>No apps to show.</p>
               </Empty>
             ) : (
-              <div class="table-wrap" role="region" aria-label="Usage by app table" tabIndex={0}>
-                <table>
-                  <thead>
-                    <tr>
-                      <th scope="col">App</th>
-                      <th scope="col">Requests</th>
-                      <th scope="col">Tokens in and out</th>
-                      <th scope="col">Charged</th>
-                      <th scope="col">Held</th>
-                      <th scope="col">Allowance</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {u.apps.map((row, i) => {
-                      const b = budgets[i] ?? null;
-                      const spent = row.settled_micros + row.reserved_micros + row.unresolved_micros;
-                      return (
-                        <tr key={row.app_id}>
-                          <th scope="row">{row.app_id}</th>
-                          <td>{limitText(row.requests, b?.max_requests, count)}</td>
-                          <td>
-                            {limitText(row.input_tokens + row.output_tokens, b?.max_tokens, count)}
-                            <span class="dim">
-                              {' '}
-                              ({count(row.input_tokens)} in, {count(row.output_tokens)} out)
-                            </span>
-                          </td>
-                          <td>{dollars(row.settled_micros)}</td>
-                          <td>
-                            {dollars(row.reserved_micros)} reserved
-                            {row.unresolved_micros > 0 && (
-                              <>
-                                , <strong>{dollars(row.unresolved_micros)} unresolved</strong>
-                              </>
-                            )}
-                          </td>
-                          <td class="actions">
-                            <span>{b ? limitText(spent, b.max_cost_micros, dollars) : 'Not readable'}</span>
-                            <button type="button" class="button button-small" onClick={() => setEditing({ row, budget: b })}>
-                              Edit<span class="visually-hidden"> allowance for {row.app_id}</span>
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+              <DataTable
+                label="Usage by app table"
+                rows={page.items}
+                rowKey={(r) => r.app_id}
+                columns={[
+                  { label: 'App', head: true, cell: (r) => r.app_id },
+                  {
+                    label: 'Charged',
+                    cell: (r) =>
+                      of(dollars(r.settled_cost_micros), r.cost_limit_micros == null ? null : dollars(r.cost_limit_micros)),
+                  },
+                  {
+                    label: 'Tokens',
+                    cell: (r) => (
+                      <>
+                        {of(count(tokensUsed(r)), r.token_limit == null ? null : count(r.token_limit))}
+                        {(r.open_tokens > 0 || r.unresolved_tokens > 0) && (
+                          <span class="dim">
+                            {' '}
+                            ({count(r.settled_tokens)} settled, {count(r.open_tokens)} open, {count(r.unresolved_tokens)}{' '}
+                            unresolved)
+                          </span>
+                        )}
+                      </>
+                    ),
+                  },
+                  {
+                    label: 'Unresolved',
+                    cell: (r) =>
+                      r.unresolved_count > 0 ? <strong>{count(r.unresolved_count)}</strong> : <span class="dim">None</span>,
+                  },
+                  {
+                    label: 'At once',
+                    cell: (r) => (r.max_concurrent == null ? <span class="dim">No limit</span> : count(r.max_concurrent)),
+                  },
+                  {
+                    label: 'Edit',
+                    actions: true,
+                    hiddenLabel: true,
+                    cell: (r) => (
+                      <button
+                        type="button"
+                        class="button button-small"
+                        aria-expanded={editing?.app_id === r.app_id}
+                        aria-controls="allowance-form"
+                        onClick={() => {
+                          setSaved('');
+                          setEditing(editing?.app_id === r.app_id ? null : r);
+                        }}
+                      >
+                        Edit allowance<span class="visually-hidden"> for {r.app_id}</span>
+                      </button>
+                    ),
+                  },
+                ]}
+              />
             )}
           </>
         )}
       </Show>
-      <Dialog open={editing != null} title={`Allowance for ${editing?.row.app_id ?? ''}`} onClose={() => setEditing(null)}>
-        {editing && (
+      {editing && (
+        <section class="panel" id="allowance-form" aria-labelledby="allowance-title">
+          <h3 id="allowance-title">Allowance for {editing.app_id}</h3>
           <BudgetForm
-            appId={editing.row.app_id}
-            budget={editing.budget}
+            key={editing.app_id}
+            row={editing}
             onDone={() => {
+              setSaved(`Saved the allowance for ${editing.app_id}. It applies to new requests.`);
               setEditing(null);
               reload();
             }}
             onCancel={() => setEditing(null)}
           />
-        )}
-      </Dialog>
+        </section>
+      )}
     </Section>
   );
 }
 
-const num = (v: FormDataEntryValue | null) => (v === null || String(v).trim() === '' ? null : Number(v));
-
-function BudgetForm({
-  appId,
-  budget,
-  onDone,
-  onCancel,
-}: {
-  appId: string;
-  budget: Budget | null;
-  onDone: () => void;
-  onCancel: () => void;
-}) {
+function BudgetForm({ row, onDone, onCancel }: { row: UsageRow; onDone: () => void; onCancel: () => void }) {
+  const firstRef = useRef<HTMLInputElement>(null);
+  useEffect(() => firstRef.current?.focus(), []);
   const [state, run] = useAction(
-    (body: Budget) => request<Budget>(`/admin/budgets/${encodeURIComponent(appId)}`, { method: 'PUT', body }),
+    (body: Pick<Budget, 'token_limit' | 'cost_limit_micros' | 'max_concurrent'>) =>
+      request<Budget>(`/admin/budgets/${encodeURIComponent(row.app_id)}`, { method: 'PUT', body }),
     onDone,
   );
   return (
     <form
-      class="form"
+      class="form form-grid-2"
       onSubmit={(e) => {
         e.preventDefault();
         const f = new FormData(e.currentTarget);
-        const dollarsValue = num(f.get('max_cost'));
+        const cost = String(f.get('cost') ?? '').trim();
         void run({
-          app_id: appId,
-          max_requests: num(f.get('max_requests')),
-          max_concurrency: num(f.get('max_concurrency')),
-          max_tokens: num(f.get('max_tokens')),
-          max_cost_micros: dollarsValue == null ? null : Math.round(dollarsValue * 1_000_000),
+          token_limit: Number(f.get('token_limit')),
+          cost_limit_micros: cost === '' ? null : Math.round(Number(cost) * 1_000_000),
+          max_concurrent: Number(f.get('max_concurrent')),
         });
       }}
     >
-      <p class="small">Leave a field blank for no limit. Changes apply to new requests.</p>
       <label class="field">
-        <span>Requests per period</span>
-        <input name="max_requests" type="number" min={0} step={1} defaultValue={budget?.max_requests?.toString() ?? ''} />
-      </label>
-      <label class="field">
-        <span>Concurrent requests</span>
-        <input name="max_concurrency" type="number" min={0} step={1} defaultValue={budget?.max_concurrency?.toString() ?? ''} />
-      </label>
-      <label class="field">
-        <span>Model tokens per period</span>
-        <input name="max_tokens" type="number" min={0} step={1} defaultValue={budget?.max_tokens?.toString() ?? ''} />
-      </label>
-      <label class="field">
-        <span>Spending per period, US dollars</span>
+        <span>Model tokens per month</span>
+
         <input
-          name="max_cost"
+          ref={firstRef}
+          name="token_limit"
+          type="number"
+          min={0}
+          step={1}
+          required
+          defaultValue={row.token_limit == null ? '' : String(row.token_limit)}
+        />
+      </label>
+      <label class="field">
+        <span>Spending per month, US dollars</span>
+        <input
+          name="cost"
           type="number"
           min={0}
           step={0.01}
           inputMode="decimal"
-          defaultValue={budget?.max_cost_micros == null ? '' : String(budget.max_cost_micros / 1_000_000)}
+          defaultValue={row.cost_limit_micros == null ? '' : String(row.cost_limit_micros / 1_000_000)}
+          aria-describedby="cost-help"
+        />
+        <small id="cost-help">Blank for no spending limit.</small>
+      </label>
+      <label class="field">
+        <span>Requests at once</span>
+        <input
+          name="max_concurrent"
+          type="number"
+          min={1}
+          step={1}
+          required
+          defaultValue={row.max_concurrent == null ? '' : String(row.max_concurrent)}
         />
       </label>
       <ActionStatus state={state} pending="Saving" />

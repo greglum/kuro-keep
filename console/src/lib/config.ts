@@ -19,6 +19,8 @@ export interface RuntimeConfig {
   basePath: string;
   /** Management origin, for the app-mode "Operator console" link. Empty when unknown. */
   managementOrigin: string;
+  /** Path the console is served from on the management origin (its `basePath` there). Defaults to `/`. */
+  managementBasePath: string;
   /** Workbench app on its own origin, for the management Workbench view. */
   workbench: { app: string; url: string } | null;
 }
@@ -76,6 +78,7 @@ export function parseConfig(raw: Record<string, unknown>): RuntimeConfig {
     apiBase: cleanApi(raw['apiBase'], mode === 'app' ? APP_API : MANAGEMENT_API),
     basePath: cleanPath(raw['basePath'], documentBase()),
     managementOrigin: cleanOrigin(raw['managementOrigin']),
+    managementBasePath: cleanPath(raw['managementBasePath'], '/'),
     workbench,
   };
 }

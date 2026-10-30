@@ -2,6 +2,8 @@ import '@fontsource-variable/inter';
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles/views.css';
+import './styles/tasks.css';
+import './styles/workbench.css';
 import { render } from 'preact';
 import { configure, restoreReturnHash } from './lib/api.ts';
 import { loadConfig } from './lib/config.ts';

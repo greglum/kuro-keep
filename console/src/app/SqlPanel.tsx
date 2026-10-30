@@ -103,7 +103,11 @@ export function SqlTable({ result, caption }: { result: SqlResult; caption: stri
     );
   return (
     <>
-      <div class="table-wrap" role="region" aria-label={`${caption} table`} tabIndex={0}>
+      <p class="result-count">
+        {result.rows.length} {result.rows.length === 1 ? 'row' : 'rows'}
+        {result.truncated ? ', truncated' : ''}
+      </p>
+      <div class="table-wrap table-scroll" role="region" aria-label={`${caption} table`} tabIndex={0}>
         <table>
           <caption class="visually-hidden">{caption}</caption>
           <thead>
@@ -145,7 +149,7 @@ export function SqlPanel({ resources }: { resources: AppResource[] }) {
   return (
     <>
       <h2>Run a SQL operation</h2>
-      <p class="small">Operations are written and approved by an operator. You choose one and fill in its parameters.</p>
+      <p class="small">An operator writes and approves each operation. Pick one and fill in its parameters.</p>
       <form
         class="form"
         onSubmit={(e) => {
@@ -167,13 +171,14 @@ export function SqlPanel({ resources }: { resources: AppResource[] }) {
         )}
         <div class="form-actions">
           <button class="button button-primary" type="submit" disabled={state.status === 'pending'}>
-            Run
+            {state.status === 'pending' ? 'Running…' : 'Run'}
           </button>
         </div>
       </form>
       <ActionStatus
         state={state}
         pending="Running"
+        announce={(r) => `${r.rows.length} ${r.rows.length === 1 ? 'row' : 'rows'}${r.truncated ? ', more not shown' : ''}`}
         success={(r) => <SqlTable result={r} caption={`Result of ${choice.op.name}`} />}
       />
     </>
