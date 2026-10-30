@@ -84,26 +84,30 @@ fn fail(e: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
-/// Body and time limits apply to every route except release upload, which streams and counts
-/// its own bytes. Origin layers wrap everything, including the release fallback.
+/// Body and time limits apply to every route, the release fallback included, except release
+/// upload, which streams and enforces its own size limit and read deadline. Origin layers wrap
+/// everything.
 pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle), String> {
     let limits = &kernel.config.limits;
+    let access_routes = access::init(kernel.clone()).await?;
+    let resource_routes = resources::init(kernel.clone()).await?;
+    let (releases, handle) = releases::init(kernel.clone()).await?;
     let bounded = Router::new()
         .merge(health::router())
         .merge(openapi::router())
-        .merge(access::init(kernel.clone()).await?)
-        .merge(resources::init(kernel.clone()).await?)
+        .merge(access_routes)
+        .merge(resource_routes)
+        .merge(releases.bounded)
         .layer(RequestBodyLimitLayer::new(limits.request_body_bytes as usize))
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(limits.request_timeout_secs),
         ));
-    let (releases_router, handle) = releases::init(kernel.clone()).await?;
     // Outermost first: origin resolution (cheap, no I/O), then the management header set, so every
     // management-origin response carries it, including admission 503s and session or CSRF
     // refusals, then admission, then sessions.
     let router = bounded
-        .merge(releases_router)
+        .merge(releases.upload)
         .layer(middleware::from_fn(origin_paths::guard))
         .layer(middleware::from_fn_with_state(
             kernel.clone(),

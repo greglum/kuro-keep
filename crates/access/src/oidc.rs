@@ -71,9 +71,9 @@ pub(crate) fn pkce_challenge(verifier: &str) -> String {
 }
 
 impl Oidc {
-    pub fn new(config: &Config) -> Result<Self, String> {
+    pub async fn new(config: &Config) -> Result<Self, String> {
         let client_secret = match &config.oidc.client_secret {
-            Some(r) => Some(r.resolve().map_err(|e| e.to_string())?),
+            Some(r) => Some(r.resolve_blocking_pool().await.map_err(|e| e.to_string())?),
             None => None,
         };
         let http = reqwest::Client::builder()

@@ -129,7 +129,7 @@ async fn run(state: &State, id: &str, b: &DryRunBody, detail: &mut Value) -> Api
                 return Err(ApiError::internal("sql config parsed as another kind"));
             };
             sql::engine_allowed(&state.kernel, cfg.engine).map_err(ApiError::validation)?;
-            parsed.check_database_ref(&state.kernel)?;
+            parsed.check_database_ref(&state.kernel).await?;
             let cfg = cfg.clone();
             // One connection, closed after the run: a proposed config never enters the cache.
             let pool = sql::connect(&state.kernel, &cfg, 1).await?;

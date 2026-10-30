@@ -228,8 +228,8 @@ impl ResourceConfig {
 
     /// Refuse a SQL or vector `database_url` that is the control database URL or the OIDC client
     /// secret from the deployment config: by reference, or by resolved value when both resolve.
-    /// Values are compared, never logged or answered.
-    pub fn check_database_ref(&self, kernel: &Kernel) -> Result<(), ApiError> {
+    /// Values are compared, never logged or answered. Secrets resolve on the blocking pool.
+    pub async fn check_database_ref(&self, kernel: &Kernel) -> Result<(), ApiError> {
         let r = match self {
             Self::Sql(c) => &c.database_url,
             Self::Vector(c) => match &c.database_url {
@@ -238,15 +238,21 @@ impl ResourceConfig {
             },
             Self::Model(_) => return Ok(()),
         };
-        let value = r.resolve().ok();
+        let value = r.resolve_blocking_pool().await.ok();
         let c = &kernel.config;
         let reserved = std::iter::once(&c.database_url).chain(c.oidc.client_secret.as_ref());
         for s in reserved {
-            let same_value = || match (&value, s.resolve()) {
-                (Some(a), Ok(b)) => a.expose() == b.expose(),
-                _ => false,
+            if s == r {
+                return Err(bad(RESERVED_SECRET));
+            }
+            let same_value = match &value {
+                Some(a) => s
+                    .resolve_blocking_pool()
+                    .await
+                    .is_ok_and(|b| a.expose() == b.expose()),
+                None => false,
             };
-            if s == r || same_value() {
+            if same_value {
                 return Err(bad(RESERVED_SECRET));
             }
         }
@@ -263,15 +269,17 @@ impl ResourceConfig {
     }
 }
 
-/// Replace every top-level `database_url` with `{ref, set}`; resolved values never leave.
-pub fn redact(config: &Value) -> Value {
+/// Replace every top-level `database_url` with `{ref, set}`; resolved values never leave. `set`
+/// resolves the reference on the blocking pool.
+pub async fn redact(config: &Value) -> Value {
     let mut out = config.clone();
     if let Some(obj) = out.as_object_mut()
         && let Some(Value::String(r)) = obj.get("database_url").cloned()
     {
-        let set = SecretRef::try_from(r.clone())
-            .ok()
-            .is_some_and(|s| s.resolve().is_ok());
+        let set = match SecretRef::try_from(r.clone()) {
+            Ok(s) => s.resolve_blocking_pool().await.is_ok(),
+            Err(_) => false,
+        };
         obj.insert("database_url".into(), json!({ "ref": r, "set": set }));
     }
     out

@@ -116,7 +116,7 @@ pub async fn connect(kernel: &Kernel, cfg: &SqlConfig, max: u32) -> Result<Pool,
         ApiError::with_message(Code::Unavailable, why)
     })?;
     let l = &kernel.config.limits;
-    let secret = cfg.database_url.resolve().map_err(|e| {
+    let secret = cfg.database_url.resolve_blocking_pool().await.map_err(|e| {
         tracing::error!(error = %e, "resource credential unavailable");
         ApiError::new(Code::Unavailable)
     })?;

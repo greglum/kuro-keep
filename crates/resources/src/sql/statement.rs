@@ -9,6 +9,12 @@ use super::lexer::{Token, lex};
 use crate::config::{Engine, ParamType, SqlConfig, is_ident};
 
 pub fn check(c: &SqlConfig) -> Result<(), String> {
+    // Zero is not "no limit" here: `SET LOCAL statement_timeout = 0` and MySQL's 0 both turn the
+    // server-side timeout off. Leave a field out to take the deployment limit.
+    let zero_rows = c.max_rows == Some(0) || c.operations.iter().any(|op| op.max_rows == Some(0));
+    if zero_rows || c.max_bytes == Some(0) || c.timeout_ms == Some(0) {
+        return Err("max_rows, max_bytes and timeout_ms must be above 0 when set".into());
+    }
     if !is_ident(&c.schema) {
         return Err("schema must be a lowercase identifier".into());
     }
@@ -65,6 +71,36 @@ pub fn placeholders(engine: Engine, toks: &[Token]) -> (usize, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SqlOperation;
+
+    #[test]
+    fn zero_limits_are_refused() {
+        let config = |rows, bytes, timeout, op_rows| SqlConfig {
+            engine: Engine::Postgres,
+            database_url: "env:FACTS".to_owned().try_into().expect("ref"),
+            schema: "facts".into(),
+            max_rows: rows,
+            max_bytes: bytes,
+            timeout_ms: timeout,
+            operations: vec![SqlOperation {
+                name: "all".into(),
+                description: None,
+                sql: "SELECT a FROM t".into(),
+                params: vec![],
+                max_rows: op_rows,
+            }],
+        };
+        assert_eq!(check(&config(None, None, None, None)), Ok(()));
+        assert_eq!(check(&config(Some(1), Some(1), Some(1), Some(1))), Ok(()));
+        for zero in [
+            config(Some(0), None, None, None),
+            config(None, Some(0), None, None),
+            config(None, None, Some(0), None),
+            config(None, None, None, Some(0)),
+        ] {
+            assert!(check(&zero).is_err(), "{zero:?}");
+        }
+    }
 
     fn used(engine: Engine, sql: &str) -> Option<usize> {
         lex(sql, engine).ok().map(|t| placeholders(engine, &t).0)

@@ -38,7 +38,7 @@ pub(crate) struct AccessState {
 /// Build the access routes. Resolves the OIDC client secret now so a missing secret stops
 /// startup; the issuer itself is discovered lazily, so a briefly unavailable issuer does not.
 pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
-    let oidc = oidc::Oidc::new(&kernel.config)?;
+    let oidc = oidc::Oidc::new(&kernel.config).await?;
     principals::apply_bootstrap(&kernel)
         .await
         .map_err(|e| format!("cannot apply bootstrap operators: {e}"))?;

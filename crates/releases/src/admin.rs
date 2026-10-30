@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use axum::{Json, extract::State};
+use axum::{
+    Json,
+    extract::{FromRequest, Request, State},
+};
 use kernel::{
     ApiError, ApiResult, Body, Code, Kernel, Params, PathArgs,
     audit::{self, Actor, Event},
@@ -119,9 +122,12 @@ pub async fn activate(
     ctx: RequestCtx,
     session: ManagementSession,
     PathArgs(app): PathArgs<String>,
-    Body(body): Body<Activate>,
+    req: Request,
 ) -> ApiResult<Json<Value>> {
+    // Authorize before reading the body, so a caller who may not publish cannot hold a request
+    // open by sending it slowly.
     authorize(&st, &ctx, &session, &app).await?;
+    let Body(body) = Body::<Activate>::from_request(req, &()).await?;
     let actor = Actor::Principal {
         id: session.0.principal.id,
         request: ctx.id,

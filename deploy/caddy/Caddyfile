@@ -46,8 +46,15 @@
 	servers {
 		# No UDP/443 is opened at the edge, so do not advertise HTTP/3.
 		protocols h1 h2
+		# Request bodies: a read may stall for at most 30s, and the client must average 4096
+		# bytes per second from the start of the body, so a body trickled a byte at a time is
+		# cut instead of holding a middleware admission permit. No hard `read_body` cap: release
+		# uploads are up to 1 GiB. Caddy 2.11.6+ syntax (2.11.7 pinned); see
+		# https://caddyserver.com/docs/caddyfile/options#timeouts. The middleware also bounds
+		# every request but upload by its own request timeout, and upload by a stall limit.
 		timeouts {
 			read_header 10s
+			read_body_idle 30s 4096
 			idle 2m
 		}
 	}

@@ -5,7 +5,7 @@
 mod support;
 
 use axum::http::StatusCode;
-use support::{PREVIEW, Raw, app_host, env, manifest_json, raw_tar, release, unique};
+use support::{CONSOLE, PREVIEW, Raw, app_host, env, manifest_json, raw_tar, release, unique};
 
 fn media() -> Vec<u8> {
     (0..1000u32).map(|i| (i % 251) as u8).collect()
@@ -275,6 +275,22 @@ async fn preview_origin_without_token_is_forbidden_and_has_no_api() {
         .send("POST", PREVIEW, "/api/v1/admin/previews", &[], b"{}".to_vec())
         .await;
     assert_ne!(post.status, StatusCode::CREATED);
+}
+
+/// Activation authorizes before it reads the body: a body that is not even JSON gets 403, not
+/// a parse error, for a signed-in principal who may not publish the app.
+#[tokio::test]
+async fn activate_refuses_a_non_publisher_before_reading_the_body() {
+    let app = unique("act");
+    let e = env(&[(&app, "public")]).await;
+    let stranger = format!("management:{}:", uuid::Uuid::new_v4());
+    let path = format!("/api/v1/admin/apps/{app}/activate");
+    let headers = [
+        ("x-test-session", stranger.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let r = e.send("POST", CONSOLE, &path, &headers, b"{".to_vec()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
 
 /// The CLI path (`release-stage`, `release-activate`) shares the route's staging and

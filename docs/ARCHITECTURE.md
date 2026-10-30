@@ -143,7 +143,9 @@ cannot exceed the transfer budget.
 
 Resource configuration is versioned (`resource_revisions`); a request records the revision it used.
 Credentials are references (`env:NAME` or `file:/run/secrets/name`) resolved at client creation;
-values never enter the DB, API responses, logs or audit. Disabling a resource blocks new admission
+values never enter the DB, API responses, logs or audit. A `file:` reference must name a regular
+file of at most 16 KiB (symlinks are followed, as secret mounts use them); devices, FIFOs and
+directories are refused without being read. Disabling a resource blocks new admission
 and drops its pool/client; in-flight work keeps its deadline.
 
 SQL: operator-defined named operations with typed parameters (`text`, `int`, `bool`, `date`) bound

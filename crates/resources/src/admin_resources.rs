@@ -54,11 +54,11 @@ async fn check_connection(
         }
         ResourceConfig::Sql(c) => {
             crate::sql::engine_allowed(&state.kernel, c.engine).map_err(ApiError::validation)?;
-            cfg.check_database_ref(&state.kernel)
+            cfg.check_database_ref(&state.kernel).await
         }
         ResourceConfig::Vector(v) => match &v.connection {
             Some(id) => crate::search::config::check_connection(conn, v, id).await,
-            None => cfg.check_database_ref(&state.kernel),
+            None => cfg.check_database_ref(&state.kernel).await,
         },
     }
 }
@@ -84,13 +84,11 @@ pub async fn list(
     let next = (rows.len() as i64 == limit)
         .then(|| rows.last().map(|r| r.0.clone()))
         .flatten();
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|(_, mut item)| {
-            item["config"] = redact(&item["config"]);
-            item
-        })
-        .collect();
+    let mut items = Vec::with_capacity(rows.len());
+    for (_, mut item) in rows {
+        item["config"] = redact(&item["config"]).await;
+        items.push(item);
+    }
     Ok(Json(json!({ "items": items, "cursor": next })))
 }
 
@@ -151,7 +149,7 @@ pub async fn create(
         let ev = Event::success(actor, ctx.id, "resource.create", ("resource", &b.id), json!({ "kind": b.kind, "revision": 1 }));
         audit::record(&mut *tx, ev).await?;
         tx.commit().await?;
-        Ok(json!({ "id": b.id, "kind": b.kind, "current_revision": 1, "config": redact(&cfg.to_value()) }))
+        Ok(json!({ "id": b.id, "kind": b.kind, "current_revision": 1, "config": redact(&cfg.to_value()).await }))
     }
     .await;
     match result {
@@ -265,7 +263,7 @@ pub async fn revise(
         let ev = Event::success(actor, ctx.id, "resource.revise", ("resource", &id), json!({ "revision": next }));
         audit::record(&mut *tx, ev).await?;
         tx.commit().await?;
-        Ok(json!({ "id": id, "current_revision": next, "capabilities": cfg.capabilities(), "config": redact(&cfg.to_value()) }))
+        Ok(json!({ "id": id, "current_revision": next, "capabilities": cfg.capabilities(), "config": redact(&cfg.to_value()).await }))
     }
     .await;
     match result {

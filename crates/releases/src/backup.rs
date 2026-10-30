@@ -67,7 +67,12 @@ pub async fn backup(kernel: &Kernel, out_dir: &Path) -> Result<PathBuf, String> 
     if entries.next_entry().await.map_err(|e| e.to_string())?.is_some() {
         return Err(format!("{} is not empty", out_dir.display()));
     }
-    let url = kernel.config.database_url.resolve().map_err(|e| e.to_string())?;
+    let url = kernel
+        .config
+        .database_url
+        .resolve_blocking_pool()
+        .await
+        .map_err(|e| e.to_string())?;
     let (dbname, password) = pg_target(url.expose())?;
     let db = |e: sqlx::Error| format!("backup query failed: {e}");
     // Hold a repeatable-read snapshot open while pg_dump reads the same snapshot, so the dump

@@ -196,6 +196,20 @@ SELECT r.id, v.revision, coalesce(v.config->>'engine', 'postgres') AS engine, op
  ORDER BY r.id, operation;
 ```
 
+Zero limits are refused on load as well (`SQL.md`). This query lists current revisions that set
+`max_rows`, `max_bytes` or `timeout_ms` to 0, or an operation's `max_rows` to 0:
+
+```sql
+SELECT r.id, v.revision
+  FROM resources r
+  JOIN resource_revisions v ON v.resource_id = r.id AND v.revision = r.current_revision
+ WHERE r.kind = 'sql'
+   AND (v.config->'max_rows' = '0' OR v.config->'max_bytes' = '0' OR v.config->'timeout_ms' = '0'
+        OR EXISTS (SELECT 1 FROM jsonb_array_elements(v.config->'operations') AS op
+                    WHERE op->'max_rows' = '0'))
+ ORDER BY r.id;
+```
+
 ## Sources
 
 - Microsoft, "Reserved Keywords (Transact-SQL)",

@@ -126,10 +126,10 @@ pub async fn env(apps: &[(&str, &str)]) -> Env {
         config: Arc::new(config),
         db,
     };
-    let router = releases::init(kernel.clone())
-        .await
-        .unwrap()
-        .0
+    let routes = releases::init(kernel.clone()).await.unwrap().0;
+    let router = routes
+        .bounded
+        .merge(routes.upload)
         .layer(from_fn(test_session))
         .layer(from_fn_with_state(kernel.clone(), resolve_origin))
         .with_state(kernel.clone());

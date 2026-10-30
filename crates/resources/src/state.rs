@@ -127,7 +127,7 @@ impl Shared {
             }
             cache.generation(resource)
         };
-        cfg.check_database_ref(&self.kernel).map_err(|_| {
+        cfg.check_database_ref(&self.kernel).await.map_err(|_| {
             tracing::error!(resource, revision, "stored database_url is a reserved secret");
             ApiError::with_message(kernel::Code::Unavailable, crate::config::RESERVED_SECRET)
         })?;
@@ -235,7 +235,7 @@ impl Shared {
 /// is not a network address and is allowed. The URL and any parse error stay out of logs.
 async fn pool(kernel: &Kernel, url: &kernel::secret::SecretRef) -> Result<PgPool, ApiError> {
     let l = &kernel.config.limits;
-    let secret = url.resolve().map_err(|e| {
+    let secret = url.resolve_blocking_pool().await.map_err(|e| {
         tracing::error!(error = %e, "resource credential unavailable");
         ApiError::new(kernel::Code::Unavailable)
     })?;

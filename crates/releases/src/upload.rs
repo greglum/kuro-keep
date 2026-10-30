@@ -8,6 +8,7 @@
 use std::{
     path::{Path as FsPath, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -137,7 +138,8 @@ pub(crate) async fn stage_release(k: &Kernel, actor: Actor, app: &str, source: S
     let (archive_path, checked, owned) = match source {
         Source::Body(body) => {
             let path = k.config.staging_dir.join(format!("{upload_id}.archive"));
-            let received = receive(body, &path, limit).await;
+            let idle = Duration::from_secs(k.config.limits.request_timeout_secs);
+            let received = receive(body, &path, limit, idle).await;
             (path, received, true)
         }
         Source::File(path) => {
@@ -295,8 +297,10 @@ async fn stage(
     Ok((release, digest, extracted))
 }
 
-/// Stream the request body to `path`, refusing more than `limit` bytes.
-async fn receive(body: axum::body::Body, path: &FsPath, limit: u64) -> Result<(), Failure> {
+/// Stream the request body to `path`, refusing more than `limit` bytes or a read that stalls
+/// for longer than `idle`. Upload is outside the request timeout, so the stall limit is what
+/// frees its admission permit when a client stops sending.
+async fn receive(body: axum::body::Body, path: &FsPath, limit: u64, idle: Duration) -> Result<(), Failure> {
     let staging_failed = |e: std::io::Error| {
         tracing::error!(error = %e, "staging write failed");
         reject("the upload could not be staged", None)
@@ -304,7 +308,11 @@ async fn receive(body: axum::body::Body, path: &FsPath, limit: u64) -> Result<()
     let mut file = tokio::fs::File::create(path).await.map_err(staging_failed)?;
     let mut stream = body.into_data_stream();
     let mut total = 0u64;
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = tokio::time::timeout(idle, stream.next())
+            .await
+            .map_err(|_| reject("the upload stalled", None))?;
+        let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|_| reject("the upload was interrupted", None))?;
         total += chunk.len() as u64;
         if total > limit {

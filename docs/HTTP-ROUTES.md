@@ -6,7 +6,11 @@ Routes, request bodies and response shapes. Contracts they rely on are in
 Each crate exposes `pub async fn init(kernel: Kernel) -> Result<axum::Router<Kernel>, String>`
 (its own state attached with `with_state`), plus `pub async fn prune(kernel: &Kernel)` for retention.
 `releases` alone installs the router fallback that serves console files, app releases and previews.
-JSON bodies only, except release upload. Paged lists take `limit` (default 50, clamped to 1-200)
+JSON bodies only, except release upload. Every route but release upload, the fallback included,
+runs under `request_timeout_secs` (`408` past it); upload has no total deadline but is refused
+when its body stalls for `request_timeout_secs`. The body limit (`request_body_bytes`, 1 MiB by
+default) also covers the fallback, so a request to an unmatched app-origin path whose
+`Content-Length` is over it gets `413`. Paged lists take `limit` (default 50, clamped to 1-200)
 and an opaque `cursor`, and answer `{items, <next>}` where `<next>` is null on the last page. The
 name of the next-page key differs by crate: `access` (apps, principals, grants, audit) and
 `releases` (release list) use `next_cursor`; `resources` (resources, connections, requests,

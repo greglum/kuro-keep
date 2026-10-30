@@ -54,10 +54,18 @@ impl Handle {
     }
 }
 
+/// The routes this crate owns, split by time policy.
+pub struct Routes {
+    /// Every route but upload, and the fallback: the server puts them under the request timeout.
+    pub bounded: Router<Kernel>,
+    /// Release upload, which streams a large body and enforces its own read deadline.
+    pub upload: Router<Kernel>,
+}
+
 /// The routes and the router fallback this crate owns, plus the handle the server uses to flush
 /// egress counters on shutdown. Runs startup writes and starts the flusher, so call it only to
 /// serve.
-pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
+pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
     let c = &kernel.config;
     for dir in [&c.artifacts_dir, &c.staging_dir] {
         tokio::fs::create_dir_all(dir)
@@ -82,13 +90,14 @@ pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
         egress: egress.clone(),
         manifests: db::ManifestCache::default(),
     });
-    let router = Router::new()
+    let upload = Router::new()
         .route(
             "/api/v1/admin/apps/{app}/releases",
-            get(admin::list)
-                .post(upload::upload)
-                .layer(DefaultBodyLimit::disable()),
+            post(upload::upload).layer(DefaultBodyLimit::disable()),
         )
+        .with_state(shared.clone());
+    let bounded = Router::new()
+        .route("/api/v1/admin/apps/{app}/releases", get(admin::list))
         .route(
             "/api/v1/admin/apps/{app}/activate",
             post(admin::activate).layer(request_limit),
@@ -103,7 +112,7 @@ pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
         )
         .fallback(fallback)
         .with_state(shared);
-    Ok((router, Handle { egress }))
+    Ok((Routes { bounded, upload }, Handle { egress }))
 }
 
 /// `middleware release-stage`: stage a local archive with the upload route's validation,

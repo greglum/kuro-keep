@@ -43,7 +43,13 @@ capped by rows, bytes and time. Errors never echo values: a database error is lo
   their schema (`facts.v_metrics`), since a login's default schema cannot be set per session.
   Mixed-case schema names (a SQL Server `Sales`) cannot be configured yet.
 - `max_rows`, `max_bytes`, `timeout_ms`: per resource (`max_rows` also per operation), each capped
-  by the deployment limits `sql_max_rows`, `sql_max_bytes` and `sql_timeout_ms`.
+  by the deployment limits `sql_max_rows`, `sql_max_bytes` and `sql_timeout_ms`. Zero is refused
+  on save and on load (PostgreSQL and MySQL read a zero statement timeout as no limit); leave a
+  field out to take the deployment limit. A stored revision saved with a 0 before this rule fails
+  the load check: it is left out of `GET /_mw/api/v1/app` (logged as "stored revision fails a
+  save rule"), app calls to it fail closed, and admin routes that load it (schema, dry run)
+  answer `500 internal` until an operator saves a new revision. `SQL-STATEMENTS.md`, "Before
+  deploying a rule change", has a query that finds them.
 - Parameter types: `text` (needs `max_len` 1-10000), `int` (optional `min`, `max`), `bool`, `date`
   (`YYYY-MM-DD`). A missing optional parameter binds SQL `NULL`.
 

@@ -162,7 +162,7 @@ pub async fn load_corpus(
         }
     }
 
-    let url = writer.resolve().map_err(|e| e.to_string())?;
+    let url = writer.resolve_blocking_pool().await.map_err(|e| e.to_string())?;
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(url.expose())

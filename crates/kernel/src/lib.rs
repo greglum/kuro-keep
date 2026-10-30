@@ -32,7 +32,11 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 impl Kernel {
     /// Startup errors are plain strings: printed once, then the process exits.
     pub async fn connect(config: Config) -> Result<Self, String> {
-        let url = config.database_url.resolve().map_err(|e| e.to_string())?;
+        let url = config
+            .database_url
+            .resolve_blocking_pool()
+            .await
+            .map_err(|e| e.to_string())?;
         let db = PgPoolOptions::new()
             .max_connections(16)
             .acquire_timeout(std::time::Duration::from_secs(5))
