@@ -3,12 +3,15 @@
  * or `{config, expected_revision}` and derives the operations from the config. The database
  * connection is a reference (`env:NAME` or `file:/path`) inside the config; the console never
  * receives a credential value, and a blank field on a revision keeps the current reference.
+ * A search resource keeps its vectors in pgvector (a database reference and schema) or in a
+ * vector store reached through a search connection, with its corpora mapped in the settings.
  */
 import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
-import { credentialsOf, type Resource, type ResourceKind } from '../lib/types.ts';
+import { credentialsOf, type Connection, type Resource, type ResourceKind } from '../lib/types.ts';
 import { ActionStatus } from '../components/State.tsx';
+import { supports } from './connectionPresets.ts';
 
 /** A secret reference: `env:NAME` or `file:/path`, never the value. */
 export const REF = /^(env:[A-Za-z_][A-Za-z0-9_]*|file:\/\S+)$/;
@@ -19,21 +22,52 @@ function editableConfig(r: Resource | undefined): Record<string, unknown> {
   const out: Record<string, unknown> = { ...r?.config };
   if (r) for (const [k, c] of credentialsOf(r)) out[k] = c.ref;
   delete out['database_url'];
+  delete out['connection'];
   return out;
 }
+
+/** A starting corpus mapping for a new store resource; docs/SEARCH.md describes each field. */
+const STORE_TEMPLATE = {
+  corpora: [
+    {
+      id: 'handbook',
+      title: 'Handbook',
+      collection: 'handbook',
+      vector_field: 'embedding',
+      embedding_resource: 'embedding-model',
+      embedding_model: 'model-name',
+      model_version: '1',
+      dimension: 1024,
+      fields: { document: 'doc_id', text: 'text', title: 'title', source: 'url' },
+      visibility: { field: { name: 'visibility', public: 'corpus' } },
+      metadata: [{ name: 'year', type: 'number' }],
+    },
+  ],
+};
+
+type Store = 'pgvector' | 'connection';
+const NO_CONNECTIONS: Connection[] = [];
 
 export function ResourceForm({
   kind,
   existing,
+  connections = NO_CONNECTIONS,
   onDone,
   onCancel,
 }: {
   kind: ResourceKind;
   existing?: Resource;
+  /** Search connections a vector resource may use. */
+  connections?: Connection[];
   onDone: (revision: number) => void;
   onCancel?: () => void;
 }) {
   const [problem, setProblem] = useState('');
+  const storedConnection = typeof existing?.config?.['connection'] === 'string' ? existing.config['connection'] : '';
+  const [store, setStore] = useState<Store>(storedConnection ? 'connection' : 'pgvector');
+  const stores = connections.filter((c) => supports(c, 'search.query'));
+  const needsDb = NEEDS_DB[kind] && (kind !== 'vector' || store === 'pgvector');
+  const usesStore = kind === 'vector' && store === 'connection';
   const [state, run] = useAction(
     (body: Record<string, unknown>) => {
       const path = existing ? `/admin/resources/${encodeURIComponent(existing.id)}/revisions` : '/admin/resources';
@@ -58,7 +92,15 @@ export function ResourceForm({
       return;
     }
     const cfg = config as Record<string, unknown>;
-    if (NEEDS_DB[kind]) {
+    if (usesStore) {
+      const id = String(f.get('connection') ?? '');
+      if (!id) {
+        setProblem('Choose a search connection.');
+        return;
+      }
+      cfg['connection'] = id;
+      delete cfg['database_url'];
+    } else if (needsDb) {
       const v = String(f.get('database_url') ?? '').trim();
       if (v && !REF.test(v)) {
         setProblem('The database connection must be a reference such as env:NAME or file:/run/secrets/name, not a value.');
@@ -100,7 +142,38 @@ export function ResourceForm({
           </label>
         </div>
       )}
-      {NEEDS_DB[kind] && (
+      {kind === 'vector' && (
+        <fieldset class="field">
+          <legend>Where the vectors live</legend>
+          <label>
+            <input type="radio" name="store" checked={store === 'pgvector'} onChange={() => setStore('pgvector')} /> pgvector in a
+            PostgreSQL database, loaded by the middleware
+          </label>
+          <label>
+            <input type="radio" name="store" checked={store === 'connection'} onChange={() => setStore('connection')} /> A vector
+            store through a search connection (Qdrant, OpenSearch, Elasticsearch, Chroma)
+          </label>
+        </fieldset>
+      )}
+      {usesStore && (
+        <label class="field">
+          <span>Search connection</span>
+          <select name="connection" required defaultValue={storedConnection}>
+            <option value="">Choose a connection</option>
+            {stores.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.display_name} ({c.protocol})
+              </option>
+            ))}
+          </select>
+          <small>
+            {stores.length === 0
+              ? 'No search connections yet. Add one under Connections first.'
+              : 'The store’s endpoint and key live on the connection. Each corpus below maps onto one of its collections or indexes.'}
+          </small>
+        </label>
+      )}
+      {needsDb && (
         <label class="field">
           <span>Database connection{existing ? ' (optional)' : ''}</span>
           <input
@@ -124,10 +197,17 @@ export function ResourceForm({
       )}
       <label class="field">
         <span>Settings (JSON)</span>
-        <textarea name="config" rows={8} spellcheck={false} defaultValue={JSON.stringify(editableConfig(existing), null, 2)} />
+        <textarea
+          key={usesStore && !existing ? 'store' : 'plain'}
+          name="config"
+          rows={usesStore ? 16 : 8}
+          spellcheck={false}
+          defaultValue={JSON.stringify(usesStore && !existing ? STORE_TEMPLATE : editableConfig(existing), null, 2)}
+        />
         <small>
-          Limits, timeouts, model names and named operations. The server works out which operations the resource offers from these
-          settings. Saving creates a new revision; requests record the revision they used.
+          {usesStore
+            ? 'Each corpus names its collection or index, the embedding resource and model its vectors were made with, the fields that hold the document id, text, title and source, where visibility is stored, and the metadata apps may filter on. Saving creates a new revision.'
+            : 'Limits, timeouts, model names and named operations. The server works out which operations the resource offers from these settings. Saving creates a new revision; requests record the revision they used.'}
         </small>
       </label>
       {problem && (

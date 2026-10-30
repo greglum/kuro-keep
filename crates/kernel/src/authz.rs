@@ -13,6 +13,9 @@ pub enum Operation {
     SqlQuery,
     #[serde(rename = "vector.search")]
     VectorSearch,
+    /// The search contract on any store (`search/`); served by vector resources.
+    #[serde(rename = "search.query")]
+    SearchQuery,
     #[serde(rename = "model.generate")]
     ModelGenerate,
     #[serde(rename = "model.embed")]
@@ -22,9 +25,10 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub const ALL: [Operation; 5] = [
+    pub const ALL: [Operation; 6] = [
         Self::SqlQuery,
         Self::VectorSearch,
+        Self::SearchQuery,
         Self::ModelGenerate,
         Self::ModelEmbed,
         Self::ModelDecide,
@@ -34,6 +38,7 @@ impl Operation {
         match self {
             Self::SqlQuery => "sql.query",
             Self::VectorSearch => "vector.search",
+            Self::SearchQuery => "search.query",
             Self::ModelGenerate => "model.generate",
             Self::ModelEmbed => "model.embed",
             Self::ModelDecide => "model.decide",
@@ -48,7 +53,7 @@ impl Operation {
     pub fn kind(self) -> &'static str {
         match self {
             Self::SqlQuery => "sql",
-            Self::VectorSearch => "vector",
+            Self::VectorSearch | Self::SearchQuery => "vector",
             Self::ModelGenerate | Self::ModelEmbed | Self::ModelDecide => "model",
         }
     }

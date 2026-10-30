@@ -208,12 +208,16 @@ pub async fn resolve(
         Protocol::Bedrock => {
             region_ok(row.region.as_deref())?;
         }
+        // Saving refuses a model resource on a store connection (`supports`); a row written
+        // past the API is refused here.
+        p if p.is_store() => return Err(ApiError::new(Code::Unavailable)),
+        _ => {}
     }
     let exempt = model.pricing.is_none();
     if exempt && !pricing_exempt(&row.settings()).await {
         return Err(unpriced());
     }
-    Ok((wire(&row, exempt), Shape::of(model, Some(&row))))
+    Ok((wire(&row, exempt)?, Shape::of(model, Some(&row))))
 }
 
 /// Why an inline fixture resource is refused when `dev_fixture_providers` is off.
@@ -249,7 +253,7 @@ fn region_ok(region: Option<&str>) -> Result<String, ApiError> {
 }
 
 /// A stored endpoint that fails the egress policy is `unavailable`; the URL is never logged.
-fn egress_ok(url: &str, allow_private: bool, credential: bool) -> Result<(), ApiError> {
+pub(crate) fn egress_ok(url: &str, allow_private: bool, credential: bool) -> Result<(), ApiError> {
     egress::check_url(url, allow_private, credential)
         .map(|_| ())
         .map_err(|e| {
@@ -261,13 +265,13 @@ fn egress_ok(url: &str, allow_private: bool, credential: bool) -> Result<(), Api
 
 /// `exempt`: the call was admitted under the pricing exemption, so its client reaches private
 /// addresses only. The bit is part of the wire, so exempt and priced clients are never shared.
-fn wire(row: &Row, exempt: bool) -> Wire {
+fn wire(row: &Row, exempt: bool) -> Result<Wire, ApiError> {
     let base_url = row.base_url.clone().unwrap_or_default();
     let reach = egress::Reach {
         allow_private: row.allow_private_network,
         private_only: exempt,
     };
-    match row.protocol {
+    Ok(match row.protocol {
         Protocol::Bedrock => Wire::Bedrock {
             region: row.region.clone().unwrap_or_default(),
         },
@@ -286,7 +290,10 @@ fn wire(row: &Row, exempt: bool) -> Wire {
             vertex: row.preset == Some(Preset::VertexAi),
         },
         Protocol::Cohere => Wire::Cohere(http_wire(row, base_url, reach)),
-    }
+        Protocol::Qdrant | Protocol::Opensearch | Protocol::Elasticsearch | Protocol::Chroma => {
+            return Err(ApiError::new(Code::Unavailable));
+        }
+    })
 }
 
 fn http_wire(row: &Row, base_url: String, reach: egress::Reach) -> HttpWire {

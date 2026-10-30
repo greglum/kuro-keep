@@ -1,6 +1,6 @@
 /** Workbench calls on the app origin. Each is one governed operation the server authorizes. */
-import { idempotencyKey, request } from '../lib/api.ts';
-import type { DecideResult, SqlParam, SqlResult, VectorResult } from '../lib/types.ts';
+import { ApiError, idempotencyKey, request } from '../lib/api.ts';
+import type { DecideResult, SearchQueryResult, SqlParam, SqlResult, VectorResult } from '../lib/types.ts';
 
 export type ParamValue = string | number | boolean | null;
 
@@ -28,14 +28,47 @@ export function runSql(resource: string, operation: string, params: Record<strin
   });
 }
 
-/** Search embeds the query, an accounted model call, so it carries its own idempotency key. */
-export function runSearch(resource: string, corpus: string, query: string, k: number, signal?: AbortSignal) {
-  return request<VectorResult>(`/vector/${encodeURIComponent(resource)}/search`, {
-    method: 'POST',
-    body: { corpus, query, k, filters: {} },
-    headers: { 'idempotency-key': idempotencyKey() },
-    ...(signal ? { signal } : {}),
-  });
+/** What a search needs: the resource, the corpus, and whether `search.query` is granted (the one
+ * route for every store) or only the original pgvector route. */
+export interface SearchTarget {
+  resource: string;
+  corpus: string;
+  contract: 'search.query' | 'vector.search';
+  /** The original route is granted too, so a `search.query` refusal can fall back to it. */
+  legacy?: boolean;
+}
+
+/** Search embeds the query, an accounted model call, so it carries its own idempotency key. Both
+ * routes answer in the same shape here: `search.query` results become matches. */
+export async function runSearch(t: SearchTarget, query: string, k: number, signal?: AbortSignal) {
+  const init = { method: 'POST' as const, headers: { 'idempotency-key': idempotencyKey() }, ...(signal ? { signal } : {}) };
+  const resource = encodeURIComponent(t.resource);
+  if (t.contract === 'vector.search') {
+    return request<VectorResult>(`/vector/${resource}/search`, { ...init, body: { corpus: t.corpus, query, k, filters: {} } });
+  }
+  let r;
+  try {
+    r = await request<SearchQueryResult>(`/search/${resource}/query`, { ...init, body: { corpus: t.corpus, query, k } });
+  } catch (err) {
+    // A revision saved before search.query existed may not serve it yet; the original route does.
+    if (t.legacy && err instanceof ApiError && err.code === 'unsupported_capability') {
+      return runSearch({ ...t, contract: 'vector.search' }, query, k, signal);
+    }
+    throw err;
+  }
+  const data: VectorResult = {
+    matches: r.data.results.map((x) => ({
+      document_id: x.source.document_id,
+      title: x.source.title ?? '',
+      source_ref: x.source.uri ?? '',
+      chunk: x.source.chunk,
+      text: x.text,
+      score: x.score,
+    })),
+    trace: r.data.trace,
+    ...(r.data.request_id ? { request_id: r.data.request_id } : {}),
+  };
+  return { ...r, data };
 }
 
 /** One typed decision, a paid call with its own idempotency key. A blank context is left out. */

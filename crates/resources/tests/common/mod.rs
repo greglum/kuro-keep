@@ -11,6 +11,8 @@ pub mod connections;
 pub mod model_fixture;
 #[path = "../../../fixtures/src/openai.rs"]
 pub mod openai_fixture;
+#[path = "../../../fixtures/src/stores.rs"]
+pub mod store_fixture;
 #[path = "../../../fixtures/src/vendors.rs"]
 pub mod vendor_fixture;
 

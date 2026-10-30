@@ -81,6 +81,10 @@ const REFUSED = new Set([
   'allowance_exhausted',
   'conflict',
   'csrf_failed',
+  'unsupported_option',
+  'unsupported_capability',
+  'key_expired',
+  'idempotency_conflict',
 ]);
 const outcomeOf = (o: string) => (
   <span class={`badge ${o === 'ok' ? 'badge-ok' : o === 'started' || REFUSED.has(o) ? 'badge-off' : 'badge-bad'}`}>

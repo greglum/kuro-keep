@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     accounting::period_of,
-    config::{ResourceConfig, load_revision, try_load_revision},
+    config::{ResourceConfig, try_load_revision},
     requests::{self, Ask},
     sql,
     state::{Client, State},
@@ -156,11 +156,19 @@ pub async fn app_info(
                 // The capability matrix of the granted operations, and a decision's output kind
                 // (and labels), so a client can build requests and render results by kind.
                 ResourceConfig::Model(m) => {
-                    // A connection that cannot be read leaves this resource out, like a bad revision.
-                    let Ok(shape) = crate::capabilities::shape_of(&mut conn, &m).await else {
-                        tracing::warn!(resource = %id, revision, "resource left out of the app listing");
-                        continue;
+                    // A missing connection row leaves this resource out, like a bad revision;
+                    // database errors answer.
+                    let row = match &m.connection {
+                        Some(c) => match crate::connection::load(&mut conn, c).await? {
+                            Some(row) => Some(row),
+                            None => {
+                                tracing::warn!(resource = %id, revision, "resource left out of the app listing");
+                                continue;
+                            }
+                        },
+                        None => None,
                     };
+                    let shape = crate::capabilities::Shape::of(&m, row.as_ref());
                     let limits = &state.kernel.config.limits;
                     entry["capabilities"] = crate::capabilities::matrix(&m, shape, limits, &model_ops);
                     if let Some(d) = m.decide.filter(|_| granted(Operation::ModelDecide)) {
@@ -170,8 +178,8 @@ pub async fn app_info(
                 _ => {}
             }
         }
-        if operations.iter().any(|o| o == Operation::VectorSearch.as_str()) {
-            let granted: Vec<String> = sqlx::query_scalar(
+        if granted(Operation::VectorSearch) || granted(Operation::SearchQuery) {
+            let corpora: Vec<String> = sqlx::query_scalar(
                 "SELECT ac.corpus FROM app_corpus_grants ac
                    JOIN user_corpus_grants uc
                      ON uc.resource_id = ac.resource_id AND uc.corpus = ac.corpus AND uc.principal_id = $3
@@ -182,14 +190,29 @@ pub async fn app_info(
             .bind(principal.id)
             .fetch_all(&mut *conn)
             .await?;
-            let titles = corpus_titles(&state, &mut conn, &id, revision, &granted).await;
-            entry["corpora"] = granted
-                .into_iter()
-                .map(|c| {
-                    let title = titles.get(&c).cloned().unwrap_or_else(|| c.clone());
-                    json!({ "id": c, "name": title })
-                })
-                .collect();
+            let Some((_, config, _)) = try_load_revision(&mut conn, &id, revision).await? else {
+                tracing::warn!(resource = %id, revision, "resource left out of the app listing");
+                continue;
+            };
+            if let ResourceConfig::Vector(v) = &config
+                && granted(Operation::SearchQuery)
+            {
+                // The adapter is the connection's protocol; a missing row leaves the resource out.
+                let adapter = match &v.connection {
+                    Some(c) => match crate::connection::load(&mut conn, c).await? {
+                        Some(row) => crate::search::view::adapter(row.protocol),
+                        None => {
+                            tracing::warn!(resource = %id, revision, "resource left out of the app listing");
+                            continue;
+                        }
+                    },
+                    None => "pgvector",
+                };
+                entry["capabilities"] = crate::search::view::matrix(v, adapter, &state.kernel.config.limits);
+            }
+            entry["corpora"] = crate::search::view::corpora(&state, &id, revision, &config, &corpora)
+                .await
+                .into();
         }
         resources.push(entry);
     }
@@ -214,31 +237,6 @@ fn sql_operation_view(op: &crate::config::SqlOperation) -> Value {
         .map(|p| json!({ "name": p.name, "type": p.ty, "required": p.required, "max_len": p.max_len, "min": p.min, "max": p.max }))
         .collect();
     json!({ "name": op.name, "description": op.description, "params": params })
-}
-
-/// Titles of the `granted` corpora from the vector store, for display only. An unreachable store
-/// degrades to ids.
-async fn corpus_titles(
-    state: &State,
-    conn: &mut sqlx::PgConnection,
-    resource: &str,
-    revision: i32,
-    granted: &[String],
-) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    let Ok((_, config, _)) = load_revision(conn, resource, revision).await else {
-        return out;
-    };
-    let ResourceConfig::Vector(v) = &config else {
-        return out;
-    };
-    let Ok(Client::Pool(pool)) = state.client(resource, revision, &config).await else {
-        return out;
-    };
-    if let Ok(titles) = crate::vector::corpus_titles(&pool, &v.schema, granted).await {
-        out.extend(titles);
-    }
-    out
 }
 
 /// The caller's own request on this app. Another principal's id is `not_found`.

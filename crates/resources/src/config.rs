@@ -77,13 +77,31 @@ pub enum ParamType {
     Date,
 }
 
+/// A vector resource: a pgvector store (`database_url` and `schema`) or a vector store reached
+/// through a search connection (`connection` and the operator's `corpora` mapping). Exactly one
+/// form; checked on save (`search::config`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VectorConfig {
-    pub database_url: SecretRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_url: Option<SecretRef>,
     /// Schema holding `corpora`, `documents` and `chunks` (see deploy/local/seed).
-    pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// A search connection (`qdrant`, `opensearch`, `elasticsearch` or `chroma`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    /// How each corpus maps onto the store's collections or indexes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corpora: Vec<crate::search::config::StoreCorpus>,
     pub max_matches: Option<u32>,
+}
+
+impl VectorConfig {
+    /// The pgvector store's credential and schema, when this is the pgvector form.
+    pub fn pgvector(&self) -> Option<(&SecretRef, &str)> {
+        Some((self.database_url.as_ref()?, self.schema.as_deref()?))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,8 +203,7 @@ impl ResourceConfig {
     fn validate(&self) -> Result<(), ApiError> {
         match self {
             Self::Sql(c) => crate::sql::statement::check(c).map_err(bad),
-            Self::Vector(c) if !is_ident(&c.schema) => Err(bad("schema must be a lowercase identifier")),
-            Self::Vector(_) => Ok(()),
+            Self::Vector(c) => crate::search::config::check(c).map_err(bad),
             Self::Model(c) => validate_model(c),
         }
     }
@@ -194,7 +211,9 @@ impl ResourceConfig {
     pub fn capabilities(&self) -> Vec<String> {
         let caps: Vec<&str> = match self {
             Self::Sql(_) => vec!["sql.query"],
-            Self::Vector(_) => vec!["vector.search"],
+            // The original route stays on pgvector; every store serves the search contract.
+            Self::Vector(c) if c.connection.is_some() => vec!["search.query"],
+            Self::Vector(_) => vec!["vector.search", "search.query"],
             Self::Model(m) => [
                 m.generate.as_ref().map(|_| "model.generate"),
                 m.embed.as_ref().map(|_| "model.embed"),
@@ -213,7 +232,10 @@ impl ResourceConfig {
     pub fn check_database_ref(&self, kernel: &Kernel) -> Result<(), ApiError> {
         let r = match self {
             Self::Sql(c) => &c.database_url,
-            Self::Vector(c) => &c.database_url,
+            Self::Vector(c) => match &c.database_url {
+                Some(r) => r,
+                None => return Ok(()),
+            },
             Self::Model(_) => return Ok(()),
         };
         let value = r.resolve().ok();

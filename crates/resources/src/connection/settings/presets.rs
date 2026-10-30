@@ -92,6 +92,38 @@ pub(super) fn rules(p: Preset) -> PresetRules {
             auth: &[Bearer],
             ..base
         },
+        // Vector stores: self-hosted or managed, so no default endpoint (ADAPTERS.md, "Vector stores").
+        Preset::Qdrant => PresetRules {
+            protocol: Protocol::Qdrant,
+            auth: &[None, ApiKeyHeader, Bearer],
+            default_header: Some("api-key"),
+            ..store(base)
+        },
+        Preset::Opensearch => PresetRules {
+            protocol: Protocol::Opensearch,
+            auth: &[None, Basic, Bearer],
+            ..store(base)
+        },
+        Preset::Elasticsearch => PresetRules {
+            protocol: Protocol::Elasticsearch,
+            auth: &[None, ApiKey, Basic, Bearer],
+            ..store(base)
+        },
+        Preset::Chroma => PresetRules {
+            protocol: Protocol::Chroma,
+            auth: &[None, ApiKeyHeader, Bearer],
+            default_header: Some("x-chroma-token"),
+            ..store(base)
+        },
+    }
+}
+
+/// A vector store preset serves no model capability (`supports`).
+fn store(base: PresetRules) -> PresetRules {
+    PresetRules {
+        generate: false,
+        embed: false,
+        ..base
     }
 }
 
@@ -110,10 +142,14 @@ pub fn structured_output(preset: Option<Preset>) -> bool {
     preset.is_some_and(|p| rules(p).structured_output)
 }
 
-/// Whether a connection can serve a capability. Anthropic has no embeddings API; every other
-/// protocol serves both model capabilities, and a preset may narrow them.
+/// Whether a connection can serve a capability. Vector stores serve `search.query` only. Of the
+/// model protocols, Anthropic has no embeddings API; every other one serves both model
+/// capabilities, and a preset may narrow them.
 pub fn supports(protocol: Protocol, preset: Option<Preset>, capability: &str) -> bool {
     let rules = preset.map(rules);
+    if protocol.is_store() {
+        return capability == "search.query";
+    }
     match capability {
         // A decision runs on the connection's generation endpoint.
         "model.generate" | "model.decide" => rules.is_none_or(|r| r.generate),
@@ -158,6 +194,9 @@ mod tests {
         assert!(!supports(open, Some(Preset::HfTei), "model.generate"));
         assert!(!supports(open, Some(Preset::HfTgi), "model.embed"));
         assert!(!supports(open, None, "sql.query"));
+        assert!(!supports(open, None, "search.query"));
+        assert!(supports(Protocol::Qdrant, Some(Preset::Qdrant), "search.query"));
+        assert!(!supports(Protocol::Chroma, None, "model.embed"));
         assert!(!supports(Protocol::Anthropic, None, "model.embed"));
         assert!(!supports(
             Protocol::Anthropic,

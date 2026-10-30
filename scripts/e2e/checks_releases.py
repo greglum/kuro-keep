@@ -50,6 +50,7 @@ NODE_BIN = Path.home() / ".local/share/fnm/node-versions/v26.12.1/installation/b
 OPS = [
     ("facts-sql", "sql.query"),
     ("docs-vector", "vector.search"),
+    ("docs-vector", "search.query"),
     ("fixture-model", "model.generate"),
     ("fixture-model", "model.embed"),
 ]

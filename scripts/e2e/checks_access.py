@@ -196,7 +196,18 @@ def ac04_ac06(st: State) -> dict[str, Any]:
     docs = sorted({x["document_id"] for x in m})
     expect(m and all(x.get("source_ref") and x.get("title") for x in m), "matches carry no sources")
     expect("staffing-plan" not in docs, "restricted document reached user-1 without a document grant")
+    # The same corpus through search.query: sources on every result, the restricted document absent.
+    r = u.post(
+        "/search/docs-vector/query",
+        {"corpus": "handbook", "query": "staffing plan rangers High Hills", "k": 8},
+        headers={"idempotency-key": idem()},
+    )
+    expect(r.status == 200 and r.json["trace"]["adapter"] == "pgvector", f"search.query: {r.brief()}")
+    found = r.json["results"]
+    expect(found and all(x["source"].get("uri") for x in found), "search.query results carry no sources")
+    expect("staffing-plan" not in {x["source"]["document_id"] for x in found}, "restricted document reached search.query")
     ev["vector"] = {
+        "search_query_results": len(found),
         "matches": len(m),
         "documents": docs,
         "restricted_absent": True,

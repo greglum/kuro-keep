@@ -17,7 +17,6 @@ use crate::{
     config::{ResourceConfig, load_revision, redact},
     connection,
     state::{Client, State},
-    vector,
 };
 
 #[derive(Deserialize)]
@@ -57,7 +56,10 @@ async fn check_connection(
             crate::sql::engine_allowed(&state.kernel, c.engine).map_err(ApiError::validation)?;
             cfg.check_database_ref(&state.kernel)
         }
-        ResourceConfig::Vector(_) => cfg.check_database_ref(&state.kernel),
+        ResourceConfig::Vector(v) => match &v.connection {
+            Some(id) => crate::search::config::check_connection(conn, v, id).await,
+            None => cfg.check_database_ref(&state.kernel),
+        },
     }
 }
 
@@ -293,9 +295,12 @@ pub async fn corpora(
     let ResourceConfig::Vector(v) = &cfg else {
         return Err(ctx.err(Code::UnsupportedCapability));
     };
+    let Some((_, schema)) = v.pgvector() else {
+        return Ok(Json(json!({ "items": crate::search::view::store_corpora(v) })));
+    };
     let Client::Pool(pool) = state.client(&id, rev, &cfg).await? else {
         return Err(ApiError::internal("vector resource built a non-pool client"));
     };
-    let items = vector::list_corpora(&pool, &v.schema).await?;
+    let items = crate::search::pgvector::list_corpora(&pool, schema).await?;
     Ok(Json(json!({ "items": items })))
 }

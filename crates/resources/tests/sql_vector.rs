@@ -292,6 +292,61 @@ async fn ac05_corpus_and_document_scope_filter_before_ranking_and_mismatch_fails
         .await;
     assert_eq!(ids(&v).first().map(String::as_str), Some("salary-bands"), "{v}");
 
+    // The same corpus through search.query: the same documents in the same order, the contract's
+    // shape, and document_id as its only filter field.
+    let legacy = ids(&v);
+    // Migration 2005 backfills `search.query` from every `vector.search` grant and adds it to
+    // pgvector revisions stored before it: store this revision as an old one did, rerun the
+    // migration (it is idempotent), and the existing grants and revision serve the new route.
+    sqlx::query("UPDATE resource_revisions SET capabilities = ARRAY['vector.search'] WHERE resource_id = $1")
+        .bind(&vec_res)
+        .execute(e.db())
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../../migrations/2005_search_query.sql"))
+        .execute(e.db())
+        .await
+        .unwrap();
+    let query = format!("/_mw/api/v1/search/{vec_res}/query");
+    let (s, q) = e
+        .call(
+            "POST",
+            &query,
+            &[("idempotency-key", &key())],
+            search("Confidential salary bands for field staff"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{q}");
+    let found: Vec<String> = q["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["source"]["document_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(found, legacy);
+    assert_eq!(
+        (
+            q["trace"]["adapter"].as_str(),
+            q["results"][0]["source"]["uri"].as_str()
+        ),
+        (Some("pgvector"), Some("handbook/salaries"))
+    );
+    let mut narrowed = search("Confidential salary bands for field staff");
+    narrowed["filter"] = json!([{ "field": "document_id", "op": "in", "value": ["public-guide"] }]);
+    let (_, q) = e
+        .call("POST", &query, &[("idempotency-key", &key())], narrowed)
+        .await;
+    assert_eq!(q["results"].as_array().map(Vec::len), Some(1), "{q}");
+    let mut refused = search("trail maps");
+    refused["filter"] = json!([{ "field": "document_id", "op": "gt", "value": "a" }]);
+    let (s, q) = e
+        .call("POST", &query, &[("idempotency-key", &key())], refused)
+        .await;
+    assert_eq!(
+        (s, q["error"]["field"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("/filter/0/op"))
+    );
+
     // Embedding dimension no longer matches the corpus: explicit refusal, nothing dispatched.
     let dispatched = e.rec.total();
     let (s, _) = e

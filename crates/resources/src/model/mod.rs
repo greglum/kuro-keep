@@ -4,7 +4,7 @@
 //! embeddings with usage. None retries.
 
 pub mod anthropic;
-mod auth;
+pub(crate) mod auth;
 pub mod bedrock;
 pub mod cohere;
 pub mod gemini;

@@ -107,7 +107,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       setSearchStep({ status: 'running' });
       let found: VectorResult;
       try {
-        const r = await runSearch(corpus.resource, corpus.corpus, question, k, signal);
+        const r = await runSearch(corpus, question, k, signal);
         found = r.data;
         setSearchStep({ status: 'ok', data: r.data, requestId: r.requestId });
       } catch (err) {
@@ -225,7 +225,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       )}
       <div>
         <StepBlock title="Sources" step={searchStep}>
-          {(d) => <Matches matches={d.matches} idPrefix="answer-src" />}
+          {(d) => <Matches matches={d.matches} idPrefix="answer-src" {...(d.trace ? { trace: d.trace } : {})} />}
         </StepBlock>
         <StepBlock title="SQL facts" step={sqlStep}>
           {(d) => <SqlTable result={d} caption="SQL facts" />}

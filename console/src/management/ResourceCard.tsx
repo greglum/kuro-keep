@@ -124,7 +124,7 @@ export function ResourceCard({
           ) : r.kind === 'sql' ? (
             <SqlResourceForm existing={r} onDone={done} onCancel={() => setEditing(false)} />
           ) : (
-            <ResourceForm kind={r.kind} existing={r} onDone={done} onCancel={() => setEditing(false)} />
+            <ResourceForm kind={r.kind} existing={r} connections={connections} onDone={done} onCancel={() => setEditing(false)} />
           )}
         </div>
       )}
@@ -239,7 +239,9 @@ function Corpora({ resourceId }: { resourceId: string }) {
       <Show load={list} label="Loading corpora">
         {(page) =>
           page.items.length === 0 ? (
-            <p class="dim">No corpora loaded. Corpora are loaded offline, not from the console.</p>
+            <p class="dim">
+              No corpora loaded. pgvector corpora are loaded offline; a store’s corpora are mapped in the resource settings.
+            </p>
           ) : (
             <div class="table-wrap" role="region" aria-label={`Corpora in ${resourceId}`} tabIndex={0}>
               <table>
@@ -248,7 +250,7 @@ function Corpora({ resourceId }: { resourceId: string }) {
                     <th scope="col">Corpus</th>
                     <th scope="col">Embedding model</th>
                     <th scope="col">Dimension</th>
-                    <th scope="col">Documents</th>
+                    <th scope="col">Documents or collection</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -261,7 +263,7 @@ function Corpora({ resourceId }: { resourceId: string }) {
                         <code>{c.embedding_model}</code> <span class="dim">{c.model_version}</span>
                       </td>
                       <td>{c.dimension}</td>
-                      <td>{c.documents ?? ''}</td>
+                      <td>{c.documents ?? (c.collection ? <code>{c.collection}</code> : '')}</td>
                     </tr>
                   ))}
                 </tbody>

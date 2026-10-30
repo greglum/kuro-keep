@@ -32,7 +32,8 @@ struct Operator;
 #[openapi(paths(
     crate::app_api::app_info,
     crate::app_api::sql,
-    crate::vector::handler,
+    crate::search::handler,
+    crate::search::query,
     crate::generate::handler,
     crate::embed::handler,
     crate::decide::handler,

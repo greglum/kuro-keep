@@ -62,8 +62,11 @@ Entries (JSON Schema fragments in `options`; numbers come from the deployment's 
   `query` on every embedder.
 - `dimensions` is fixed by the resource. An embed request may send it only as the same number.
 - `temperature`, `stop` and other sampling options are not in any matrix, so they are refused.
-  Several current models refuse sampling options outright (Anthropic's API refuses `temperature`
-  from version 2026-10-21; OpenAI reasoning models take only the default).
+  Several current models refuse sampling options outright: Anthropic API version `2026-10-21`
+  answers 400 to any `temperature`, `top_p` or `top_k`, even at the default, and earlier versions
+  answer 400 to a non-default value on Claude 4.7 and later (platform.claude.com/docs/en/api/migration-2026-10-21,
+  dated 2026-10-21, and /docs/en/about-claude/model-deprecations, checked 2026-10-30); OpenAI
+  reasoning models take only the default.
 
 ## Refusals
 
@@ -82,8 +85,15 @@ or sent:
    the resource's are `unsupported_option`. Ranges that depend on the request
    (`budget_tokens < max_tokens`) are `validation_failed` with the pointer.
 
-SQL and search bodies keep `validation_failed` for unknown keys (their bodies have no options), with
-the pointer where the parser knows it (`/params/<name>`, `/k`, `/corpus`, `/query`).
+SQL bodies and the original vector search body keep `validation_failed` for unknown keys, with the
+pointer where the parser knows it (`/params/<name>`, `/k`, `/corpus`, `/query`). `search.query`
+refuses an unknown key, an undeclared filter field and an op the field does not take with
+`unsupported_option` at its pointer (`/rerank`, `/filter/0/field`, `/filter/0/op`).
+
+## Search resources
+
+Vector resources carry one entry, `search.query`: its options, `tier`, `adapter` and the filter ops
+per field type. Each corpus lists its own filter fields. Contract: [SEARCH.md](SEARCH.md).
 
 ## Provider options on `model.generate`
 
@@ -105,7 +115,7 @@ only when:
 | --- | --- | --- | --- | --- |
 | `openai_compatible` | `reasoning_effort` | `openai`, `azure_openai` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` | top-level `reasoning_effort` |
 | `anthropic` | `thinking` | any Anthropic connection | `{type: enabled, budget_tokens}` (at least 1024, below `max_tokens`), `{type: adaptive}`, `{type: disabled}`; no other keys | top-level `thinking` |
-| `gemini` | `thinkingConfig` | `gemini_api`, `vertex_ai` | `{thinkingBudget}` (-1 dynamic, 0 off, up to 32768) or `{thinkingLevel}` (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`), not both | `generationConfig.thinkingConfig` |
+| `gemini` | `thinkingConfig` | `gemini_api`, `vertex_ai` | `{thinkingBudget}` (-1 dynamic, 0 off, up to 32768; on `vertex_ai` 0 to `max_tokens - 1`) or `{thinkingLevel}` (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`), not both | `generationConfig.thinkingConfig` |
 
 `{type: enabled}` needs `max_tokens` above 1024, so it needs `model_max_output_tokens` above the
 default 1024 in the deployment config; `adaptive` has no such floor.
@@ -115,6 +125,13 @@ Not offered: OpenAI-compatible options on other presets (unverified on Ollama, v
 nobody receives), Anthropic `display` and `output_config`, and anything on Cohere or Bedrock. A
 value the model refuses (an effort the model lacks, an unsupported thinking form) is a provider 400:
 ambiguous and `unresolved`, as for every status.
+
+Vertex AI's thinking page (cloud.google.com/vertex-ai/generative-ai/docs/thinking, updated
+2026-10-13, checked 2026-10-30) calls the budget a soft limit and says thought tokens are billed,
+but does not say they count inside `maxOutputTokens`. Until that is confirmed, a `vertex_ai`
+request whose `thinkingBudget` is -1 (dynamic, up to 8,192 tokens) or at least `max_tokens` is
+`422 validation_failed` at `/provider_options/gemini/thinkingConfig/thinkingBudget`, so the output
+cap the reservation counts also bounds thinking. `thinkingLevel` is not bounded this way.
 
 Reservation estimates do not change: every option above spends tokens inside the request's output
 cap (`max_completion_tokens`, `max_tokens`, `maxOutputTokens`), and the estimate already counts the

@@ -54,7 +54,7 @@ impl Grant {
     fn parse(s: &GrantSpec) -> Result<Self, String> {
         let op = || {
             s.operation.as_deref().and_then(Operation::parse).ok_or_else(|| {
-                "operation must be sql.query, vector.search, model.generate, model.embed or model.decide"
+                "operation must be sql.query, vector.search, search.query, model.generate, model.embed or model.decide"
                     .to_owned()
             })
         };

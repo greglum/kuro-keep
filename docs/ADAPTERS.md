@@ -119,7 +119,9 @@ The contract is in [CAPABILITIES.md](CAPABILITIES.md). What each adapter sends a
   largest documented range, 2.5 Pro) or `thinkingLevel` (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`), never
   both (a documented error). `thinkingBudget` is deprecated from Gemini 3 and refused by Gemini 4;
   `thinkingLevel` needs Gemini 3 or later. The thinking guide says the output cap includes thought
-  tokens; the `generateContent` reference does not say so (an inference for that endpoint).
+  tokens; the `generateContent` reference does not say so (an inference for that endpoint). Vertex
+  AI's thinking page does not say it either, so on `vertex_ai` a `thinkingBudget` of -1 or at least
+  `max_tokens` is refused (CAPABILITIES.md).
   `includeThoughts` is not offered. Native: `finishReason`, `cachedContentTokenCount`,
   `thoughtsTokenCount` and `toolUsePromptTokenCount`. Whether Vertex AI's `FinishReason` enum
   matches the Gemini API's was not checked.
@@ -142,13 +144,71 @@ ai.google.dev/gemini-api/docs/thinking (updated 2026-10-14), Vertex AI thinking,
 cloud.google.com/vertex-ai/generative-ai/docs/thinking (updated 2026-10-30); Cohere chat stream,
 docs.cohere.com/reference/chat-stream (no date shown).
 
+## Vector stores
+
+`search.query` adapters (`crates/resources/src/search/`): the middleware embeds the query and the
+store ranks. Each request carries the corpus's fixed filter, the app's typed filter and the
+visibility filter inside the store's own search, as JSON data; each answer is read for the mapped
+fields only. Contract and corpus mapping: [SEARCH.md](SEARCH.md). Every store failure (connect,
+status, oversized or unreadable answer, a hit outside the visibility filter) is `502
+upstream_failed` with a fixed logged cause; store error bodies are never read. Answers are capped at
+64 KiB plus 256 KiB per requested hit (16 MiB at most). The deployment's `sql_timeout_ms` bounds
+the read and the whole request (a total deadline, so a store that trickles its answer cannot hold
+a search); connects take at most 5 seconds. A hit outside the visibility filter, the fixed filter
+or the app's `document_id` terms fails the search ([SEARCH.md](SEARCH.md), "Visibility").
+
+- **Qdrant** (`search/qdrant.rs`). `POST {base}/collections/{collection}/points/query` with
+  `query` (the vector), `using` (named vector), `limit`, `filter.must` (conditions `match.value`,
+  `match.any`, `range`), `with_payload.include` and `with_vector: false`. Answer:
+  `result.points[]` with `score` and `payload`. Auth: `api-key` header or `Authorization: Bearer`.
+  Sources: api.qdrant.tech/api-reference/search/query-points (fetched 2026-10-30), qdrant.tech
+  documentation /concepts/filtering/ and /guides/security/ (fetched 2026-10-30).
+- **OpenSearch k-NN** (`search/elastic.rs`). `POST {base}/{index}/_search` with `size`,
+  `_source` (the mapped fields) and `query.knn.{field}: {vector, k, filter}`. The `filter` applies
+  during the search on the `faiss` and `lucene` engines only (k must be 1-10,000). Answer:
+  `hits.hits[]` with `_score` and `_source`. Auth: Basic or bearer. Sources:
+  docs.opensearch.org/latest/query-dsl/specialized/k-nn/index/ and
+  /vector-search/filter-search-knn/efficient-knn-filtering/ (fetched 2026-10-30).
+- **Elasticsearch kNN** (`search/elastic.rs`). `POST {base}/{index}/_search` with top-level
+  `knn: {field, query_vector, k, num_candidates, filter}`, `size` and `_source`. A filter inside the
+  `knn` clause pre-filters (applied during the search); none is sent outside it.
+  `num_candidates` is `10 * k`, at least `k` and at most 10,000. Answer as OpenSearch. Auth:
+  `Authorization: ApiKey`, Basic or bearer. Sources:
+  elastic.co/docs/solutions/search/vector/knn/filtered-knn-search and
+  elastic.co/docs/api/doc/elasticsearch/authentication (fetched 2026-10-30).
+- **Chroma** (`search/chroma.rs`, HTTP API v2).
+  `POST {base}/api/v2/tenants/{tenant}/databases/{database}/collections/{collection_id}/query` with
+  `query_embeddings: [vector]`, `n_results`, `include: [documents, metadatas, distances]` and
+  `where` (`$eq`, `$in`, `$gt`, `$gte`, `$lt`, `$lte`; several wrapped in `$and`, visibility with
+  grants as `$or`). Answer: column-major `ids`, `documents`, `metadatas`, `distances` (lower is
+  closer). Auth: `x-chroma-token` or bearer. Sources:
+  docs.trychroma.com/reference/chroma-api/record/query-collection and
+  /docs/querying-collections/metadata-filtering (fetched 2026-10-30).
+
+Live checks (2026-10-30, local Docker, one at a time, containers removed after): each request
+shape the adapters send was replayed with curl against a three-document collection, with and
+without a granted restricted id, and the answer shape the adapters read was confirmed.
+
+| Store | Image | Result |
+| --- | --- | --- |
+| Qdrant | `qdrant/qdrant:v1.20.0` | PASS: filter, `match.any`, `range`, nested `should`, `api-key` (401 without it) |
+| OpenSearch | `opensearchproject/opensearch:3.9.0` (lucene engine) | PASS: k-NN filter, nested `should` with `minimum_should_match`, Basic (401 without it) |
+| Elasticsearch | `docker.elastic.co/elasticsearch/elasticsearch:9.5.5` | PASS: `knn.filter`, `ApiKey` (401 without it) |
+| Chroma | `chromadb/chroma:1.5.9` | PASS: `where` with `$and`, `$or`, `$in`, `$gte`; a single clause without `$and`. Token auth NOT RUN (server auth not configured) |
+
+Not verified live: the full middleware path against these images (the conformance suite runs it
+against the fixture), OpenSearch on the `faiss` engine, Qdrant point ids other than integers,
+number equality on Qdrant float payloads (Qdrant documents `match` for keyword, integer and bool),
+and Chroma's maximum `n_results`.
+
 ## Local testing
 
 `fixtures openai --listen 127.0.0.1:9092` serves a credential-free OpenAI-compatible provider
 at `http://127.0.0.1:9092/v1` (and `/openai/v1` for Azure-style paths). `fixtures vendors
 --listen 127.0.0.1:9093` serves Anthropic (`/v1/messages`), Gemini (`/v1beta/models/...` and
 Vertex-style `/v1/projects/{p}/locations/{l}/publishers/google/models/...`) and Cohere (`/v2/chat`,
-`/v2/embed`) doubles on one port. Conformance tests: `crates/resources/tests/openai_conformance.rs`,
+`/v2/embed`) doubles on one port. `fixtures stores --listen 127.0.0.1:9094` serves Qdrant,
+OpenSearch, Elasticsearch and Chroma search doubles (`crates/resources/tests/search_conformance.rs`). Conformance tests: `crates/resources/tests/openai_conformance.rs`,
 `anthropic_conformance.rs`, `gemini_conformance.rs`, `cohere_conformance.rs` and
 `tests/connections.rs`. The inline `http_fixture` model provider needs `dev_fixture_providers = true`
 in the server config (local hosts only); it is refused on save and at admission otherwise.

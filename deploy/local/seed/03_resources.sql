@@ -16,7 +16,7 @@ INSERT INTO seed_resources VALUES
    ARRAY['sql.query']),
   ('docs-vector', 'vector', 'Synthetic field handbook', jsonb_build_object(
       'database_url', :'vector_ref', 'schema', 'vec', 'max_matches', 8),
-   ARRAY['vector.search']),
+   ARRAY['vector.search', 'search.query']),
   ('fixture-model', 'model', 'Deterministic model fixture', jsonb_build_object(
       'provider', 'http_fixture', 'endpoint', :'fixture_endpoint',
       'generate', jsonb_build_object('model', 'fixture-gen'),

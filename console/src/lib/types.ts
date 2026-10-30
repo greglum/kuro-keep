@@ -53,8 +53,15 @@ export interface Release {
 }
 
 export type ResourceKind = 'sql' | 'vector' | 'model';
-export type Operation = 'sql.query' | 'vector.search' | 'model.generate' | 'model.embed' | 'model.decide';
-export const OPERATIONS: Operation[] = ['sql.query', 'vector.search', 'model.generate', 'model.embed', 'model.decide'];
+export type Operation = 'sql.query' | 'vector.search' | 'search.query' | 'model.generate' | 'model.embed' | 'model.decide';
+export const OPERATIONS: Operation[] = [
+  'sql.query',
+  'search.query',
+  'vector.search',
+  'model.generate',
+  'model.embed',
+  'model.decide',
+];
 
 /** A decision resource's output contract (`decide.output` in a model resource's config). */
 export type DecideOutput = { kind: 'label'; labels: string[] } | { kind: 'score' } | { kind: 'json'; schema: unknown };
@@ -87,10 +94,24 @@ export function credentialsOf(r: Resource): [string, CredentialView][] {
   );
 }
 
-export type ConnectionProtocol = 'openai_compatible' | 'bedrock' | 'anthropic' | 'gemini' | 'cohere';
+/** Search stores, reached by search resources (`search.query`), never by model resources. */
+export type StoreProtocol = 'qdrant' | 'opensearch' | 'elasticsearch' | 'chroma';
+export const STORE_PROTOCOLS: StoreProtocol[] = ['qdrant', 'opensearch', 'elasticsearch', 'chroma'];
+export type ConnectionProtocol = 'openai_compatible' | 'bedrock' | 'anthropic' | 'gemini' | 'cohere' | StoreProtocol;
 export type ConnectionPreset =
-  'openai' | 'azure_openai' | 'ollama' | 'vllm' | 'hf_tgi' | 'hf_tei' | 'anthropic' | 'gemini_api' | 'vertex_ai' | 'cohere';
-export type AuthKind = 'none' | 'bearer' | 'api_key_header';
+  | 'openai'
+  | 'azure_openai'
+  | 'ollama'
+  | 'vllm'
+  | 'hf_tgi'
+  | 'hf_tei'
+  | 'anthropic'
+  | 'gemini_api'
+  | 'vertex_ai'
+  | 'cohere'
+  | StoreProtocol;
+/** `basic` and `api_key` (Elasticsearch's `Authorization: ApiKey`) apply to search stores only. */
+export type AuthKind = 'none' | 'bearer' | 'api_key_header' | 'basic' | 'api_key';
 
 /** How a model resource reaches a provider. The secret is a reference shown as `{ref, set}`. */
 export interface Connection {
@@ -116,6 +137,8 @@ export interface Corpus {
   dimension: number;
   documents?: number;
   chunks?: number;
+  /** A store corpus: the collection or index it maps onto (the store holds the documents). */
+  collection?: string;
 }
 
 export interface Principal {
@@ -228,9 +251,21 @@ export interface AppResource {
   display_name: string;
   operations: Operation[];
   sql_operations?: SqlOperation[];
-  corpora?: { id: string; name?: string }[];
+  corpora?: AppCorpus[];
   /** The output kind of a decision model (labels too), sent with `model.decide`. */
   decide_output?: AppDecideOutput;
+}
+
+/** A filter field a corpus declares: its type and the ops it takes. */
+export interface FilterField {
+  type: 'string' | 'number' | 'bool';
+  ops: string[];
+}
+
+export interface AppCorpus {
+  id: string;
+  name?: string;
+  filters?: Record<string, FilterField>;
 }
 
 export interface AppInfo {
@@ -248,19 +283,41 @@ export interface SqlResult {
   request_id?: string;
 }
 
-/** One matching chunk with its source document. */
+/** One matching chunk with its source document. Stores keep no chunk number. */
 export interface VectorMatch {
   document_id: string;
   title: string;
   source_ref: string;
-  chunk: number;
+  chunk: number | null;
   text: string;
   score: number;
+}
+
+/** How the matches were ranked: the store and which way its scores point. */
+export interface SearchTrace {
+  tier: string;
+  adapter: string;
+  score_order: 'higher_is_better' | 'lower_is_better' | 'unknown';
 }
 
 export interface VectorResult {
   matches: VectorMatch[];
   request_id?: string;
+  trace?: SearchTrace;
+}
+
+/** One `search.query` result (docs/SEARCH.md). */
+export interface SearchResultItem {
+  text: string;
+  source: { document_id: string; title: string | null; uri: string | null; chunk: number | null };
+  score: number;
+  metadata: Record<string, string | number | boolean>;
+}
+
+export interface SearchQueryResult {
+  request_id?: string;
+  results: SearchResultItem[];
+  trace: SearchTrace;
 }
 
 /** A decision: a label (string), a score (number in [0, 1]) or JSON matching the resource's schema. */

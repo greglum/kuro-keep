@@ -25,9 +25,9 @@ mod model;
 pub mod openapi;
 mod paid;
 mod requests;
+mod search;
 mod sql;
 mod state;
-mod vector;
 
 use std::{
     sync::Mutex,
@@ -127,8 +127,9 @@ fn router(state: state::State) -> Router<Kernel> {
         )
         .route(
             &format!("{app}/vector/{{resource}}/search"),
-            post(vector::handler),
+            post(search::handler),
         )
+        .route(&format!("{app}/search/{{resource}}/query"), post(search::query))
         .route(
             &format!("{app}/models/{{resource}}/generate"),
             post(generate::handler),

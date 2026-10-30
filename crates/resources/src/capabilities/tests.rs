@@ -127,6 +127,20 @@ fn unsupported_options_are_refused_by_path() {
     );
     let level = opts(json!({ "gemini": { "thinkingConfig": { "thinkingLevel": "HIGH" } } }));
     assert!(check_generate(&g, gemini, Some(&level), 4096).is_ok());
+    // Vertex AI: a budget that could pass the output cap is refused (dynamic, or >= max_tokens).
+    let vertex = conn(Protocol::Gemini, Some(Preset::VertexAi));
+    let budget = |b: i32| opts(json!({ "gemini": { "thinkingConfig": { "thinkingBudget": b } } }));
+    for (b, ok) in [(-1, false), (4096, false), (4095, true), (0, true)] {
+        assert_eq!(
+            check_generate(&g, vertex, Some(&budget(b)), 4096).is_ok(),
+            ok,
+            "vertex {b}"
+        );
+        assert!(
+            check_generate(&g, gemini, Some(&budget(b)), 4096).is_ok(),
+            "gemini api {b}"
+        );
+    }
 }
 
 #[test]

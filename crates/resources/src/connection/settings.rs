@@ -20,6 +20,21 @@ pub enum Protocol {
     Anthropic,
     Gemini,
     Cohere,
+    /// Vector stores (`search.query` only; `search/`).
+    Qdrant,
+    Opensearch,
+    Elasticsearch,
+    Chroma,
+}
+
+impl Protocol {
+    /// A vector store reached over HTTP: serves `search.query`, never a model capability.
+    pub fn is_store(self) -> bool {
+        matches!(
+            self,
+            Self::Qdrant | Self::Opensearch | Self::Elasticsearch | Self::Chroma
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
@@ -36,6 +51,10 @@ pub enum Preset {
     GeminiApi,
     VertexAi,
     Cohere,
+    Qdrant,
+    Opensearch,
+    Elasticsearch,
+    Chroma,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +64,12 @@ pub enum AuthKind {
     None,
     Bearer,
     ApiKeyHeader,
+    /// `Authorization: Basic base64(secret)`, the secret being `user:password` (OpenSearch,
+    /// Elasticsearch native users). Search connections only.
+    Basic,
+    /// `Authorization: ApiKey <secret>`, the secret being Elasticsearch's encoded API key.
+    /// Elasticsearch connections only.
+    ApiKey,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,7 +173,7 @@ impl Settings {
                     return Err(bad("bedrock does not take allow_private_network"));
                 }
             }
-            Protocol::OpenaiCompatible | Protocol::Anthropic | Protocol::Gemini | Protocol::Cohere => {
+            _ => {
                 let raw = self
                     .base_url
                     .as_deref()
@@ -159,6 +184,15 @@ impl Settings {
                     return Err(bad("region applies to bedrock only"));
                 }
             }
+        }
+        let scheme = matches!(self.auth.kind, AuthKind::Basic | AuthKind::ApiKey);
+        if scheme && !matches!(self.protocol, Protocol::Opensearch | Protocol::Elasticsearch) {
+            return Err(bad(
+                "basic and api_key auth apply to opensearch and elasticsearch connections only",
+            ));
+        }
+        if self.auth.kind == AuthKind::ApiKey && self.protocol != Protocol::Elasticsearch {
+            return Err(bad("api_key auth applies to elasticsearch connections only"));
         }
         if self.protocol == Protocol::Gemini && self.preset.is_none() {
             return Err(bad("gemini needs the gemini_api or vertex_ai preset"));
@@ -190,10 +224,11 @@ impl Settings {
             }
             AuthKind::None => Ok(()),
             AuthKind::Bearer if a.header.is_some() => Err(bad("bearer auth takes no header")),
-            AuthKind::Bearer | AuthKind::ApiKeyHeader if a.secret.is_none() => {
-                Err(bad("auth needs a secret reference (env:NAME or file:/path)"))
+            AuthKind::Bearer | AuthKind::Basic | AuthKind::ApiKey if a.header.is_some() => {
+                Err(bad("this auth kind takes no header"))
             }
-            AuthKind::Bearer => Ok(()),
+            _ if a.secret.is_none() => Err(bad("auth needs a secret reference (env:NAME or file:/path)")),
+            AuthKind::Bearer | AuthKind::Basic | AuthKind::ApiKey => Ok(()),
             AuthKind::ApiKeyHeader => {
                 let h = a.header.as_deref().unwrap_or("");
                 let ok = !h.is_empty()
@@ -380,5 +415,58 @@ mod tests {
         c.protocol = Protocol::Cohere;
         c.normalize().expect("cohere preset");
         assert_eq!(c.base_url.as_deref(), Some("https://api.cohere.com"));
+    }
+
+    #[test]
+    fn search_presets_fill_headers_and_scope_scheme_auth() {
+        let key = |kind| Auth {
+            kind,
+            secret: secret(),
+            header: None,
+        };
+        let store = |protocol, preset, auth| Settings {
+            protocol,
+            preset: Some(preset),
+            base_url: Some("https://search.example.com".into()),
+            region: None,
+            api_version: None,
+            auth,
+            allow_private_network: false,
+        };
+        let mut q = store(Protocol::Qdrant, Preset::Qdrant, key(AuthKind::ApiKeyHeader));
+        q.normalize().expect("qdrant");
+        assert_eq!(q.auth.header.as_deref(), Some("api-key"));
+        let mut c = store(Protocol::Chroma, Preset::Chroma, key(AuthKind::ApiKeyHeader));
+        c.normalize().expect("chroma");
+        assert_eq!(c.auth.header.as_deref(), Some("x-chroma-token"));
+        store(
+            Protocol::Elasticsearch,
+            Preset::Elasticsearch,
+            key(AuthKind::ApiKey),
+        )
+        .normalize()
+        .expect("elasticsearch api key");
+        store(Protocol::Opensearch, Preset::Opensearch, key(AuthKind::Basic))
+            .normalize()
+            .expect("opensearch basic");
+        for (protocol, preset, kind) in [
+            (Protocol::Opensearch, Preset::Opensearch, AuthKind::ApiKey),
+            (Protocol::Qdrant, Preset::Qdrant, AuthKind::Basic),
+        ] {
+            assert!(
+                store(protocol, preset, key(kind)).normalize().is_err(),
+                "{protocol:?} {kind:?}"
+            );
+        }
+        let mut bare = store(Protocol::Qdrant, Preset::Qdrant, key(AuthKind::Basic));
+        bare.preset = None;
+        assert!(
+            bare.normalize().is_err(),
+            "basic is scoped by protocol, not only by preset"
+        );
+        let mut plain = store(Protocol::Opensearch, Preset::Opensearch, key(AuthKind::Basic));
+        plain.base_url = Some("http://search.internal:9200".into());
+        plain.allow_private_network = true;
+        assert!(plain.normalize().is_err(), "a credential needs https");
     }
 }

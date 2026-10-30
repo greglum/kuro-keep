@@ -57,9 +57,9 @@ export const GROUPS: Group[] = [
   {
     id: 'search',
     label: 'Search',
-    capability: 'vector.search',
+    capability: 'search.query',
     kind: 'vector',
-    intro: 'Corpora loaded offline, searched with server-side scope filters.',
+    intro: 'Corpora in pgvector or a vector store, searched with visibility filtered before ranking.',
     noun: 'search resource',
   },
 ];
@@ -105,7 +105,13 @@ const INLINE: Record<string, string> = { bedrock: 'Amazon Bedrock', http_fixture
  * connection list did not load, so a connection's provider is not known yet. */
 export function providerOf(r: Resource, connections: Map<string, Connection>, connectionsFailed = false): string {
   if (r.kind === 'sql') return ENGINES[engineOf(r)].label;
-  if (r.kind === 'vector') return 'pgvector';
+  if (r.kind === 'vector') {
+    const id = r.config?.['connection'];
+    if (typeof id !== 'string') return 'pgvector';
+    const c = connections.get(id);
+    if (c) return presetOf(c).label;
+    return connectionsFailed ? 'Connections did not load' : 'Unknown connection';
+  }
   const m = modelSettings(r);
   if (m.connection) {
     const c = connections.get(m.connection);

@@ -56,7 +56,7 @@ impl Shape {
                 Protocol::OpenaiCompatible => Some("openai_compatible"),
                 Protocol::Anthropic => Some("anthropic"),
                 Protocol::Gemini => Some("gemini"),
-                Protocol::Cohere | Protocol::Bedrock => None,
+                _ => None,
             },
             Self::Bedrock | Self::Fixture => None,
         }
@@ -100,6 +100,7 @@ impl Shape {
                 ],
                 Protocol::Cohere => &["tokens.input_tokens", "tokens.output_tokens", "cached_tokens"],
                 Protocol::Bedrock => BEDROCK_USAGE,
+                _ => &[],
             },
             Self::Bedrock => BEDROCK_USAGE,
             Self::Fixture => &[],
@@ -192,6 +193,28 @@ pub fn check_generate(
             return Err(ApiError::validation("thinkingBudget is outside its range")
                 .field(format!("{pointer}/thinkingBudget"))
                 .fix("Use -1 (dynamic), 0 (off) or a budget up to 32768."));
+        }
+        // Vertex AI does not document that thought tokens count inside `maxOutputTokens`, so a
+        // budget that could exceed the output cap (dynamic, or not below it) is refused there:
+        // the reservation counts only the output cap (CAPABILITIES.md).
+        let vertex = matches!(
+            shape,
+            Shape::Connection {
+                preset: Some(Preset::VertexAi),
+                ..
+            }
+        );
+        if vertex
+            && c.thinking_budget
+                .is_some_and(|b| b == -1 || i64::from(b) >= i64::from(max_tokens))
+        {
+            return Err(
+                ApiError::validation("thinkingBudget must be below max_tokens on Vertex AI")
+                    .field(format!("{pointer}/thinkingBudget"))
+                    .fix(
+                        "On Vertex AI, send a thinkingBudget from 0 to max_tokens - 1, or use thinkingLevel.",
+                    ),
+            );
         }
     }
     Ok(())
@@ -315,10 +338,26 @@ pub async fn admin(
         .await?
         .ok_or_else(|| ctx.err(Code::NotFound))?;
     let (_, cfg, _) = load_revision(&mut conn, &id, rev).await?;
+    if let ResourceConfig::Vector(v) = &cfg {
+        let adapter = match &v.connection {
+            Some(c) => connection::load(&mut conn, c)
+                .await?
+                .map(|r| crate::search::view::adapter(r.protocol))
+                .ok_or_else(|| ApiError::internal("vector resource names a missing connection"))?,
+            None => "pgvector",
+        };
+        let limits = &state.kernel.config.limits;
+        return Ok(Json(json!({
+            "id": id,
+            "revision": rev,
+            "capabilities": crate::search::view::matrix(v, adapter, limits),
+            "available_provider_options": {},
+        })));
+    }
     let ResourceConfig::Model(model) = &cfg else {
         return Err(ctx
             .err(Code::UnsupportedCapability)
-            .fix("Only model resources have a capability matrix."));
+            .fix("SQL resources have no capability matrix; their named operations are listed instead."));
     };
     let shape = shape_of(&mut conn, model).await?;
     let available: Map<String, Value> = match shape {

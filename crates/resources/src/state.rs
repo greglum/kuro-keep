@@ -135,7 +135,10 @@ impl Shared {
             ResourceConfig::Sql(c) => Client::Sql(
                 crate::sql::connect(&self.kernel, c, self.kernel.config.limits.resource_pool_max).await?,
             ),
-            ResourceConfig::Vector(c) => Client::Pool(pool(&self.kernel, &c.database_url).await?),
+            ResourceConfig::Vector(c) => match c.pgvector() {
+                Some((url, _)) => Client::Pool(pool(&self.kernel, url).await?),
+                None => return Err(ApiError::internal("a store vector resource has no pool")),
+            },
             ResourceConfig::Model(_) => {
                 return Err(ApiError::internal("model clients come from model_client"));
             }

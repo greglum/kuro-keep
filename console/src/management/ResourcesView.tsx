@@ -139,7 +139,7 @@ function GroupList({ group }: { group: Group }) {
         ) : group.kind === 'sql' ? (
           <SqlResourceForm onDone={reload} />
         ) : (
-          <ResourceForm kind={group.kind} onDone={reload} />
+          <ResourceForm kind={group.kind} connections={catalog.status === 'ok' ? catalog.data.connections : []} onDone={reload} />
         )}
       </details>
     </>

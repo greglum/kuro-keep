@@ -1,21 +1,36 @@
 import { useState } from 'preact/hooks';
 import { useAction } from '../lib/hooks.ts';
-import type { AppResource, VectorMatch } from '../lib/types.ts';
+import type { AppResource, SearchTrace, VectorMatch } from '../lib/types.ts';
 import { ActionStatus, Empty } from '../components/State.tsx';
-import { runSearch } from './calls.ts';
+import { runSearch, type SearchTarget } from './calls.ts';
 
-export interface CorpusChoice {
-  resource: string;
-  corpus: string;
+export interface CorpusChoice extends SearchTarget {
   label: string;
 }
 
+/** Every granted corpus on every search resource. `search.query` (any store) is preferred; the
+ * original route serves pgvector resources granted only `vector.search`. */
 export function corpusChoices(resources: AppResource[]): CorpusChoice[] {
-  return resources
-    .filter((r) => r.kind === 'vector' && r.operations.includes('vector.search'))
-    .flatMap((r) =>
-      (r.corpora ?? []).map((c) => ({ resource: r.id, corpus: c.id, label: `${c.name ?? c.id} (${r.display_name})` })),
-    );
+  return resources.flatMap((r) => {
+    const contract = r.operations.includes('search.query')
+      ? 'search.query'
+      : r.operations.includes('vector.search')
+        ? 'vector.search'
+        : null;
+    if (r.kind !== 'vector' || !contract) return [];
+    return (r.corpora ?? []).map((c) => ({
+      resource: r.id,
+      corpus: c.id,
+      contract,
+      legacy: r.operations.includes('vector.search'),
+      label: `${c.name ?? c.id} (${r.display_name})`,
+    }));
+  });
+}
+
+/** How a score reads: a distance when lower is better, a match otherwise. */
+function scoreLabel(trace: SearchTrace | undefined, score: number): string {
+  return `${trace?.score_order === 'lower_is_better' ? 'distance' : 'match'} ${score.toFixed(3)}`;
 }
 
 const key = (c: CorpusChoice) => `${c.resource}/${c.corpus}`;
@@ -50,7 +65,7 @@ export function CorpusSelect({
 }
 
 /** Matches with their sources, numbered so an answer can cite them. */
-export function Matches({ matches, idPrefix }: { matches: VectorMatch[]; idPrefix?: string }) {
+export function Matches({ matches, idPrefix, trace }: { matches: VectorMatch[]; idPrefix?: string; trace?: SearchTrace }) {
   if (matches.length === 0)
     return (
       <Empty>
@@ -61,14 +76,14 @@ export function Matches({ matches, idPrefix }: { matches: VectorMatch[]; idPrefi
     <ol class="matches">
       {matches.map((m, i) => (
         <li
-          key={`${m.document_id}/${m.chunk}`}
+          key={`${m.document_id}/${m.chunk ?? i}`}
           id={idPrefix ? `${idPrefix}-${i + 1}` : undefined}
           tabIndex={idPrefix ? -1 : undefined}
         >
           <p class="match-source">
             <strong>{m.title || m.document_id}</strong>
-            <span class="dim"> · {m.source_ref}</span>
-            <span class="dim"> · match {m.score.toFixed(3)}</span>
+            {m.source_ref && <span class="dim"> · {m.source_ref}</span>}
+            <span class="dim"> · {scoreLabel(trace, m.score)}</span>
           </p>
           <blockquote>{m.text}</blockquote>
         </li>
@@ -80,7 +95,7 @@ export function Matches({ matches, idPrefix }: { matches: VectorMatch[]; idPrefi
 export function SearchPanel({ resources }: { resources: AppResource[] }) {
   const choices = corpusChoices(resources);
   const [choice, setChoice] = useState<CorpusChoice | null>(choices[0] ?? null);
-  const [state, run] = useAction((c: CorpusChoice, query: string, k: number) => runSearch(c.resource, c.corpus, query, k));
+  const [state, run] = useAction((c: CorpusChoice, query: string, k: number) => runSearch(c, query, k));
   if (!choice)
     return (
       <Empty>
@@ -126,8 +141,9 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
           <>
             <p class="result-count">
               {r.matches.length} {r.matches.length === 1 ? 'match' : 'matches'}
+              {r.trace && <span class="dim"> · ranked by {r.trace.adapter}</span>}
             </p>
-            <Matches matches={r.matches} />
+            <Matches matches={r.matches} {...(r.trace ? { trace: r.trace } : {})} />
           </>
         )}
       />

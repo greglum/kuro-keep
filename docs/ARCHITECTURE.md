@@ -66,7 +66,7 @@ enabled, app enabled. It returns a `GrantSnapshot` (ids and current config revis
 the request. Declared dependencies grant nothing. Revocation deletes the grant row; the next call
 fails. Rollback of a release never touches grants.
 
-Operations: `sql.query`, `vector.search`, `model.generate`, `model.embed`, `model.decide`
+Operations: `sql.query`, `search.query`, `vector.search`, `model.generate`, `model.embed`, `model.decide`
 (a typed decision on a model resource's generation endpoint; [DECISIONS.md](DECISIONS.md)).
 Migrations live in `migrations/` and are embedded at compile time; `crates/kernel/build.rs`
 rebuilds the kernel when a migration file changes.
@@ -157,12 +157,17 @@ schema and dry-run operations from the console. Engines, guards, value mapping a
 routes: `SQL.md`.
 
 Vector: corpora belong to a vector resource and record `embedding_model`, `model_version`,
-`dimension`. Search needs the `vector.search` grants plus app and user corpus grants
+`dimension`. The vectors live in pgvector (the resource's own schema, loaded offline) or in a
+vector store reached through a search connection (Qdrant, OpenSearch, Elasticsearch, Chroma),
+whose corpora the resource maps onto collections or indexes. `search.query` searches either
+([SEARCH.md](SEARCH.md)); the original pgvector route keeps `vector.search`. Search needs the
+operation's grants plus app and user corpus grants
 (`/admin/corpus-grants`); restricted documents also need a user document grant. Search embeds
 the query as an accounted `model.embed` on the corpus's embedding resource, which needs the app and
 user `model.embed` grants there, or rejects a mismatched model, version or dimension with
 `unsupported_capability` before anything is reserved. Visibility filters run in the SQL `WHERE`
-before ranking. Search takes an `Idempotency-Key` because its embedding is paid.
+before ranking on pgvector, and inside the store's query filter on a store. Search takes an
+`Idempotency-Key` because its embedding is paid.
 
 Models: `generate` (SSE) and `embed`. Provider SDK retries are disabled. SSE events: `start`
 (`request_id`, `model`, `release`, `resource_revision`), `delta` (`text`), `usage`

@@ -12,7 +12,7 @@ use sqlx::postgres::PgPoolOptions;
 use crate::{
     config::{ProviderKind, ResourceConfig, is_ident, load_revision, model_timeout},
     model::{EmbedPurpose, EmbedRequest, Provider, Wire},
-    vector::vector_literal,
+    search::pgvector::vector_literal,
 };
 
 #[derive(Deserialize)]
@@ -84,6 +84,12 @@ pub async fn load_corpus(
     let ResourceConfig::Vector(vcfg) = current(kernel, resource).await? else {
         return Err(format!("{resource} is not a vector resource"));
     };
+    let Some((_, schema)) = vcfg.pgvector() else {
+        return Err(format!(
+            "{resource} is a vector store reached through a connection; load its collections with the store's own tools"
+        ));
+    };
+    let schema = schema.to_owned();
     let mut spec = read_spec(spec_path)?;
     let corpus_ok = |s: &str| {
         !s.is_empty()
@@ -162,7 +168,7 @@ pub async fn load_corpus(
         .connect(url.expose())
         .await
         .map_err(|_| "cannot connect with the corpus writer reference".to_string())?;
-    let s = &vcfg.schema;
+    let s = &schema;
     if !is_ident(s) {
         return Err("invalid schema".into());
     }

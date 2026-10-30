@@ -26,7 +26,7 @@ const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
 
 function authBody(kind: AuthKind, header: string, secret: string): Body {
   if (kind === 'none') return { kind };
-  if (kind === 'bearer') return { kind, secret };
+  if (kind === 'bearer' || kind === 'basic' || kind === 'api_key') return { kind, secret };
   return header ? { kind, secret, header } : { kind, secret };
 }
 

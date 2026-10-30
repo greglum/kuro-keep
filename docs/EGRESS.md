@@ -1,7 +1,9 @@
 # Egress policy
 
 Which addresses the middleware may connect to on an operator's behalf. Requests never choose a
-destination: model connections and SQL databases are operator-set. Code: `crates/resources/src/egress.rs`
+destination: model and search connections and SQL databases are operator-set. Search connections
+(Qdrant, OpenSearch, Elasticsearch, Chroma) follow the model connection rules below, checked on
+save and again before each search, with the same pinned resolver. Code: `crates/resources/src/egress.rs`
 (model connections) and `crates/resources/src/sql/host.rs` (SQL databases).
 
 ## Model connections

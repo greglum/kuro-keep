@@ -29,7 +29,8 @@ update records the changed field names and, when `base_url` changes, its old and
 ## Protocols and presets
 
 Protocols: `openai_compatible`, `anthropic`, `gemini`, `cohere` and `bedrock` (a region;
-credentials from the host role). Every protocol but `bedrock` needs a `base_url` that passes the
+credentials from the host role), and the search stores `qdrant`, `opensearch`, `elasticsearch` and
+`chroma` (below). Every protocol but `bedrock` needs a `base_url` that passes the
 egress policy ([EGRESS.md](EGRESS.md)) and takes no `region`; `api_version` applies to `openai_compatible` and
 `anthropic` only. A connection that sends a credential (auth kind not `none`) needs an `https`
 `base_url` whatever `allow_private_network` says, except to a loopback IP literal
@@ -84,6 +85,26 @@ favor and says `max_tokens` is not compatible with o-series (reasoning) models;
 checked 2026-10-29). The Azure v1 chat reference lists the same field and deprecation (checked
 2026-10-29). Not verified: which dated Azure `api-version` values before the v1 API accept
 `max_completion_tokens`; an old dated version may reject it.
+
+## Search connections
+
+A search connection serves `search.query` to vector resources and no model capability; a model
+resource on one is refused on save, and a vector resource needs one. Each store protocol has a
+preset of the same name, with no default `base_url` (self-hosted or managed):
+
+| Preset | Auth kinds | Default header |
+| --- | --- | --- |
+| `qdrant` | `none`, `api_key_header`, `bearer` | `api-key` |
+| `opensearch` | `none`, `basic`, `bearer` | |
+| `elasticsearch` | `api_key`, `basic`, `bearer`, `none` | |
+| `chroma` | `none`, `api_key_header`, `bearer` | `x-chroma-token` |
+
+Two auth kinds exist for these stores only. `basic` sends `Authorization: Basic` with the base64 of
+the referenced secret, which holds `user:password`; `api_key` sends `Authorization: ApiKey` with the
+referenced secret, Elasticsearch's encoded API key. Either on another protocol is refused. The https
+rule for credentials, the egress policy and the scoped secret references apply as for model
+connections. AWS SigV4 (Amazon OpenSearch Service) is not supported. A search client is built per
+request, so an edit or a rotated key applies to the next search. Corpus mapping: [SEARCH.md](SEARCH.md).
 
 ## Credentials
 

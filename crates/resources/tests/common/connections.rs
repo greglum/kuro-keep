@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Env, key, openai_fixture, unique, vendor_fixture};
+use super::{Env, key, openai_fixture, store_fixture, unique, vendor_fixture};
 
 pub use openai_fixture::Recorder as OpenAiRecorder;
 pub use vendor_fixture::Recorder as VendorRecorder;
@@ -25,6 +25,14 @@ pub async fn vendor_server() -> (String, Arc<VendorRecorder>) {
     let (addr, rec) = vendor_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
         .expect("vendor fixture");
+    (format!("http://{addr}"), rec)
+}
+
+/// A fresh Qdrant, OpenSearch, Elasticsearch and Chroma fixture on 127.0.0.1.
+pub async fn store_server() -> (String, Arc<store_fixture::Recorder>) {
+    let (addr, rec) = store_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("store fixture");
     (format!("http://{addr}"), rec)
 }
 

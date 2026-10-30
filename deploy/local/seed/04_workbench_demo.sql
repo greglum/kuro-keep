@@ -16,13 +16,13 @@ ON CONFLICT DO NOTHING;
 
 INSERT INTO app_resource_grants (app_id, resource_id, operation) VALUES
   ('workbench', 'facts-sql', 'sql.query'), ('workbench', 'docs-vector', 'vector.search'),
-  ('workbench', 'fixture-model', 'model.generate'), ('workbench', 'fixture-model', 'model.embed')
+  ('workbench', 'docs-vector', 'search.query'), ('workbench', 'fixture-model', 'model.generate'), ('workbench', 'fixture-model', 'model.embed')
 ON CONFLICT DO NOTHING;
 
 INSERT INTO user_resource_grants (principal_id, resource_id, operation)
 SELECT p.id, g.resource_id, g.operation
   FROM principals p,
-       (VALUES ('facts-sql', 'sql.query'), ('docs-vector', 'vector.search'),
+       (VALUES ('facts-sql', 'sql.query'), ('docs-vector', 'vector.search'), ('docs-vector', 'search.query'),
                ('fixture-model', 'model.generate'), ('fixture-model', 'model.embed')) AS g (resource_id, operation)
  WHERE p.issuer = :'op_issuer' AND p.subject = :'op_subject'
 ON CONFLICT DO NOTHING;

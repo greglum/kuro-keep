@@ -16,7 +16,7 @@ pub type AuthHeader = (HeaderName, HeaderValue);
 /// The egress-pinned client and credential header for a connection. A credential is read under
 /// the connection scope from `secrets_dir`; an unreadable one is `unavailable`, like a resource
 /// pool's.
-pub async fn connect(
+pub(crate) async fn connect(
     auth: &Auth,
     reach: crate::egress::Reach,
     timeout: Duration,
@@ -35,12 +35,19 @@ pub async fn connect(
     Ok((http, header))
 }
 
-/// `Authorization: Bearer <secret>` or the configured key header; `None` for auth kind `none`.
+/// `Authorization: Bearer <secret>`, `Basic <base64>`, `ApiKey <secret>` or the configured key
+/// header; `None` for auth kind `none`. The value is marked sensitive, so it never prints.
 fn header(auth: &Auth, secret: Option<Secret>) -> Result<Option<AuthHeader>, &'static str> {
     let (name, raw) = match (auth.kind, secret) {
         (AuthKind::None, _) => return Ok(None),
         (_, None) => return Err("connection credential is unavailable"),
         (AuthKind::Bearer, Some(s)) => (AUTHORIZATION, format!("Bearer {}", s.expose())),
+        (AuthKind::Basic, Some(s)) => {
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(s.expose());
+            (AUTHORIZATION, format!("Basic {encoded}"))
+        }
+        (AuthKind::ApiKey, Some(s)) => (AUTHORIZATION, format!("ApiKey {}", s.expose())),
         (_, Some(s)) => (
             HeaderName::from_bytes(auth.header.as_deref().unwrap_or("").as_bytes())
                 .map_err(|_| "connection auth header is invalid")?,
@@ -75,4 +82,33 @@ pub async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, sup
         return Err(super::status_error(resp.status()));
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scheme credentials (search connections) are sent as written and never print.
+    #[test]
+    fn scheme_headers_are_sensitive() {
+        let secret = || Some(Secret::new("reader:pw".to_owned()));
+        let auth = |kind| Auth {
+            kind,
+            secret: None,
+            header: None,
+        };
+        let (name, value) = header(&auth(AuthKind::Basic), secret())
+            .expect("ok")
+            .expect("header");
+        assert_eq!(
+            (name.as_str(), value.to_str().expect("ascii")),
+            ("authorization", "Basic cmVhZGVyOnB3")
+        );
+        assert!(value.is_sensitive() && !format!("{value:?}").contains("cmVhZGVyOnB3"));
+        let (_, value) = header(&auth(AuthKind::ApiKey), secret())
+            .expect("ok")
+            .expect("header");
+        assert_eq!(value.to_str().expect("ascii"), "ApiKey reader:pw");
+        assert!(value.is_sensitive());
+    }
 }

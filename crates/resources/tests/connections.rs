@@ -98,19 +98,26 @@ async fn connections_validate_redact_and_audit() {
         .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    let (s, v) = e
-        .call("GET", "/api/v1/admin/connections?limit=200", &[], Value::Null)
-        .await;
-    assert_eq!(s, StatusCode::OK);
-    let item = v["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["id"] == id.as_str())
-        .unwrap();
+    // The shared test database keeps connections from earlier runs, so follow the pages.
+    let mut page = "/api/v1/admin/connections?limit=200".to_owned();
+    let item = loop {
+        let (s, v) = e.call("GET", &page, &[], Value::Null).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!v.to_string().contains("sk-test-not-a-real-key"));
+        let found = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id.as_str())
+            .cloned();
+        match (found, v["cursor"].as_str()) {
+            (Some(item), _) => break item,
+            (None, Some(next)) => page = format!("/api/v1/admin/connections?limit=200&cursor={next}"),
+            (None, None) => panic!("connection {id} not listed"),
+        }
+    };
     assert_eq!(item["display_name"], "Off");
     assert_eq!(item["auth"]["secret"]["set"], true);
-    assert!(!v.to_string().contains("sk-test-not-a-real-key"));
 
     let audit: Vec<(String, String, Value)> =
         sqlx::query_as("SELECT action, outcome, detail FROM audit_events WHERE target_kind = 'connection' AND target_id = $1 ORDER BY id")

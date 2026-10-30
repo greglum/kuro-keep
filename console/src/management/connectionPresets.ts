@@ -32,6 +32,8 @@ export interface PresetSpec {
   allowPrivateNetwork?: boolean;
   generate: boolean;
   embed: boolean;
+  /** A vector store: serves `search.query` to search resources and no model capability. */
+  search?: boolean;
   hint: string;
 }
 
@@ -175,6 +177,59 @@ export const PRESETS: PresetSpec[] = [
     hint: 'The Cohere API with an API key.',
   },
   {
+    id: 'qdrant',
+    label: 'Qdrant',
+    protocol: 'qdrant',
+    preset: 'qdrant',
+    auth: ['none', 'api_key_header', 'bearer'],
+    defaultAuth: 'api_key_header',
+    defaultHeader: 'api-key',
+    generate: false,
+    embed: false,
+    search: true,
+    hint: 'A Qdrant server or cluster. Search resources map corpora onto its collections; the middleware embeds queries.',
+  },
+  {
+    id: 'opensearch',
+    label: 'OpenSearch',
+    protocol: 'opensearch',
+    preset: 'opensearch',
+    auth: ['none', 'basic', 'bearer'],
+    defaultAuth: 'basic',
+    generate: false,
+    embed: false,
+    search: true,
+    keyNote:
+      'Basic sends the referenced user:password. Index filters need the faiss or lucene k-NN engine. AWS SigV4 is not supported.',
+    hint: 'An OpenSearch cluster with k-NN indexes.',
+  },
+  {
+    id: 'elasticsearch',
+    label: 'Elasticsearch',
+    protocol: 'elasticsearch',
+    preset: 'elasticsearch',
+    auth: ['api_key', 'basic', 'bearer', 'none'],
+    defaultAuth: 'api_key',
+    generate: false,
+    embed: false,
+    search: true,
+    keyNote: 'An API key is sent as Authorization: ApiKey with the encoded key the reference holds.',
+    hint: 'An Elasticsearch cluster with dense_vector indexes.',
+  },
+  {
+    id: 'chroma',
+    label: 'Chroma',
+    protocol: 'chroma',
+    preset: 'chroma',
+    auth: ['none', 'api_key_header', 'bearer'],
+    defaultAuth: 'api_key_header',
+    defaultHeader: 'x-chroma-token',
+    generate: false,
+    embed: false,
+    search: true,
+    hint: 'A Chroma server (HTTP API v2). Corpora name collections by id.',
+  },
+  {
     id: 'bedrock',
     label: 'Amazon Bedrock',
     protocol: 'bedrock',
@@ -192,6 +247,8 @@ export const AUTH_LABELS: Record<AuthKind, string> = {
   none: 'No key',
   bearer: 'Bearer token',
   api_key_header: 'Key in a header',
+  basic: 'User and password (Basic)',
+  api_key: 'Elasticsearch API key',
 };
 
 export function presetById(id: PresetId): PresetSpec {
@@ -206,6 +263,10 @@ const PLAIN: Partial<Record<ConnectionProtocol, PresetId>> = {
   openai_compatible: 'generic',
   anthropic: 'anthropic',
   cohere: 'cohere',
+  qdrant: 'qdrant',
+  opensearch: 'opensearch',
+  elasticsearch: 'elasticsearch',
+  chroma: 'chroma',
 };
 
 /** The preset a stored connection was made from. */
@@ -217,6 +278,7 @@ export function presetOf(c: Pick<Connection, 'protocol' | 'preset'>): PresetSpec
  * the anthropic protocol never embeds, and a preset may narrow the rest. */
 export function supports(c: Pick<Connection, 'protocol' | 'preset'>, capability: string): boolean {
   const p = presetOf(c);
+  if (p.search) return capability === 'search.query';
   // A decision runs on the connection's generation endpoint.
   if (capability === 'model.generate' || capability === 'model.decide') return p.generate;
   if (capability === 'model.embed') return c.protocol !== 'anthropic' && p.embed;
