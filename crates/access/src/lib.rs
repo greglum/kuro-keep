@@ -1,0 +1,125 @@
+//! Identity and administration: OIDC login, host-bound sessions, CSRF, operator and publisher
+//! roles, the app and grant registry, and audit reads. See docs/ARCHITECTURE.md.
+
+mod admin_apps;
+mod admin_audit;
+mod admin_grants;
+mod login;
+mod oidc;
+mod principals;
+mod ratelimit;
+mod session;
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    routing::{get, patch, post},
+};
+use kernel::Kernel;
+
+pub use admin_apps::ensure_app;
+pub use admin_grants::is_publisher;
+pub use principals::bootstrap_operator;
+pub use session::{clear_session_cookie, create_session, session_cookie, session_layer};
+
+/// State for this crate's handlers.
+#[derive(Clone)]
+pub(crate) struct AccessState {
+    pub kernel: Kernel,
+    pub oidc: Arc<oidc::Oidc>,
+    pub limiter: Arc<ratelimit::RateLimiter>,
+    /// Sign-in starts per client (`limits.login_starts_burst`): with the defaults one client holds
+    /// at most about 10 open flows, so filling the host ceiling takes some 20 clients.
+    pub login_starts: Arc<ratelimit::RateLimiter>,
+}
+
+/// Build the access routes. Resolves the OIDC client secret now so a missing secret stops
+/// startup; the issuer itself is discovered lazily, so a briefly unavailable issuer does not.
+pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
+    let oidc = oidc::Oidc::new(&kernel.config)?;
+    principals::apply_bootstrap(&kernel)
+        .await
+        .map_err(|e| format!("cannot apply bootstrap operators: {e}"))?;
+    let limits = &kernel.config.limits;
+    let login_starts = ratelimit::RateLimiter::new(
+        f64::from(limits.login_starts_burst),
+        1.0 / limits.login_start_refill_secs as f64,
+    );
+    let state = AccessState {
+        kernel,
+        oidc: Arc::new(oidc),
+        limiter: Arc::default(),
+        login_starts: Arc::new(login_starts),
+    };
+    Ok(Router::new()
+        .route("/auth/login", get(login::login))
+        .route("/auth/callback", get(login::callback))
+        .route("/auth/logout", post(login::logout))
+        .route("/_mw/auth/login", get(login::login))
+        .route("/_mw/auth/callback", get(login::callback))
+        .route("/_mw/auth/logout", post(login::logout))
+        .route("/_mw/operator", get(login::operator_redirect))
+        .route("/api/v1/me", get(principals::me))
+        .route("/api/v1/admin/principals", get(principals::list))
+        .route("/api/v1/admin/principals/{id}", patch(principals::update))
+        .route(
+            "/api/v1/admin/apps",
+            get(admin_apps::list).post(admin_apps::create),
+        )
+        .route("/api/v1/admin/apps/{app}", patch(admin_apps::update))
+        .route(
+            "/api/v1/admin/grants",
+            get(admin_grants::list)
+                .post(admin_grants::create)
+                .delete(admin_grants::remove),
+        )
+        .route("/api/v1/admin/audit", get(admin_audit::list))
+        .with_state(state))
+}
+
+/// Delete expired sessions and login flows, and audit events older than `retention_days`, in
+/// bounded batches.
+pub async fn prune(kernel: &Kernel) {
+    let l = &kernel.config.limits;
+    let batch = i64::from(l.retention_batch);
+    let days = i32::try_from(l.retention_days).unwrap_or(i32::MAX);
+    let statements = [
+        (
+            "sessions",
+            "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions
+               WHERE expires_at < now() OR revoked_at < now() - interval '1 day' LIMIT $1)",
+        ),
+        (
+            "login_flows",
+            "DELETE FROM login_flows WHERE state_hash IN (SELECT state_hash FROM login_flows
+               WHERE expires_at < now() LIMIT $1)",
+        ),
+        (
+            "audit_events",
+            "DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events
+               WHERE at < now() - make_interval(days => $2) LIMIT $1)",
+        ),
+    ];
+    for (table, sql) in statements {
+        // At most 100 batches per statement per run, so one prune call has a finite cost.
+        for _ in 0..100 {
+            let q = sqlx::query(sql).bind(batch);
+            let q = if table == "audit_events" { q.bind(days) } else { q };
+            match q.execute(&kernel.db).await {
+                Ok(r) if (r.rows_affected() as i64) < batch => break,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, table, "access prune failed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// 256 random bits, URL-safe base64 without padding.
+pub(crate) fn random_token() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+}

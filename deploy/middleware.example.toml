@@ -1,0 +1,54 @@
+# Production configuration template. Copy to /srv/middleware/config/middleware.toml on the host
+# (deploy/promote.sh --config) and replace the example.test hosts and issuer. Secrets are file
+# references to Compose secrets; values never appear here.
+listen = "0.0.0.0:8080"
+database_url = "file:/run/secrets/control_db_url"
+artifacts_dir = "/var/lib/middleware/artifacts"
+staging_dir = "/var/lib/middleware/staging"
+console_dir = "/app/console"
+console_base_path = "/"
+# Only the Caddy container (compose.yaml, network `edge`) may set X-Forwarded-For/Proto.
+trusted_proxies = ["192.168.240.2/32"]
+
+bootstrap_operators = [{ issuer = "https://issuer.example.test", subject = "replace-with-operator-subject" }]
+
+[oidc]
+issuer = "https://issuer.example.test"
+client_id = "replace-with-client-id"
+client_secret = "file:/run/secrets/oidc_client_secret"
+
+[limits]
+# Anonymous static bytes per calendar month before app origins answer 503. Keep it at or below
+# the transfer the cost sheet allows; the host egress quota is the outer bound.
+public_egress_budget_bytes = 37580963840   # 35 GiB, under the host egress quota (40 GiB)
+min_free_disk_bytes = 2147483648           # 2 GiB
+
+[[origins]]
+host = "console.example.test"
+kind = "management"
+public_url = "https://console.example.test"
+
+[[origins]]
+host = "site.example.test"
+kind = "app"
+app = "portfolio"
+public_url = "https://site.example.test"
+
+[[origins]]
+host = "candidate.example.test"
+kind = "app"
+app = "portfolio"
+public_url = "https://candidate.example.test"
+
+[[origins]]
+host = "workbench.example.test"
+kind = "app"
+app = "workbench"
+public_url = "https://workbench.example.test"
+# App origins serve /_mw/auth/* only with login = true, and need the matching OIDC callback.
+login = true
+
+[[origins]]
+host = "preview.example.test"
+kind = "preview"
+public_url = "https://preview.example.test"

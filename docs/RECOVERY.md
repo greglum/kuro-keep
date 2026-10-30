@@ -1,0 +1,111 @@
+# Recovery
+
+Three recovery operations exist, and they are separate. Pick the smallest one that fixes the
+problem.
+
+| Problem | Operation | Touches |
+| --- | --- | --- |
+| A new server build misbehaves | Image rollback | The container image only |
+| A new frontend release misbehaves | Frontend rollback | `apps.active_release` only |
+| The control database or artifact disk is lost or corrupt | Database and artifact restore | Everything, from a backup |
+
+## Image rollback
+
+Deploy the previous image by its recorded digest. Migrations only move forward, so the older
+image must understand the current schema; check the release notes before rolling back across a
+migration. Grants, releases, sessions and accounting stay as they are.
+
+## Frontend rollback
+
+Activate the earlier release through the console or
+`POST /api/v1/admin/apps/{app}/activate` with `{release, expected_version}`. A stale
+`expected_version` returns `409 conflict`; reload and retry. Pages already open keep loading their
+own release's files from `/_r/<release>/`, so nothing breaks mid-session. Rollback never changes
+grants: access revoked after the release was built stays revoked.
+
+## Backups
+
+`middleware backup` writes a recovery set into an empty directory:
+
+- `control.dump`: `pg_dump --format=custom` of the control database, taken on an exported
+  repeatable-read snapshot.
+- `artifacts.tar`: every release directory that snapshot lists as `validated` (the active release
+  included), as `<app>/<release>/...`.
+- `recovery-manifest.json`: SHA-256 and size of each part, the latest applied migration version,
+  the release list, the active release per app, the snapshot id, and `snapshot_at`: the UTC start
+  of the snapshot transaction. `snapshot_at` is the moment the restored state describes; the
+  steps below measure from it.
+
+`pg_dump` must be on `PATH` (or named by `MW_PG_DUMP`) and at least the server's major version.
+It gets the full connection URI without the password; the password goes through `PGPASSWORD`,
+never the command line.
+
+Before trusting a set, run `middleware verify-backup <dir>`. It recomputes every digest and fails
+on any mismatch. Copy the whole directory off the host; a set is only useful complete.
+
+## Interrupted uploads
+
+A restart during an upload closes its row as `rejected` ("upload interrupted by a restart") and
+clears the staging directory. If the restart came after the release directory was moved into
+place, `artifacts/<app>/<release>/` still exists and a new upload with that id fails with "the
+release could not be stored". Remove that directory (its files are read-only; the directories
+are writable), then upload again.
+
+## Database and artifact restore
+
+Restore is an explicit operator procedure. Always restore into an isolated database and an
+isolated artifact directory first, never over the live ones.
+
+1. Verify the set: `middleware verify-backup <dir>`.
+2. Create an empty database owned by the control role, add pgvector as the superuser (it is not a
+   trusted extension, so the control role cannot), then restore into it as the control role.
+   `--no-comments` skips `COMMENT ON EXTENSION`, which only the extension's owner may run:
+   ```
+   psql -U postgres -c 'CREATE DATABASE mw_restore OWNER mw_control'
+   psql -U postgres -d mw_restore -c 'CREATE EXTENSION vector'
+   pg_restore --no-owner --no-comments --exit-on-error \
+     --dbname=postgres://mw_control@<host>/mw_restore <dir>/control.dump
+   ```
+3. Before anything starts against it, remove every session and preview from the backup, and hold
+   paid model resources:
+   ```sql
+   DELETE FROM sessions; DELETE FROM login_flows;
+   DELETE FROM preview_tokens; DELETE FROM preview_access;
+   UPDATE resources SET enabled = false WHERE kind = 'model';
+   ```
+   Everyone signs in again. Model resources stay disabled until `idempotency_window` (24 hours by
+   default) has passed since `snapshot_at`. Idempotency keys used after the snapshot are missing
+   from the dump, so a client retrying one sooner would dispatch paid work a second time.
+4. Extract the artifacts into an empty directory on the same filesystem as the staging directory
+   (releases are moved in by rename):
+   `mkdir <artifacts> && tar -xf <dir>/artifacts.tar -C <artifacts>`.
+5. Write a separate config whose `database_url`, `artifacts_dir` and `staging_dir` point at the
+   restored copies, with non-production hosts. Start the server with it. Startup applies any newer
+   migrations, closes uploads that were mid-flight, and marks every paid operation that was
+   `dispatched` as `unresolved`.
+6. Check the restored state in the console: active release per app (compare with
+   `recovery-manifest.json`), grants, and the unresolved operations list.
+7. Reconcile each `unresolved` operation against the provider's own usage records, with a
+   reason. Never rerun it: the provider may already have charged for it.
+8. Re-apply revocations (next section).
+9. Only then promote: stop the live server, point the production config at the restored database
+   and artifact directory, and start it. Re-enable model resources once the window in step 3 has
+   passed.
+
+### Restored grants are the backup's grants
+
+A restore brings back the grants, publishers, operator flags and app settings exactly as they
+were when the backup was taken. Any access revoked after that moment is granted again by the
+restore. Restore is therefore never an access rollback, and never a way to undo a grant change.
+
+After every restore, re-apply each revocation made at or after the backup's `snapshot_at`: removed
+user-app access, app-resource and user-resource grants, publisher grants, operator demotions and
+disabled apps or resources. Take the list from the live database's `audit_events` if it still
+exists, or from exported audit logs. Do this before promoting (step 9).
+
+### What a restore cannot recover
+
+- Uploads and activations after the backup. Upload the releases again; the release ids are free.
+- Public egress counts after the backup. The month's count restarts from the backed-up value.
+- Paid operations started after the backup. Their provider charges exist but no record does;
+  check the provider's usage for the gap.

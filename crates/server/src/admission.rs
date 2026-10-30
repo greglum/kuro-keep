@@ -1,0 +1,20 @@
+//! Global in-flight cap (`limits.max_concurrent_requests`). Past it, new requests are refused with
+//! `503 overloaded` instead of queueing without bound. The permit covers producing the response
+//! head; streamed bodies are bounded by their own owners.
+
+use std::sync::Arc;
+
+use axum::{
+    extract::{Request, State},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use kernel::{ApiError, Code};
+use tokio::sync::Semaphore;
+
+pub async fn limit(State(slots): State<Arc<Semaphore>>, req: Request, next: Next) -> Response {
+    match slots.try_acquire() {
+        Ok(_permit) => next.run(req).await,
+        Err(_) => ApiError::new(Code::Overloaded).into_response(),
+    }
+}

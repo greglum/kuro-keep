@@ -1,0 +1,139 @@
+# Operations
+
+Running the middleware on one host with Docker Compose. The scripts are the procedure; this page
+says which to run and what they guarantee. Hostnames here are placeholders. Restore and the
+three kinds of rollback are in [RECOVERY.md](RECOVERY.md); the contract is
+[ARCHITECTURE.md](ARCHITECTURE.md). One host is not highly available.
+
+| Task | Run | Details in |
+| --- | --- | --- |
+| Build and smoke-check an image | `deploy/publish.sh build` | the script header |
+| Publish it | `deploy/publish.sh push` | the script header |
+| Deploy a digest | `deploy/promote.sh promote <repo@sha256:...> [--config f] [--site-env f]` | `deploy/promote.sh`, `deploy/host/apply-release.sh` |
+| Roll back the image | `deploy/promote.sh rollback` | below |
+| Publish a frontend release (and activate it) | `deploy/publish-frontend.sh <app> <archive.tar.gz> [--activate] --host <app-host>` | the script header, "Frontend releases" below |
+| Create or update an app without the console | on the host: `docker compose ... exec -T middleware middleware app-ensure <app> <name> <public\|protected>` | ARCHITECTURE.md, "Operations" |
+| Take a recovery set now | on the host: `bash /srv/middleware/current/host/backup.sh` | `deploy/host/backup.sh` |
+| Restore | RECOVERY.md, "Database and artifact restore" | |
+
+## Host layout
+
+`/srv/middleware` is the encrypted data volume: `site.env` (hostnames, ACME contact, backup
+bucket; no secrets), generated `.env` (adds `MIDDLEWARE_IMAGE`), `config/middleware.toml`
+(secret references only), `secrets/` (one value per file), `releases/<digest>/` (the compose,
+proxy, init and backup files extracted from that image), `current ->` the active one, `data/`
+(artifacts, staging, `incoming/` for archives being published, local recovery sets), `pgdata/`, `caddy/`, and `state/` (`current`,
+`previous`, `rejected`, `history`, `promote.lock`, `egress-quota`). `middleware.service` starts
+the stack at boot; Compose restarts a failing container at most five times.
+
+## First-time setup
+
+Prerequisites: DNS A records for every host, and **CAA records that allow Caddy's certificate
+authority** (Let's Encrypt by default); without them no certificate is issued.
+
+1. **Database passwords** are generated on the host at first boot, while `pgdata/` is empty:
+   `secrets/postgres_password`, `control_db_url` and `sql_reader_url` (random hex, so URL-safe),
+   owned 999 or 999:10001 and readable only by the containers that need them. They exist nowhere
+   else. If the data volume ever holds a database but not these files, restore the files (they
+   are not in the recovery set) or recover per RECOVERY.md; generating new ones locks the
+   middleware out.
+2. **OIDC client secret:** when `site.env` sets `OIDC_SECRET_PARAMETER` (an SSM SecureString)
+   and `BACKUP_REGION`, every promotion reads it with the instance role and writes
+   `secrets/oidc_client_secret` (0400, uid 10001) without printing it. Otherwise create that
+   file by hand in an SSM Session Manager shell; never pass a secret through Run Command, which is
+   logged.
+3. **First operator:** their `(issuer, subject)` goes in `bootstrap_operators`. The host refuses a
+   config or site.env that still contains a `REPLACE-` placeholder, so nothing deploys before it
+   is real. (`middleware bootstrap-operator <issuer> <subject>` in the container also works.)
+4. Promote the first image with `--config` and `--site-env`. PostgreSQL runs
+   `deploy/postgres/initdb/10-roles.sh` once, on the empty data directory.
+
+## What a promotion guarantees
+
+`apply-release.sh` holds `state/promote.lock` for the whole run (a second promotion or a backup
+fails at once; nothing clears the lock by hand). Before anything live changes it pulls by digest,
+checks `linux/arm64`, stages new config and site.env as `*.next` and runs the new image's
+`check-config` on them. If the image's `io.middleware.schema` label differs from the running
+image's, it takes a recovery set with the running image first and stops if that fails.
+Then it swaps config, site.env, `.env` and `current` (keeping `*.prev` of each), waits for
+health, and checks `/readyz` and `x-mw-release` through Caddy. An image change must not change
+the active frontend release; if the header changes, or anything fails, it restores the previous
+files and release and exits non-zero. `promote.sh` repeats both checks through public DNS.
+
+## Image rollback
+
+`deploy/promote.sh rollback` returns to `state/previous` and records the image it left in
+`state/rejected`. `previous` does not move, so a second rollback is refused instead of
+redeploying the bad image; to go anywhere else, promote an explicit digest from
+`deploy/releases.lock`. Rollback across a schema change is refused: restore instead
+(RECOVERY.md). Grants, releases and unresolved paid operations are untouched. Frontend and
+configuration rollback: RECOVERY.md and the `*.prev` files above.
+
+### Keeping rollback images pullable
+
+The registry keeps the newest 10 tagged images and never expires tags starting with `keep-`.
+After each successful run `promote.sh` tags the current digest `keep-current-<digest12>` and the
+previous one `keep-prev-<digest12>`, and removes older `keep-current-`/`keep-prev-` tags. So the
+two digests a host can be asked to run always survive the lifecycle, however many images are
+published in between, and a replacement host can pull them cold by digest. To protect another
+image (for a longer rollback), add a `keep-<reason>` tag by hand. Proof of a cold pull after
+retention is a pending check (#832).
+
+## Frontend releases
+
+`deploy/publish-frontend.sh` publishes a `middleware pack` archive without a browser session. It
+reads the release id from the archive's `manifest.json`, uploads to
+`s3://<bucket>/artifacts/<app>/<release>.tar.gz` with the publisher role (create-only, SHA-256
+checked by S3), then runs `deploy/host/stage-frontend.sh` through SSM with the deployer role. The
+host script holds `state/promote.lock` (so it never overlaps a promotion or backup), downloads the
+archive into `data/incoming/`, checks its SHA-256, and runs `middleware release-stage` in the
+container. With `--activate` it reads `release_version`, activates with it (compare-and-set), and
+checks `x-mw-release: <app>@<release>` on `https://<host>/` through Caddy; the local script repeats
+that check through public DNS. A protected app redirects anonymous requests to sign-in without the
+header, so the check is reported as skipped there. Every step is audited with `"source": "cli"`.
+Release ids are immutable: a second publish of the same id fails at staging. Archives in S3 expire
+after 30 days. To go back, activate the previous release (the script prints it) from the console
+or with `middleware release-activate`.
+
+## Backups
+
+`mw-backup.timer` runs `current/host/backup.sh` daily (about 03:17 UTC); promotions run it before
+a schema change. Each run writes `middleware backup`, checks it with `middleware verify-backup`,
+uploads the three files to `s3://<bucket>/backups/<UTC stamp>/` create-only (`If-None-Match: *`;
+the host cannot replace or delete objects) with SHA-256 checksums S3 verifies, then writes the
+`BackupSucceeded` metric. Sets live 21 days, then 21 more as noncurrent versions.
+
+Freshness: the deployment's backup-freshness alarm (on the `BackupSucceeded` metric) emails when no verified set arrived
+in two days. To check by hand: `systemctl status mw-backup.timer mw-backup.service` on the host,
+or `aws s3 ls s3://<bucket>/backups/ | tail -n 3`. A failed backup never counts as success.
+
+## Routine checks
+
+- `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml ps`
+  and `... logs --since 1h middleware`. The proxy's access log drops query strings, cookies,
+  authorization and forwarding headers and truncates client addresses.
+- Disk: `df -h /srv/middleware /`. Below `min_free_disk_bytes` the middleware refuses uploads and
+  paid work.
+- Egress: `/usr/local/libexec/mw-egress-quota status`. Past the monthly quota the host drops its
+  replies to visitors on ports 80 and 443 until the 1st (UTC). Calls the containers make (OIDC,
+  ACME, backups, model providers) and SSM are not counted or blocked. Raising the quota is a cost
+  decision; record the reason before `nft reset quota inet mw_egress web_out`.
+- App origins answer `503 egress_budget_exhausted` past `public_egress_budget_bytes`.
+- Only the middleware container can reach the instance metadata service; Caddy's requests to it
+  are dropped on the host.
+
+## Cutover from a previous host
+
+1. **Candidate.** Serve the app on a separate host name and prove the release identity on a
+   cache-miss request, routes, redirects, media ranges, headers, anonymous refusal on console and
+   preview, and a restore drill.
+2. **Prepare.** Confirm CAA allows this host's CA for the apex and www, who owns those records and
+   certificate now, and what removing that ownership does. Write down the rollback commands and how
+   long a rollback takes (re-issuing the old host's certificate is not instant).
+3. **Switch.** Remove the previous owner's claim (never two owners), create apex and www records,
+   add the apex to `MIDDLEWARE_HOSTS` and `[[origins]]` and www to `REDIRECT_HOSTS`, and promote
+   the same digest with the new config and site.env.
+4. **Verify through public DNS:** certificates, www 301, `x-mw-release`, external APIs and CORS.
+5. **Roll back** on TLS errors, `readyz` failing for 5 minutes, a wrong `x-mw-release`, broken
+   routes or media, or a failing integration: reverse step 3 and verify the previous host.
+6. Keep the previous host deployable for the priced rollback window; retire it separately.

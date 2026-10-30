@@ -1,0 +1,205 @@
+//! Per-request context: request id, resolved origin and client address, plus the session types
+//! other crates read. The access crate inserts `Option<Session>`; extractors here enforce kind.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+
+use axum::{
+    extract::{ConnectInfo, FromRequestParts, Request, State},
+    http::{HeaderMap, request::Parts},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::{
+    Kernel,
+    config::{Config, OriginConfig, OriginKind},
+    error::{ApiError, Code},
+};
+
+#[derive(Debug, Clone)]
+pub struct RequestCtx {
+    pub id: Uuid,
+    pub origin: Arc<OriginConfig>,
+    pub client_ip: Option<IpAddr>,
+}
+
+impl RequestCtx {
+    pub fn app_id(&self) -> Option<&str> {
+        self.origin.app.as_deref()
+    }
+
+    pub fn err(&self, code: Code) -> ApiError {
+        ApiError::new(code).request(self.id)
+    }
+
+    /// Path app IDs must equal the app resolved from the origin.
+    pub fn require_app(&self, path_app: &str) -> Result<(), ApiError> {
+        match self.app_id() {
+            Some(app) if app == path_app => Ok(()),
+            _ => Err(self.err(Code::AppContextMismatch)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Principal {
+    pub id: Uuid,
+    pub issuer: String,
+    pub subject: String,
+    pub display_name: Option<String>,
+    pub is_operator: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    Management,
+    App,
+    Preview,
+}
+
+impl From<OriginKind> for SessionKind {
+    fn from(k: OriginKind) -> Self {
+        match k {
+            OriginKind::Management => Self::Management,
+            OriginKind::App => Self::App,
+            OriginKind::Preview => Self::Preview,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub id: Uuid,
+    pub principal: Principal,
+    pub kind: SessionKind,
+    pub app_id: Option<String>,
+    pub host: String,
+    pub csrf_token: String,
+}
+
+/// Resolve the origin from `Host` and attach a request id. Unknown hosts stop here.
+pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next: Next) -> Response {
+    let id = Uuid::now_v7();
+    let host = host_of(req.headers());
+    let Some(origin) = host.as_deref().and_then(|h| kernel.config.origin(h)) else {
+        return ApiError::new(Code::UnknownOrigin).request(id).into_response();
+    };
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let client_ip = peer.map(|p| client_ip(&kernel.config, p, req.headers()));
+    let ctx = RequestCtx {
+        id,
+        origin: Arc::new(origin.clone()),
+        client_ip,
+    };
+    req.extensions_mut().insert(ctx);
+    let mut response = crate::error::REQUEST_ID.scope(id, next.run(req)).await;
+    if let Ok(v) = id.to_string().parse() {
+        response.headers_mut().insert("x-mw-request-id", v);
+    }
+    response
+}
+
+fn host_of(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(axum::http::header::HOST)?.to_str().ok()?;
+    let host = match raw.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => raw,
+    };
+    Some(host.to_ascii_lowercase())
+}
+
+/// Honor `X-Forwarded-For` only from configured proxies; take the rightmost untrusted hop.
+fn client_ip(config: &Config, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let trusted = |ip: &IpAddr| config.trusted_proxies.iter().any(|n| n.contains(ip));
+    if !trusted(&peer) {
+        return peer;
+    }
+    let forwarded = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+        .collect::<Vec<_>>();
+    forwarded
+        .into_iter()
+        .rev()
+        .find(|ip| !trusted(ip))
+        .unwrap_or(peer)
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestCtx {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<RequestCtx>()
+            .cloned()
+            .ok_or_else(|| ApiError::internal("missing request context"))
+    }
+}
+
+fn session_of(parts: &Parts) -> Option<Session> {
+    parts.extensions.get::<Option<Session>>().cloned().flatten()
+}
+
+/// A management session (any principal; publishers use this, then check per app). The session
+/// layer only attaches a session whose kind matches the origin it was presented on.
+pub struct ManagementSession(pub Session);
+
+impl<S: Send + Sync> FromRequestParts<S> for ManagementSession {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let session = session_of(parts).ok_or_else(|| ApiError::new(Code::Unauthenticated))?;
+        if session.kind != SessionKind::Management {
+            return Err(ApiError::new(Code::Forbidden));
+        }
+        Ok(Self(session))
+    }
+}
+
+/// A management session whose principal is currently an operator.
+pub struct Operator(pub Session);
+
+impl<S: Send + Sync> FromRequestParts<S> for Operator {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, s: &S) -> Result<Self, Self::Rejection> {
+        let ManagementSession(session) = ManagementSession::from_request_parts(parts, s).await?;
+        if !session.principal.is_operator {
+            return Err(ApiError::new(Code::Forbidden));
+        }
+        Ok(Self(session))
+    }
+}
+
+/// An app-origin session bound to the app resolved from this origin.
+pub struct AppSession {
+    pub session: Session,
+    pub app_id: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for AppSession {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, s: &S) -> Result<Self, Self::Rejection> {
+        let ctx = RequestCtx::from_request_parts(parts, s).await?;
+        let app = ctx
+            .app_id()
+            .ok_or_else(|| ctx.err(Code::AppContextMismatch))?
+            .to_owned();
+        let session = session_of(parts).ok_or_else(|| ctx.err(Code::Unauthenticated))?;
+        if session.kind != SessionKind::App || session.app_id.as_deref() != Some(app.as_str()) {
+            return Err(ctx.err(Code::AppContextMismatch));
+        }
+        Ok(Self { session, app_id: app })
+    }
+}

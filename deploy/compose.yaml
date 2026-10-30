@@ -1,0 +1,150 @@
+# Production stack for one host. Project directory: /srv/middleware (the encrypted data volume).
+# The host writes `.env` (non-secret: image digest and hostnames) and `secrets/*` (one value per
+# file). Nothing secret appears in this file or in `.env`. See docs/OPERATIONS.md.
+#
+#   docker compose --project-directory /srv/middleware -f compose.yaml up -d --wait
+#
+# Restart policy is bounded (on-failure:5); a systemd unit on the host starts the stack at boot.
+
+name: middleware
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-hardening: &hardening
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  restart: on-failure:5
+  logging: *logging
+
+services:
+  caddy:
+    <<: *hardening
+    image: caddy:2.11-alpine@sha256:eb4d35b7452d1ab6171fbdbe8d9275b2301dad6dad92115d91e19fb9b24d510f
+    # Root in the container with every capability dropped except binding 80/443.
+    # (A non-root user would need file capabilities, which no-new-privileges disables.)
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+      MIDDLEWARE_HOSTS: ${MIDDLEWARE_HOSTS:?set MIDDLEWARE_HOSTS in .env}
+      CONSOLE_HOST: ${CONSOLE_HOST:?set CONSOLE_HOST in .env}
+      REDIRECT_HOSTS: ${REDIRECT_HOSTS:-http://unused.localhost}
+      REDIRECT_TARGET: ${REDIRECT_TARGET:-unused.localhost}
+      APP_MAX_BODY: ${APP_MAX_BODY:-2MB}
+      CONSOLE_MAX_BODY: ${CONSOLE_MAX_BODY:-1100MB}
+    volumes:
+      - ./current/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/data:/data
+      - ./caddy/config:/config
+    tmpfs:
+      - /tmp:size=16m
+    networks:
+      edge:
+        ipv4_address: 192.168.240.2
+    depends_on:
+      middleware:
+        condition: service_healthy
+    mem_limit: ${CADDY_MEM_LIMIT:-128m}
+    pids_limit: 256
+
+  middleware:
+    <<: *hardening
+    image: ${MIDDLEWARE_IMAGE:?set MIDDLEWARE_IMAGE=registry/repo@sha256:... in .env}
+    user: "10001:10001"
+    cap_drop: [ALL]
+    command: ["serve", "--config", "/etc/middleware/middleware.toml"]
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      MW_HEALTH_HOST: ${CONSOLE_HOST:?set CONSOLE_HOST in .env}
+    secrets:
+      - control_db_url
+      - sql_reader_url
+      - oidc_client_secret
+    volumes:
+      - ./config/middleware.toml:/etc/middleware/middleware.toml:ro
+      - ./data:/var/lib/middleware
+    tmpfs:
+      - /tmp:size=64m
+    networks:
+      edge:
+        ipv4_address: 192.168.240.3
+      data: {}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # No HTTP client ships in the image; bash's /dev/tcp asks /readyz with a configured Host.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8080 &&
+          printf 'GET /readyz HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$$MW_HEALTH_HOST" >&3 &&
+          head -n1 <&3 | grep -q ' 200 '
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    stop_grace_period: 30s
+    mem_limit: ${MIDDLEWARE_MEM_LIMIT:-512m}
+    pids_limit: 512
+
+  postgres:
+    <<: *hardening
+    image: pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets:
+      - postgres_password
+      - control_db_url
+      - sql_reader_url
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+      # Runs once, on an empty data directory only.
+      - ./current/postgres/initdb:/docker-entrypoint-initdb.d:ro
+    tmpfs:
+      - /var/run/postgresql:size=1m
+      - /tmp:size=64m
+    shm_size: 128m
+    networks:
+      data: {}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    stop_grace_period: 60s
+    mem_limit: ${POSTGRES_MEM_LIMIT:-768m}
+    pids_limit: 256
+
+networks:
+  # Caddy and the middleware only. The middleware trusts X-Forwarded-* from 192.168.240.2/32.
+  edge:
+    ipam:
+      config:
+        - subnet: 192.168.240.0/28
+  # PostgreSQL has no published port and no route out.
+  data:
+    internal: true
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  control_db_url:
+    file: ./secrets/control_db_url
+  sql_reader_url:
+    file: ./secrets/sql_reader_url
+  oidc_client_secret:
+    file: ./secrets/oidc_client_secret

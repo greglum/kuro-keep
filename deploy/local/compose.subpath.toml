@@ -1,0 +1,34 @@
+# AC15 check (deploy/compose.local.yaml profile e2e): the same image and console, served at
+# console_base_path = "/platform/" on port 8081, against the same control database and
+# artifacts. Own host names, so its cookies never mix with the :8080 origins.
+listen = "0.0.0.0:8081"
+database_url = "env:MIDDLEWARE_DATABASE_URL"
+artifacts_dir = "/var/lib/middleware/artifacts"
+staging_dir = "/var/lib/middleware/staging"
+console_dir = "/app/console"
+console_base_path = "/platform/"
+dev_insecure_cookies = true
+trusted_proxies = []
+
+bootstrap_operators = [{ issuer = "http://127.0.0.1:19090", subject = "operator-1" }]
+
+[oidc]
+issuer = "http://127.0.0.1:19090"
+client_id = "middleware-local"
+client_secret = "env:MIDDLEWARE_OIDC_CLIENT_SECRET"
+
+[[origins]]
+host = "console-sub.localhost"
+kind = "management"
+public_url = "http://console-sub.localhost:8081"
+
+[[origins]]
+host = "workbench-sub.localhost"
+kind = "app"
+app = "workbench"
+public_url = "http://workbench-sub.localhost:8081"
+login = true
+
+# The local proof signs in many times from one address.
+[limits]
+login_starts_burst = 1000

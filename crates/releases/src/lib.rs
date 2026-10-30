@@ -1,0 +1,183 @@
+//! Releases: artifact staging and validation, activation and rollback, release-pinned serving,
+//! the public egress guard, operator previews, console static files, backup and the packer.
+//! See docs/ARCHITECTURE.md (Releases, Operations, HTTP routes) for the contract.
+
+mod admin;
+mod app_origin;
+mod archive;
+pub mod backup;
+mod console;
+mod db;
+mod egress;
+mod files;
+mod hash;
+mod headers;
+mod manifest;
+pub mod pack;
+mod preview;
+mod routing;
+mod upload;
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, Request, State},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use kernel::{
+    ApiResult, Kernel,
+    audit::Actor,
+    config::OriginKind,
+    context::{RequestCtx, Session},
+};
+
+use egress::Egress;
+
+pub(crate) struct Shared {
+    pub kernel: Kernel,
+    pub egress: Arc<Egress>,
+    pub manifests: db::ManifestCache,
+}
+
+/// Lets the server flush the egress counters after the HTTP drain on shutdown.
+#[derive(Clone)]
+pub struct Handle {
+    egress: Arc<Egress>,
+}
+
+impl Handle {
+    pub async fn flush(&self) {
+        self.egress.flush().await;
+    }
+}
+
+/// The routes and the router fallback this crate owns, plus the handle the server uses to flush
+/// egress counters on shutdown. Runs startup writes and starts the flusher, so call it only to
+/// serve.
+pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
+    let c = &kernel.config;
+    for dir in [&c.artifacts_dir, &c.staging_dir] {
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    // Uploads interrupted by a restart never finished validation. Their staging files go, and
+    // their rows are closed so the id is free unless the artifact directory already exists.
+    clear_staging(&c.staging_dir).await?;
+    sqlx::query("UPDATE releases SET state = 'rejected', reason = 'upload interrupted by a restart' WHERE state = 'staged'")
+        .execute(&kernel.db)
+        .await
+        .map_err(|e| format!("cannot close interrupted uploads: {e}"))?;
+    let egress = Arc::new(Egress::new(
+        kernel.db.clone(),
+        c.limits.public_egress_budget_bytes,
+    ));
+    egress.spawn_flusher();
+    let request_limit = DefaultBodyLimit::max(c.limits.request_body_bytes as usize);
+    let shared = Arc::new(Shared {
+        kernel: kernel.clone(),
+        egress: egress.clone(),
+        manifests: db::ManifestCache::default(),
+    });
+    let router = Router::new()
+        .route(
+            "/api/v1/admin/apps/{app}/releases",
+            get(admin::list)
+                .post(upload::upload)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/v1/admin/apps/{app}/activate",
+            post(admin::activate).layer(request_limit),
+        )
+        .route(
+            "/api/v1/admin/apps/{app}/releases/{release}/retire",
+            post(admin::retire).layer(request_limit),
+        )
+        .route(
+            "/api/v1/admin/previews",
+            post(preview::create).layer(request_limit),
+        )
+        .fallback(fallback)
+        .with_state(shared);
+    Ok((router, Handle { egress }))
+}
+
+/// `middleware release-stage`: stage a local archive with the upload route's validation,
+/// audited as the CLI. Prints the same body the route returns.
+pub async fn stage_file(
+    kernel: &Kernel,
+    app: &str,
+    archive: &std::path::Path,
+) -> ApiResult<serde_json::Value> {
+    let source = upload::Source::File(archive.to_path_buf());
+    upload::stage_release(kernel, Actor::Cli, app, source).await
+}
+
+/// `middleware release-activate`: the route's compare-and-set, audited as the CLI. Returns the
+/// new `release_version`.
+pub async fn activate(kernel: &Kernel, app: &str, release: &str, expected_version: i64) -> ApiResult<i64> {
+    admin::activate_release(kernel, Actor::Cli, app, release, expected_version).await
+}
+
+/// `middleware release-status`: active release, `release_version` and visibility. Read only.
+pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> {
+    admin::app_head(kernel, app).await
+}
+
+async fn clear_staging(dir: &std::path::Path) -> Result<(), String> {
+    let mut entries = tokio::fs::read_dir(dir).await.map_err(|e| e.to_string())?;
+    while let Some(e) = entries.next_entry().await.map_err(|e| e.to_string())? {
+        let p = e.path();
+        let removed = if e.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
+            tokio::fs::remove_dir_all(&p).await
+        } else {
+            tokio::fs::remove_file(&p).await
+        };
+        removed.map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
+    }
+    Ok(())
+}
+
+/// Dispatch by origin kind. Only reached when no explicit route matched.
+async fn fallback(State(st): State<Arc<Shared>>, ctx: RequestCtx, req: Request) -> Response {
+    let session = req.extensions().get::<Option<Session>>().cloned().flatten();
+    let (parts, _body) = req.into_parts();
+    match ctx.origin.kind {
+        OriginKind::Management => console::serve(&st.kernel, &ctx, &parts).await,
+        OriginKind::App => app_origin::serve(&st, &ctx, session, &parts).await,
+        OriginKind::Preview => preview::serve(&st, &ctx, &parts).await,
+    }
+    .into_response()
+}
+
+/// Retention: expired preview records and old rejected uploads, in bounded batches.
+pub async fn prune(kernel: &Kernel) {
+    let l = &kernel.config.limits;
+    let batch = i64::from(l.retention_batch);
+    let expired = [
+        "DELETE FROM preview_tokens WHERE token_hash IN
+           (SELECT token_hash FROM preview_tokens WHERE expires_at < now() LIMIT $1)",
+        "DELETE FROM preview_access WHERE access_hash IN
+           (SELECT access_hash FROM preview_access WHERE expires_at < now() LIMIT $1)",
+    ];
+    for sql in expired {
+        if let Err(e) = sqlx::query(sql).bind(batch).execute(&kernel.db).await {
+            tracing::warn!(error = %e, "release retention prune failed");
+        }
+    }
+    let rejected = sqlx::query(
+        "DELETE FROM releases WHERE upload_id IN
+           (SELECT upload_id FROM releases WHERE state = 'rejected'
+               AND created_at < now() - make_interval(days => $2) LIMIT $1)",
+    )
+    .bind(batch)
+    .bind(i32::try_from(l.retention_days).unwrap_or(i32::MAX))
+    .execute(&kernel.db)
+    .await;
+    if let Err(e) = rejected {
+        tracing::warn!(error = %e, "release retention prune failed");
+    }
+}

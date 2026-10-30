@@ -1,0 +1,181 @@
+# Credential-free local stack, built from source. From the middleware directory (or an export):
+#
+#   docker compose -f deploy/compose.local.yaml up --build -d
+#
+# Then open http://console.localhost:8080 (sign in as the fixture operator) and
+# http://portfolio.localhost:8080. The OIDC issuer fixture listens on http://127.0.0.1:19090 and the
+# deterministic model provider on http://127.0.0.1:9091. Nothing here reaches a paid service.
+# The one-shot `seed` service loads the synthetic SQL, vector and model resources
+# (deploy/local/seed). docs/LOCAL-DEMO.md has the walkthrough and the end-to-end proof.
+#
+# Every value below is a development value. Postgres uses trust authentication on an internal
+# network with no published port, so the reader passwords are inert.
+#
+# Persistence: named volumes `pgdata` and `artifacts` survive `down` and restarts; `down -v`
+# removes them.
+#
+# Profile `e2e` (used by scripts/e2e-local.sh) adds two more servers in the same network
+# namespace: `middleware-subpath` (console at /platform/, port 8081) and `middleware-restore`
+# (a restored copy, port 8082).
+
+name: middleware-local
+
+x-dev-env: &dev-env
+  MIDDLEWARE_DATABASE_URL: postgres://mw_control@postgres:5432/mw_control
+  MIDDLEWARE_OIDC_CLIENT_SECRET: local-fixture-secret
+  MW_FACTS_READER_URL: postgres://mw_sql_reader:local-dev-reader@postgres:5432/mw_resources
+  MW_VECTOR_READER_URL: postgres://mw_vector_reader:local-dev-reader@postgres:5432/mw_resources
+  RUST_LOG: info
+
+x-hardened: &hardened
+  image: middleware-local:dev
+  read_only: true
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: [/tmp]
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d
+    environment:
+      POSTGRES_USER: postgres
+      # Trust authentication on an internal network with no published port: local only.
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/initdb:/docker-entrypoint-initdb.d:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  middleware:
+    <<: *hardened
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    command: ["serve", "--config", "/etc/middleware/middleware.toml"]
+    environment: *dev-env
+    volumes:
+      - ./compose.local.toml:/etc/middleware/middleware.toml:ro
+      - artifacts:/var/lib/middleware
+    ports:
+      # The fixtures and the e2e servers share this network namespace, so their ports are
+      # published here.
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:8082:8082"
+      - "127.0.0.1:19090:19090"
+      - "127.0.0.1:9091:9091"
+    networks: [data, egress]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: on-failure:5
+
+  # One-shot: migrate, create the resource schemas and reader roles, register the three
+  # resources and load the handbook corpus (embedded by the model fixture). Idempotent.
+  seed:
+    <<: *hardened
+    entrypoint: ["bash", "/seed/seed.sh"]
+    environment:
+      <<: *dev-env
+      MIDDLEWARE_CONFIG: /etc/middleware/middleware.toml
+      MW_SEED_RESOURCE_URL: postgres://postgres@postgres:5432/mw_resources
+      MW_SEED_CONTROL_URL: postgres://mw_control@postgres:5432/mw_control
+      MW_READER_PASSWORD: local-dev-reader
+      MW_SEED_DEMO_APP: "0"
+      HOME: /tmp
+    volumes:
+      - ./compose.local.toml:/etc/middleware/middleware.toml:ro
+      - ./local/seed:/seed:ro
+    network_mode: "service:middleware"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      model:
+        condition: service_started
+    restart: "no"
+
+  oidc:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: fixtures
+    image: middleware-fixtures:dev
+    command:
+      - oidc
+      - --listen
+      - 0.0.0.0:19090
+      - --issuer
+      - http://127.0.0.1:19090
+      - --client-id
+      - middleware-local
+      - --client-secret
+      - local-fixture-secret
+      - --redirect
+      - http://console.localhost:8080/auth/callback
+      - --redirect
+      - http://portfolio.localhost:8080/_mw/auth/callback
+      - --redirect
+      - http://workbench.localhost:8080/_mw/auth/callback
+      - --redirect
+      - http://fixture.localhost:8080/_mw/auth/callback
+      - --redirect
+      - http://console-sub.localhost:8081/auth/callback
+      - --redirect
+      - http://workbench-sub.localhost:8081/_mw/auth/callback
+      - --redirect
+      - http://console-restore.localhost:8082/auth/callback
+    network_mode: "service:middleware"
+    read_only: true
+    cap_drop: [ALL]
+    restart: on-failure:5
+
+  model:
+    image: middleware-fixtures:dev
+    command: ["model", "--listen", "0.0.0.0:9091"]
+    network_mode: "service:middleware"
+    read_only: true
+    cap_drop: [ALL]
+    depends_on: [oidc]
+    restart: on-failure:5
+
+  # AC15: the same core and console at console_base_path = "/platform/" on port 8081.
+  middleware-subpath:
+    <<: *hardened
+    profiles: [e2e]
+    command: ["serve", "--config", "/etc/middleware/middleware.toml"]
+    environment: *dev-env
+    volumes:
+      - ./local/compose.subpath.toml:/etc/middleware/middleware.toml:ro
+      - artifacts:/var/lib/middleware
+    network_mode: "service:middleware"
+
+  # AC11: a restored copy (database mw_restore, artifacts under /var/lib/middleware/restore) on
+  # port 8082, created by scripts/e2e-local.sh per docs/RECOVERY.md.
+  middleware-restore:
+    <<: *hardened
+    profiles: [e2e]
+    command: ["serve", "--config", "/etc/middleware/middleware.toml"]
+    environment:
+      <<: *dev-env
+      MIDDLEWARE_DATABASE_URL: postgres://mw_control@postgres:5432/mw_restore
+    volumes:
+      - ./local/compose.restore.toml:/etc/middleware/middleware.toml:ro
+      - artifacts:/var/lib/middleware
+    network_mode: "service:middleware"
+
+networks:
+  data:
+    internal: true
+  egress: {}
+
+volumes:
+  pgdata: {}
+  artifacts: {}

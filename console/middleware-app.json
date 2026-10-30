@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "id": "workbench",
+  "display_name": "Workbench",
+  "visibility": "protected",
+  "hosts": { "production": "workbench.greglum.com" },
+  "build": {
+    "command": ["npm", "run", "build", "--", "--outDir", "{out}", "--emptyOutDir"],
+    "release_base_env": "CONSOLE_RELEASE_BASE",
+    "dist": "{out}"
+  },
+  "pack": { "spec": { "entry": "index.html", "routing": { "spa_fallback": "index.html" } } },
+  "header_policy": {
+    "strict-transport-security": "max-age=63072000; includeSubDomains",
+    "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cross-origin-opener-policy": "same-origin",
+    "permissions-policy": "camera=(), microphone=(), geolocation=()"
+  },
+  "tokens": "src/styles/tokens.css"
+}

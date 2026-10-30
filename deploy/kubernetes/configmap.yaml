@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: middleware-config
+  labels:
+    app.kubernetes.io/name: middleware
+data:
+  middleware.toml: |
+    listen = "0.0.0.0:8080"
+    database_url = "file:/run/secrets/control_db_url"
+    artifacts_dir = "/var/lib/middleware/artifacts"
+    staging_dir = "/var/lib/middleware/staging"
+    console_dir = "/app/console"
+    console_base_path = "/"
+    # Replace with the ingress controller's pod CIDR.
+    trusted_proxies = ["10.0.0.0/8"]
+
+    [oidc]
+    issuer = "https://issuer.example.test"
+    client_id = "replace-with-client-id"
+    client_secret = "file:/run/secrets/oidc_client_secret"
+
+    [limits]
+    public_egress_budget_bytes = 37580963840
+
+    [[origins]]
+    host = "console.example.test"
+    kind = "management"
+    public_url = "https://console.example.test"
+
+    [[origins]]
+    host = "site.example.test"
+    kind = "app"
+    app = "portfolio"
+    public_url = "https://site.example.test"
+
+    [[origins]]
+    host = "preview.example.test"
+    kind = "preview"
+    public_url = "https://preview.example.test"

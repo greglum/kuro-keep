@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: middleware-artifacts
+  labels:
+    app.kubernetes.io/name: middleware
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: middleware
+  labels:
+    app.kubernetes.io/name: middleware
+spec:
+  replicas: 1
+  # Never two pods at once: the old pod stops before the new one starts (artifacts volume is RWO,
+  # and paid-operation ownership assumes one process).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: middleware
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: middleware
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: middleware
+          image: middleware
+          args: ["serve", "--config", "/etc/middleware/middleware.toml"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # Probes need a configured Host: unknown hosts get 421.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: console.example.test
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: console.example.test
+            periodSeconds: 20
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: console.example.test
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/middleware
+              readOnly: true
+            - name: secrets
+              mountPath: /run/secrets
+              readOnly: true
+            - name: artifacts
+              mountPath: /var/lib/middleware
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: middleware-config
+        - name: secrets
+          secret:
+            secretName: middleware-secrets
+            defaultMode: 0400
+            items:
+              - key: control_db_url
+                path: control_db_url
+              - key: sql_reader_url
+                path: sql_reader_url
+              - key: oidc_client_secret
+                path: oidc_client_secret
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: middleware-artifacts
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: middleware
+  labels:
+    app.kubernetes.io/name: middleware
+spec:
+  selector:
+    app.kubernetes.io/name: middleware
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

@@ -1,0 +1,135 @@
+/**
+ * Streamed generation: POST with fetch, then parse the SSE body from a ReadableStream.
+ * Events: `start` (request id, model, release), `delta` (text), `usage`, then exactly one
+ * `done` or `error`. A stream that ends without a terminal event is reported as cut off, never
+ * as success.
+ */
+import { apiUrl, errorFrom, idempotencyKey, mutationHeaders } from './api.ts';
+
+export interface StreamUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  /** reserved, dispatched, settled, released_no_charge or unresolved. */
+  billing_state?: string;
+  cost_micros?: number;
+}
+
+export interface StreamState {
+  phase: 'idle' | 'streaming' | 'done' | 'error' | 'cancelled' | 'cut_off';
+  text: string;
+  requestId: string;
+  model: string;
+  release: string;
+  usage: StreamUsage | null;
+  error: { code: string; message: string } | null;
+  idempotencyKey: string;
+}
+
+export const idleStream: StreamState = {
+  phase: 'idle',
+  text: '',
+  requestId: '',
+  model: '',
+  release: '',
+  usage: null,
+  error: null,
+  idempotencyKey: '',
+};
+
+export interface SseEvent {
+  event: string;
+  data: string;
+}
+
+/** Split a buffer into complete SSE events; returns the unparsed remainder. */
+export function parseSse(buffer: string): { events: SseEvent[]; rest: string } {
+  const events: SseEvent[] = [];
+  const blocks = buffer.replace(/\r\n?/g, '\n').split('\n\n');
+  const rest = blocks.pop() ?? '';
+  for (const block of blocks) {
+    let event = 'message';
+    const data: string[] = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith(':')) continue;
+      const colon = line.indexOf(':');
+      const field = colon === -1 ? line : line.slice(0, colon);
+      const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '');
+      if (field === 'event') event = value;
+      else if (field === 'data') data.push(value);
+    }
+    if (data.length > 0 || event !== 'message') events.push({ event, data: data.join('\n') });
+  }
+  return { events, rest };
+}
+
+function json(data: string): Record<string, unknown> {
+  try {
+    const v: unknown = JSON.parse(data);
+    return v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+export async function streamGenerate(
+  resource: string,
+  body: { messages: { role: string; content: string }[]; max_tokens: number },
+  signal: AbortSignal,
+  onUpdate: (s: StreamState) => void,
+): Promise<StreamState> {
+  const key = idempotencyKey();
+  let s: StreamState = { ...idleStream, phase: 'streaming', idempotencyKey: key };
+  const emit = (patch: Partial<StreamState>) => {
+    s = { ...s, ...patch };
+    onUpdate(s);
+  };
+  emit({});
+  try {
+    const res = await fetch(apiUrl(`/models/${encodeURIComponent(resource)}/generate`), {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: mutationHeaders({
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        'idempotency-key': key,
+      }),
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      const err = await errorFrom(res);
+      emit({ phase: 'error', requestId: err.requestId, error: { code: err.code, message: err.message } });
+      return s;
+    }
+    emit({ requestId: res.headers.get('x-mw-request-id') ?? '' });
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const parsed = parseSse(buffer + value);
+      buffer = parsed.rest;
+      for (const ev of parsed.events) {
+        const d = json(ev.data);
+        if (ev.event === 'start')
+          emit({ requestId: str(d['request_id']) || s.requestId, model: str(d['model']), release: str(d['release']) });
+        else if (ev.event === 'delta') emit({ text: s.text + str(d['text']) });
+        else if (ev.event === 'usage') emit({ usage: d as StreamUsage });
+        else if (ev.event === 'done') emit({ phase: 'done' });
+        else if (ev.event === 'error')
+          emit({
+            phase: 'error',
+            requestId: str(d['request_id']) || s.requestId,
+            error: { code: str(d['code']), message: str(d['message']) || 'The answer stopped with an error.' },
+          });
+      }
+    }
+    if (s.phase === 'streaming') emit({ phase: 'cut_off' });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') emit({ phase: 'cancelled' });
+    else emit({ phase: 'cut_off' });
+  }
+  return s;
+}

@@ -1,0 +1,54 @@
+# Configuration for deploy/compose.local.yaml (containers). Same hosts, apps, issuer and client as
+# deploy/local/middleware.toml (the host-run development config); only listen and paths differ.
+# The fixtures share the middleware's network namespace, so http://127.0.0.1:19090 is the issuer
+# for both the browser and the server. No credential is real.
+listen = "0.0.0.0:8080"
+database_url = "env:MIDDLEWARE_DATABASE_URL"
+artifacts_dir = "/var/lib/middleware/artifacts"
+staging_dir = "/var/lib/middleware/staging"
+console_dir = "/app/console"
+console_base_path = "/"
+dev_insecure_cookies = true
+trusted_proxies = []
+
+bootstrap_operators = [{ issuer = "http://127.0.0.1:19090", subject = "operator-1" }]
+
+[oidc]
+issuer = "http://127.0.0.1:19090"
+client_id = "middleware-local"
+client_secret = "env:MIDDLEWARE_OIDC_CLIENT_SECRET"
+
+[[origins]]
+host = "console.localhost"
+kind = "management"
+public_url = "http://console.localhost:8080"
+
+[[origins]]
+host = "portfolio.localhost"
+kind = "app"
+app = "portfolio"
+public_url = "http://portfolio.localhost:8080"
+login = true
+
+[[origins]]
+host = "workbench.localhost"
+kind = "app"
+app = "workbench"
+public_url = "http://workbench.localhost:8080"
+login = true
+
+[[origins]]
+host = "fixture.localhost"
+kind = "app"
+app = "fixture"
+public_url = "http://fixture.localhost:8080"
+login = true
+
+[[origins]]
+host = "preview.localhost"
+kind = "preview"
+public_url = "http://preview.localhost:8080"
+
+# The local proof signs in many times from one address.
+[limits]
+login_starts_burst = 1000

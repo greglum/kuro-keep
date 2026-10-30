@@ -1,0 +1,215 @@
+//! Paid admission shared by generate, embed and the query embedding inside vector search.
+//! Order: shutdown and queue gate, disk pressure, key window, then a transaction that
+//! authorizes the paid operation, records the request and reserves; then a run slot,
+//! dispatch intent, provider.
+
+use std::{future::Future, sync::Arc};
+
+use axum::{
+    Json,
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+};
+use kernel::{
+    ApiError, ApiResult, Code, Kernel,
+    authz::{Operation, authorize},
+};
+use serde_json::json;
+use sqlx::{PgConnection, PgPool};
+use tokio::{
+    sync::OwnedSemaphorePermit,
+    time::{Instant, timeout_at},
+};
+use uuid::Uuid;
+
+use crate::{
+    accounting::{IdemKey, Reservation, Reserve, estimate_tokens, parse_key, request_hash, reserve},
+    config::{ModelConfig, ResourceConfig, load_revision, model_timeout},
+    ledger::{self, Terminal},
+    model::Provider,
+    requests::{self, Admitted, Ask},
+    state::{Client, State},
+};
+
+/// Refuse new paid work when shutting down, when the bounded queue is full, or when the
+/// artifacts disk is below its free-space floor. The permit is held for the request's life.
+pub fn gate(state: &State) -> ApiResult<OwnedSemaphorePermit> {
+    if state.shutdown.is_cancelled() || state.tracker.is_closed() {
+        return Err(ApiError::new(Code::Unavailable));
+    }
+    let permit = state
+        .queue
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(Code::Overloaded))?;
+    if storage_pressure(&state.kernel) {
+        return Err(ApiError::new(Code::StoragePressure));
+    }
+    Ok(permit)
+}
+
+fn storage_pressure(kernel: &Kernel) -> bool {
+    match rustix::fs::statvfs(&kernel.config.artifacts_dir) {
+        Ok(s) => s.f_bavail.saturating_mul(s.f_frsize) < kernel.config.limits.min_free_disk_bytes,
+        Err(e) => {
+            tracing::warn!(
+                errno = e.raw_os_error(),
+                "cannot read free disk space; refusing paid work"
+            );
+            true
+        }
+    }
+}
+
+/// The idempotency key from the request headers, checked against its window.
+pub fn key(state: &State, headers: &HeaderMap) -> ApiResult<IdemKey> {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let header = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+    parse_key(header, &state.kernel, now)
+}
+
+/// Everything an owner task needs to dispatch one paid operation.
+pub struct Ticket {
+    pub request_id: Uuid,
+    pub revision: i32,
+    pub model: ModelConfig,
+    pub provider: Arc<Provider>,
+    pub request_hash: String,
+    pub deadline: Instant,
+    pub _queue: OwnedSemaphorePermit,
+}
+
+pub enum Paid {
+    Go(Box<Ticket>),
+    Duplicate { request_id: Uuid, state: String },
+}
+
+impl Paid {
+    /// The ticket, or (for a duplicate key) the original's status as the response. The
+    /// duplicate request's own row is closed as `duplicate`; nothing is dispatched or replayed.
+    pub async fn ticket(self, db: &PgPool, this_request: Uuid) -> Result<Ticket, Response> {
+        match self {
+            Self::Go(t) => Ok(*t),
+            Self::Duplicate { request_id, state } => {
+                requests::finish(db, this_request, "duplicate").await;
+                let body = json!({ "duplicate": true, "request_id": request_id, "billing_state": state });
+                Err(Json(body).into_response())
+            }
+        }
+    }
+}
+
+/// What is being paid for: `op` on `resource`, with the request's input hash and estimate.
+pub struct Spec<'a> {
+    pub resource: &'a str,
+    pub op: Operation,
+    pub input_hash: String,
+    pub input_chars: usize,
+    pub max_tokens: u32,
+}
+
+/// Inside the caller's transaction: authorize `spec.op` on its resource for this app and
+/// user, check the capability (and `check`, before anything is reserved), build the provider
+/// client, then reserve. The caller commits only when this returns `Ok`.
+pub async fn reserve_in(
+    conn: &mut PgConnection,
+    state: &State,
+    ask: &Ask<'_>,
+    key: &IdemKey,
+    spec: Spec<'_>,
+    check: impl FnOnce(&ModelConfig) -> ApiResult<()>,
+    queue: OwnedSemaphorePermit,
+) -> ApiResult<Paid> {
+    let snap = authorize(conn, ask.principal, ask.app, spec.resource, spec.op).await?;
+    let revision = snap.resource_revision;
+    let (_, cfg, caps) = load_revision(conn, spec.resource, revision).await?;
+    let ResourceConfig::Model(model) = &cfg else {
+        return Err(ApiError::new(Code::UnsupportedCapability));
+    };
+    if !caps.iter().any(|c| c == spec.op.as_str()) {
+        return Err(ApiError::new(Code::UnsupportedCapability));
+    }
+    check(model)?;
+    let Client::Model(provider) = state.client(spec.resource, revision, &cfg).await? else {
+        return Err(ApiError::internal("model resource built a non-model client"));
+    };
+    let hash = request_hash(key, spec.op.as_str(), &spec.input_hash, spec.resource, revision);
+    let r = Reserve {
+        request_id: ask.ctx.id,
+        app: ask.app,
+        principal: ask.principal,
+        resource: spec.resource,
+        revision,
+        operation: spec.op.as_str(),
+        key,
+        request_hash: hash.clone(),
+        est_tokens: estimate_tokens(spec.input_chars, spec.max_tokens),
+        est_output: i64::from(spec.max_tokens),
+        pricing: model.pricing,
+    };
+    Ok(match reserve(conn, r, &state.kernel).await? {
+        Reservation::Duplicate { request_id, state } => Paid::Duplicate { request_id, state },
+        Reservation::New => Paid::Go(Box::new(Ticket {
+            request_id: ask.ctx.id,
+            revision,
+            model: model.clone(),
+            provider,
+            request_hash: hash,
+            deadline: Instant::now() + model_timeout(&state.kernel, model),
+            _queue: queue,
+        })),
+    })
+}
+
+/// Generate and embed: gate, key, then one transaction that records the request and reserves.
+pub async fn admit(
+    state: &State,
+    ask: &Ask<'_>,
+    headers: &HeaderMap,
+    spec: Spec<'_>,
+) -> ApiResult<(Paid, Admitted)> {
+    let queue = gate(state)?;
+    let key = key(state, headers)?;
+    let mut tx = state.kernel.db.begin().await?;
+    let admitted = requests::admit_in(&mut tx, ask).await?;
+    let paid = reserve_in(&mut tx, state, ask, &key, spec, |_| Ok(()), queue).await?;
+    tx.commit().await?;
+    Ok((paid, admitted))
+}
+
+/// Wait for a run slot (bounded by the deadline), then persist dispatch intent. Nothing has
+/// been sent on any failure here, so the hold is released with proof of no charge. A caller
+/// that is already `gone` releases the same way. Returns the stable code on release.
+pub async fn dispatch(
+    state: &State,
+    t: &Ticket,
+    gone: impl Future<Output = ()>,
+) -> Result<OwnedSemaphorePermit, Code> {
+    let release = |code: Code, outcome: &'static str| async move {
+        if ledger::finish(&state.kernel.db, t.request_id, Terminal::NoCharge)
+            .await
+            .is_err()
+        {
+            tracing::error!(request_id = %t.request_id, "could not release reservation");
+        }
+        requests::finish(&state.kernel.db, t.request_id, outcome).await;
+        code
+    };
+    let slot = tokio::select! {
+        biased;
+        _ = gone => return Err(release(Code::Unavailable, "client_disconnect").await),
+        _ = state.shutdown.cancelled() => return Err(release(Code::Unavailable, "unavailable").await),
+        r = timeout_at(t.deadline, state.slots.clone().acquire_owned()) => match r {
+            Ok(Ok(p)) => p,
+            _ => return Err(release(Code::Overloaded, "overloaded").await),
+        },
+    };
+    match ledger::mark_dispatched(&state.kernel.db, t.request_id).await {
+        Ok(true) => Ok(slot),
+        Ok(false) => Err(release(Code::Conflict, "conflict").await),
+        Err(e) => {
+            tracing::error!(kind = %crate::state::db_kind(&e), "could not persist dispatch intent");
+            Err(release(Code::Unavailable, "unavailable").await)
+        }
+    }
+}

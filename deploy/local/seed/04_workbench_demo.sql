@@ -1,0 +1,37 @@
+-- Optional host-run demo: a protected workbench app with grants for the fixture operator, a
+-- budget and corpus grants, after 03_resources.sql. seed.sh runs it when MW_SEED_DEMO_APP=1.
+-- The Compose stack skips it; scripts/e2e-local.sh creates apps and grants through the API.
+-- Idempotent. Synthetic only.
+--   :'op_issuer' :'op_subject'  the operator principal to grant
+
+INSERT INTO apps (id, display_name, asset_visibility) VALUES ('workbench', 'Workbench', 'protected') ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO principals (id, issuer, subject, is_operator)
+VALUES ('00000000-0000-4000-8000-000000000001', :'op_issuer', :'op_subject', true)
+ON CONFLICT (issuer, subject) DO NOTHING;
+
+INSERT INTO user_app_access (principal_id, app_id)
+SELECT p.id, 'workbench' FROM principals p WHERE p.issuer = :'op_issuer' AND p.subject = :'op_subject'
+ON CONFLICT DO NOTHING;
+
+INSERT INTO app_resource_grants (app_id, resource_id, operation) VALUES
+  ('workbench', 'facts-sql', 'sql.query'), ('workbench', 'docs-vector', 'vector.search'),
+  ('workbench', 'fixture-model', 'model.generate'), ('workbench', 'fixture-model', 'model.embed')
+ON CONFLICT DO NOTHING;
+
+INSERT INTO user_resource_grants (principal_id, resource_id, operation)
+SELECT p.id, g.resource_id, g.operation
+  FROM principals p,
+       (VALUES ('facts-sql', 'sql.query'), ('docs-vector', 'vector.search'),
+               ('fixture-model', 'model.generate'), ('fixture-model', 'model.embed')) AS g (resource_id, operation)
+ WHERE p.issuer = :'op_issuer' AND p.subject = :'op_subject'
+ON CONFLICT DO NOTHING;
+
+INSERT INTO app_budgets (app_id, token_limit, cost_limit_micros, max_concurrent)
+VALUES ('workbench', 200000, 1000000, 4) ON CONFLICT (app_id) DO NOTHING;
+
+INSERT INTO app_corpus_grants (app_id, resource_id, corpus) VALUES ('workbench', 'docs-vector', 'handbook')
+ON CONFLICT DO NOTHING;
+INSERT INTO user_corpus_grants (principal_id, resource_id, corpus)
+SELECT p.id, 'docs-vector', 'handbook' FROM principals p WHERE p.issuer = :'op_issuer' AND p.subject = :'op_subject'
+ON CONFLICT DO NOTHING;

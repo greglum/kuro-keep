@@ -1,0 +1,272 @@
+//! Operator resource registry: create, enable/disable, versioned revisions, corpora listing.
+//! Every mutation is audited. Revising or disabling retires cached clients and pools.
+
+use axum::{Json, extract::State as AxState};
+use kernel::{
+    ApiError, ApiResult, Body, Code, Params, PathArgs,
+    audit::{self, Event},
+    context::{Operator, RequestCtx},
+    page_limit,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::{
+    config::{ResourceConfig, load_revision, redact},
+    state::{Client, State},
+    vector,
+};
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+/// Audit a refused mutation outside the rolled-back transaction.
+async fn refused(
+    db: &PgPool,
+    actor: Uuid,
+    action: &str,
+    target: &str,
+    ctx: &RequestCtx,
+    e: ApiError,
+) -> ApiError {
+    let detail = json!({ "code": e.code.as_str() });
+    audit::refused(db, actor, ctx.id, action, ("resource", target), detail).await;
+    e
+}
+
+pub async fn list(
+    AxState(state): AxState<State>,
+    _op: Operator,
+    Params(q): Params<ListQuery>,
+) -> ApiResult<Json<Value>> {
+    let limit = page_limit(q.limit);
+    let rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT r.id, jsonb_build_object('id', r.id, 'kind', r.kind, 'display_name', r.display_name,
+                  'enabled', r.enabled, 'current_revision', r.current_revision, 'capabilities', v.capabilities,
+                  'config', v.config)
+           FROM resources r JOIN resource_revisions v ON v.resource_id = r.id AND v.revision = r.current_revision
+          WHERE ($1::text IS NULL OR r.id > $1) ORDER BY r.id LIMIT $2",
+    )
+    .bind(q.cursor)
+    .bind(limit)
+    .fetch_all(&state.kernel.db)
+    .await?;
+    let next = (rows.len() as i64 == limit)
+        .then(|| rows.last().map(|r| r.0.clone()))
+        .flatten();
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(_, mut item)| {
+            item["config"] = redact(&item["config"]);
+            item
+        })
+        .collect();
+    Ok(Json(json!({ "items": items, "cursor": next })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateBody {
+    id: String,
+    kind: String,
+    display_name: String,
+    config: Value,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub async fn create(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    Operator(op): Operator,
+    Body(b): Body<CreateBody>,
+) -> ApiResult<Json<Value>> {
+    let actor = op.principal.id;
+    let db = &state.kernel.db;
+    let result = async {
+        let cfg = ResourceConfig::parse(&b.kind, b.config.clone())?;
+        if b.display_name.trim().is_empty() || b.display_name.len() > 200 {
+            return Err(ApiError::validation("display_name is required"));
+        }
+        let mut tx = db.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO resources (id, kind, display_name, enabled, current_revision) VALUES ($1, $2, $3, $4, 1)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&b.id)
+        .bind(&b.kind)
+        .bind(&b.display_name)
+        .bind(b.enabled)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::validation("id must match ^[a-z][a-z0-9-]{1,39}$"))?;
+        if inserted.rows_affected() == 0 {
+            return Err(ApiError::new(Code::Conflict));
+        }
+        sqlx::query(
+            "INSERT INTO resource_revisions (resource_id, revision, config, capabilities, created_by) VALUES ($1, 1, $2, $3, $4)",
+        )
+        .bind(&b.id)
+        .bind(cfg.to_value())
+        .bind(cfg.capabilities())
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
+        let ev = Event::success(actor, ctx.id, "resource.create", ("resource", &b.id), json!({ "kind": b.kind, "revision": 1 }));
+        audit::record(&mut *tx, ev).await?;
+        tx.commit().await?;
+        Ok(json!({ "id": b.id, "kind": b.kind, "current_revision": 1, "config": redact(&cfg.to_value()) }))
+    }
+    .await;
+    match result {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(refused(db, actor, "resource.create", &b.id, &ctx, e).await),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchBody {
+    enabled: Option<bool>,
+    display_name: Option<String>,
+}
+
+pub async fn patch(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    Operator(op): Operator,
+    PathArgs(id): PathArgs<String>,
+    Body(b): Body<PatchBody>,
+) -> ApiResult<Json<Value>> {
+    let actor = op.principal.id;
+    let db = &state.kernel.db;
+    let result = async {
+        if b.display_name
+            .as_ref()
+            .is_some_and(|n| n.trim().is_empty() || n.len() > 200)
+        {
+            return Err(ApiError::validation("display_name must be 1-200 characters"));
+        }
+        let mut tx = db.begin().await?;
+        let row: Option<(bool, String)> = sqlx::query_as(
+            "UPDATE resources SET enabled = COALESCE($2, enabled), display_name = COALESCE($3, display_name),
+                    updated_at = now() WHERE id = $1 RETURNING enabled, display_name",
+        )
+        .bind(&id)
+        .bind(b.enabled)
+        .bind(&b.display_name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (enabled, name) = row.ok_or_else(|| ApiError::new(Code::NotFound))?;
+        let ev = Event::success(
+            actor,
+            ctx.id,
+            "resource.update",
+            ("resource", &id),
+            json!({ "enabled": enabled }),
+        );
+        audit::record(&mut *tx, ev).await?;
+        tx.commit().await?;
+        Ok(json!({ "id": id, "enabled": enabled, "display_name": name }))
+    }
+    .await;
+    match result {
+        Ok(v) => {
+            state.retire(&id);
+            Ok(Json(v))
+        }
+        Err(e) => Err(refused(db, actor, "resource.update", &id, &ctx, e).await),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionBody {
+    config: Value,
+    expected_revision: Option<i32>,
+}
+
+pub async fn revise(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    Operator(op): Operator,
+    PathArgs(id): PathArgs<String>,
+    Body(b): Body<RevisionBody>,
+) -> ApiResult<Json<Value>> {
+    let actor = op.principal.id;
+    let db = &state.kernel.db;
+    let result = async {
+        let mut tx = db.begin().await?;
+        let (kind, current): (String, i32) =
+            sqlx::query_as("SELECT kind, current_revision FROM resources WHERE id = $1 FOR UPDATE")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| ApiError::new(Code::NotFound))?;
+        if b.expected_revision.is_some_and(|e| e != current) {
+            return Err(ApiError::new(Code::Conflict));
+        }
+        let cfg = ResourceConfig::parse(&kind, b.config.clone())?;
+        let next = current + 1;
+        sqlx::query(
+            "INSERT INTO resource_revisions (resource_id, revision, config, capabilities, created_by) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&id)
+        .bind(next)
+        .bind(cfg.to_value())
+        .bind(cfg.capabilities())
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE resources SET current_revision = $2, updated_at = now() WHERE id = $1")
+            .bind(&id)
+            .bind(next)
+            .execute(&mut *tx)
+            .await?;
+        let ev = Event::success(actor, ctx.id, "resource.revise", ("resource", &id), json!({ "revision": next }));
+        audit::record(&mut *tx, ev).await?;
+        tx.commit().await?;
+        Ok(json!({ "id": id, "current_revision": next, "capabilities": cfg.capabilities(), "config": redact(&cfg.to_value()) }))
+    }
+    .await;
+    match result {
+        Ok(v) => {
+            state.retire(&id);
+            Ok(Json(v))
+        }
+        Err(e) => Err(refused(db, actor, "resource.revise", &id, &ctx, e).await),
+    }
+}
+
+pub async fn corpora(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    _op: Operator,
+    PathArgs(id): PathArgs<String>,
+) -> ApiResult<Json<Value>> {
+    let mut conn = state.kernel.db.acquire().await?;
+    let rev: i32 = sqlx::query_scalar("SELECT current_revision FROM resources WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ctx.err(Code::NotFound))?;
+    let (_, cfg, _) = load_revision(&mut conn, &id, rev).await?;
+    drop(conn);
+    let ResourceConfig::Vector(v) = &cfg else {
+        return Err(ctx.err(Code::UnsupportedCapability));
+    };
+    let Client::Pool(pool) = state.client(&id, rev, &cfg).await? else {
+        return Err(ApiError::internal("vector resource built a non-pool client"));
+    };
+    let items = vector::list_corpora(&pool, &v.schema).await?;
+    Ok(Json(json!({ "items": items })))
+}

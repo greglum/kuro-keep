@@ -1,0 +1,101 @@
+# TLS edge for the middleware. Caddy terminates TLS (automatic ACME certificates through the
+# HTTP-01 and TLS-ALPN-01 challenges on ports 80 and 443) and forwards every request to the Rust
+# middleware with its Host header intact. It serves no files of its own.
+#
+# Environment (from the host's .env through compose.yaml):
+#   ACME_EMAIL         ACME account contact
+#   MIDDLEWARE_HOSTS   comma-separated hosts the middleware serves, e.g. "site.example.test, console.example.test"
+#   CONSOLE_HOST       the management host (larger upload limit for release tarballs)
+#   REDIRECT_HOSTS     hosts that 301 to REDIRECT_TARGET, e.g. "www.site.example.test";
+#                      defaults to an unused plain-HTTP localhost name so no certificate is requested
+#   REDIRECT_TARGET    canonical host for those redirects
+#   APP_MAX_BODY, CONSOLE_MAX_BODY  request body limits
+#
+# The certificate authority must be allowed by the domain's CAA records (see docs/OPERATIONS.md).
+
+# One field filter for every logger (defined before the global options, which import it): JSON lines without query strings, cookies, credentials,
+# CSRF tokens, referrer queries or client-supplied forwarding headers (they can carry full,
+# spoofed or third-party addresses). The connecting address is kept, truncated to IPv4 /24 or
+# IPv6 /48.
+(log_fields) {
+	format filter {
+		wrap json
+		fields {
+			request>uri regexp "\?.*$" ""
+			request>headers>Cookie delete
+			request>headers>Authorization delete
+			request>headers>X-Csrf-Token delete
+			request>headers>X-Forwarded-For delete
+			request>headers>X-Forwarded-Proto delete
+			request>headers>X-Forwarded-Host delete
+			request>headers>X-Real-Ip delete
+			request>headers>Forwarded delete
+			request>headers>Referer regexp "\?.*$" ""
+			request>remote_ip ip_mask 24 48
+			request>client_ip ip_mask 24 48
+			resp_headers>Set-Cookie delete
+		}
+	}
+}
+
+{
+	email {$ACME_EMAIL}
+	# Let's Encrypt only: the candidate CAA records refuse every other CA, including ZeroSSL.
+	acme_ca https://acme-v02.api.letsencrypt.org/directory
+	admin off
+	servers {
+		# No UDP/443 is opened at the edge, so do not advertise HTTP/3.
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+	# Requests no site log handles (the automatic HTTP-to-HTTPS redirect) go to this default
+	# logger. It uses the same field filter as the site logs.
+	log default {
+		output stdout
+		import log_fields
+	}
+}
+
+(access_log) {
+	log {
+		output stdout
+		import log_fields
+	}
+}
+
+(to_middleware) {
+	reverse_proxy 192.168.240.3:8080 {
+		# Caddy keeps Host by default. These replace anything the client sent.
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up -X-Forwarded-Host
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 65s
+		}
+	}
+}
+
+{$CONSOLE_HOST} {
+	import access_log
+	request_body {
+		max_size {$CONSOLE_MAX_BODY}
+	}
+	import to_middleware
+}
+
+{$MIDDLEWARE_HOSTS} {
+	import access_log
+	request_body {
+		max_size {$APP_MAX_BODY}
+	}
+	import to_middleware
+}
+
+{$REDIRECT_HOSTS} {
+	import access_log
+	redir https://{$REDIRECT_TARGET}{uri} permanent
+}

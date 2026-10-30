@@ -1,0 +1,23 @@
+# Single-replica Kubernetes packaging (deploy/kubernetes/README.md). Rooted here so the
+# PostgreSQL init script is the same file Compose mounts.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: middleware
+resources:
+  - kubernetes/namespace.yaml
+  - kubernetes/configmap.yaml
+  - kubernetes/middleware.yaml
+  - kubernetes/postgres.yaml
+  - kubernetes/networkpolicy.yaml
+configMapGenerator:
+  - name: postgres-initdb
+    files:
+      - postgres/initdb/10-roles.sh
+    options:
+      labels:
+        app.kubernetes.io/name: postgres
+images:
+  - name: middleware
+    newName: registry.example.test/middleware
+    # Deploy by digest only. Replace with the digest recorded by deploy/publish.sh.
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

@@ -1,0 +1,327 @@
+//! Deployment configuration. Loaded once from TOML; every bound is finite and validated before
+//! the server listens. Secrets appear only as references (see `secret.rs`).
+
+use std::{net::SocketAddr, path::PathBuf};
+
+use ipnet::IpNet;
+use serde::Deserialize;
+
+use crate::secret::SecretRef;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub listen: SocketAddr,
+    /// Control database URL reference. Resource roles use separate references.
+    pub database_url: SecretRef,
+    pub artifacts_dir: PathBuf,
+    pub staging_dir: PathBuf,
+    /// Built console files served on the management origin.
+    pub console_dir: PathBuf,
+    #[serde(default = "default_base_path")]
+    pub console_base_path: String,
+    pub origins: Vec<OriginConfig>,
+    #[serde(default)]
+    pub trusted_proxies: Vec<IpNet>,
+    pub oidc: OidcConfig,
+    /// Allows non-Secure cookies; refused unless every origin is a local development host.
+    #[serde(default)]
+    pub dev_insecure_cookies: bool,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub bootstrap_operators: Vec<PrincipalId>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginConfig {
+    /// Host without port, lowercase, as the TLS proxy forwards it.
+    pub host: String,
+    pub kind: OriginKind,
+    /// Required for `app` origins.
+    pub app: Option<String>,
+    /// External scheme and port as the browser sees them, e.g. `https://console.example.test`.
+    pub public_url: String,
+    /// Whether this origin serves the sign-in routes. Unset means on for the management origin
+    /// and off for app origins, so an app with no registered OIDC callback cannot start flows
+    /// that never complete. Preview origins never have login.
+    #[serde(default)]
+    pub login: Option<bool>,
+}
+
+impl OriginConfig {
+    pub fn login_enabled(&self) -> bool {
+        self.login.unwrap_or(self.kind == OriginKind::Management)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginKind {
+    Management,
+    App,
+    Preview,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: Option<SecretRef>,
+    #[serde(default = "default_scopes")]
+    pub scopes: Vec<String>,
+    /// Optional RP-initiated logout endpoint; when set it overrides the discovered one.
+    pub end_session_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PrincipalId {
+    pub issuer: String,
+    pub subject: String,
+}
+
+/// Finite development defaults. Production values are configuration, not promises.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub request_body_bytes: u64,
+    pub request_timeout_secs: u64,
+    pub max_concurrent_requests: usize,
+    pub session_ttl_secs: u64,
+    pub login_flow_ttl_secs: u64,
+    /// Sign-in starts per client (IPv4 address or IPv6 /64) at once, then one per
+    /// `login_start_refill_secs`. Each start holds a login flow row until it expires, so this keeps
+    /// one client from filling the per-host flow ceiling and locking operators out.
+    pub login_starts_burst: u32,
+    pub login_start_refill_secs: u64,
+    pub upload_compressed_bytes: u64,
+    pub upload_unpacked_bytes: u64,
+    pub upload_max_files: usize,
+    pub upload_max_path_len: usize,
+    pub sql_max_rows: u32,
+    pub sql_max_bytes: u64,
+    pub sql_timeout_ms: u64,
+    pub vector_max_matches: u32,
+    pub model_max_input_chars: usize,
+    pub model_max_output_tokens: u32,
+    pub model_timeout_secs: u64,
+    pub model_max_concurrency: usize,
+    pub model_queue_depth: usize,
+    /// Most messages in one generate request or inputs in one embed request.
+    pub model_max_items: usize,
+    /// Connections per SQL or vector resource pool.
+    pub resource_pool_max: u32,
+    pub resource_pool_acquire_secs: u64,
+    pub idempotency_window_secs: u64,
+    pub idempotency_future_skew_secs: u64,
+    pub retention_days: u32,
+    pub retention_batch: u32,
+    pub min_free_disk_bytes: u64,
+    pub shutdown_grace_secs: u64,
+    pub public_egress_budget_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            request_body_bytes: 1 << 20,
+            request_timeout_secs: 30,
+            max_concurrent_requests: 256,
+            session_ttl_secs: 8 * 3600,
+            login_flow_ttl_secs: 600,
+            login_starts_burst: 5,
+            login_start_refill_secs: 120,
+            upload_compressed_bytes: 1 << 30,
+            upload_unpacked_bytes: 3 << 30,
+            upload_max_files: 25_000,
+            upload_max_path_len: 512,
+            sql_max_rows: 500,
+            sql_max_bytes: 1 << 20,
+            sql_timeout_ms: 2_000,
+            vector_max_matches: 20,
+            model_max_input_chars: 32_000,
+            model_max_output_tokens: 1_024,
+            // Below request_timeout_secs: embed and search wait for the provider inside the
+            // request timeout. Generate streams, so only its headers are under that timeout.
+            model_timeout_secs: 25,
+            model_max_concurrency: 4,
+            model_queue_depth: 16,
+            model_max_items: 64,
+            resource_pool_max: 4,
+            resource_pool_acquire_secs: 5,
+            idempotency_window_secs: 24 * 3600,
+            idempotency_future_skew_secs: 60,
+            retention_days: 30,
+            retention_batch: 1_000,
+            min_free_disk_bytes: 2 << 30,
+            shutdown_grace_secs: 20,
+            public_egress_budget_bytes: 300 << 30,
+        }
+    }
+}
+
+fn default_base_path() -> String {
+    "/".into()
+}
+
+fn default_scopes() -> Vec<String> {
+    vec!["openid".into(), "email".into()]
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config: {0}")]
+    Read(#[from] std::io::Error),
+    #[error("invalid config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid config: {0}")]
+    Invalid(String),
+}
+
+impl Config {
+    pub fn load(path: &std::path::Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path)?;
+        let config: Config = toml::from_str(&text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |m: String| Err(ConfigError::Invalid(m));
+        let management = self.origins.iter().filter(|o| o.kind == OriginKind::Management);
+        if management.count() != 1 {
+            return invalid("exactly one management origin is required".into());
+        }
+        let mut hosts = std::collections::HashSet::new();
+        for o in &self.origins {
+            if o.host.is_empty() || o.host != o.host.to_ascii_lowercase() || o.host.contains(':') {
+                return invalid(format!("origin host {:?} must be lowercase without port", o.host));
+            }
+            if !hosts.insert(o.host.as_str()) {
+                return invalid(format!("origin host {:?} is listed twice", o.host));
+            }
+            match (o.kind, &o.app) {
+                (OriginKind::App, None) => return invalid(format!("app origin {} needs `app`", o.host)),
+                (OriginKind::Management | OriginKind::Preview, Some(_)) => {
+                    return invalid(format!("origin {} cannot name an app", o.host));
+                }
+                _ => {}
+            }
+            match (o.kind, o.login) {
+                (OriginKind::Management, Some(false)) => {
+                    return invalid(format!("management origin {} cannot disable login", o.host));
+                }
+                (OriginKind::Preview, Some(true)) => {
+                    return invalid(format!("preview origin {} cannot enable login", o.host));
+                }
+                _ => {}
+            }
+            let secure = o.public_url.starts_with("https://");
+            let local_http = self.dev_insecure_cookies && o.public_url.starts_with("http://");
+            if !secure && !local_http {
+                return invalid(format!("origin {} public_url must be https", o.host));
+            }
+            if !is_bare_origin(&o.public_url, &o.host) {
+                return invalid(format!(
+                    "origin {} public_url must be a bare origin: scheme, lowercase host equal to {}, \
+                     optional non-default port, no path, query, fragment or credentials",
+                    o.host, o.host
+                ));
+            }
+        }
+        if self.dev_insecure_cookies && !self.origins.iter().all(|o| is_local_host(&o.host)) {
+            return invalid("dev_insecure_cookies is only allowed when every origin is local".into());
+        }
+        if !self.console_base_path.starts_with('/') || !self.console_base_path.ends_with('/') {
+            return invalid("console_base_path must start and end with '/'".into());
+        }
+        let local_issuer = self.dev_insecure_cookies && self.oidc.issuer.starts_with("http://");
+        if !self.oidc.issuer.starts_with("https://") && !local_issuer {
+            return invalid("oidc.issuer must be https".into());
+        }
+        let l = &self.limits;
+        let positive = [
+            l.request_body_bytes,
+            l.request_timeout_secs,
+            l.max_concurrent_requests as u64,
+            l.session_ttl_secs,
+            l.login_flow_ttl_secs,
+            u64::from(l.login_starts_burst),
+            l.login_start_refill_secs,
+            l.upload_compressed_bytes,
+            l.upload_unpacked_bytes,
+            l.upload_max_files as u64,
+            l.upload_max_path_len as u64,
+            u64::from(l.sql_max_rows),
+            l.sql_max_bytes,
+            l.sql_timeout_ms,
+            u64::from(l.vector_max_matches),
+            l.model_max_input_chars as u64,
+            u64::from(l.model_max_output_tokens),
+            l.model_timeout_secs,
+            l.model_max_concurrency as u64,
+            l.model_queue_depth as u64,
+            l.model_max_items as u64,
+            u64::from(l.resource_pool_max),
+            l.resource_pool_acquire_secs,
+            l.idempotency_window_secs,
+            u64::from(l.retention_days),
+            u64::from(l.retention_batch),
+            l.shutdown_grace_secs,
+            l.public_egress_budget_bytes,
+        ];
+        if positive.contains(&0) {
+            return invalid("every limit must be positive and finite".into());
+        }
+        if l.model_timeout_secs >= l.request_timeout_secs {
+            return invalid("model_timeout_secs must be below request_timeout_secs".into());
+        }
+        Ok(())
+    }
+
+    pub fn origin(&self, host: &str) -> Option<&OriginConfig> {
+        self.origins.iter().find(|o| o.host == host)
+    }
+
+    pub fn management_origin(&self) -> &OriginConfig {
+        self.origins
+            .iter()
+            .find(|o| o.kind == OriginKind::Management)
+            .expect("validate() guarantees exactly one management origin")
+    }
+
+    pub fn secure_cookies(&self) -> bool {
+        !self.dev_insecure_cookies
+    }
+
+    /// `secure_name` (a `__Host-` cookie name), without the prefix when cookies are not Secure.
+    pub fn cookie_name(&self, secure_name: &'static str) -> &'static str {
+        if self.secure_cookies() {
+            secure_name
+        } else {
+            secure_name.trim_start_matches("__Host-")
+        }
+    }
+}
+
+/// `scheme://host[:port]` with an optional trailing `/`, where the host equals `host` and the
+/// serialized origin reproduces the input exactly (so no default port, case or path tricks).
+fn is_bare_origin(public_url: &str, host: &str) -> bool {
+    let trimmed = public_url.strip_suffix('/').unwrap_or(public_url);
+    let Ok(url) = url::Url::parse(public_url) else {
+        return false;
+    };
+    url.host_str() == Some(host)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.origin().ascii_serialization() == trimmed
+}
+
+pub fn is_local_host(host: &str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host.ends_with(".localhost")
+}

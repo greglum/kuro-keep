@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/kernel", "crates/access", "crates/releases", "crates/resources", "crates/server", "crates/fixtures"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+kernel = { path = "crates/kernel" }
+access = { path = "crates/access" }
+releases = { path = "crates/releases" }
+resources = { path = "crates/resources" }
+axum = { version = "0.8.9", features = ["macros"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal", "fs", "time", "sync", "process"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+tower = { version = "0.5.3", features = ["limit", "timeout", "util"] }
+tower-http = { version = "0.7.1", features = ["limit", "trace", "timeout"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "json", "uuid", "time"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+uuid = { version = "1.29.0", features = ["v4", "v7", "serde"] }
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
+sha2 = "0.11.1"
+hex = "0.4.3"
+rand = "0.10.3"
+base64 = "0.23.1"
+toml = "0.9"
+ipnet = { version = "2", features = ["serde"] }
+futures = "0.3.34"
+bytes = "1.12.1"
+url = "2.5.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

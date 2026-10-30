@@ -1,0 +1,292 @@
+"""Checks f-g: AC07 admission and idempotency, AC08/AC09 kill mid-stream and reconciliation, AC11
+backup and isolated restore (docs/RECOVERY.md). The model fixture's /v1/dispatches is the dispatch
+oracle; it resets when the fixture container is recreated, so every count is a before/after delta.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import threading
+import time
+from typing import Any
+
+from checks_access import generate, idem
+from checks_releases import op
+from stack import (
+    CONSOLE,
+    FIXTURE,
+    MODEL,
+    WORKBENCH,
+    Session,
+    State,
+    compose,
+    dispatches,
+    expect,
+    psql,
+    request,
+    sign_in,
+    wait_http,
+)
+
+RESTORE_CONSOLE = "http://console-restore.localhost:8082"
+RESTORE_PORTFOLIO = "http://portfolio-restore.localhost:8082"
+BACKUP = "/var/lib/middleware/backups/e2e"
+
+
+def _total() -> int:
+    return int(dispatches().get("total", 0))
+
+
+def ac07(st: State) -> dict[str, Any]:
+    o, uid = op(st), st["user_id"]
+    for body in (
+        {"type": "user_app", "principal_id": uid, "app_id": "fixture"},
+        {"type": "app_resource", "app_id": "fixture", "resource_id": "fixture-model", "operation": "model.generate"},
+    ):
+        r = o.post("/admin/grants", body)
+        expect(r.status in (200, 201, 204), f"grant {body}: {r.brief()}")
+    # One estimate is ceil(20 chars / 4) + 20 = 25 tokens; the limit fits one, not two.
+    content, max_tokens, limit = "[[slow]] [[long]] go", 20, 40
+    r = o.call("PUT", "/admin/budgets/fixture", {"token_limit": limit, "cost_limit_micros": 1000000, "max_concurrent": 4})
+    expect(r.status in (200, 204), f"fixture budget {r.brief()}")
+    u = sign_in(FIXTURE, "user-1", app=True)
+
+    before = _total()
+    gate = threading.Barrier(2)
+    results: list = [None, None]
+
+    def call(i: int) -> None:
+        gate.wait()
+        results[i] = generate(u, content, max_tokens)
+
+    threads = [threading.Thread(target=call, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    concurrent_dispatches = _total() - before
+    outcomes = []
+    for status, events in results:
+        terminal = events[-1] if events else ("none", {})
+        outcomes.append(
+            {"status": status, "terminal": terminal[0], **({"code": terminal[1].get("code")} if status != 200 else {})}
+        )
+    ok = [x for x in outcomes if x["status"] == 200 and x["terminal"] == "done"]
+    refused = [x for x in outcomes if x["status"] == 429 and x.get("code") == "allowance_exhausted"]
+    expect(len(ok) == 1 and len(refused) == 1, f"concurrent outcomes {outcomes}")
+    expect(concurrent_dispatches == 1, f"{concurrent_dispatches} dispatches for two concurrent calls")
+
+    # Duplicate Idempotency-Key on the workbench: no second dispatch, no replayed output.
+    w = st["user"]
+    key = idem()
+    before = _total()
+    first = generate(w, "duplicate key check", 8, key)
+    dup = w.post(
+        "/models/fixture-model/generate",
+        {"messages": [{"role": "user", "content": "duplicate key check"}], "max_tokens": 8},
+        headers={"idempotency-key": key, "accept": "text/event-stream"},
+    )
+    other = w.post(
+        "/models/fixture-model/generate",
+        {"messages": [{"role": "user", "content": "different input"}], "max_tokens": 8},
+        headers={"idempotency-key": key, "accept": "text/event-stream"},
+    )
+    dup_dispatches = _total() - before
+    expect(first[0] == 200 and first[1][-1][0] == "done", f"first call {first[0]} {[n for n, _ in first[1]]}")
+    expect(
+        dup.status == 200 and (dup.json or {}).get("duplicate") is True,
+        f"duplicate answered {dup.status} {dup.body[:200]!r}",
+    )
+    expect(b"delta" not in dup.body, "duplicate replayed output")
+    expect(other.status == 409 and other.code == "idempotency_conflict", f"same key, other input: {other.brief()}")
+    expect(dup_dispatches == 1, f"{dup_dispatches} dispatches for one key used three times")
+    return {
+        "budget": {"token_limit": limit, "estimate_tokens": 25},
+        "concurrent": outcomes,
+        "concurrent_dispatches": concurrent_dispatches,
+        "duplicate": {
+            "first": first[0],
+            "second": {"status": dup.status, "duplicate": True, "billing_state": dup.json.get("billing_state")},
+            "same_key_other_input": other.brief(),
+            "dispatches": dup_dispatches,
+        },
+    }
+
+
+def _hang(w: Session, out: dict) -> None:
+    """Open a [[hang]] generation and keep reading until the server goes away."""
+    conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=120)
+    body = json.dumps({"messages": [{"role": "user", "content": "[[hang]] wait"}], "max_tokens": 16})
+    conn.request(
+        "POST",
+        "/_mw/api/v1/models/fixture-model/generate",
+        body=body,
+        headers={
+            "Host": "workbench.localhost:8080",
+            "content-type": "application/json",
+            "accept": "text/event-stream",
+            "Origin": WORKBENCH,
+            "x-csrf-token": w.csrf,
+            "idempotency-key": idem(),
+            "Cookie": "; ".join(f"{k}={v}" for k, v in w.cookies.items()),
+        },
+    )
+    try:
+        r = conn.getresponse()
+        out["status"], out["request_id"] = r.status, r.getheader("x-mw-request-id")
+        out["received"] = r.read().decode(errors="replace")
+    except (OSError, http.client.HTTPException) as e:
+        out["ended"] = type(e).__name__
+    finally:
+        conn.close()
+
+
+def ac09_kill(st: State) -> dict[str, Any]:
+    w = st["user"]
+    ev = st["_ev"]
+    # AC08 provider failures first: a mid-stream failure ends with exactly one `error` event.
+    status, events = generate(w, "[[fail-mid]] partial", 8)
+    names = [n for n, _ in events]
+    expect(status == 200 and names[-1] == "error" and names.count("done") == 0, f"fail-mid events {names}")
+    rid = dict(events)["start"]["request_id"]
+    rs = w.get(f"/requests/{rid}")
+    ev["fail_mid"] = {
+        "events": names,
+        "request_status": rs.status,
+        "billing_state": (rs.json or {}).get("billing_state"),
+    }
+
+    before = _total()
+    out: dict = {}
+    t = threading.Thread(target=_hang, args=(w, out), daemon=True)
+    t.start()
+    deadline = time.time() + 15
+    while _total() == before and time.time() < deadline:
+        time.sleep(0.2)
+    expect(_total() == before + 1, "the [[hang]] generation never reached the provider")
+    compose("kill", "middleware")
+    t.join(10)
+    ev["hang"] = {
+        "http_status": out.get("status"),
+        "client_end": out.get("ended", "eof"),
+        "events_before_kill": [ln[6:].strip() for ln in out.get("received", "").splitlines() if ln.startswith("event:")],
+    }
+    rid = out.get("request_id")
+    expect(bool(rid), "no request id from the hung stream")
+    compose("start", "middleware")
+    # The fixtures share the middleware's network namespace, which the kill destroyed.
+    compose("up", "-d", "--no-deps", "--force-recreate", "oidc", "model")
+    wait_http(f"{CONSOLE}/readyz")
+    wait_http("http://127.0.0.1:19090/.well-known/openid-configuration")
+    wait_http(f"{MODEL}/v1/dispatches")
+    ops = op(st).get("/admin/operations?state=unresolved").json["items"]
+    mine = [x for x in ops if x.get("request_id") == rid]
+    expect(len(mine) == 1 and mine[0]["state"] == "unresolved", f"operation for {rid} not unresolved: {mine or ops}")
+    st["unresolved"] = {"request_id": rid}
+    ev["after_restart"] = {"unresolved_listed": True, "state": mine[0]["state"], "fields": sorted(mine[0])}
+    return ev
+
+
+def _exec(*cmd: str, timeout: int = 600) -> str:
+    return compose("exec", "-T", "middleware", *cmd, timeout=timeout)
+
+
+def ac11(st: State) -> dict[str, Any]:
+    ev = st["_ev"]
+    _exec("sh", "-c", f"rm -rf {BACKUP} && mkdir -p /var/lib/middleware/backups")
+    ev["backup"] = _exec("middleware", "backup", BACKUP).strip().splitlines()[-1].replace(BACKUP, "<set>")
+    ev["verify"] = "verified" if "verified" in _exec("middleware", "verify-backup", BACKUP) else "FAILED"
+    expect(ev["verify"] == "verified", "verify-backup did not verify")
+    manifest = json.loads(_exec("cat", f"{BACKUP}/recovery-manifest.json"))
+    ev["manifest"] = {k: manifest.get(k) for k in ("snapshot_at", "migration_version")}
+    ev["manifest"]["active"] = manifest.get("active") or manifest.get("active_releases")
+
+    # Restore into an isolated database and artifacts directory, per RECOVERY.md.
+    compose("--profile", "e2e", "rm", "-sf", "middleware-restore", check=False)
+    psql("postgres", "DROP DATABASE IF EXISTS mw_restore")
+    psql("postgres", "CREATE DATABASE mw_restore OWNER mw_control")
+    psql("mw_restore", "CREATE EXTENSION IF NOT EXISTS vector")  # untrusted: the superuser creates it, as initdb does
+    # RECOVERY.md step 2, verbatim: the superuser added pgvector above; restore as mw_control.
+    _exec(
+        "pg_restore",
+        "--no-owner",
+        "--no-comments",
+        "--exit-on-error",
+        "--dbname=postgres://mw_control@postgres:5432/mw_restore",
+        f"{BACKUP}/control.dump",
+    )
+    psql(
+        "mw_restore",
+        "DELETE FROM sessions; DELETE FROM login_flows; DELETE FROM preview_tokens; "
+        "DELETE FROM preview_access; UPDATE resources SET enabled = false WHERE kind = 'model';",
+    )
+    _exec(
+        "sh",
+        "-c",
+        "rm -rf /var/lib/middleware/restore && mkdir -p /var/lib/middleware/restore/artifacts "
+        f"/var/lib/middleware/restore/staging && tar -xf {BACKUP}/artifacts.tar -C /var/lib/middleware/restore/artifacts",
+    )
+    before = _total()
+    compose("up", "-d", "--no-deps", "middleware-restore", profile=True)
+    wait_http(f"{RESTORE_CONSOLE}/readyz", seconds=90)
+
+    home = request(f"{RESTORE_PORTFOLIO}/")
+    expect(
+        home.status == 200 and home.headers.get("x-mw-release") == "portfolio@5.0.0-test1",
+        f"restored portfolio / {home.status} {home.headers.get('x-mw-release')}",
+    )
+    asset = next(
+        (ln.split('"')[1] for ln in home.body.decode(errors="replace").split("src=")[1:] if ln.startswith('"/_r/')),
+        None,
+    )
+    pinned = request(f"{RESTORE_PORTFOLIO}{asset}").status if asset else None
+    expect(pinned == 200, f"restored pinned asset {asset}: {pinned}")
+    ro = sign_in(RESTORE_CONSOLE, "operator-1")
+    apps = {a["id"]: a.get("active_release") for a in ro.get("/admin/apps").json["items"]}
+    unresolved = ro.get("/admin/operations?state=unresolved").json["items"]
+    ids = {x["request_id"]: x["state"] for x in unresolved}
+    want = st["unresolved"]["request_id"]
+    models = {r["id"]: r["enabled"] for r in ro.get("/admin/resources").json["items"] if r["kind"] == "model"}
+    redispatched = _total() - before
+    ev["restored"] = {
+        "active_releases": apps,
+        "portfolio_document": home.headers.get("x-mw-release"),
+        "pinned_asset": pinned,
+        "unresolved_operation_present": ids.get(want) == "unresolved",
+        "model_resources_enabled": models,
+        "dispatches_since_restore_start": redispatched,
+    }
+    expect(
+        apps.get("portfolio") == "5.0.0-test1" and apps.get("workbench") and apps.get("fixture"),
+        f"restored apps {apps}",
+    )
+    expect(ids.get(want) == "unresolved", f"restored operation state {ids.get(want)}")
+    expect(redispatched == 0, f"{redispatched} dispatches after restore")
+    expect(not any(models.values()), f"model resources enabled after restore: {models}")
+    compose("rm", "-sf", "middleware-restore", profile=True)
+    return ev
+
+
+def ac09_reconcile(st: State) -> dict[str, Any]:
+    o, target = op(st), st["unresolved"]
+    reason = "e2e: the fixture provider never answered the hung request, so nothing was produced"
+    r = o.post(f"/admin/operations/{target['request_id']}/reconcile", {"to": "released_no_charge", "reason": reason})
+    expect(r.status == 200, f"reconcile {r.brief()} {r.body[:200]!r}")
+    again = o.post(
+        f"/admin/operations/{target['request_id']}/reconcile",
+        {"to": "settled", "reason": reason, "input_tokens": 1, "output_tokens": 1},
+    )
+    expect(again.status == 409, f"second reconcile {again.brief()}")
+    left = [x for x in o.get("/admin/operations?state=unresolved").json["items"] if x["request_id"] == target["request_id"]]
+    audit = o.get("/admin/audit?limit=200").json["items"]
+    hits = [a for a in audit if a.get("action") == "operation.reconcile" and a.get("target_id") == target["request_id"]]
+    outcomes = sorted({a.get("outcome") for a in hits})
+    expect(not left and hits, f"still unresolved {bool(left)}, audit events {len(hits)}")
+    return {
+        "reconcile": r.status,
+        "second_reconcile": again.brief(),
+        "audit_events": len(hits),
+        "audit_outcomes": outcomes,
+        "audit_fields": sorted(hits[0]),
+    }

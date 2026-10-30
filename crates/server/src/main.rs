@@ -1,0 +1,174 @@
+//! `middleware` binary: `serve`, `migrate` and operator commands.
+
+mod admission;
+mod cli;
+mod health;
+mod management_headers;
+mod origin_paths;
+
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+
+use axum::{Router, middleware};
+use kernel::{Config, Kernel, context::resolve_origin};
+use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
+
+const USAGE: &str = "usage: middleware <command> --config <path> [args]
+commands:
+  serve | migrate | check-config
+  bootstrap-operator <issuer> <subject>
+  backup <out-dir> | verify-backup <dir>
+  pack <dist-dir> <app> <release> <spec.json> <out.tar.gz>     (no config needed)
+  load-corpus <resource> <corpus.json> <writer-secret-ref>
+  app-ensure <app> <display_name> <public|protected> [--header-policy file.json]
+  release-stage <app> <archive.tar.gz> | release-status <app>
+  release-activate <app> <release> --expected-version N";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
+    std::process::exit(2)
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let config_path = take_flag(&mut args, "--config")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("MIDDLEWARE_CONFIG").map(PathBuf::from));
+    let Some(command) = args.first().cloned() else {
+        usage()
+    };
+    if command == "pack" {
+        return cli::pack(&args[1..]).unwrap_or_else(|e| fail(e));
+    }
+    if command == "verify-backup" {
+        return cli::verify_backup(&args[1..]).unwrap_or_else(|e| fail(e));
+    }
+    let config = Config::load(&config_path.unwrap_or_else(|| usage())).unwrap_or_else(|e| fail(e));
+    if command == "check-config" {
+        println!("config ok");
+        return;
+    }
+    let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
+    kernel::MIGRATOR
+        .run(&kernel.db)
+        .await
+        .unwrap_or_else(|e| fail(format!("migration failed: {e}")));
+    let result = match command.as_str() {
+        "migrate" => {
+            println!("migrations applied");
+            Ok(())
+        }
+        "serve" => serve(kernel).await,
+        _ => cli::run(&kernel, &command, &args[1..]).await,
+    };
+    result.unwrap_or_else(|e| fail(e));
+}
+
+fn take_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == flag)?;
+    let value = args.get(i + 1).cloned();
+    args.drain(i..(i + 2).min(args.len()));
+    value
+}
+
+fn fail(e: impl std::fmt::Display) -> ! {
+    tracing::error!(error = %e, "command failed");
+    eprintln!("error: {e}");
+    std::process::exit(1)
+}
+
+/// Body and time limits apply to every route except release upload, which streams and counts
+/// its own bytes. Origin layers wrap everything, including the release fallback.
+pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle), String> {
+    let limits = &kernel.config.limits;
+    let bounded = Router::new()
+        .merge(health::router())
+        .merge(access::init(kernel.clone()).await?)
+        .merge(resources::init(kernel.clone()).await?)
+        .layer(RequestBodyLimitLayer::new(limits.request_body_bytes as usize))
+        .layer(TimeoutLayer::with_status_code(
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(limits.request_timeout_secs),
+        ));
+    let (releases_router, handle) = releases::init(kernel.clone()).await?;
+    // Outermost first: origin resolution (cheap, no I/O), then the management header set, so every
+    // management-origin response carries it, including admission 503s and session or CSRF
+    // refusals, then admission, then sessions.
+    let router = bounded
+        .merge(releases_router)
+        .layer(middleware::from_fn(origin_paths::guard))
+        .layer(middleware::from_fn_with_state(
+            kernel.clone(),
+            access::session_layer,
+        ))
+        .layer(middleware::from_fn_with_state(
+            std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_concurrent_requests)),
+            admission::limit,
+        ))
+        .layer(middleware::from_fn_with_state(
+            management_headers::policy(&kernel.config)?,
+            management_headers::apply,
+        ))
+        .layer(middleware::from_fn_with_state(kernel.clone(), resolve_origin))
+        .with_state(kernel);
+    Ok((router, handle))
+}
+
+async fn serve(kernel: Kernel) -> Result<(), String> {
+    let addr = kernel.config.listen;
+    let grace = Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
+    let (router, releases) = app(kernel.clone()).await?;
+    tokio::spawn(retention(kernel.clone()));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    tracing::info!(%addr, "listening");
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal());
+    // After the signal, in-flight requests get `grace`; then paid owners drain and open
+    // operations are marked unresolved, never silently released.
+    tokio::select! {
+        result = server => result.map_err(|e| e.to_string())?,
+        _ = async { shutdown_signal().await; tokio::time::sleep(grace).await } => {
+            tracing::warn!("shutdown grace elapsed with requests still open");
+        }
+    }
+    releases.flush().await;
+    resources::shutdown(&kernel, grace).await;
+    Ok(())
+}
+
+/// Hourly bounded retention across the owning crates.
+async fn retention(kernel: Kernel) {
+    let mut tick = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        access::prune(&kernel).await;
+        releases::prune(&kernel).await;
+        resources::prune(&kernel).await;
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}

@@ -1,0 +1,299 @@
+//! App-origin routes under `/_mw/api/v1`: discovery, named SQL reads, the caller's own
+//! request status and the app's period usage. Model and vector routes live in their modules.
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State as AxState,
+    response::{IntoResponse, Response},
+};
+use kernel::{
+    ApiError, ApiResult, Code, PathArgs,
+    authz::Operation,
+    context::{AppSession, RequestCtx},
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::{
+    accounting::period_of,
+    config::{ResourceConfig, load_revision},
+    requests::{self, Ask},
+    sql_exec,
+    state::{Client, State},
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlBody {
+    #[serde(default)]
+    params: Map<String, Value>,
+}
+
+pub async fn sql(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    app: AppSession,
+    PathArgs((resource, operation)): PathArgs<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let ask = Ask {
+        ctx: &ctx,
+        app: &app.app_id,
+        principal: app.session.principal.id,
+        resource: &resource,
+        op: Operation::SqlQuery,
+    };
+    let parsed: SqlBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(_) => {
+            let e = ApiError::validation("invalid sql body");
+            return requests::refused(&state.kernel.db, &ask, e).await.into_response();
+        }
+    };
+    let admitted = match requests::admit(&state.kernel.db, &ask).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let result = run_sql(&state, &admitted, &operation, &parsed.params).await;
+    let outcome = result.as_ref().map_or_else(|e| e.code.as_str(), |_| "ok");
+    requests::finish(&state.kernel.db, ctx.id, outcome).await;
+    match result {
+        Ok(out) => Json(json!({
+            "request_id": ctx.id,
+            "columns": out.columns,
+            "rows": out.rows,
+            "truncated": out.truncated,
+        }))
+        .into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn run_sql(
+    state: &State,
+    admitted: &requests::Admitted,
+    operation: &str,
+    params: &Map<String, Value>,
+) -> ApiResult<sql_exec::Output> {
+    let ResourceConfig::Sql(cfg) = &admitted.config else {
+        return Err(ApiError::new(Code::UnsupportedCapability));
+    };
+    let op = cfg
+        .operations
+        .iter()
+        .find(|o| o.name == operation)
+        .ok_or_else(|| ApiError::new(Code::NotFound))?;
+    let l = &state.kernel.config.limits;
+    let limits = sql_exec::Limits {
+        max_rows: op
+            .max_rows
+            .or(cfg.max_rows)
+            .unwrap_or(l.sql_max_rows)
+            .min(l.sql_max_rows) as usize,
+        max_bytes: usize::try_from(cfg.max_bytes.unwrap_or(l.sql_max_bytes).min(l.sql_max_bytes))
+            .unwrap_or(usize::MAX),
+        timeout_ms: cfg.timeout_ms.unwrap_or(l.sql_timeout_ms).min(l.sql_timeout_ms),
+    };
+    let s = &admitted.snapshot;
+    let Client::Pool(pool) = state
+        .client(&s.resource_id, s.resource_revision, &admitted.config)
+        .await?
+    else {
+        return Err(ApiError::internal("sql resource built a non-pool client"));
+    };
+    sql_exec::run(&pool, cfg, op, params, limits).await
+}
+
+/// Sanitized app view: active release, the session's CSRF token, and the operations this user
+/// may call through this app (all three grants, resource enabled). SQL resources list their
+/// named operations and typed parameters, never the statement or the credential; vector
+/// resources list only the corpora granted to both the app and the user.
+pub async fn app_info(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    app: AppSession,
+) -> ApiResult<([(axum::http::HeaderName, &'static str); 1], Json<Value>)> {
+    let db = &state.kernel.db;
+    let principal = &app.session.principal;
+    let mut conn = db.acquire().await?;
+    if !kernel::authz::has_app_access(&mut conn, principal.id, &app.app_id).await? {
+        return Err(ctx.err(Code::Forbidden));
+    }
+    let (name, release): (String, Option<String>) =
+        sqlx::query_as("SELECT display_name, active_release FROM apps WHERE id = $1")
+            .bind(&app.app_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let rows: Vec<(String, String, String, i32, Vec<String>)> = sqlx::query_as(
+        "SELECT r.id, r.kind, r.display_name, r.current_revision, array_agg(ag.operation ORDER BY ag.operation)
+           FROM resources r
+           JOIN app_resource_grants ag ON ag.resource_id = r.id AND ag.app_id = $1
+           JOIN user_resource_grants ug ON ug.resource_id = r.id AND ug.principal_id = $2 AND ug.operation = ag.operation
+          WHERE r.enabled
+          GROUP BY r.id, r.kind, r.display_name, r.current_revision ORDER BY r.id",
+    )
+    .bind(&app.app_id)
+    .bind(principal.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut resources = Vec::with_capacity(rows.len());
+    for (id, kind, display_name, revision, operations) in rows {
+        let mut entry =
+            json!({ "id": id, "kind": kind, "display_name": display_name, "operations": operations });
+        if operations.iter().any(|o| o == Operation::SqlQuery.as_str()) {
+            let (_, config, _) = load_revision(&mut conn, &id, revision).await?;
+            if let ResourceConfig::Sql(cfg) = config {
+                entry["sql_operations"] = cfg.operations.iter().map(sql_operation_view).collect();
+            }
+        }
+        if operations.iter().any(|o| o == Operation::VectorSearch.as_str()) {
+            let granted: Vec<String> = sqlx::query_scalar(
+                "SELECT ac.corpus FROM app_corpus_grants ac
+                   JOIN user_corpus_grants uc
+                     ON uc.resource_id = ac.resource_id AND uc.corpus = ac.corpus AND uc.principal_id = $3
+                  WHERE ac.app_id = $1 AND ac.resource_id = $2 ORDER BY ac.corpus",
+            )
+            .bind(&app.app_id)
+            .bind(&id)
+            .bind(principal.id)
+            .fetch_all(&mut *conn)
+            .await?;
+            let titles = corpus_titles(&state, &mut conn, &id, revision, &granted).await;
+            entry["corpora"] = granted
+                .into_iter()
+                .map(|c| {
+                    let title = titles.get(&c).cloned().unwrap_or_else(|| c.clone());
+                    json!({ "id": c, "name": title })
+                })
+                .collect();
+        }
+        resources.push(entry);
+    }
+    // Carries the session's CSRF token, so no cache may keep it.
+    let no_store = [(axum::http::header::CACHE_CONTROL, "no-store")];
+    Ok((
+        no_store,
+        Json(json!({
+            "app": { "id": app.app_id, "display_name": name, "active_release": release },
+            "release": release,
+            "principal": { "id": principal.id, "display_name": principal.display_name },
+            "csrf_token": app.session.csrf_token,
+            "resources": resources,
+        })),
+    ))
+}
+
+fn sql_operation_view(op: &crate::config::SqlOperation) -> Value {
+    let params: Vec<Value> = op
+        .params
+        .iter()
+        .map(|p| json!({ "name": p.name, "type": p.ty, "required": p.required, "max_len": p.max_len, "min": p.min, "max": p.max }))
+        .collect();
+    json!({ "name": op.name, "description": op.description, "params": params })
+}
+
+/// Titles of the `granted` corpora from the vector store, for display only. An unreachable store
+/// degrades to ids.
+async fn corpus_titles(
+    state: &State,
+    conn: &mut sqlx::PgConnection,
+    resource: &str,
+    revision: i32,
+    granted: &[String],
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok((_, config, _)) = load_revision(conn, resource, revision).await else {
+        return out;
+    };
+    let ResourceConfig::Vector(v) = &config else {
+        return out;
+    };
+    let Ok(Client::Pool(pool)) = state.client(resource, revision, &config).await else {
+        return out;
+    };
+    if let Ok(titles) = crate::vector::corpus_titles(&pool, &v.schema, granted).await {
+        out.extend(titles);
+    }
+    out
+}
+
+/// The caller's own request on this app. Another principal's id is `not_found`.
+pub async fn request_status(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    app: AppSession,
+    PathArgs(id): PathArgs<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let row = request_row(
+        &state.kernel.db,
+        id,
+        Some((&app.app_id, app.session.principal.id)),
+    )
+    .await?;
+    row.map(Json).ok_or_else(|| ctx.err(Code::NotFound))
+}
+
+pub async fn request_row(db: &PgPool, id: Uuid, scope: Option<(&str, Uuid)>) -> ApiResult<Option<Value>> {
+    let row: Option<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+                  'id', q.id, 'app_id', q.app_id, 'release', q.release, 'principal_id', q.principal_id,
+                  'resource_id', q.resource_id, 'resource_revision', q.resource_revision,
+                  'operation', q.operation, 'outcome', q.outcome, 'started_at', q.started_at,
+                  'finished_at', q.finished_at, 'duration_ms', q.duration_ms,
+                  'billing', CASE WHEN p.request_id IS NULL THEN NULL ELSE jsonb_build_object(
+                      'state', p.state, 'operation', p.operation, 'resource_id', p.resource_id,
+                      'est_tokens', p.est_tokens, 'input_tokens', p.input_tokens,
+                      'output_tokens', p.output_tokens, 'cost_micros', p.cost_micros,
+                      'unresolved_reason', p.unresolved_reason) END)
+           FROM resource_requests q LEFT JOIN paid_operations p ON p.request_id = q.id
+          WHERE q.id = $1 AND ($2::text IS NULL OR (q.app_id = $2 AND q.principal_id = $3))",
+    )
+    .bind(id)
+    .bind(scope.map(|s| s.0))
+    .bind(scope.map(|s| s.1))
+    .fetch_optional(db)
+    .await?;
+    Ok(row)
+}
+
+pub async fn usage(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    app: AppSession,
+) -> ApiResult<Json<Value>> {
+    let mut conn = state.kernel.db.acquire().await?;
+    if !kernel::authz::has_app_access(&mut conn, app.session.principal.id, &app.app_id).await? {
+        return Err(ctx.err(Code::Forbidden));
+    }
+    drop(conn);
+    Ok(Json(usage_summary(&state.kernel.db, &app.app_id).await?))
+}
+
+/// Period usage for one app: limits, settled usage and open or unresolved holds.
+pub async fn usage_summary(db: &PgPool, app: &str) -> ApiResult<Value> {
+    let period = period_of(time::OffsetDateTime::now_utc());
+    let v: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+                  'app_id', $1::text, 'period', $2::date,
+                  'token_limit', b.token_limit, 'cost_limit_micros', b.cost_limit_micros,
+                  'max_concurrent', b.max_concurrent,
+                  'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0))
+                                       FILTER (WHERE p.state = 'settled' AND p.period = $2), 0),
+                  'settled_cost_micros', COALESCE(SUM(p.cost_micros) FILTER (WHERE p.state = 'settled' AND p.period = $2), 0),
+                  'open_tokens', COALESCE(SUM(p.est_tokens) FILTER (WHERE p.state IN ('reserved', 'dispatched')), 0),
+                  'unresolved_tokens', COALESCE(SUM(p.est_tokens) FILTER (WHERE p.state = 'unresolved'), 0),
+                  'unresolved_count', COUNT(p.request_id) FILTER (WHERE p.state = 'unresolved'))
+           FROM (SELECT $1::text AS app_id) a
+           LEFT JOIN app_budgets b ON b.app_id = a.app_id
+           LEFT JOIN paid_operations p ON p.app_id = a.app_id
+          GROUP BY b.token_limit, b.cost_limit_micros, b.max_concurrent",
+    )
+    .bind(app)
+    .bind(period)
+    .fetch_one(db)
+    .await?;
+    Ok(v)
+}

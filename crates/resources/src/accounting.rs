@@ -1,0 +1,207 @@
+//! Admission accounting: idempotency keys, estimates and the reservation transaction.
+//!
+//! Estimator: tokens = ceil(input characters / 4) + max_tokens (0 for embeddings). Cost uses
+//! the revision's pricing in micro-dollars per million tokens, rounded up. Estimates are holds,
+//! not invoices; settlement replaces them with provider-reported usage.
+
+use kernel::{ApiError, ApiResult, Code, Kernel, sha256_hex};
+use sqlx::PgConnection;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::config::Pricing;
+
+pub struct IdemKey {
+    pub raw: String,
+    pub issued: i64,
+}
+
+/// Parse `v1.<unix_seconds>.<random>` and enforce the age window and future skew.
+pub fn parse_key(header: Option<&str>, kernel: &Kernel, now: i64) -> ApiResult<IdemKey> {
+    let raw = header.ok_or_else(|| ApiError::validation("Idempotency-Key header is required"))?;
+    let mut parts = raw.splitn(3, '.');
+    let (Some("v1"), Some(secs), Some(random)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(ApiError::validation(
+            "Idempotency-Key must be v1.<unix_seconds>.<random>",
+        ));
+    };
+    let issued: i64 = secs
+        .parse()
+        .map_err(|_| ApiError::validation("Idempotency-Key time is invalid"))?;
+    let random_ok = (16..=128).contains(&random.len())
+        && random
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !random_ok {
+        return Err(ApiError::validation(
+            "Idempotency-Key random part needs 16-128 URL-safe characters",
+        ));
+    }
+    let l = &kernel.config.limits;
+    let window = i64::try_from(l.idempotency_window_secs).unwrap_or(i64::MAX);
+    let skew = i64::try_from(l.idempotency_future_skew_secs).unwrap_or(i64::MAX);
+    if issued < now.saturating_sub(window) || issued > now.saturating_add(skew) {
+        return Err(ApiError::new(Code::KeyExpired));
+    }
+    Ok(IdemKey {
+        raw: raw.to_owned(),
+        issued,
+    })
+}
+
+pub fn request_hash(key: &IdemKey, op: &str, input_hash: &str, resource: &str, revision: i32) -> String {
+    sha256_hex(format!("{}\n{op}\n{input_hash}\n{resource}\n{revision}", key.raw))
+}
+
+pub fn estimate_tokens(input_chars: usize, max_tokens: u32) -> i64 {
+    i64::try_from(input_chars.div_ceil(4)).unwrap_or(i64::MAX) + i64::from(max_tokens)
+}
+
+pub fn cost_micros(p: &Pricing, input: i64, output: i64) -> i64 {
+    let micros = i128::from(input) * i128::from(p.input_micros_per_mtok)
+        + i128::from(output) * i128::from(p.output_micros_per_mtok);
+    i64::try_from((micros + 999_999) / 1_000_000).unwrap_or(i64::MAX)
+}
+
+/// First day of the UTC month: the budget period.
+pub fn period_of(now: OffsetDateTime) -> Date {
+    now.date().replace_day(1).unwrap_or(now.date())
+}
+
+pub struct Reserve<'a> {
+    pub request_id: Uuid,
+    pub app: &'a str,
+    pub principal: Uuid,
+    pub resource: &'a str,
+    pub revision: i32,
+    pub operation: &'a str,
+    pub key: &'a IdemKey,
+    pub request_hash: String,
+    pub est_tokens: i64,
+    pub pricing: Option<Pricing>,
+    pub est_output: i64,
+}
+
+pub enum Reservation {
+    New,
+    /// Same key and same request: report the original, never dispatch again.
+    Duplicate {
+        request_id: Uuid,
+        state: String,
+    },
+}
+
+/// Inside the caller's transaction: lock the app's budget row, check the key, sum the
+/// period's obligations and insert the reservation only if the estimate fits.
+pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -> ApiResult<Reservation> {
+    let budget: Option<(i64, Option<i64>, i32)> = sqlx::query_as(
+        "SELECT token_limit, cost_limit_micros, max_concurrent FROM app_budgets WHERE app_id = $1 FOR UPDATE",
+    )
+    .bind(r.app)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((token_limit, cost_limit, max_concurrent)) = budget else {
+        return Err(ApiError::with_message(
+            Code::AllowanceExhausted,
+            "No allowance is configured for this app.",
+        ));
+    };
+
+    let window = i64::try_from(kernel.config.limits.idempotency_window_secs).unwrap_or(i64::MAX);
+    let expires = OffsetDateTime::from_unix_timestamp(r.key.issued.saturating_add(window))
+        .map_err(|_| ApiError::new(Code::KeyExpired))?;
+    let inserted = sqlx::query(
+        "INSERT INTO idempotency_keys (app_id, principal_id, key_hash, request_hash, request_id, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+    )
+    .bind(r.app)
+    .bind(r.principal)
+    .bind(sha256_hex(&r.key.raw))
+    .bind(&r.request_hash)
+    .bind(r.request_id)
+    .bind(expires)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        let (hash, original): (String, Uuid) = sqlx::query_as(
+            "SELECT request_hash, request_id FROM idempotency_keys
+              WHERE app_id = $1 AND principal_id = $2 AND key_hash = $3",
+        )
+        .bind(r.app)
+        .bind(r.principal)
+        .bind(sha256_hex(&r.key.raw))
+        .fetch_one(&mut *conn)
+        .await?;
+        if hash != r.request_hash {
+            return Err(ApiError::new(Code::IdempotencyConflict));
+        }
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1")
+                .bind(original)
+                .fetch_optional(&mut *conn)
+                .await?;
+        return Ok(Reservation::Duplicate {
+            request_id: original,
+            state: state.unwrap_or_else(|| "unknown".into()),
+        });
+    }
+
+    let est_cost = match (cost_limit, r.pricing) {
+        (Some(_), None) => {
+            return Err(ApiError::with_message(
+                Code::Unavailable,
+                "Pricing is not configured for this model, so the app's cost limit cannot be enforced.",
+            ));
+        }
+        (_, Some(p)) => Some(cost_micros(&p, r.est_tokens - r.est_output, r.est_output)),
+        (None, None) => None,
+    };
+
+    let period = period_of(OffsetDateTime::now_utc());
+    // Settled usage counts in its own period; open and unresolved holds count until resolved.
+    let (used_tokens, used_cost, open): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(CASE WHEN state = 'settled'
+                                  THEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
+                                  ELSE est_tokens END), 0)::bigint,
+                COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(cost_micros, 0)
+                                  ELSE COALESCE(est_cost_micros, 0) END), 0)::bigint,
+                COUNT(*) FILTER (WHERE state IN ('reserved', 'dispatched'))
+           FROM paid_operations
+          WHERE app_id = $1
+            AND ((period = $2 AND state = 'settled') OR state IN ('reserved', 'dispatched', 'unresolved'))",
+    )
+    .bind(r.app)
+    .bind(period)
+    .fetch_one(&mut *conn)
+    .await?;
+    if open >= i64::from(max_concurrent) {
+        return Err(ApiError::new(Code::Overloaded));
+    }
+    if used_tokens.saturating_add(r.est_tokens) > token_limit {
+        return Err(ApiError::new(Code::AllowanceExhausted));
+    }
+    if let (Some(limit), Some(cost)) = (cost_limit, est_cost)
+        && used_cost.saturating_add(cost) > limit
+    {
+        return Err(ApiError::new(Code::AllowanceExhausted));
+    }
+    sqlx::query(
+        "INSERT INTO paid_operations
+           (request_id, app_id, principal_id, resource_id, resource_revision, operation, period, state,
+            est_tokens, est_cost_micros)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'reserved', $8, $9)",
+    )
+    .bind(r.request_id)
+    .bind(r.app)
+    .bind(r.principal)
+    .bind(r.resource)
+    .bind(r.revision)
+    .bind(r.operation)
+    .bind(period)
+    .bind(r.est_tokens)
+    .bind(est_cost)
+    .execute(&mut *conn)
+    .await?;
+    Ok(Reservation::New)
+}

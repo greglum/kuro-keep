@@ -1,0 +1,122 @@
+/* Design tokens copied from the hosting site's token file.
+   That file uses Tailwind variant syntax; this copy states the same values in plain CSS
+   so the console builds without Tailwind or the portfolio checkout. A repository check compares
+   the values here with the source file. Change the source first, then this copy.
+   Only the tokens the console uses are copied (no draftroom or photo tokens). */
+
+:root {
+  color-scheme: light;
+
+  --stage: #000000;
+
+  --background: #f5f5f7;
+  --card: #ffffff;
+  --muted: #e8e8ed;
+  --elevated: #ffffff;
+  --foreground: #1d1d1f;
+  --muted-foreground: #636368;
+  --border: #d2d2d7;
+  --input: #86868b;
+  --primary: #22685e;
+  --primary-hover: #19524b;
+  --primary-foreground: #ffffff;
+  --accent: #6d55c8;
+  --accent-foreground: #ffffff;
+  --ring: #2b8579;
+  --destructive: #a5261e;
+  --caution: oklch(0.93 0.07 90);
+
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.04), 0 2px 8px -2px rgb(0 0 0 / 0.04);
+  --shadow-md: 0 2px 4px rgb(0 0 0 / 0.04), 0 12px 32px -12px rgb(0 0 0 / 0.14);
+
+  --card-radius: 1.75rem;
+  --sheet-radius: clamp(1.75rem, 1rem + 2.5vw, 3rem);
+
+  --gutter: clamp(1rem, 0.5rem + 2.5vw, 2.5rem);
+  --stack-y: 1.5rem;
+  --header-h: 3rem;
+
+  --duration-fast: 150ms;
+  --duration-base: 200ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Dark values: the system setting unless <html data-theme="light">, or <html data-theme="dark">.
+   The same set paints the stage (.tone-stage) in both schemes. Screen only, as in the source. */
+@media screen and (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --background: #161617;
+    --card: #1d1d1f;
+    --muted: #2a2a2d;
+    --elevated: #242426;
+    --foreground: #f5f5f7;
+    --muted-foreground: #a1a1a6;
+    --border: #38383b;
+    --input: #86868b;
+    --primary: #73bbad;
+    --primary-hover: #95d2c6;
+    --primary-foreground: #000000;
+    --accent: #c4b1f0;
+    --accent-foreground: #000000;
+    --ring: #9cd5c9;
+    --destructive: #ffb7b8;
+    --caution: oklch(0.36 0.07 90);
+    --shadow-sm: 0 0 0 1px rgb(255 255 255 / 0.07);
+    --shadow-md: 0 0 0 1px rgb(255 255 255 / 0.09);
+  }
+}
+
+@media screen {
+  :root[data-theme='dark'],
+  .tone-stage {
+    color-scheme: dark;
+    --background: #161617;
+    --card: #1d1d1f;
+    --muted: #2a2a2d;
+    --elevated: #242426;
+    --foreground: #f5f5f7;
+    --muted-foreground: #a1a1a6;
+    --border: #38383b;
+    --input: #86868b;
+    --primary: #73bbad;
+    --primary-hover: #95d2c6;
+    --primary-foreground: #000000;
+    --accent: #c4b1f0;
+    --accent-foreground: #000000;
+    --ring: #9cd5c9;
+    --destructive: #ffb7b8;
+    --caution: oklch(0.36 0.07 90);
+    --shadow-sm: 0 0 0 1px rgb(255 255 255 / 0.07);
+    --shadow-md: 0 0 0 1px rgb(255 255 255 / 0.09);
+  }
+
+  .tone-stage {
+    --background: var(--stage);
+    background-color: var(--stage);
+    color: var(--foreground);
+  }
+}
+
+/* More contrast: secondary text reaches 7:1, hairlines 3:1, cards take a solid edge. */
+@media (prefers-contrast: more) {
+  :root {
+    --muted-foreground: #48484c;
+    --border: #86868b;
+    --shadow-sm: 0 0 0 1px var(--border);
+    --shadow-md: 0 0 0 1px var(--border);
+  }
+}
+@media screen and (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --muted-foreground: #c7c7cc;
+    --border: #6e6e73;
+  }
+}
+@media screen and (prefers-contrast: more) {
+  :root[data-theme='dark'],
+  .tone-stage {
+    --muted-foreground: #c7c7cc;
+    --border: #6e6e73;
+  }
+}

@@ -1,0 +1,291 @@
+#![allow(clippy::unwrap_used)] // Test setup failures should panic.
+//! AC04 (named SQL) and AC05 (corpus and document scope, embedding compatibility).
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
+use common::{env, key, unique};
+use serde_json::{Value, json};
+
+fn sql_config(reader: &str, max_bytes: u64, timeout_ms: u64) -> Value {
+    json!({
+        "database_url": reader,
+        "schema": "facts",
+        "max_bytes": max_bytes,
+        "timeout_ms": timeout_ms,
+        "operations": [
+            { "name": "by_region", "sql": "SELECT region, month, visits, conversion_rate, is_forecast FROM v_region_metrics WHERE region = $1 ORDER BY month",
+              "params": [{ "name": "region", "type": "text", "required": true, "max_len": 64 }] },
+            { "name": "all_metrics", "sql": "SELECT region, name, month, visits FROM v_region_metrics ORDER BY region, month", "max_rows": 4 },
+            { "name": "write_note", "sql": "INSERT INTO facts.internal_notes (note) VALUES ($1)",
+              "params": [{ "name": "note", "type": "text", "required": true, "max_len": 64 }] },
+            { "name": "base_table", "sql": "SELECT note FROM facts.internal_notes" },
+            { "name": "control_table", "sql": "SELECT count(*)::int AS n FROM public.principals" },
+            { "name": "sleepy", "sql": "SELECT pg_sleep(5)::text AS slept" }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn ac04_sql_params_are_bound_writes_refused_results_capped_and_timeout_cancels() {
+    let e = env(|_| {}).await;
+    let res = unique("sql");
+    let reader = e.secret("sql-reader", Some("mw_sql_reader"));
+    e.create_resource(&res, "sql", sql_config(&reader, 1 << 20, 300))
+        .await;
+    e.grant(&res, "sql.query").await;
+    let path = |op: &str| format!("/_mw/api/v1/sql/{res}/{op}");
+
+    let (s, v) = e
+        .call(
+            "POST",
+            &path("by_region"),
+            &[],
+            json!({ "params": { "region": "north" } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["rows"].as_array().map(Vec::len), Some(3));
+    assert_eq!(v["rows"][0], json!(["north", "2026-07-01", 12040, 0.025, false]));
+
+    // Injection text is a bound value: no rows, no change to the statement.
+    let evil = "north' OR '1'='1";
+    let (s, v) = e
+        .call(
+            "POST",
+            &path("by_region"),
+            &[],
+            json!({ "params": { "region": evil } }),
+        )
+        .await;
+    assert_eq!(
+        (s, v["rows"].as_array().map(Vec::len)),
+        (StatusCode::OK, Some(0)),
+        "{v}"
+    );
+    let (s, _) = e
+        .call(
+            "POST",
+            &path("by_region"),
+            &[],
+            json!({ "params": { "region": "x", "sql": "DROP" } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Writes and reads outside the approved views fail under the read-only role.
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM facts.internal_notes")
+        .fetch_one(e.db())
+        .await
+        .unwrap();
+    for (op, body) in [
+        ("write_note", json!({ "params": { "note": "x" } })),
+        ("base_table", json!({})),
+        ("control_table", json!({})),
+    ] {
+        let (s, v) = e.call("POST", &path(op), &[], body).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY, "{op}: {v}");
+        assert_eq!(v["error"]["code"], "upstream_failed");
+    }
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM facts.internal_notes")
+        .fetch_one(e.db())
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+
+    // Row cap.
+    let (_, v) = e.call("POST", &path("all_metrics"), &[], json!({})).await;
+    assert_eq!(
+        (v["rows"].as_array().map(Vec::len), &v["truncated"]),
+        (Some(4), &json!(true)),
+        "{v}"
+    );
+
+    // Timeout: the statement is cancelled server-side, not left running.
+    let started = Instant::now();
+    let (s, v) = e.call("POST", &path("sleepy"), &[], json!({})).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let running: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE usename = 'mw_sql_reader' AND state = 'active' AND query LIKE '%pg_sleep%'",
+    )
+    .fetch_one(e.db())
+    .await
+    .unwrap();
+    assert_eq!(running, 0);
+
+    // Byte cap, through a new revision (which also retires the old pool).
+    let (s, v) = e
+        .call(
+            "POST",
+            &format!("/api/v1/admin/resources/{res}/revisions"),
+            &[],
+            json!({ "config": sql_config(&reader, 120, 300) }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["config"]["database_url"]["set"], true);
+    assert!(
+        !v.to_string().contains(super_secret_marker()),
+        "resolved secret leaked"
+    );
+    let (_, v) = e.call("POST", &path("all_metrics"), &[], json!({})).await;
+    let rows = v["rows"].as_array().map(Vec::len).unwrap_or(99);
+    assert!(rows < 4 && v["truncated"] == json!(true), "{v}");
+}
+
+/// The reader password: must never appear in an API response.
+fn super_secret_marker() -> &'static str {
+    "mw_test_reader"
+}
+
+fn corpus_file(dir: &std::path::Path, corpus: &str, model_res: &str) -> std::path::PathBuf {
+    let header = json!({ "corpus": corpus, "title": "Field handbook", "embedding_resource": model_res });
+    let docs = [
+        json!({ "id": "public-guide", "title": "Public guide", "source_ref": "handbook/public", "visibility": "corpus",
+                "chunks": [{ "text": "Trail maps and visitor hours for the northern plains." }] }),
+        json!({ "id": "salary-bands", "title": "Salary bands", "source_ref": "handbook/salaries", "visibility": "restricted",
+                "chunks": [{ "text": "Confidential salary bands for field staff." }] }),
+    ];
+    let mut text = header.to_string();
+    for d in docs {
+        text.push('\n');
+        text.push_str(&d.to_string());
+    }
+    let path = dir.join(format!("{corpus}.jsonl"));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn ac05_corpus_and_document_scope_filter_before_ranking_and_mismatch_fails() {
+    let e = env(|_| {}).await;
+    let (model, vec_res, corpus) = (unique("emb"), unique("vec"), unique("c-"));
+    e.create_resource(&model, "model", e.model_config(16)).await;
+    let reader = e.secret("vec-reader", Some("mw_vector_reader"));
+    e.create_resource(
+        &vec_res,
+        "vector",
+        json!({ "database_url": reader, "schema": "vec" }),
+    )
+    .await;
+    e.grant(&vec_res, "vector.search").await;
+    e.budget(1_000_000, None, 10).await;
+    let writer = kernel::secret::SecretRef::try_from(e.secret("writer", None)).unwrap();
+    let spec = corpus_file(&e.dir, &corpus, &model);
+    let summary = resources::load_corpus(&e.kernel, &vec_res, &spec, &writer)
+        .await
+        .unwrap();
+    assert!(summary.contains("2 documents"), "{summary}");
+
+    let path = format!("/_mw/api/v1/vector/{vec_res}/search");
+    let search = |q: &str| json!({ "corpus": corpus, "query": q, "k": 5 });
+    let ids = |v: &Value| -> Vec<String> {
+        v["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["document_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Operation grants alone are not corpus grants.
+    let (s, v) = e
+        .call(
+            "POST",
+            &path,
+            &[("idempotency-key", &key())],
+            search("salary bands"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    sqlx::query("INSERT INTO app_corpus_grants (app_id, resource_id, corpus) VALUES ($1, $2, $3)")
+        .bind(&e.app)
+        .bind(&vec_res)
+        .bind(&corpus)
+        .execute(e.db())
+        .await
+        .unwrap();
+    let (s, _) = e
+        .call(
+            "POST",
+            &path,
+            &[("idempotency-key", &key())],
+            search("salary bands"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    sqlx::query("INSERT INTO user_corpus_grants (principal_id, resource_id, corpus) VALUES ($1, $2, $3)")
+        .bind(e.user)
+        .bind(&vec_res)
+        .bind(&corpus)
+        .execute(e.db())
+        .await
+        .unwrap();
+
+    // The query embedding is billed on the embedding resource, so it needs model.embed grants.
+    let (s, v) = e
+        .call(
+            "POST",
+            &path,
+            &[("idempotency-key", &key())],
+            search("trail maps"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    e.grant(&model, "model.embed").await;
+
+    // The restricted document matches the query best but never appears without its grant.
+    let (s, v) = e
+        .call(
+            "POST",
+            &path,
+            &[("idempotency-key", &key())],
+            search("Confidential salary bands for field staff"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v), vec!["public-guide"]);
+    assert_eq!(v["usage"]["state"], "settled");
+    assert!(!v.to_string().contains("Confidential"));
+
+    sqlx::query("INSERT INTO document_grants (principal_id, resource_id, corpus, document_id) VALUES ($1, $2, $3, 'salary-bands')")
+        .bind(e.user).bind(&vec_res).bind(&corpus).execute(e.db()).await.unwrap();
+    let (_, v) = e
+        .call(
+            "POST",
+            &path,
+            &[("idempotency-key", &key())],
+            search("Confidential salary bands for field staff"),
+        )
+        .await;
+    assert_eq!(ids(&v).first().map(String::as_str), Some("salary-bands"), "{v}");
+
+    // Embedding dimension no longer matches the corpus: explicit refusal, nothing dispatched.
+    let dispatched = e.rec.total();
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/v1/admin/resources/{model}/revisions"),
+            &[],
+            json!({ "config": e.model_config(8) }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = e
+        .call(
+            "POST",
+            &path,
+            &[("idempotency-key", &key())],
+            search("trail maps"),
+        )
+        .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("unsupported_capability"))
+    );
+    assert_eq!(e.rec.total(), dispatched);
+}

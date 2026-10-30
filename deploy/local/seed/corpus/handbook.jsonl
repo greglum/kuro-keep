@@ -1,0 +1,5 @@
+{"corpus": "handbook", "title": "Synthetic field handbook", "embedding_resource": "fixture-model"}
+{"id": "visitor-hours", "title": "Visitor hours", "source_ref": "handbook/visitor-hours", "visibility": "corpus", "chunks": [{"text": "Visitor centers in the Northern Plains open at 8 am and close at 5 pm from April to October."}, {"text": "The Coastal Basin center keeps winter hours of 9 am to 4 pm."}]}
+{"id": "trail-safety", "title": "Trail safety", "source_ref": "handbook/trail-safety", "visibility": "corpus", "chunks": [{"text": "High Hills trails close when wind speed passes 40 miles per hour. Check the board at the trailhead."}]}
+{"id": "signup-campaign", "title": "Signup campaign notes", "source_ref": "handbook/signup-campaign", "visibility": "corpus", "chunks": [{"text": "Signups rose in the Coastal Basin after the summer festival. September numbers are forecasts."}]}
+{"id": "staffing-plan", "title": "Staffing plan", "source_ref": "handbook/staffing-plan", "visibility": "restricted", "chunks": [{"text": "Restricted: the High Hills center moves to two rangers per shift next season."}]}

@@ -1,0 +1,116 @@
+//! Request admission and metadata. Every app operation runs `authorize` and records its
+//! request row in one transaction; refusals are recorded afterwards. Rows hold metadata only.
+//! CSRF for mutations is enforced by the access crate's session layer.
+
+use kernel::{
+    ApiError, ApiResult, Code,
+    authz::{GrantSnapshot, Operation, authorize},
+    context::RequestCtx,
+};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::config::{ResourceConfig, load_revision};
+
+pub struct Admitted {
+    pub snapshot: GrantSnapshot,
+    pub release: Option<String>,
+    pub config: ResourceConfig,
+}
+
+/// Who is asking for what. Built once per handler.
+#[derive(Clone)]
+pub struct Ask<'a> {
+    pub ctx: &'a RequestCtx,
+    pub app: &'a str,
+    pub principal: Uuid,
+    pub resource: &'a str,
+    pub op: Operation,
+}
+
+/// Authorize, check the revision's capabilities and record the request row, inside `conn`'s
+/// transaction. The caller commits.
+pub async fn admit_in(conn: &mut PgConnection, ask: &Ask<'_>) -> ApiResult<Admitted> {
+    let snapshot = authorize(conn, ask.principal, ask.app, ask.resource, ask.op).await?;
+    let (_, config, caps) = load_revision(conn, ask.resource, snapshot.resource_revision).await?;
+    if !caps.iter().any(|c| c == ask.op.as_str()) {
+        return Err(ApiError::new(Code::UnsupportedCapability));
+    }
+    let release: Option<String> = sqlx::query_scalar("SELECT active_release FROM apps WHERE id = $1")
+        .bind(ask.app)
+        .fetch_one(&mut *conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO resource_requests
+           (id, app_id, release, principal_id, resource_id, resource_revision, operation, outcome)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'started')",
+    )
+    .bind(ask.ctx.id)
+    .bind(ask.app)
+    .bind(&release)
+    .bind(ask.principal)
+    .bind(ask.resource)
+    .bind(snapshot.resource_revision)
+    .bind(ask.op.as_str())
+    .execute(&mut *conn)
+    .await?;
+    Ok(Admitted {
+        snapshot,
+        release,
+        config,
+    })
+}
+
+/// Admission for unpaid operations (SQL): one transaction, refusal recorded on failure.
+pub async fn admit(db: &PgPool, ask: &Ask<'_>) -> ApiResult<Admitted> {
+    let result = async {
+        let mut tx = db.begin().await?;
+        let admitted = admit_in(&mut tx, ask).await?;
+        tx.commit().await?;
+        Ok::<_, ApiError>(admitted)
+    }
+    .await;
+    match result {
+        Ok(a) => Ok(a),
+        Err(e) => Err(refused(db, ask, e).await),
+    }
+}
+
+/// Record a refused request (outside the rolled-back transaction) and return the error.
+pub async fn refused(db: &PgPool, ask: &Ask<'_>, e: ApiError) -> ApiError {
+    let recorded = sqlx::query(
+        "INSERT INTO resource_requests
+           (id, app_id, principal_id, resource_id, operation, outcome, finished_at, duration_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, now(), 0)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(ask.ctx.id)
+    .bind(ask.app)
+    .bind(ask.principal)
+    .bind(ask.resource)
+    .bind(ask.op.as_str())
+    .bind(e.code.as_str())
+    .execute(db)
+    .await;
+    if let Err(err) = recorded {
+        tracing::warn!(kind = %crate::state::db_kind(&err), request_id = %ask.ctx.id, "could not record refused request");
+    }
+    e
+}
+
+/// Close a request row once. `outcome` is `ok` or a stable error code.
+pub async fn finish(db: &PgPool, id: Uuid, outcome: &str) {
+    let r = sqlx::query(
+        "UPDATE resource_requests
+            SET outcome = $2, finished_at = now(),
+                duration_ms = (extract(epoch FROM now() - started_at) * 1000)::bigint
+          WHERE id = $1 AND outcome = 'started'",
+    )
+    .bind(id)
+    .bind(outcome)
+    .execute(db)
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(kind = %crate::state::db_kind(&e), request_id = %id, "could not finish request row");
+    }
+}

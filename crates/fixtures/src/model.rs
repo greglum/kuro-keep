@@ -1,0 +1,235 @@
+//! Deterministic model provider for development and tests. No model, no network, no spend.
+//!
+//! `POST /v1/generate` streams NDJSON lines: `{"type":"delta","text":..}`, then
+//! `{"type":"usage","input_tokens":..,"output_tokens":..}` and `{"type":"done"}`. Markers in
+//! the prompt select failure modes:
+//! `[[slow]]` 150 ms between deltas, `[[long]]` 200 deltas, `[[fail-before]]` HTTP 502 before
+//! any output, `[[fail-mid]]` an error line after two deltas, `[[no-usage]]` ends without
+//! usage, `[[hang]]` receives the request but never sends response headers.
+//! `POST /v1/embed` returns hashed bag-of-words vectors (similar texts score closer) of the
+//! requested dimension, plus `input_tokens`; an input containing `[[fail]]` returns 502.
+//! `GET /v1/dispatches` reports how many requests arrived per `x-request-hash` header.
+//!
+//! This file is also compiled into the resources crate's tests (`#[path]`), so it uses only
+//! dependencies both crates have: axum, tokio, futures, serde_json.
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+pub struct Recorder {
+    by_hash: Mutex<HashMap<String, u64>>,
+}
+
+// `total` and `count` are read by the resources crate's tests, not the binary.
+#[allow(dead_code)]
+impl Recorder {
+    fn record(&self, headers: &HeaderMap) {
+        let hash = headers
+            .get("x-request-hash")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("none")
+            .to_owned();
+        let mut map = self.by_hash.lock().unwrap_or_else(|p| p.into_inner());
+        *map.entry(hash).or_default() += 1;
+    }
+
+    pub fn total(&self) -> u64 {
+        self.by_hash
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .sum()
+    }
+
+    pub fn count(&self, hash: &str) -> u64 {
+        let map = self.by_hash.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(hash).copied().unwrap_or(0)
+    }
+}
+
+pub fn router(rec: Arc<Recorder>) -> Router {
+    Router::new()
+        .route("/v1/generate", post(generate))
+        .route("/v1/embed", post(embed))
+        .route("/v1/dispatches", get(dispatches))
+        .with_state(rec)
+}
+
+/// Serve on `addr` (port 0 for ephemeral). Returns the bound address and the recorder.
+pub async fn spawn(addr: SocketAddr) -> Result<(SocketAddr, Arc<Recorder>), String> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    let rec = Arc::new(Recorder::default());
+    let app = router(rec.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((bound, rec))
+}
+
+/// `fixtures model --listen 127.0.0.1:9091`
+pub async fn run(args: &[String]) -> Result<(), String> {
+    let listen = args
+        .windows(2)
+        .find(|w| w[0] == "--listen")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "127.0.0.1:9091".into());
+    let addr: SocketAddr = listen.parse().map_err(|e| format!("invalid --listen: {e}"))?;
+    let (bound, _) = spawn(addr).await?;
+    eprintln!("model fixture listening on http://{bound}");
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+fn tokens(chars: usize) -> u64 {
+    chars.div_ceil(4) as u64
+}
+
+async fn generate(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    rec.record(&headers);
+    let mut prompt = body["system"].as_str().unwrap_or_default().to_owned();
+    let empty = Vec::new();
+    let messages = body["messages"].as_array().unwrap_or(&empty);
+    for m in messages {
+        prompt.push_str(m["content"].as_str().unwrap_or_default());
+    }
+    if prompt.contains("[[hang]]") {
+        // Dropped when the client disconnects.
+        std::future::pending::<()>().await;
+    }
+    if prompt.contains("[[fail-before]]") {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "fixture failure" })),
+        )
+            .into_response();
+    }
+    let max_tokens = body["max_tokens"].as_u64().unwrap_or(16) as usize;
+    let last = messages
+        .last()
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or_default();
+    let mut words: Vec<String> = format!("Fixture answer: {last}")
+        .split_whitespace()
+        .filter(|w| !w.starts_with("[["))
+        .map(|w| format!("{w} "))
+        .collect();
+    if prompt.contains("[[long]]") {
+        words = (0..200).map(|i| format!("w{i} ")).collect();
+    }
+    words.truncate(max_tokens.max(1));
+    let input_tokens = tokens(prompt.chars().count());
+    let slow = prompt.contains("[[slow]]");
+    let fail_mid = prompt.contains("[[fail-mid]]");
+    let no_usage = prompt.contains("[[no-usage]]");
+
+    let (tx, rx) = mpsc::channel::<Bytes>(4);
+    tokio::spawn(async move {
+        let line = |v: Value| Bytes::from(format!("{v}\n"));
+        for (i, w) in words.iter().enumerate() {
+            if slow {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            if fail_mid && i == 2 {
+                let _ = tx
+                    .send(line(
+                        json!({ "type": "error", "message": "fixture mid-stream failure" }),
+                    ))
+                    .await;
+                return;
+            }
+            if tx
+                .send(line(json!({ "type": "delta", "text": w })))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if !no_usage {
+            let usage =
+                json!({ "type": "usage", "input_tokens": input_tokens, "output_tokens": words.len() });
+            if tx.send(line(usage)).await.is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(line(json!({ "type": "done" }))).await;
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|b| (Ok::<_, std::convert::Infallible>(b), rx))
+    });
+    Response::builder()
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// FNV-1a, so vectors are stable across runs and Rust versions.
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+pub fn embed_text(text: &str, dim: usize) -> Vec<f32> {
+    let mut v = vec![0f32; dim.max(1)];
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        let h = fnv(&word.to_lowercase());
+        let idx = (h % v.len() as u64) as usize;
+        v[idx] += if h & (1 << 63) == 0 { 1.0 } else { -1.0 };
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        v.iter_mut().for_each(|x| *x /= norm);
+    } else {
+        v[0] = 1.0;
+    }
+    v
+}
+
+async fn embed(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    rec.record(&headers);
+    let dim = body["dimensions"].as_u64().unwrap_or(8) as usize;
+    let inputs: Vec<String> = body["inputs"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    if inputs.iter().any(|s| s.contains("[[fail]]")) {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "fixture failure" })),
+        )
+            .into_response();
+    }
+    let input_tokens: u64 = inputs.iter().map(|s| tokens(s.chars().count())).sum();
+    let embeddings: Vec<Vec<f32>> = inputs.iter().map(|s| embed_text(s, dim)).collect();
+    Json(json!({ "embeddings": embeddings, "input_tokens": input_tokens })).into_response()
+}
+
+async fn dispatches(State(rec): State<Arc<Recorder>>) -> Json<Value> {
+    let map = rec.by_hash.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    Json(json!({ "total": map.values().sum::<u64>(), "by_hash": map }))
+}

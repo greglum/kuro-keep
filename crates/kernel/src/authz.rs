@@ -1,0 +1,116 @@
+//! The one authorization rule for resource operations: current user-app access, an
+//! app-resource-operation grant and a user-resource-operation grant, on enabled records.
+
+use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::error::{ApiError, Code};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Operation {
+    #[serde(rename = "sql.query")]
+    SqlQuery,
+    #[serde(rename = "vector.search")]
+    VectorSearch,
+    #[serde(rename = "model.generate")]
+    ModelGenerate,
+    #[serde(rename = "model.embed")]
+    ModelEmbed,
+}
+
+impl Operation {
+    pub const ALL: [Operation; 4] = [
+        Self::SqlQuery,
+        Self::VectorSearch,
+        Self::ModelGenerate,
+        Self::ModelEmbed,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SqlQuery => "sql.query",
+            Self::VectorSearch => "vector.search",
+            Self::ModelGenerate => "model.generate",
+            Self::ModelEmbed => "model.embed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|o| o.as_str() == s)
+    }
+
+    /// Resource kind that can carry this operation.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::SqlQuery => "sql",
+            Self::VectorSearch => "vector",
+            Self::ModelGenerate | Self::ModelEmbed => "model",
+        }
+    }
+}
+
+/// What the authorization decision saw. Recorded on the request so later changes are traceable.
+#[derive(Debug, Clone, Serialize)]
+pub struct GrantSnapshot {
+    pub app_id: String,
+    pub principal_id: Uuid,
+    pub resource_id: String,
+    pub operation: Operation,
+    pub resource_revision: i32,
+}
+
+/// Check all three grants in one statement. Callers pass a transaction when they need the
+/// decision to be consistent with what they write next.
+pub async fn authorize(
+    conn: &mut PgConnection,
+    principal_id: Uuid,
+    app_id: &str,
+    resource_id: &str,
+    operation: Operation,
+) -> Result<GrantSnapshot, ApiError> {
+    let revision: Option<i32> = sqlx::query_scalar(
+        r#"
+        SELECT r.current_revision
+          FROM resources r
+          JOIN apps a ON a.id = $2 AND a.enabled
+          JOIN user_app_access ua ON ua.app_id = a.id AND ua.principal_id = $1
+          JOIN app_resource_grants ag ON ag.app_id = a.id AND ag.resource_id = r.id AND ag.operation = $4
+          JOIN user_resource_grants ug ON ug.principal_id = $1 AND ug.resource_id = r.id AND ug.operation = $4
+         WHERE r.id = $3 AND r.enabled AND r.kind = $5
+        "#,
+    )
+    .bind(principal_id)
+    .bind(app_id)
+    .bind(resource_id)
+    .bind(operation.as_str())
+    .bind(operation.kind())
+    .fetch_optional(&mut *conn)
+    .await?;
+    match revision {
+        Some(resource_revision) => Ok(GrantSnapshot {
+            app_id: app_id.into(),
+            principal_id,
+            resource_id: resource_id.into(),
+            operation,
+            resource_revision,
+        }),
+        None => Err(ApiError::new(Code::Forbidden)),
+    }
+}
+
+/// User-app access alone, for launching protected app content.
+pub async fn has_app_access(
+    conn: &mut PgConnection,
+    principal_id: Uuid,
+    app_id: &str,
+) -> Result<bool, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_app_access ua JOIN apps a ON a.id = ua.app_id AND a.enabled
+          WHERE ua.principal_id = $1 AND ua.app_id = $2)",
+    )
+    .bind(principal_id)
+    .bind(app_id)
+    .fetch_one(&mut *conn)
+    .await?)
+}

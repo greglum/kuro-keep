@@ -1,0 +1,206 @@
+//! SQL, vector and model resources, paid-operation admission and accounting, SSE, the
+//! operator resource and ledger API, and the app resource API. See docs/ARCHITECTURE.md.
+//!
+//! Server wiring: `init` before serving (it runs startup recovery), `prune` on a schedule,
+//! and `shutdown` after the HTTP server stops accepting.
+
+mod accounting;
+mod admin_corpus;
+mod admin_ledger;
+mod admin_resources;
+mod app_api;
+mod config;
+mod embed;
+mod generate;
+mod ledger;
+mod loader;
+mod model;
+mod paid;
+mod requests;
+mod sql_exec;
+mod state;
+mod vector;
+
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Router,
+    routing::{get, patch, post},
+};
+use kernel::Kernel;
+
+pub use loader::load_corpus;
+
+/// The live crate state, so `shutdown` can drain the owner tasks `init` created.
+static LIVE: Mutex<Option<state::State>> = Mutex::new(None);
+
+/// Startup recovery, then the router. Every paid operation still `reserved` or `dispatched`
+/// belongs to a process that no longer exists, so it becomes `unresolved` (`process_restart`)
+/// before anything is served. Nothing is redispatched.
+pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
+    let recovered = ledger::mark_open_unresolved(&kernel.db, "process_restart")
+        .await
+        .map_err(|e| format!("paid-operation recovery failed: {}", state::db_kind(&e)))?;
+    if recovered > 0 {
+        tracing::warn!(
+            count = recovered,
+            "open paid operations marked unresolved after restart"
+        );
+    }
+    let state = state::Shared::new(kernel);
+    *LIVE.lock().unwrap_or_else(|p| p.into_inner()) = Some(state.clone());
+    Ok(router(state))
+}
+
+fn router(state: state::State) -> Router<Kernel> {
+    let admin = "/api/v1/admin";
+    let app = "/_mw/api/v1";
+    Router::new()
+        .route(
+            &format!("{admin}/resources"),
+            get(admin_resources::list).post(admin_resources::create),
+        )
+        .route(
+            &format!("{admin}/resources/{{id}}"),
+            patch(admin_resources::patch),
+        )
+        .route(
+            &format!("{admin}/resources/{{id}}/revisions"),
+            post(admin_resources::revise),
+        )
+        .route(
+            &format!("{admin}/resources/{{id}}/corpora"),
+            get(admin_resources::corpora),
+        )
+        .route(
+            &format!("{admin}/corpus-grants"),
+            get(admin_corpus::list)
+                .post(admin_corpus::grant)
+                .delete(admin_corpus::revoke),
+        )
+        .route(&format!("{admin}/requests"), get(admin_ledger::requests))
+        .route(&format!("{admin}/usage"), get(admin_ledger::usage))
+        .route(
+            &format!("{admin}/budgets/{{app}}"),
+            get(admin_ledger::get_budget).put(admin_ledger::put_budget),
+        )
+        .route(&format!("{admin}/operations"), get(admin_ledger::operations))
+        .route(
+            &format!("{admin}/operations/{{id}}/reconcile"),
+            post(admin_ledger::reconcile),
+        )
+        .route(&format!("{app}/app"), get(app_api::app_info))
+        .route(
+            &format!("{app}/sql/{{resource}}/{{operation}}"),
+            post(app_api::sql),
+        )
+        .route(
+            &format!("{app}/vector/{{resource}}/search"),
+            post(vector::handler),
+        )
+        .route(
+            &format!("{app}/models/{{resource}}/generate"),
+            post(generate::handler),
+        )
+        .route(&format!("{app}/models/{{resource}}/embed"), post(embed::handler))
+        .route(&format!("{app}/requests/{{id}}"), get(app_api::request_status))
+        .route(&format!("{app}/usage"), get(app_api::usage))
+        .with_state(state)
+}
+
+/// Bounded retention for this crate's tables. Never deletes unresolved or open operations,
+/// operations from the current budget period, or idempotency records inside their window.
+/// Audit events are pruned by `access::prune`.
+pub async fn prune(kernel: &Kernel) {
+    let l = &kernel.config.limits;
+    let batch = i64::from(l.retention_batch);
+    let days = i32::try_from(l.retention_days).unwrap_or(i32::MAX);
+    let period = accounting::period_of(time::OffsetDateTime::now_utc());
+    // Idempotency rows outlive their window by the future skew plus 5 s, so an app clock
+    // behind the database clock cannot see a pruned key as still valid.
+    let margin = l.idempotency_future_skew_secs.saturating_add(5) as f64;
+    // Every statement binds the same parameters through `p`; each uses what it needs.
+    let params =
+        "WITH p AS (SELECT $1::bigint AS batch, $2::int AS days, $3::date AS period, $4::float8 AS margin) ";
+    let statements: [(&str, &str); 3] = [
+        (
+            "idempotency_keys",
+            "DELETE FROM idempotency_keys WHERE ctid IN
+               (SELECT ctid FROM idempotency_keys, p
+                 WHERE expires_at < now() - make_interval(secs => p.margin) LIMIT (SELECT batch FROM p))",
+        ),
+        (
+            "paid_operations",
+            "DELETE FROM paid_operations WHERE request_id IN
+               (SELECT o.request_id FROM paid_operations o, p
+                 WHERE o.state IN ('settled', 'released_no_charge') AND o.period < p.period
+                   AND COALESCE(o.finished_at, o.reserved_at) < now() - make_interval(days => p.days)
+                   AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.request_id = o.request_id)
+                 LIMIT (SELECT batch FROM p))",
+        ),
+        (
+            "resource_requests",
+            "DELETE FROM resource_requests WHERE id IN
+               (SELECT q.id FROM resource_requests q, p
+                 WHERE q.started_at < now() - make_interval(days => p.days)
+                   AND NOT EXISTS (SELECT 1 FROM paid_operations o WHERE o.request_id = q.id)
+                   AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.request_id = q.id)
+                 LIMIT (SELECT batch FROM p))",
+        ),
+    ];
+    for (table, sql) in statements {
+        let sql = format!("{params}{sql}");
+        let mut total = 0u64;
+        // At most 100 batches per table per call keeps one prune run bounded.
+        for _ in 0..100 {
+            let q = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(batch)
+                .bind(days)
+                .bind(period)
+                .bind(margin);
+            let r = q.execute(&kernel.db).await;
+            match r {
+                Ok(done) => {
+                    total += done.rows_affected();
+                    if done.rows_affected() < batch as u64 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(kind = %state::db_kind(&e), table, "retention prune failed");
+                    break;
+                }
+            }
+        }
+        if total > 0 {
+            tracing::info!(table, rows = total, "retention pruned");
+        }
+    }
+}
+
+/// Call after the HTTP server stops accepting. Refuses new paid admission, gives owner
+/// tasks `grace` to finish, cancels the rest (they record `unresolved`), then marks any
+/// operation still open as `unresolved` (`shutdown`).
+pub async fn shutdown(kernel: &Kernel, grace: Duration) {
+    let live = LIVE.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(state) = live {
+        state.tracker.close();
+        let started = Instant::now();
+        if tokio::time::timeout(grace, state.tracker.wait()).await.is_err() {
+            state.shutdown.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(5), state.tracker.wait()).await;
+        }
+        tracing::info!(
+            waited_ms = started.elapsed().as_millis() as u64,
+            "resource owners drained"
+        );
+    }
+    match ledger::mark_open_unresolved(&kernel.db, "shutdown").await {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!(count = n, "open paid operations marked unresolved at shutdown"),
+        Err(e) => tracing::error!(kind = %state::db_kind(&e), "could not mark open operations at shutdown"),
+    }
+}
