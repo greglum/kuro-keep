@@ -112,7 +112,11 @@ export async function signOut(): Promise<void> {
     // Nothing stored.
   }
   try {
-    await fetch(signOutPath(), { method: 'POST', credentials: 'same-origin', headers: mutationHeaders() });
+    const res = await fetch(signOutPath(), { method: 'POST', credentials: 'same-origin', headers: mutationHeaders() });
+    // Only an explicit pre-handler CSRF refusal is safe to retry. A redirect can fail after revocation.
+    if (res.status === 403 && (await errorFrom(res)).code === 'csrf_failed' && (await refreshCsrf())) {
+      await fetch(signOutPath(), { method: 'POST', credentials: 'same-origin', headers: mutationHeaders() });
+    }
   } finally {
     location.reload();
   }
