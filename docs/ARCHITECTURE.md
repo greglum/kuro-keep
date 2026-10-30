@@ -173,7 +173,7 @@ before ranking on pgvector, and inside the store's query filter on a store. Sear
 Models: `generate` (SSE) and `embed`. Provider SDK retries are disabled. SSE events: `start`
 (`request_id`, `model`, `release`, `resource_revision`), `delta` (`text`), `usage`
 (`input_tokens`, `output_tokens`, `cost_micros`, `state`), then exactly one `done` or `error`
-(`code`). `model_timeout_secs` must be below `request_timeout_secs`: embed and search wait for the
+(`code`); a client that stopped reading (`slow_client`) gets neither, and the stream closes. `model_timeout_secs` must be below `request_timeout_secs`: embed and search wait for the
 provider inside the request timeout, while a generate stream is bounded by the model deadline.
 
 Connections: a model resource either names a connection (`/api/v1/admin/connections`, which
@@ -185,7 +185,16 @@ policy (connections and SQL databases) in `EGRESS.md`.
 Paid operation lifecycle (all in PostgreSQL, one owner task per request):
 `reserved -> dispatched -> settled | released_no_charge | unresolved`. Reservation is a
 transaction that locks the app's budget-period row, sums reserved + dispatched + unresolved +
-settled for the period, and inserts only if the estimate fits. The `Idempotency-Key` header is
+settled for the period, and inserts only if the estimate fits. The estimate is the output cap plus an estimate of the input shaped like a BPE pre-tokenizer: each run of ASCII letters at four bytes a token, each run of digits at three, every other ASCII byte and every UTF-8 byte of non-ASCII text at one token each (byte-level BPE never yields more tokens than bytes: [tiktoken](https://github.com/openai/tiktoken), "What is BPE anyway?"), plus 4 tokens per chat
+message and 3 for the reply (OpenAI cookbook, "How to count tokens with tiktoken", section 6).
+It is not a strict bound (a rare word can split finer than four letters a token); what an app pays is the
+settled usage, and a call that ends unresolved without reported usage keeps the estimate.
+Decide counts the request as sent: the wrapped user message, the system instruction and the
+response schema. When a generate client disconnects or stops reading, the owner stops sending
+but keeps reading the provider until it ends or the model deadline passes, and settles with the
+provider's end-of-stream usage; the request outcome still records `client_disconnect` or
+`slow_client`. An operation that ends `unresolved` after the provider reported usage keeps the
+larger of its hold and that usage (tokens and cost), since the report may not be final. The `Idempotency-Key` header is
 `v1.<unix_seconds>.<random>`; the stored key hash covers key, app, principal, operation, input
 hash and resource revision. Keys older than `idempotency_window` or more than 60 s in the future
 are `key_expired`. A duplicate returns `200 {"duplicate": true, "request_id", "billing_state"}`

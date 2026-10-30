@@ -1,8 +1,9 @@
 //! Admission accounting: idempotency keys, estimates and the reservation transaction.
 //!
-//! Estimator: tokens = ceil(input characters / 4) + max_tokens (0 for embeddings). Cost uses
-//! the revision's pricing in micro-dollars per million tokens, rounded up. Estimates are holds,
-//! not invoices; settlement replaces them with provider-reported usage.
+//! Estimator: tokens = `input_tokens` + max_tokens (0 for embeddings). Cost uses the revision's
+//! pricing in micro-dollars per million tokens, rounded up. Estimates are holds, not invoices;
+//! settlement replaces them with provider-reported usage, and an unresolved operation keeps the
+//! larger of its hold and any usage the provider reported before the stream was cut.
 
 use kernel::{ApiError, ApiResult, Code, Kernel, sha256_hex};
 use sqlx::PgConnection;
@@ -57,8 +58,73 @@ pub fn request_hash(key: &IdemKey, op: &str, input_hash: &str, resource: &str, r
     sha256_hex(format!("{}\n{op}\n{input_hash}\n{resource}\n{revision}", key.raw))
 }
 
-pub fn estimate_tokens(input_chars: usize, max_tokens: u32) -> i64 {
-    i64::try_from(input_chars.div_ceil(4)).unwrap_or(i64::MAX) + i64::from(max_tokens)
+/// Chat formatting adds tokens around each message and primes the reply. OpenAI's cookbook
+/// ("How to count tokens with tiktoken", section 6) counts 3 per message plus its role (1 for
+/// `user`, `system` or `assistant`), and 3 for the reply priming.
+pub const TOKENS_PER_MESSAGE: i64 = 4;
+pub const TOKENS_PER_REPLY: i64 = 3;
+
+/// Tokens for plain text, an estimate shaped like a BPE pre-tokenizer, which splits letters from
+/// digits and keeps digits in groups of at most three: each run of ASCII letters at four bytes a
+/// token (at least one), each run of digits at three, extra spaces after the first at four,
+/// every other ASCII byte (punctuation, newlines) and every byte of non-ASCII text as a token.
+/// Byte-level BPE never yields more tokens than the text has bytes (tiktoken README), so the
+/// byte-per-token classes are bounds; letter runs are not (a rare word can split finer), so
+/// settled usage, not this estimate, is what an app pays.
+pub fn text_tokens<'a>(texts: impl IntoIterator<Item = &'a str>) -> i64 {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Run {
+        Letters,
+        Digits,
+        Spaces,
+        Other,
+    }
+    fn close(run: Option<Run>, len: usize) -> usize {
+        match run {
+            Some(Run::Letters) => len.div_ceil(4),
+            Some(Run::Digits) => len.div_ceil(3),
+            Some(Run::Spaces) => (len - 1).div_ceil(4),
+            Some(Run::Other) | None => 0,
+        }
+    }
+    let mut total = 0usize;
+    for text in texts {
+        let (mut run, mut len) = (None, 0usize);
+        for b in text.bytes() {
+            let class = if b.is_ascii_alphabetic() {
+                Run::Letters
+            } else if b.is_ascii_digit() {
+                Run::Digits
+            } else if b == b' ' {
+                Run::Spaces
+            } else {
+                Run::Other
+            };
+            if class == Run::Other {
+                total = total.saturating_add(close(run, len)).saturating_add(1);
+                (run, len) = (None, 0);
+            } else if run == Some(class) {
+                len += 1;
+            } else {
+                total = total.saturating_add(close(run, len));
+                (run, len) = (Some(class), 1);
+            }
+        }
+        total = total.saturating_add(close(run, len));
+    }
+    i64::try_from(total).unwrap_or(i64::MAX)
+}
+
+/// Tokens for a chat request: each message's text and overhead, plus the reply priming.
+pub fn chat_tokens<'a>(messages: impl IntoIterator<Item = &'a str>) -> i64 {
+    messages
+        .into_iter()
+        .map(|m| text_tokens([m]).saturating_add(TOKENS_PER_MESSAGE))
+        .fold(TOKENS_PER_REPLY, i64::saturating_add)
+}
+
+pub fn estimate_tokens(input_tokens: i64, max_tokens: u32) -> i64 {
+    input_tokens.saturating_add(i64::from(max_tokens))
 }
 
 pub fn cost_micros(p: &Pricing, input: i64, output: i64) -> i64 {
@@ -217,4 +283,26 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
     .execute(&mut *conn)
     .await?;
     Ok(Reservation::New)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chat_tokens, text_tokens};
+
+    #[test]
+    fn estimates_never_fall_below_one_token_per_non_word_character() {
+        assert_eq!(text_tokens(["hello world"]), 4);
+        assert_eq!(text_tokens(["a1a1a1"]), 6, "letters and digits split apart");
+        assert_eq!(text_tokens(["a b c"]), 3, "one letter after each space");
+        assert_eq!(text_tokens(["1234567"]), 3, "digits in groups of three");
+        assert_eq!(text_tokens(["{\"a\":1}"]), 7, "punctuation counts a token each");
+        let cjk = "東京都の天気は晴れです";
+        assert!(text_tokens([cjk]) >= cjk.chars().count() as i64);
+        assert!(text_tokens(["🙂🙂"]) >= 2);
+        assert_eq!(
+            chat_tokens(["hello world"]),
+            4 + 4 + 3,
+            "message overhead and reply priming"
+        );
+    }
 }

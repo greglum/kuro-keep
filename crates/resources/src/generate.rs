@@ -27,7 +27,7 @@ use serde_json::json;
 use tokio::{sync::mpsc, time::sleep_until};
 
 use crate::{
-    accounting::cost_micros,
+    accounting::{chat_tokens, cost_micros},
     body::Keys,
     capabilities::{self, ProviderOptions, provider_options},
     config::ResourceConfig,
@@ -59,7 +59,8 @@ const KEYS: Keys = Keys::Obj(&[
     ("provider_options", provider_options::KEYS),
 ]);
 
-/// Events buffered per client. A full buffer for longer than `stall` cancels the stream.
+/// Events buffered per client. A full buffer for longer than `stall` stops sending to that
+/// client; the provider stream is still read to its end so usage settles.
 const BUFFER: usize = 16;
 
 #[utoipa::path(post, path = "/_mw/api/v1/models/{resource}/generate", tag = "models", params(("resource" = String, Path), ("Idempotency-Key" = String, Header, description = "v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = GenerateBody, responses((status = 200, description = "Server-sent events: start, delta*, usage (with native), then done (finish_reason, native) or error", content_type = "text/event-stream", body = String), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
@@ -157,7 +158,13 @@ async fn admit(
         resource: ask.resource,
         op: Operation::ModelGenerate,
         input_hash: sha256_hex(serde_json::to_vec(&parsed).map_err(ApiError::internal)?),
-        input_chars: chars,
+        input_tokens: chat_tokens(
+            parsed
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .chain(parsed.system.as_deref()),
+        ),
         max_tokens: parsed.max_tokens,
     };
     let (options, max_tokens) = (parsed.provider_options.as_ref(), parsed.max_tokens);
@@ -239,11 +246,17 @@ async fn own(
             return;
         }
     };
-    let (usage, end, deltas, native) = drive(&state, &t, req, &tx).await;
+    let Driven {
+        usage,
+        end,
+        client,
+        deltas,
+        native,
+    } = drive(&state, &t, req, &tx).await;
     drop(slot);
     // After dispatch intent, only the provider's own proof can release without charge. Usage
-    // settles only a stream that ended with `Done`: usage seen before a failure, disconnect or
-    // deadline may not be the provider's final count.
+    // settles a stream the provider ended with `Done`, even after the client left: usage seen
+    // before a failure or deadline may not be the provider's final count.
     let terminal = match (usage, end) {
         (Some((input, output)), End::Done) => Terminal::Settled {
             input,
@@ -251,12 +264,16 @@ async fn own(
             cost: t.model.pricing.map(|p| cost_micros(&p, input, output)),
         },
         (None, End::Failed { no_charge: true }) if deltas == 0 => Terminal::NoCharge,
-        (_, end) => Terminal::Unresolved(end.reason()),
+        (usage, end) => Terminal::unresolved(client.unwrap_or(end).reason(), usage, t.model.pricing),
     };
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
     }
-    requests::finish_native(db, id, end.outcome(), native.finish_reason.as_deref()).await;
+    let outcome = client.unwrap_or(end).outcome();
+    requests::finish_native(db, id, outcome, native.finish_reason.as_deref()).await;
+    if client.is_some() {
+        return;
+    }
     let mut usage = terminal.usage();
     let native_json = native.to_json();
     if let Some(n) = &native_json {
@@ -280,55 +297,92 @@ async fn own(
     }
 }
 
-/// Usage, how the stream ended, deltas sent, and the provider's native values.
-type Driven = (Option<(i64, i64)>, End, usize, Native);
+/// What the provider stream did, and whether the client left first.
+struct Driven {
+    usage: Option<(i64, i64)>,
+    /// How the provider stream ended (never `Disconnected` or `SlowClient`).
+    end: End,
+    /// `Disconnected` or `SlowClient` once the client stopped taking events.
+    client: Option<End>,
+    deltas: usize,
+    native: Native,
+}
 
+/// Stream the provider's answer to the client. When the client leaves or stops reading, nothing
+/// more is sent, but the provider is still read until it ends or the deadline passes: many
+/// providers report usage only at the end, and the ledger must record what was billed.
 async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sender<Event>) -> Driven {
-    let mut stream = tokio::select! {
-        // Dispatch intent is committed: a client leaving now, even before the provider
-        // answers, may have caused a charge, so it is `unresolved`, never released.
-        _ = tx.closed() => return (None, End::Disconnected, 0, Native::default()),
-        r = t.provider.generate(req) => match r {
-            Ok(s) => s,
-            Err(e) => return (None, End::Failed { no_charge: e.no_charge_proof }, 0, Native::default()),
-        },
-        _ = sleep_until(t.deadline) => return (None, End::Deadline, 0, Native::default()),
-        _ = state.shutdown.cancelled() => return (None, End::Shutdown, 0, Native::default()),
+    let mut out = Driven {
+        usage: None,
+        end: End::EndedEarly,
+        client: None,
+        deltas: 0,
+        native: Native::default(),
     };
-    let mut usage = None;
-    let mut deltas = 0usize;
-    let mut native = Native::default();
+    let call = t.provider.generate(req);
+    tokio::pin!(call);
+    let mut stream = loop {
+        tokio::select! {
+            _ = tx.closed(), if out.client.is_none() => out.client = Some(End::Disconnected),
+            r = &mut call => match r {
+                Ok(s) => break s,
+                Err(e) => {
+                    out.end = End::Failed { no_charge: e.no_charge_proof };
+                    return out;
+                }
+            },
+            _ = sleep_until(t.deadline) => {
+                out.end = End::Deadline;
+                return out;
+            }
+            _ = state.shutdown.cancelled() => {
+                out.end = End::Shutdown;
+                return out;
+            }
+        }
+    };
     loop {
         let next = tokio::select! {
             biased;
-            _ = state.shutdown.cancelled() => return (usage, End::Shutdown, deltas, native),
-            _ = tx.closed() => return (usage, End::Disconnected, deltas, native),
-            _ = sleep_until(t.deadline) => return (usage, End::Deadline, deltas, native),
-            ev = stream.next() => ev,
+            _ = state.shutdown.cancelled() => None,
+            _ = tx.closed(), if out.client.is_none() => {
+                out.client = Some(End::Disconnected);
+                continue;
+            }
+            _ = sleep_until(t.deadline) => {
+                out.end = End::Deadline;
+                return out;
+            }
+            ev = stream.next() => Some(ev),
+        };
+        let Some(next) = next else {
+            out.end = End::Shutdown;
+            return out;
         };
         match next {
             Some(Ok(ProviderEvent::Delta(text))) => {
-                deltas += 1;
-                match send(state, tx, event("delta", json!({ "text": text }))).await {
-                    Ok(()) => {}
-                    Err(SendErr::Closed) => return (usage, End::Disconnected, deltas, native),
-                    Err(SendErr::Stalled) => return (usage, End::SlowClient, deltas, native),
+                out.deltas += 1;
+                if out.client.is_none() {
+                    match send(state, tx, event("delta", json!({ "text": text }))).await {
+                        Ok(()) => {}
+                        Err(SendErr::Closed) => out.client = Some(End::Disconnected),
+                        Err(SendErr::Stalled) => out.client = Some(End::SlowClient),
+                    }
                 }
             }
-            Some(Ok(ProviderEvent::Usage { input, output })) => usage = Some((input, output)),
-            Some(Ok(ProviderEvent::Native(n))) => native.merge(n),
-            Some(Ok(ProviderEvent::Done)) => return (usage, End::Done, deltas, native),
-            Some(Err(e)) => {
-                return (
-                    usage,
-                    End::Failed {
-                        no_charge: e.no_charge_proof,
-                    },
-                    deltas,
-                    native,
-                );
+            Some(Ok(ProviderEvent::Usage { input, output })) => out.usage = Some((input, output)),
+            Some(Ok(ProviderEvent::Native(n))) => out.native.merge(n),
+            Some(Ok(ProviderEvent::Done)) => {
+                out.end = End::Done;
+                return out;
             }
-            None => return (usage, End::EndedEarly, deltas, native),
+            Some(Err(e)) => {
+                out.end = End::Failed {
+                    no_charge: e.no_charge_proof,
+                };
+                return out;
+            }
+            None => return out,
         }
     }
 }

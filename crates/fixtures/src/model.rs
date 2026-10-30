@@ -5,7 +5,8 @@
 //! the prompt select failure modes:
 //! `[[slow]]` 150 ms between deltas, `[[long]]` 200 deltas, `[[fail-before]]` HTTP 502 before
 //! any output, `[[fail-mid]]` an error line after two deltas, `[[no-usage]]` ends without
-//! usage, `[[hang]]` receives the request but never sends response headers.
+//! usage, `[[usage-then-fail]]` reports one input token per prompt character, then fails before
+//! `done`, `[[hang]]` receives the request but never sends response headers.
 //! `POST /v1/embed` returns hashed bag-of-words vectors (similar texts score closer) of the
 //! requested dimension, plus `input_tokens`; an input containing `[[fail]]` returns 502.
 //! `GET /v1/dispatches` reports how many requests arrived per `x-request-hash` header.
@@ -140,6 +141,12 @@ async fn generate(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(bod
     let slow = prompt.contains("[[slow]]");
     let fail_mid = prompt.contains("[[fail-mid]]");
     let no_usage = prompt.contains("[[no-usage]]");
+    let usage_then_fail = prompt.contains("[[usage-then-fail]]");
+    let input_tokens = if usage_then_fail {
+        prompt.chars().count() as u64
+    } else {
+        input_tokens
+    };
 
     let (tx, rx) = mpsc::channel::<Bytes>(4);
     tokio::spawn(async move {
@@ -170,6 +177,11 @@ async fn generate(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(bod
             if tx.send(line(usage)).await.is_err() {
                 return;
             }
+        }
+        if usage_then_fail {
+            let failure = json!({ "type": "error", "message": "fixture failure after usage" });
+            let _ = tx.send(line(failure)).await;
+            return;
         }
         let _ = tx.send(line(json!({ "type": "done" }))).await;
     });

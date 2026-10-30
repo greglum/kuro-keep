@@ -23,7 +23,10 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    accounting::{IdemKey, Reservation, Reserve, estimate_tokens, parse_key, request_hash, reserve},
+    accounting::{
+        IdemKey, Reservation, Reserve, TOKENS_PER_MESSAGE, estimate_tokens, parse_key, request_hash, reserve,
+        text_tokens,
+    },
     capabilities::Shape,
     config::{ModelConfig, ResourceConfig, load_revision, model_timeout},
     connection,
@@ -106,7 +109,8 @@ pub struct Spec<'a> {
     pub resource: &'a str,
     pub op: Operation,
     pub input_hash: String,
-    pub input_chars: usize,
+    /// The request's input estimate (`accounting::chat_tokens` or `text_tokens`).
+    pub input_tokens: i64,
     pub max_tokens: u32,
 }
 
@@ -134,13 +138,16 @@ pub async fn reserve_in(
     // A decision's output cap and prompt come from the resource, so its estimate is known only
     // once the revision is loaded. A decide call on a revision without a decide configuration
     // is refused here, before anything is reserved.
-    let (max_tokens, input_chars) = match (spec.op, &model.decide) {
+    let (max_tokens, input_tokens) = match (spec.op, &model.decide) {
         (Operation::ModelDecide, Some(d)) => (
             d.max_tokens(state.kernel.config.limits.model_max_output_tokens),
-            spec.input_chars + d.system_prompt().chars().count(),
+            // The system instruction is one more message; the schema goes out with it.
+            spec.input_tokens
+                .saturating_add(text_tokens([d.system_prompt().as_str()]) + TOKENS_PER_MESSAGE)
+                .saturating_add(text_tokens([d.response_schema().schema.to_string().as_str()])),
         ),
         (Operation::ModelDecide, None) => return Err(ApiError::new(Code::UnsupportedCapability)),
-        _ => (spec.max_tokens, spec.input_chars),
+        _ => (spec.max_tokens, spec.input_tokens),
     };
     let (wire, shape) = connection::resolve(conn, model, state.kernel.config.dev_fixture_providers).await?;
     // Request options against this resource's capability matrix, before anything is reserved.
@@ -163,7 +170,7 @@ pub async fn reserve_in(
         operation: spec.op.as_str(),
         key,
         request_hash: hash.clone(),
-        est_tokens: estimate_tokens(input_chars, max_tokens),
+        est_tokens: estimate_tokens(input_tokens, max_tokens),
         est_output: i64::from(max_tokens),
         pricing: model.pricing,
     };

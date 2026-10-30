@@ -36,7 +36,7 @@ use tokio::{sync::oneshot, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounting::cost_micros,
+    accounting::{chat_tokens, cost_micros},
     body::Keys,
     ledger::{self, Terminal},
     model::{GenerateRequest, Native, ProviderEvent},
@@ -95,7 +95,13 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         resource: ask.resource,
         op: Operation::ModelDecide,
         input_hash: sha256_hex(serde_json::to_vec(&parsed).map_err(ApiError::internal)?),
-        input_chars: chars,
+        // The request the provider gets: the wrapped user message here, plus the system
+        // instruction and response schema added at reservation (`paid::reserve_in`).
+        input_tokens: chat_tokens(
+            contract::user_message(&parsed.input, parsed.context.as_deref())
+                .iter()
+                .map(|m| m.content.as_str()),
+        ),
         // Set from the resource's decide configuration at reservation.
         max_tokens: 0,
     };
@@ -182,11 +188,16 @@ async fn own(
         (None, End::Failed { no_charge: true }) if text.as_ref().is_some_and(String::is_empty) => {
             Terminal::NoCharge
         }
-        (_, End::Done) => Terminal::Unresolved("no_usage"),
-        (_, End::Failed { .. }) => Terminal::Unresolved("provider_error"),
-        (_, End::EndedEarly) => Terminal::Unresolved("stream_ended"),
-        (_, End::Deadline) => Terminal::Unresolved("deadline"),
-        (_, End::Shutdown) => Terminal::Unresolved("shutdown"),
+        (usage, end) => {
+            let reason = match end {
+                End::Done => "no_usage",
+                End::Failed { .. } => "provider_error",
+                End::EndedEarly => "stream_ended",
+                End::Deadline => "deadline",
+                End::Shutdown => "shutdown",
+            };
+            Terminal::unresolved(reason, usage, t.model.pricing)
+        }
     };
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");

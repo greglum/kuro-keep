@@ -40,6 +40,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
+    accounting::text_tokens,
     body::Keys,
     config::{ModelConfig, ResourceConfig},
     embed,
@@ -410,7 +411,7 @@ async fn search(
             json!(filter_key),
             b.query
         )),
-        input_chars: chars,
+        input_tokens: text_tokens([b.query.as_str()]),
         max_tokens: 0,
     };
     let paid = paid::reserve_in(

@@ -7,6 +7,8 @@
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
+use crate::{accounting::cost_micros, config::Pricing};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Terminal {
     Settled {
@@ -16,10 +18,31 @@ pub enum Terminal {
     },
     /// Proof that nothing reached the provider.
     NoCharge,
-    Unresolved(&'static str),
+    Unresolved {
+        reason: &'static str,
+        /// Usage the provider reported before the stream was cut. It may not be the final
+        /// count, so it never settles, but the hold is raised to it when it is larger.
+        seen: Option<Seen>,
+    },
+}
+
+/// Tokens and cost from usage a cut stream reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub tokens: i64,
+    pub cost: Option<i64>,
 }
 
 impl Terminal {
+    /// `unresolved` for `reason`, keeping any `(input, output)` usage seen before the end.
+    pub fn unresolved(reason: &'static str, usage: Option<(i64, i64)>, pricing: Option<Pricing>) -> Self {
+        let seen = usage.map(|(input, output)| Seen {
+            tokens: input.saturating_add(output),
+            cost: pricing.map(|p| cost_micros(&p, input, output)),
+        });
+        Self::Unresolved { reason, seen }
+    }
+
     /// The SSE/JSON `usage` object: known tokens and cost, or nulls, plus the billing state.
     pub fn usage(&self) -> serde_json::Value {
         let (input, output, cost) = match *self {
@@ -33,7 +56,7 @@ impl Terminal {
         match self {
             Self::Settled { .. } => "settled",
             Self::NoCharge => "released_no_charge",
-            Self::Unresolved(_) => "unresolved",
+            Self::Unresolved { .. } => "unresolved",
         }
     }
 }
@@ -69,12 +92,20 @@ pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Resul
               WHERE request_id = $1 AND state IN ('reserved', 'dispatched')",
         )
         .bind(id),
-        Terminal::Unresolved(reason) => sqlx::query(
-            "UPDATE paid_operations SET state = 'unresolved', unresolved_reason = $2, finished_at = now()
+        // The hold becomes the larger of the estimate and the usage seen, so a stream cut after
+        // the provider reported more than the estimate still counts what it reported.
+        Terminal::Unresolved { reason, seen } => sqlx::query(
+            "UPDATE paid_operations
+                SET state = 'unresolved', unresolved_reason = $2, finished_at = now(),
+                    est_tokens = GREATEST(est_tokens, COALESCE($3, 0)),
+                    est_cost_micros = CASE WHEN $4::bigint IS NULL THEN est_cost_micros
+                                           ELSE GREATEST(COALESCE(est_cost_micros, 0), $4) END
               WHERE request_id = $1 AND state IN ('reserved', 'dispatched')",
         )
         .bind(id)
-        .bind(reason),
+        .bind(reason)
+        .bind(seen.map(|s| s.tokens))
+        .bind(seen.and_then(|s| s.cost)),
     };
     Ok(q.execute(db).await?.rows_affected() == 1)
 }

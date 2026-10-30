@@ -21,7 +21,7 @@ use tokio::{sync::oneshot, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounting::cost_micros,
+    accounting::{cost_micros, text_tokens},
     body::Keys,
     capabilities,
     ledger::{self, Terminal},
@@ -112,7 +112,7 @@ async fn own(
             cost: t.model.pricing.map(|p| cost_micros(&p, r.input_tokens, 0)),
         },
         Err((true, _)) => Terminal::NoCharge,
-        Err((false, reason)) => Terminal::Unresolved(reason),
+        Err((false, reason)) => Terminal::unresolved(reason, None, None),
     };
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
@@ -172,7 +172,7 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         resource: ask.resource,
         op: Operation::ModelEmbed,
         input_hash: input_hash(&parsed)?,
-        input_chars: chars,
+        input_tokens: text_tokens(parsed.inputs.iter().map(String::as_str)),
         max_tokens: 0,
     };
     let dims = parsed.dimensions;
