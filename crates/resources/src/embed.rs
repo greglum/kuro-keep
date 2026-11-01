@@ -21,7 +21,7 @@ use tokio::{sync::oneshot, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounting::{cost_micros, text_tokens},
+    accounting::{cost_micros, text_bound, text_tokens},
     body::Keys,
     capabilities,
     ledger::{self, Terminal},
@@ -93,6 +93,7 @@ async fn own(
     let _slot = paid::dispatch(&state, &t, gone.cancelled())
         .await
         .map_err(ApiError::new)?;
+    let bound = (text_bound(inputs.iter().map(String::as_str)), 0);
     let req = EmbedRequest {
         model: spec.model,
         inputs,
@@ -112,7 +113,7 @@ async fn own(
             cost: t.model.pricing.map(|p| cost_micros(&p, r.input_tokens, 0)),
         },
         Err((true, _)) => Terminal::NoCharge,
-        Err((false, reason)) => Terminal::unresolved(reason, None, None),
+        Err((false, reason)) => Terminal::unresolved(reason, None, bound, t.model.pricing),
     };
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");

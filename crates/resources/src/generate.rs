@@ -27,7 +27,7 @@ use serde_json::json;
 use tokio::{sync::mpsc, time::sleep_until};
 
 use crate::{
-    accounting::{chat_tokens, cost_micros},
+    accounting::{chat_tokens, cost_micros, request_input_bound},
     body::Keys,
     capabilities::{self, ProviderOptions, provider_options},
     config::ResourceConfig,
@@ -246,6 +246,7 @@ async fn own(
             return;
         }
     };
+    let bound = (request_input_bound(&req), i64::from(req.max_tokens));
     let Driven {
         usage,
         end,
@@ -264,7 +265,7 @@ async fn own(
             cost: t.model.pricing.map(|p| cost_micros(&p, input, output)),
         },
         (None, End::Failed { no_charge: true }) if deltas == 0 => Terminal::NoCharge,
-        (usage, end) => Terminal::unresolved(client.unwrap_or(end).reason(), usage, t.model.pricing),
+        (usage, end) => Terminal::unresolved(client.unwrap_or(end).reason(), usage, bound, t.model.pricing),
     };
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");

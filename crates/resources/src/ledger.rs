@@ -20,27 +20,38 @@ pub enum Terminal {
     NoCharge,
     Unresolved {
         reason: &'static str,
-        /// Usage the provider reported before the stream was cut. It may not be the final
-        /// count, so it never settles, but the hold is raised to it when it is larger.
-        seen: Option<Seen>,
+        /// The hold becomes this. It never settles.
+        floor: Floor,
     },
 }
 
-/// Tokens and cost from usage a cut stream reported.
+/// Tokens and cost an unresolved operation holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Seen {
+pub struct Floor {
     pub tokens: i64,
     pub cost: Option<i64>,
 }
 
 impl Terminal {
-    /// `unresolved` for `reason`, keeping any `(input, output)` usage seen before the end.
-    pub fn unresolved(reason: &'static str, usage: Option<(i64, i64)>, pricing: Option<Pricing>) -> Self {
-        let seen = usage.map(|(input, output)| Seen {
+    /// `unresolved` for `reason`, holding the most the call could still be billed. `bound` is
+    /// `(input bytes and overheads, output cap)`: the admission estimate can undercount input.
+    /// Without reported usage the hold is `bound`. A partial report may not be final, so each
+    /// component keeps the larger of its reported value and its request bound.
+    pub fn unresolved(
+        reason: &'static str,
+        usage: Option<(i64, i64)>,
+        bound: (i64, i64),
+        pricing: Option<Pricing>,
+    ) -> Self {
+        let (input, output) = match usage {
+            None => bound,
+            Some((input, output)) => (input.max(bound.0), output.max(bound.1)),
+        };
+        let floor = Floor {
             tokens: input.saturating_add(output),
             cost: pricing.map(|p| cost_micros(&p, input, output)),
-        });
-        Self::Unresolved { reason, seen }
+        };
+        Self::Unresolved { reason, floor }
     }
 
     /// The SSE/JSON `usage` object: known tokens and cost, or nulls, plus the billing state.
@@ -92,20 +103,18 @@ pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Resul
               WHERE request_id = $1 AND state IN ('reserved', 'dispatched')",
         )
         .bind(id),
-        // The hold becomes the larger of the estimate and the usage seen, so a stream cut after
-        // the provider reported more than the estimate still counts what it reported.
-        Terminal::Unresolved { reason, seen } => sqlx::query(
+        // The hold becomes the floor: the most the call can still be billed, which replaces the
+        // admission estimate. Without pricing there is no cost hold to change.
+        Terminal::Unresolved { reason, floor } => sqlx::query(
             "UPDATE paid_operations
                 SET state = 'unresolved', unresolved_reason = $2, finished_at = now(),
-                    est_tokens = GREATEST(est_tokens, COALESCE($3, 0)),
-                    est_cost_micros = CASE WHEN $4::bigint IS NULL THEN est_cost_micros
-                                           ELSE GREATEST(COALESCE(est_cost_micros, 0), $4) END
+                    est_tokens = $3, est_cost_micros = COALESCE($4, est_cost_micros)
               WHERE request_id = $1 AND state IN ('reserved', 'dispatched')",
         )
         .bind(id)
         .bind(reason)
-        .bind(seen.map(|s| s.tokens))
-        .bind(seen.and_then(|s| s.cost)),
+        .bind(floor.tokens)
+        .bind(floor.cost),
     };
     Ok(q.execute(db).await?.rows_affected() == 1)
 }

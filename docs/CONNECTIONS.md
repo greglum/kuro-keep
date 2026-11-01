@@ -154,7 +154,8 @@ never cached.
 A model resource sets either inline `provider` fields (the original form, still accepted) or
 `connection`. Saving a revision checks that the connection exists and serves every capability
 the resource declares, and that the resource sets `pricing` unless the connection is exempt.
-Only a connection that actually reaches a private network without a credential is exempt (a
+Pricing counts only when it is above zero for every token the resource can bill: input always,
+and output when it generates or decides. A zero price is treated as no price. Only a connection that actually reaches a private network without a credential is exempt (a
 local Ollama, say): protocol `openai_compatible`, `allow_private_network`, auth kind `none`, and
 a `base_url` host that is a private or loopback IP literal or resolves only to private or
 loopback addresses (the ranges the egress policy allows only with `allow_private_network`). A

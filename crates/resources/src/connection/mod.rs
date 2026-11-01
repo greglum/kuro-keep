@@ -98,7 +98,7 @@ pub async fn check_resource(
     capabilities: &[String],
 ) -> Result<(), ApiError> {
     let Some(id) = &model.connection else {
-        if model.provider == Some(ProviderKind::Bedrock) && model.pricing.is_none() {
+        if model.provider == Some(ProviderKind::Bedrock) && !model.priced() {
             return Err(bad(BEDROCK_PRICING));
         }
         return Ok(());
@@ -115,7 +115,7 @@ pub async fn check_resource(
         }
     }
     crate::capabilities::check_flags(model, Shape::of(model, Some(&row))).map_err(bad)?;
-    if model.pricing.is_none() && !pricing_exempt(&row.settings()).await {
+    if !model.priced() && !pricing_exempt(&row.settings()).await {
         return Err(bad(PRICING_RULE));
     }
     Ok(())
@@ -134,20 +134,24 @@ pub async fn pricing_exempt(s: &Settings) -> bool {
         && egress::private_only(s.base_url.as_deref().unwrap_or("")).await
 }
 
-const PRICING_RULE: &str = "a model resource needs pricing unless its connection allows private networks, \
+const PRICING_RULE: &str = "a model resource needs pricing above zero unless its connection allows private networks, \
      sends no credential and reaches only private addresses";
-const BEDROCK_PRICING: &str = "a bedrock model resource needs pricing";
+const BEDROCK_PRICING: &str = "a bedrock model resource needs pricing above zero";
 /// Shown to the caller when admission refuses an unpriced paid call. Fixed text.
 const UNPRICED_CALL: &str = "This model resource has no pricing and its connection is not a private, keyless one. An operator must set pricing.";
 
-/// Refuse when a model resource's current revision uses connection `id` without pricing:
-/// called before an edit ends the connection's pricing exemption.
+/// Refuse when a model resource's current revision uses connection `id` without pricing above
+/// zero (`ModelConfig::priced`): called before an edit ends the connection's pricing exemption.
 pub async fn check_priced_users(conn: &mut sqlx::PgConnection, id: &str) -> Result<(), ApiError> {
     let unpriced: Option<String> = sqlx::query_scalar(
         "SELECT r.id FROM resources r
            JOIN resource_revisions v ON v.resource_id = r.id AND v.revision = r.current_revision
           WHERE r.kind = 'model' AND v.config->>'connection' = $1
-            AND jsonb_typeof(v.config->'pricing') IS DISTINCT FROM 'object'
+            AND (jsonb_typeof(v.config->'pricing') IS DISTINCT FROM 'object'
+                 OR COALESCE((v.config #>> '{pricing,input_micros_per_mtok}')::bigint, 0) <= 0
+                 OR (COALESCE((v.config #>> '{pricing,output_micros_per_mtok}')::bigint, 0) <= 0
+                     AND (jsonb_typeof(v.config->'generate') = 'object'
+                          OR jsonb_typeof(v.config->'decide') = 'object')))
           ORDER BY r.id LIMIT 1",
     )
     .bind(id)
@@ -175,7 +179,7 @@ pub async fn resolve(
     let Some(id) = &model.connection else {
         return match model.provider {
             Some(ProviderKind::Bedrock) => {
-                if model.pricing.is_none() {
+                if !model.priced() {
                     return Err(unpriced());
                 }
                 let wire = Wire::Bedrock {
@@ -213,7 +217,7 @@ pub async fn resolve(
         p if p.is_store() => return Err(ApiError::new(Code::Unavailable)),
         _ => {}
     }
-    let exempt = model.pricing.is_none();
+    let exempt = !model.priced();
     if exempt && !pricing_exempt(&row.settings()).await {
         return Err(unpriced());
     }

@@ -46,8 +46,10 @@ def ac07(st: State) -> dict[str, Any]:
     ):
         r = o.post("/admin/grants", body)
         expect(r.status in (200, 201, 204), f"grant {body}: {r.brief()}")
-    # One estimate is ceil(20 chars / 4) + 20 = 25 tokens; the limit fits one, not two.
-    content, max_tokens, limit = "[[slow]] [[long]] go", 20, 40
+    # One estimate (accounting::chat_tokens) is 11 for the text (8 brackets, three short words,
+    # single spaces free) + 4 for the message + 3 for the reply + 20 max_tokens = 38 tokens; the
+    # limit fits one, not two (76). [[slow]] keeps the first open while the second reserves.
+    content, max_tokens, limit, estimate = "[[slow]] [[long]] go", 20, 40, 38
     r = o.call("PUT", "/admin/budgets/fixture", {"token_limit": limit, "cost_limit_micros": 1000000, "max_concurrent": 4})
     expect(r.status in (200, 204), f"fixture budget {r.brief()}")
     u = sign_in(FIXTURE, "user-1", app=True)
@@ -102,7 +104,7 @@ def ac07(st: State) -> dict[str, Any]:
     expect(other.status == 409 and other.code == "idempotency_conflict", f"same key, other input: {other.brief()}")
     expect(dup_dispatches == 1, f"{dup_dispatches} dispatches for one key used three times")
     return {
-        "budget": {"token_limit": limit, "estimate_tokens": 25},
+        "budget": {"token_limit": limit, "estimate_tokens": estimate},
         "concurrent": outcomes,
         "concurrent_dispatches": concurrent_dispatches,
         "duplicate": {

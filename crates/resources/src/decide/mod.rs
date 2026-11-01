@@ -36,7 +36,7 @@ use tokio::{sync::oneshot, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounting::{chat_tokens, cost_micros},
+    accounting::{chat_tokens, cost_micros, request_input_bound},
     body::Keys,
     ledger::{self, Terminal},
     model::{GenerateRequest, Native, ProviderEvent},
@@ -175,6 +175,7 @@ async fn own(
         response_schema: Some(d.response_schema()),
         provider_options: None,
     };
+    let bound = (request_input_bound(&req), i64::from(req.max_tokens));
     let (usage, end, text, native) = drive(&state, &t, req).await;
     let native_finish = native.finish_reason.as_deref();
     // As in generate: only a stream that ended `Done` settles, and only the provider's proof
@@ -196,7 +197,7 @@ async fn own(
                 End::Deadline => "deadline",
                 End::Shutdown => "shutdown",
             };
-            Terminal::unresolved(reason, usage, t.model.pricing)
+            Terminal::unresolved(reason, usage, bound, t.model.pricing)
         }
     };
     if ledger::finish(db, id, terminal).await.is_err() {

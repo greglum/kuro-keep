@@ -144,6 +144,9 @@ release; do not copy the set off by hand as root.
   ACME, backups, model providers) and SSM are not counted or blocked. Raising the quota is a cost
   decision; record the reason before `nft reset quota inet mw_egress web_out`.
 - App origins answer `503 egress_budget_exhausted` past `public_egress_budget_bytes`.
+- Model spend is bounded by each app's allowance (`PUT /admin/budgets/{app}`) and, when set, by
+  `limits.model_monthly_cost_micros`, a monthly ceiling across every app checked at reservation
+  (`429 allowance_exhausted`). It is off by default; set it on any deployment with priced models.
 - Only the middleware container can reach the instance metadata service; Caddy's requests to it
   are dropped on the host.
 

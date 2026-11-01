@@ -2,15 +2,16 @@
 //!
 //! Estimator: tokens = `input_tokens` + max_tokens (0 for embeddings). Cost uses the revision's
 //! pricing in micro-dollars per million tokens, rounded up. Estimates are holds, not invoices;
-//! settlement replaces them with provider-reported usage, and an unresolved operation keeps the
-//! larger of its hold and any usage the provider reported before the stream was cut.
+//! settlement replaces them with provider-reported usage. An unresolved operation holds the
+//! most it can still be billed instead (`ledger::Terminal::unresolved`), from the request's byte
+//! bound (`request_input_bound`) and any usage reported before the end.
 
 use kernel::{ApiError, ApiResult, Code, Kernel, sha256_hex};
 use sqlx::PgConnection;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::config::Pricing;
+use crate::{config::Pricing, model::GenerateRequest};
 
 const KEY_WINDOW_FIX: &str =
     "The key's time is outside the accepted window; make a new key with the current Unix time.";
@@ -121,6 +122,33 @@ pub fn chat_tokens<'a>(messages: impl IntoIterator<Item = &'a str>) -> i64 {
         .into_iter()
         .map(|m| text_tokens([m]).saturating_add(TOKENS_PER_MESSAGE))
         .fold(TOKENS_PER_REPLY, i64::saturating_add)
+}
+
+/// The most input tokens a text can bill: byte-level BPE never yields more tokens than the text
+/// has bytes (tiktoken README). Holds a call that ends without reported usage.
+pub fn text_bound<'a>(texts: impl IntoIterator<Item = &'a str>) -> i64 {
+    texts
+        .into_iter()
+        .map(|t| i64::try_from(t.len()).unwrap_or(i64::MAX))
+        .fold(0, i64::saturating_add)
+}
+
+/// `text_bound` for a chat request as sent: each message (the system instruction is one) with
+/// its overhead, the reply priming and a decision's response schema, counted as `chat_tokens`
+/// and `paid::reserve_in` count them.
+pub fn request_input_bound(req: &GenerateRequest) -> i64 {
+    let messages = req
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .chain(req.system.as_deref())
+        .map(|m| text_bound([m]).saturating_add(TOKENS_PER_MESSAGE))
+        .fold(TOKENS_PER_REPLY, i64::saturating_add);
+    let schema = req
+        .response_schema
+        .as_ref()
+        .map_or(0, |s| text_bound([s.schema.to_string().as_str()]));
+    messages.saturating_add(schema)
 }
 
 pub fn estimate_tokens(input_tokens: i64, max_tokens: u32) -> i64 {
@@ -265,6 +293,9 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
             "The app's cost_limit_micros for this month is used up; lower max_tokens or the input, or ask an operator to raise it.",
         ));
     }
+    if let Some(ceiling) = kernel.config.limits.model_monthly_cost_micros {
+        deployment_ceiling(conn, period, est_cost.unwrap_or(0), ceiling).await?;
+    }
     sqlx::query(
         "INSERT INTO paid_operations
            (request_id, app_id, principal_id, resource_id, resource_revision, operation, period, state,
@@ -284,6 +315,37 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
     .await?;
     Ok(Reservation::New)
 }
+
+/// Every app's cost obligations for `period`, counted as `reserve` counts one app's, must leave
+/// room for `cost` under the deployment's monthly ceiling. One transaction lock serializes the
+/// check across apps; it is taken after the app's budget row, as every reservation takes them.
+async fn deployment_ceiling(conn: &mut PgConnection, period: Date, cost: i64, ceiling: u64) -> ApiResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(CEILING_LOCK)
+        .execute(&mut *conn)
+        .await?;
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(cost_micros, 0)
+                                  ELSE COALESCE(est_cost_micros, 0) END), 0)::bigint
+           FROM paid_operations
+          WHERE (period = $1 AND state = 'settled') OR state IN ('reserved', 'dispatched', 'unresolved')",
+    )
+    .bind(period)
+    .fetch_one(&mut *conn)
+    .await?;
+    if used.saturating_add(cost) > i64::try_from(ceiling).unwrap_or(i64::MAX) {
+        tracing::warn!("paid call refused: deployment monthly model spend ceiling reached");
+        return Err(ApiError::with_message(
+            Code::AllowanceExhausted,
+            "The deployment's model spend for this month is used up.",
+        )
+        .fix("Retry next month, or ask an operator to raise limits.model_monthly_cost_micros."));
+    }
+    Ok(())
+}
+
+/// Advisory lock key for `deployment_ceiling`.
+const CEILING_LOCK: i64 = 0x6d77_6365_696c; // "mwceil"
 
 #[cfg(test)]
 mod tests {

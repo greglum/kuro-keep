@@ -161,6 +161,17 @@ pub struct Pricing {
     pub output_micros_per_mtok: i64,
 }
 
+impl ModelConfig {
+    /// Whether pricing charges for every token this resource can bill: input always, and output
+    /// when it generates or decides. A zero price is unpriced, so it needs the same pricing
+    /// exemption as no pricing (`connection::pricing_exempt`).
+    pub fn priced(&self) -> bool {
+        let outputs = self.generate.is_some() || self.decide.is_some();
+        self.pricing
+            .is_some_and(|p| p.input_micros_per_mtok > 0 && (p.output_micros_per_mtok > 0 || !outputs))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ResourceConfig {
     Sql(SqlConfig),

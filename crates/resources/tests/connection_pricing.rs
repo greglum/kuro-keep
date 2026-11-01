@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)] // Test setup failures should panic.
 //! Pricing follows the address a connection actually reaches: an unpriced model resource needs
 //! a private, keyless connection whose host is (or resolves only to) private addresses, on save
-//! and again at admission. Inline Bedrock resources always need pricing; stored unpriced ones
-//! still load but cannot spend. No test here reaches a provider.
+//! and again at admission. A zero price counts as none. Inline Bedrock resources always need
+//! pricing; stored unpriced ones still load but cannot spend. No test here reaches a provider.
 
 mod common;
 
@@ -138,12 +138,17 @@ async fn inline_bedrock_needs_pricing_and_stored_unpriced_revisions_cannot_spend
     let embed = json!({ "model": "amazon.titan-embed-text-v2:0", "version": "2", "dimensions": 8 });
     let pricing = json!({ "input_micros_per_mtok": 1, "output_micros_per_mtok": 1 });
     let bare = json!({ "provider": "bedrock", "region": "us-west-2", "embed": embed });
-    let (s, v) = create(&e, bare.clone()).await;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
-    assert!(
-        v.to_string().contains("bedrock model resource needs pricing"),
-        "{v}"
-    );
+    // A zero price is no price: it would hold and settle nothing against a cost limit.
+    let mut free = bare.clone();
+    free["pricing"] = json!({ "input_micros_per_mtok": 0, "output_micros_per_mtok": 0 });
+    for config in [bare.clone(), free] {
+        let (s, v) = create(&e, config).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(
+            v.to_string().contains("bedrock model resource needs pricing"),
+            "{v}"
+        );
+    }
 
     let mut priced = bare.clone();
     priced["pricing"] = pricing;

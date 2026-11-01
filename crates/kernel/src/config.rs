@@ -135,6 +135,10 @@ pub struct Limits {
     pub min_free_disk_bytes: u64,
     pub shutdown_grace_secs: u64,
     pub public_egress_budget_bytes: u64,
+    /// Deployment-wide model spend per calendar month (UTC), in micro-dollars: every app's
+    /// settled cost plus open and unresolved cost holds, checked at reservation with the app's
+    /// own allowance. `None` leaves only the per-app allowances.
+    pub model_monthly_cost_micros: Option<u64>,
 }
 
 impl Default for Limits {
@@ -172,6 +176,7 @@ impl Default for Limits {
             min_free_disk_bytes: 2 << 30,
             shutdown_grace_secs: 20,
             public_egress_budget_bytes: 300 << 30,
+            model_monthly_cost_micros: None,
         }
     }
 }

@@ -36,6 +36,9 @@ client_secret = "file:/run/secrets/oidc_client_secret"
 # the transfer the cost sheet allows; the host egress quota is the outer bound.
 public_egress_budget_bytes = 37580963840   # 35 GiB, under the host egress quota (40 GiB)
 min_free_disk_bytes = 2147483648           # 2 GiB
+# Model spend across every app per calendar month (UTC), in micro-dollars, checked at
+# reservation. Off when absent; set it from the cost sheet's model allowance.
+# model_monthly_cost_micros = 5000000      # $5
 
 [[origins]]
 host = "console.example.test"

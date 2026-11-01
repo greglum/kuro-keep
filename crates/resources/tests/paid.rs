@@ -261,7 +261,7 @@ async fn disconnect_after_start_settles_with_end_of_stream_usage() {
     assert_eq!(usage, (Some(7), Some(6)));
 }
 
-/// A stream cut after the provider reported usage keeps the larger of its hold and that usage,
+/// A stream cut after the provider reported usage holds at least that usage,
 /// so the budget counts what the provider said it spent, not only the estimate.
 #[tokio::test]
 async fn cut_stream_keeps_reported_usage_above_the_estimate() {

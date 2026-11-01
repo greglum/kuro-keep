@@ -191,16 +191,51 @@ policy (connections and SQL databases) in `EGRESS.md`.
 Paid operation lifecycle (all in PostgreSQL, one owner task per request):
 `reserved -> dispatched -> settled | released_no_charge | unresolved`. Reservation is a
 transaction that locks the app's budget-period row, sums reserved + dispatched + unresolved +
-settled for the period, and inserts only if the estimate fits. The estimate is the output cap plus an estimate of the input shaped like a BPE pre-tokenizer: each run of ASCII letters at four bytes a token, each run of digits at three, every other ASCII byte and every UTF-8 byte of non-ASCII text at one token each (byte-level BPE never yields more tokens than bytes: [tiktoken](https://github.com/openai/tiktoken), "What is BPE anyway?"), plus 4 tokens per chat
-message and 3 for the reply (OpenAI cookbook, "How to count tokens with tiktoken", section 6).
-It is not a strict bound (a rare word can split finer than four letters a token); what an app pays is the
-settled usage, and a call that ends unresolved without reported usage keeps the estimate.
-Decide counts the request as sent: the wrapped user message, the system instruction and the
-response schema. When a generate client disconnects or stops reading, the owner stops sending
-but keeps reading the provider until it ends or the model deadline passes, and settles with the
-provider's end-of-stream usage; the request outcome still records `client_disconnect` or
-`slow_client`. An operation that ends `unresolved` after the provider reported usage keeps the
-larger of its hold and that usage (tokens and cost), since the report may not be final. The `Idempotency-Key` header is
+settled for the period, and inserts only if the estimate fits. When
+`limits.model_monthly_cost_micros` is set, the same transaction also takes one deployment-wide
+lock and refuses a call whose cost hold would take every app's cost obligations for the month
+past it (`allowance_exhausted`); it is off by default.
+
+The estimate is the output cap plus an estimate of the input shaped like a BPE pre-tokenizer:
+each run of ASCII letters at four bytes a token, each run of digits at three, spaces after the
+first in a run at four (a single space between words is free), and every other ASCII byte and
+every UTF-8 byte of non-ASCII text at one token each. Chat requests add 4 tokens per message and
+3 for the reply (OpenAI cookbook, "How to count tokens with tiktoken", section 6). Decide counts
+the request as sent: the wrapped user message, the system instruction and the response schema.
+
+The estimate is not a bound. Byte-level BPE never yields more tokens than the text has bytes
+([tiktoken](https://github.com/openai/tiktoken), "What is BPE anyway?"), so the one-token
+classes are bounds, but a letter run can split finer than four letters a token. Adversarial
+ASCII input can bill about 4 times the input estimate, and at most 5 times by the byte bound
+(four letters and a free space are estimated as one token). Non-ASCII input is never
+undercounted. What an app pays is the settled, provider-reported usage, so the gap matters in
+only two places:
+
+- A call that ends `unresolved` holds the most it can still be billed, replacing the estimate.
+  With no reported usage (deadline, provider error, shutdown, a provider that sends none) that
+  is the request's byte bound: input UTF-8 bytes plus the same overheads, plus the output cap.
+  After partial usage, which may not be final, each component keeps the larger of the
+  reported value and its request bound. A smaller partial report never lowers either bound. Rows marked `unresolved` by startup recovery, or by shutdown after their owner task
+  stopped, keep the estimate.
+- Between reservation and settlement, up to `max_concurrent` open calls can each settle above
+  their hold.
+
+Known limits, by design for now:
+
+- Settled usage is never capped at the hold. Calls admitted near the end of an allowance can
+  together take the period past `token_limit` or `cost_limit_micros` by up to `max_concurrent`
+  times the difference between a call's settled usage and its hold (at most four fifths of
+  `model_max_input_chars` input tokens each, by the byte bound). The next reservation sees the
+  overrun and refuses. The deployment ceiling has the same overrun, bounded by
+  `model_max_concurrency` calls in flight.
+- Allowances are per app, not per user. One user of an app can use the whole allowance, and
+  unresolved holds count until an operator reconciles them, so one user's unresolved calls can
+  block every user of that app for the period.
+
+When a generate client disconnects or stops reading, the owner stops sending but keeps reading
+the provider until it ends or the model deadline passes, and settles with the provider's
+end-of-stream usage; the request outcome still records `client_disconnect` or `slow_client`.
+The `Idempotency-Key` header is
 `v1.<unix_seconds>.<random>`; the stored key hash covers key, app, principal, operation, input
 hash and resource revision. Keys older than `idempotency_window` or more than 60 s in the future
 are `key_expired`. A duplicate returns `200 {"duplicate": true, "request_id", "billing_state"}`
