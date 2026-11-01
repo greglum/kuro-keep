@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use super::{
     Hit,
     filter::{Checked, Op},
-    store::{self, Plan},
+    hit_check,
+    store::Plan,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +80,7 @@ pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
         .take(p.k as usize)
         .map(|h| {
             let score = h["_score"].as_f64().ok_or("search hit has no _score")?;
-            store::hit(&h["_source"], None, score, p)
+            hit_check::hit(&h["_source"], None, score, p, hit_check::Keys::Either)
         })
         .collect()
 }

@@ -22,6 +22,36 @@ the read and the whole request (a total deadline, so a store that trickles its a
 a search); connects take at most 5 seconds. A hit outside the visibility filter, the fixed filter
 or the app's `document_id` terms fails the search ([SEARCH.md](SEARCH.md), "Visibility").
 
+**Dotted field names.** Qdrant, OpenSearch, Elasticsearch and Chroma take field names with `.`
+(the other stores refuse them at save). The hit check reads the document id, visibility and
+fixed-filter fields the way each store reads the name (`hit_check::Keys`), so a document cannot
+plant a key the store never filtered on:
+
+- Qdrant reads `a.b` as a path: key `a`, then key `b` inside it (filtering, "Nested key"; payload
+  projection takes the same dot notation). A key that itself holds a dot along that path (`"a.b"`
+  at the top, or `"b.c"` inside `a` for `a.b.c`) fails the search. Whether Qdrant can filter on a
+  literal dotted key at all is not documented on those pages and was not checked live. Vertex's
+  `structData.` form is read the same way (`managed/vertex.rs`).
+- OpenSearch and Elasticsearch expand dots in document field names into objects at index time, so
+  `{"a.b": 1}` and `{"a": {"b": 1}}` are one field `a.b`, and the k-NN filter matched either;
+  `_source` returns the document as sent, in either spelling. Either is read; a hit that spells
+  the field more than one way fails the search, since the store matched any of the values.
+  OpenSearch `disable_objects: true` flattens nested input to the same dotted field. Elasticsearch
+  `subobjects: false` keeps dots as leaf names (its page shows dotted leaves inside the object and
+  flattens nested mappings); whether it flattens a fully nested document the same way is not
+  stated there and was not checked.
+- Chroma metadata is flat: values are strings, numbers, booleans or arrays of them, never objects,
+  and `where` names a metadata key as written. `a.b` is one literal key; nested values are never
+  read.
+
+Sources (fetched 2026-11-01): qdrant.tech/documentation/concepts/filtering/,
+elastic.co/docs/reference/elasticsearch/mapping-reference/subobjects and /mapping-source-field,
+docs.opensearch.org/latest/mappings/mapping-parameters/disable-objects/ and
+docs.trychroma.com/reference/where-filter. From search excerpts the same day: Qdrant's nested
+`with_payload` keys (qdrant/qdrant issue 2336, closed as completed), Elasticsearch's object field
+page (/mapping-reference/object) and Chroma's `validate_metadata` in chromadb/api/types.py
+(github.com/chroma-core/chroma). Not verified live.
+
 - **Qdrant** (`search/qdrant.rs`). `POST {base}/collections/{collection}/points/query` with
   `query` (the vector), `using` (named vector), `limit`, `filter.must` (conditions `match.value`,
   `match.any`, `range`), `with_payload.include` and `with_vector: false`. Answer:

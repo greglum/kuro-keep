@@ -104,7 +104,8 @@ pub enum Metric {
 const MAX_CORPORA: usize = 64;
 const MAX_FIELDS: usize = 32;
 
-/// A store field name: `^[A-Za-z_][A-Za-z0-9_.]{0,63}$` (a dot reaches a nested key).
+/// A store field name: `^[A-Za-z_][A-Za-z0-9_.]{0,63}$`. What a dot means depends on the store
+/// (`hit_check::Keys`); `check_for` refuses it where the store takes flat names.
 pub fn is_field(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')

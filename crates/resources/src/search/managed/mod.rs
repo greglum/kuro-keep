@@ -6,7 +6,7 @@
 //! The same rules as the vector stores: the operator's fixed filter, the app's terms and document
 //! visibility go inside the service's own filter (applied in the search, before results are
 //! ranked and cut to `k`), values as JSON data (Bedrock) or through a dedicated escaper (Azure
-//! OData, Vertex filter strings), and every hit is checked afterwards (`store::hit`).
+//! OData, Vertex filter strings), and every hit is checked afterwards (`hit_check::hit`).
 //!
 //! A managed search is paid: the resource's `micros_per_query` is reserved against the app's
 //! allowance before anything is sent (the same idempotency, `max_concurrent` and `cost_limit`

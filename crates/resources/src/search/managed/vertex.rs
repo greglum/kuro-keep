@@ -17,7 +17,8 @@ use super::{Call, url_with, with_service_source};
 use crate::search::{
     Hit,
     filter::{Checked, Op},
-    store::{self, Plan},
+    hit_check,
+    store::Plan,
 };
 
 /// The one dotted field form Vertex corpora take: `structData.{field}` (the references disagree
@@ -144,7 +145,7 @@ pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
                 .ok_or("vertex chunk has no score")?;
             let meta = &chunk["documentMetadata"];
             let text = chunk["content"].as_str().map(str::to_owned);
-            let h = store::hit(&payload(meta), text, score, p)?;
+            let h = hit_check::hit(&payload(meta), text, score, p, hit_check::Keys::Path)?;
             Ok(with_service_source(h, meta.get("title"), meta.get("uri")))
         })
         .collect()

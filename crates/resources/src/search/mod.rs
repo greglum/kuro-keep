@@ -16,6 +16,7 @@ pub mod chroma;
 pub mod config;
 pub mod elastic;
 pub mod filter;
+pub mod hit_check;
 pub mod managed;
 pub mod milvus;
 pub mod pgvector;

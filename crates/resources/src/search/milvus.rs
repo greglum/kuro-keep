@@ -13,7 +13,8 @@ use serde_json::{Map, Value, json};
 use super::{
     Hit,
     filter::{Checked, Op},
-    store::{self, Plan},
+    hit_check,
+    store::Plan,
 };
 
 /// The expression and its parameters, built together so a placeholder always has its value.
@@ -93,7 +94,7 @@ pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
         .take(p.k as usize)
         .map(|d| {
             let score = d["distance"].as_f64().ok_or("milvus hit has no distance")?;
-            store::hit(d, None, score, p)
+            hit_check::hit(d, None, score, p, hit_check::Keys::Literal)
         })
         .collect()
 }

@@ -8,7 +8,7 @@
 //! Chroma's and Weaviate's `where`, Pinecone's `filter`, Milvus's `filter` expression and the
 //! Redis KNN pre-filter, both with every value bound as a parameter). Results are never filtered afterwards; a hit outside the visibility filter,
 //! the operator's fixed filter or the app's `document_id` terms means the store did not apply
-//! them, and fails the request instead (`hit`).
+//! them, and fails the request instead (`hit_check::hit`).
 //!
 //! The connection is read at admission like a model connection's: disabled is `503`, an endpoint
 //! that fails the egress policy is `503`, names resolve through the pinned resolver. A client is
@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use kernel::{ApiError, ApiResult, Code};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{
     Hit, chroma,
@@ -125,7 +125,7 @@ impl Plan<'_> {
 
     /// The payload keys to return: id, text, title, source, visibility and declared metadata.
     /// Nothing else leaves the store. Fixed-filter and `document_id` fields are among them (a
-    /// filter may name only `document_id` and declared metadata), so `hit` can check every hit.
+    /// filter may name only `document_id` and declared metadata), so `hit_check::hit` can check every hit.
     pub fn fields(&self) -> Vec<String> {
         let f = &self.corpus.fields;
         let vis = self.visibility().map(|(name, _, _)| name.to_owned());
@@ -238,116 +238,6 @@ async fn post(
     serde_json::from_slice(&bytes).map_err(|_| failed("store answer is not JSON"))
 }
 
-/// A value at `key` in `payload`: the flat key first, then a dotted path through objects.
-pub fn lookup<'v>(payload: &'v Value, key: &str) -> Option<&'v Value> {
-    payload.get(key).or_else(|| nested(payload, key))
-}
-
-fn nested<'v>(payload: &'v Value, key: &str) -> Option<&'v Value> {
-    key.split('.')
-        .try_fold(payload, |v, part| v.as_object()?.get(part))
-}
-
-/// [`lookup`] for a field the hit check relies on (visibility, the fixed filter). A dotted key
-/// that the payload holds both flat and nested is ambiguous: the store may have filtered on the
-/// other one, so the hit fails the search instead of being judged on either.
-fn checked<'v>(payload: &'v Value, key: &str) -> Result<Option<&'v Value>, &'static str> {
-    match (payload.get(key), key.contains('.')) {
-        (Some(_), true) if nested(payload, key).is_some() => {
-            Err("store hit holds a filtered field both flat and nested")
-        }
-        _ => Ok(lookup(payload, key)),
-    }
-}
-
-fn text_of(v: Option<&Value>) -> Option<String> {
-    match v? {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-/// Whether a returned value satisfies a term exactly. Numbers compare as numbers; a missing value
-/// or an array (which a store might match by element) never satisfies it.
-fn satisfies(t: &Checked, v: Option<&Value>) -> bool {
-    use super::filter::Op;
-    let Some(v) = v else { return false };
-    use std::cmp::Ordering::{Equal, Greater, Less};
-    let same = |want: &Value| match order(v, want) {
-        Some(o) => o == Equal,
-        None => v == want,
-    };
-    let num = |ok: &[std::cmp::Ordering]| order(v, t.value()).is_some_and(|o| ok.contains(&o));
-    match t.op {
-        Op::Eq => same(t.value()),
-        Op::In => t.values.iter().any(same),
-        Op::Gt => num(&[Greater]),
-        Op::Gte => num(&[Greater, Equal]),
-        Op::Lt => num(&[Less]),
-        Op::Lte => num(&[Less, Equal]),
-    }
-}
-
-/// How two numbers compare: exactly when both are integers (f64 would round past 2^53), as
-/// floats otherwise. `None` when either is not a number.
-fn order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    let int = |v: &Value| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from));
-    if !(a.is_number() && b.is_number()) {
-        return None;
-    }
-    match (int(a), int(b)) {
-        (Some(x), Some(y)) => Some(x.cmp(&y)),
-        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
-    }
-}
-
-/// One hit from a store payload. The document id is required. A hit outside the visibility
-/// filter (not public, and no grant for its document), the operator's fixed filter, or the app's
-/// `document_id` terms proves the store skipped a filter, and fails the search; this holds for
-/// `all_corpus` corpora too.
-pub fn hit(payload: &Value, text: Option<String>, score: f64, plan: &Plan<'_>) -> Result<Hit, &'static str> {
-    let f = &plan.corpus.fields;
-    let document_id = text_of(checked(payload, &f.document)?).ok_or("store hit has no document id")?;
-    if let Some((name, public, granted)) = plan.visibility() {
-        let open = checked(payload, name)?.and_then(Value::as_str) == Some(public);
-        if !open && !granted.contains(&document_id) {
-            return Err("store returned a document outside the visibility filter");
-        }
-    }
-    // The fixed filter comes first in `terms` (`search::search`).
-    let fixed = plan.corpus.fixed_filter.len();
-    for (i, t) in plan.terms.iter().enumerate() {
-        let ok = if t.name == "document_id" {
-            satisfies(t, Some(&Value::String(document_id.clone())))
-        } else if i < fixed {
-            satisfies(t, checked(payload, &t.key)?)
-        } else {
-            continue;
-        };
-        if !ok {
-            return Err("store returned a document outside the search filter");
-        }
-    }
-    let text = text.or_else(|| f.text.as_ref().and_then(|t| text_of(lookup(payload, t))));
-    let mut metadata = Map::new();
-    for m in &plan.corpus.metadata {
-        if let Some(v) = lookup(payload, &m.name).filter(|v| v.is_string() || v.is_number() || v.is_boolean())
-        {
-            metadata.insert(m.name.clone(), v.clone());
-        }
-    }
-    Ok(Hit {
-        text: text.unwrap_or_default(),
-        document_id,
-        title: f.title.as_ref().and_then(|t| text_of(lookup(payload, t))),
-        source: f.source.as_ref().and_then(|s| text_of(lookup(payload, s))),
-        chunk: None,
-        score,
-        metadata,
-    })
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -372,102 +262,5 @@ pub(crate) mod tests {
         .expect("terms");
         t.extend(filter::check(&app, &decl, "/filter").expect("app terms"));
         t
-    }
-
-    #[test]
-    fn hits_outside_the_visibility_filter_fail_the_search() {
-        let c = corpus("docs");
-        let granted = vec!["salary-bands".to_owned()];
-        let plan = Plan {
-            corpus: &c,
-            vector: &[0.0],
-            k: 3,
-            terms: &[],
-            restricted: &granted,
-        };
-        let public =
-            json!({ "doc_id": "guide", "body": "maps", "visibility": "corpus", "year": 2024, "secret": "x" });
-        let h = hit(&public, None, 0.5, &plan).expect("public");
-        assert_eq!((h.document_id.as_str(), h.text.as_str()), ("guide", "maps"));
-        assert_eq!(
-            h.metadata,
-            json!({ "year": 2024 }).as_object().cloned().expect("map"),
-            "declared metadata only"
-        );
-        let granted_hit = json!({ "doc_id": "salary-bands", "visibility": "restricted" });
-        assert!(hit(&granted_hit, None, 0.4, &plan).is_ok());
-        let leaked = json!({ "doc_id": "other", "visibility": "restricted" });
-        assert!(hit(&leaked, None, 0.4, &plan).is_err());
-        assert!(
-            hit(&json!({ "visibility": "corpus" }), None, 0.4, &plan).is_err(),
-            "no id"
-        );
-        assert_eq!(lookup(&json!({ "a": { "b": 1 } }), "a.b"), Some(&json!(1)));
-
-        // A dotted visibility field held both flat and nested is ambiguous: the hit fails.
-        let mut dotted = corpus("docs");
-        dotted.visibility = Visibility::Field {
-            name: "acl.vis".into(),
-            public: "corpus".into(),
-        };
-        let p = Plan {
-            corpus: &dotted,
-            ..plan
-        };
-        let nested_only = json!({ "doc_id": "guide", "acl": { "vis": "corpus" } });
-        assert!(hit(&nested_only, None, 0.5, &p).is_ok());
-        let both = json!({ "doc_id": "guide", "acl.vis": "corpus", "acl": { "vis": "restricted" } });
-        assert!(hit(&both, None, 0.5, &p).is_err(), "flat and nested");
-
-        // The fixed filter (team = field) and the app's document_id terms are checked too, on
-        // all_corpus corpora as well.
-        let mut open = corpus("docs");
-        open.visibility = Visibility::AllCorpus;
-        let mut t = terms(&open);
-        t.push(Checked {
-            name: "document_id".into(),
-            key: "doc_id".into(),
-            op: filter::Op::In,
-            values: vec![json!("guide")],
-        });
-        let plan = Plan {
-            corpus: &open,
-            vector: &[0.0],
-            k: 3,
-            terms: &t,
-            restricted: &[],
-        };
-        assert!(
-            hit(
-                &json!({ "doc_id": "guide", "team": "field", "year": 2024 }),
-                None,
-                0.5,
-                &plan
-            )
-            .is_ok()
-        );
-        // Integers compare exactly, past where f64 rounds.
-        let big = Checked {
-            name: "n".into(),
-            key: "n".into(),
-            op: filter::Op::Eq,
-            values: vec![json!(9_007_199_254_740_993_i64)],
-        };
-        assert!(!satisfies(&big, Some(&json!(9_007_199_254_740_992_i64))));
-        assert!(satisfies(&big, Some(&json!(9_007_199_254_740_993_i64))));
-        assert!(satisfies(
-            &Checked {
-                values: vec![json!(2.0)],
-                ..big.clone()
-            },
-            Some(&json!(2))
-        ));
-        for bad in [
-            json!({ "doc_id": "guide", "team": "ops" }),
-            json!({ "doc_id": "guide" }),
-            json!({ "doc_id": "other", "team": "field" }),
-        ] {
-            assert!(hit(&bad, None, 0.5, &plan).is_err(), "{bad}");
-        }
     }
 }

@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use super::{
     Hit,
     filter::{Checked, Kind, Op},
-    store::{self, Plan},
+    hit_check,
+    store::Plan,
 };
 
 /// A leaf. Weaviate refuses a value field that does not match the property's type, so the
@@ -101,7 +102,7 @@ pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
             let score = r["metadata"]["distance"]
                 .as_f64()
                 .ok_or("weaviate result has no distance")?;
-            store::hit(&r["properties"], None, score, p)
+            hit_check::hit(&r["properties"], None, score, p, hit_check::Keys::Literal)
         })
         .collect()
 }

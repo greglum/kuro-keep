@@ -211,7 +211,11 @@ A vector resource takes either the pgvector form (`database_url`, `schema`) or t
 - `embedding_*` and `dimension` record how the store's vectors were made. Every search checks
   them against the embedding resource before it reserves anything.
 - `fields`: payload keys for the document id (what document grants name), text, title and
-  source. Chroma takes no `text`: its stored document is the text. A dot reaches a nested key.
+  source. Chroma takes no `text`: its stored document is the text. For the fields the hit check
+  relies on (document id, visibility, fixed filter), a dot reaches a nested key on Qdrant,
+  OpenSearch, Elasticsearch and Vertex (`structData.` form); on Chroma, whose metadata is flat,
+  it is part of the key; an array or value along the path fails the search. Display fields
+  (text, title, source, metadata) read the flat key first, then the nested one.
 - `visibility`: `{"field": {"name", "public"}}` (a document whose field equals `public` is
   corpus-visible; any other needs a document grant), or `"all_corpus"` (every document in the
   collection is visible to anyone with the corpus grants; document grants have no effect).
@@ -225,9 +229,11 @@ A vector resource takes either the pgvector form (`database_url`, `schema`) or t
 The store must index the visibility and id fields for exact matches (Qdrant `keyword` payload
 index, OpenSearch and Elasticsearch `keyword` fields, Weaviate `text` with `field` tokenization,
 Milvus VARCHAR, Redis `TAG CASESENSITIVE`, Pinecone string metadata); an analyzed or tokenized text
-field would not match exactly. A field that the hit check reads (visibility or a fixed-filter
-field) with a `.` in its name fails the search when a hit holds both the flat key and the nested
-path, since the store may have filtered on the other one. The middleware does not ingest into stores: operators load collections with the
+field would not match exactly. A field that the hit check reads (the document id, visibility or a
+fixed-filter field) with a `.` in its name is read the way the store reads it: on Qdrant only as a
+nested path, so a hit holding a dotted key along the path fails the search; on OpenSearch and
+Elasticsearch in either spelling, failing the search when a hit holds more than one; on Chroma as
+one literal key ([SEARCH-STORES.md](SEARCH-STORES.md), "Dotted field names"). The middleware does not ingest into stores: operators load collections with the
 store's own tools. `GET /api/v1/admin/resources/{id}/corpora` lists a store resource's mapping
 (without counts); the server's `load-corpus` command refuses a store resource.
 

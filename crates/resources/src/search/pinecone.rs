@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use super::{
     Hit,
     filter::{Checked, Op},
-    store::{self, Plan},
+    hit_check,
+    store::Plan,
 };
 
 /// The API version every request pins (latest stable on 2026-10-30, docs/SEARCH-STORES.md).
@@ -73,7 +74,7 @@ pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
         .take(p.k as usize)
         .map(|m| {
             let score = m["score"].as_f64().ok_or("pinecone match has no score")?;
-            store::hit(&m["metadata"], None, score, p)
+            hit_check::hit(&m["metadata"], None, score, p, hit_check::Keys::Literal)
         })
         .collect()
 }

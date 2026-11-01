@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use super::{
     Hit,
     filter::{Checked, Op},
-    store::{self, Plan},
+    hit_check,
+    store::Plan,
 };
 
 fn condition(t: &Checked) -> Value {
@@ -58,7 +59,7 @@ pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
         .take(p.k as usize)
         .map(|pt| {
             let score = pt["score"].as_f64().ok_or("qdrant point has no score")?;
-            store::hit(&pt["payload"], None, score, p)
+            hit_check::hit(&pt["payload"], None, score, p, hit_check::Keys::Path)
         })
         .collect()
 }

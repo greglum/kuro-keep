@@ -1,0 +1,352 @@
+//! The check every store hit passes before it reaches the caller: the document id is read, and a
+//! hit outside the visibility filter, the operator's fixed filter or the app's `document_id` terms
+//! fails the search (a store that skipped a filter). Sources: docs/SEARCH.md, "Visibility".
+
+use serde_json::{Map, Value};
+
+use super::{Hit, filter::Checked, store::Plan};
+
+/// A value at `key` in `payload`: the flat key first, then a dotted path through objects.
+pub fn lookup<'v>(payload: &'v Value, key: &str) -> Option<&'v Value> {
+    payload.get(key).or_else(|| nested(payload, key))
+}
+
+fn nested<'v>(payload: &'v Value, key: &str) -> Option<&'v Value> {
+    key.split('.')
+        .try_fold(payload, |v, part| v.as_object()?.get(part))
+}
+
+/// How a store reads a dotted field name, for the fields the hit check relies on (document id,
+/// visibility, fixed-filter terms). SEARCH-STORES.md, "Dotted field names", has the sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keys {
+    /// A dot is a path through objects (Qdrant; Vertex's `structData.` form). A key that holds a
+    /// dot along that path is not the field the store filtered on, so the hit fails the search.
+    Path,
+    /// A dotted key and the object path are one indexed field (OpenSearch, Elasticsearch: dots
+    /// expand into objects). Either spelling is read; more than one fails the search, since the
+    /// store matched any of them.
+    Either,
+    /// A name is one literal key (Chroma's flat metadata, and the stores whose names take no dot).
+    Literal,
+}
+
+/// Each way `payload` spells the dotted `parts` (keys that join one or more parts, through
+/// objects), with whether it is the plain nested path. A spelling that reaches an array or a
+/// scalar before its last part is recorded as `None`: the store may index values under it
+/// (Elasticsearch flattens arrays of objects) that the check cannot read. Stops after two.
+fn spellings<'v>(payload: &'v Value, parts: &[&str], plain: bool, out: &mut Vec<(Option<&'v Value>, bool)>) {
+    let Some(o) = payload.as_object() else { return };
+    for j in 1..=parts.len() {
+        if out.len() >= 2 {
+            return;
+        }
+        if let Some(v) = o.get(&parts[..j].join(".")) {
+            match &parts[j..] {
+                [] => out.push((Some(v), plain && j == 1)),
+                rest if v.is_object() => spellings(v, rest, plain && j == 1, out),
+                _ => out.push((None, false)),
+            }
+        }
+    }
+}
+
+/// The value of a field the hit check relies on, read as the store reads `key`. A spelling the
+/// store did not filter on, or more than one it did, fails the search instead of being judged.
+fn checked<'v>(payload: &'v Value, key: &str, keys: Keys) -> Result<Option<&'v Value>, &'static str> {
+    if keys == Keys::Literal {
+        return Ok(payload.get(key));
+    }
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut found = Vec::new();
+    spellings(payload, &parts, true, &mut found);
+    match (keys, found.as_slice()) {
+        (_, []) => Ok(None),
+        (_, [(None, _)]) => Err("store hit holds a filtered field under an array or value"),
+        (Keys::Path, [(Some(v), true)]) | (Keys::Either, [(Some(v), _)]) => Ok(Some(*v)),
+        (Keys::Path, _) => Err("store hit holds a filtered field under a dotted key"),
+        _ => Err("store hit holds a filtered field both flat and nested"),
+    }
+}
+
+fn text_of(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Whether a returned value satisfies a term exactly. Numbers compare as numbers; a missing value
+/// or an array (which a store might match by element) never satisfies it.
+fn satisfies(t: &Checked, v: Option<&Value>) -> bool {
+    use super::filter::Op;
+    let Some(v) = v else { return false };
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let same = |want: &Value| match order(v, want) {
+        Some(o) => o == Equal,
+        None => v == want,
+    };
+    let num = |ok: &[std::cmp::Ordering]| order(v, t.value()).is_some_and(|o| ok.contains(&o));
+    match t.op {
+        Op::Eq => same(t.value()),
+        Op::In => t.values.iter().any(same),
+        Op::Gt => num(&[Greater]),
+        Op::Gte => num(&[Greater, Equal]),
+        Op::Lt => num(&[Less]),
+        Op::Lte => num(&[Less, Equal]),
+    }
+}
+
+/// How two numbers compare: exactly when both are integers (f64 would round past 2^53), as
+/// floats otherwise. `None` when either is not a number.
+fn order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    let int = |v: &Value| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from));
+    if !(a.is_number() && b.is_number()) {
+        return None;
+    }
+    match (int(a), int(b)) {
+        (Some(x), Some(y)) => Some(x.cmp(&y)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+
+/// One hit from a store payload. The document id is required. A hit outside the visibility
+/// filter (not public, and no grant for its document), the operator's fixed filter, or the app's
+/// `document_id` terms proves the store skipped a filter, and fails the search; this holds for
+/// `all_corpus` corpora too. `keys` is how the store reads a dotted name.
+pub fn hit(
+    payload: &Value,
+    text: Option<String>,
+    score: f64,
+    plan: &Plan<'_>,
+    keys: Keys,
+) -> Result<Hit, &'static str> {
+    let f = &plan.corpus.fields;
+    let document_id = text_of(checked(payload, &f.document, keys)?).ok_or("store hit has no document id")?;
+    if let Some((name, public, granted)) = plan.visibility() {
+        let open = checked(payload, name, keys)?.and_then(Value::as_str) == Some(public);
+        if !open && !granted.contains(&document_id) {
+            return Err("store returned a document outside the visibility filter");
+        }
+    }
+    // The fixed filter comes first in `terms` (`search::search`).
+    let fixed = plan.corpus.fixed_filter.len();
+    for (i, t) in plan.terms.iter().enumerate() {
+        let ok = if t.name == "document_id" {
+            satisfies(t, Some(&Value::String(document_id.clone())))
+        } else if i < fixed {
+            satisfies(t, checked(payload, &t.key, keys)?)
+        } else {
+            continue;
+        };
+        if !ok {
+            return Err("store returned a document outside the search filter");
+        }
+    }
+    let text = text.or_else(|| f.text.as_ref().and_then(|t| text_of(lookup(payload, t))));
+    let mut metadata = Map::new();
+    for m in &plan.corpus.metadata {
+        if let Some(v) = lookup(payload, &m.name).filter(|v| v.is_string() || v.is_number() || v.is_boolean())
+        {
+            metadata.insert(m.name.clone(), v.clone());
+        }
+    }
+    Ok(Hit {
+        text: text.unwrap_or_default(),
+        document_id,
+        title: f.title.as_ref().and_then(|t| text_of(lookup(payload, t))),
+        source: f.source.as_ref().and_then(|s| text_of(lookup(payload, s))),
+        chunk: None,
+        score,
+        metadata,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{
+        config::Visibility,
+        filter,
+        store::tests::{corpus, terms},
+    };
+    use serde_json::json;
+
+    #[test]
+    fn hits_outside_the_visibility_filter_fail_the_search() {
+        let c = corpus("docs");
+        let granted = vec!["salary-bands".to_owned()];
+        let plan = Plan {
+            corpus: &c,
+            vector: &[0.0],
+            k: 3,
+            terms: &[],
+            restricted: &granted,
+        };
+        let public =
+            json!({ "doc_id": "guide", "body": "maps", "visibility": "corpus", "year": 2024, "secret": "x" });
+        let h = hit(&public, None, 0.5, &plan, Keys::Path).expect("public");
+        assert_eq!((h.document_id.as_str(), h.text.as_str()), ("guide", "maps"));
+        assert_eq!(
+            h.metadata,
+            json!({ "year": 2024 }).as_object().cloned().expect("map"),
+            "declared metadata only"
+        );
+        let granted_hit = json!({ "doc_id": "salary-bands", "visibility": "restricted" });
+        assert!(hit(&granted_hit, None, 0.4, &plan, Keys::Path).is_ok());
+        let leaked = json!({ "doc_id": "other", "visibility": "restricted" });
+        assert!(hit(&leaked, None, 0.4, &plan, Keys::Path).is_err());
+        assert!(
+            hit(&json!({ "visibility": "corpus" }), None, 0.4, &plan, Keys::Path).is_err(),
+            "no id"
+        );
+        assert_eq!(lookup(&json!({ "a": { "b": 1 } }), "a.b"), Some(&json!(1)));
+
+        // The fixed filter (team = field) and the app's document_id terms are checked too, on
+        // all_corpus corpora as well.
+        let mut open = corpus("docs");
+        open.visibility = Visibility::AllCorpus;
+        let mut t = terms(&open);
+        t.push(Checked {
+            name: "document_id".into(),
+            key: "doc_id".into(),
+            op: filter::Op::In,
+            values: vec![json!("guide")],
+        });
+        let plan = Plan {
+            corpus: &open,
+            vector: &[0.0],
+            k: 3,
+            terms: &t,
+            restricted: &[],
+        };
+        assert!(
+            hit(
+                &json!({ "doc_id": "guide", "team": "field", "year": 2024 }),
+                None,
+                0.5,
+                &plan,
+                Keys::Path
+            )
+            .is_ok()
+        );
+        // Integers compare exactly, past where f64 rounds.
+        let big = Checked {
+            name: "n".into(),
+            key: "n".into(),
+            op: filter::Op::Eq,
+            values: vec![json!(9_007_199_254_740_993_i64)],
+        };
+        assert!(!satisfies(&big, Some(&json!(9_007_199_254_740_992_i64))));
+        assert!(satisfies(&big, Some(&json!(9_007_199_254_740_993_i64))));
+        assert!(satisfies(
+            &Checked {
+                values: vec![json!(2.0)],
+                ..big.clone()
+            },
+            Some(&json!(2))
+        ));
+        for bad in [
+            json!({ "doc_id": "guide", "team": "ops" }),
+            json!({ "doc_id": "guide" }),
+            json!({ "doc_id": "other", "team": "field" }),
+        ] {
+            assert!(hit(&bad, None, 0.5, &plan, Keys::Path).is_err(), "{bad}");
+        }
+    }
+
+    /// One row per payload shape: whether each store shape accepts it (Path for Qdrant and Vertex,
+    /// Either for OpenSearch and Elasticsearch, Literal for Chroma and the dot-free stores).
+    #[test]
+    fn dotted_fields_are_read_the_way_each_store_reads_them() {
+        let mut c = corpus("docs");
+        c.fields.document = "m.id".into();
+        c.visibility = Visibility::Field {
+            name: "acl.doc.vis".into(),
+            public: "corpus".into(),
+        };
+        let plan = Plan {
+            corpus: &c,
+            vector: &[0.0],
+            k: 3,
+            terms: &[],
+            restricted: &[],
+        };
+        let shapes = [Keys::Path, Keys::Either, Keys::Literal];
+        let rows = [
+            // [Path, Either, Literal]
+            (
+                json!({ "m": { "id": "g" }, "acl": { "doc": { "vis": "corpus" } } }),
+                [true, true, false],
+                "nested",
+            ),
+            (
+                json!({ "m.id": "g", "acl.doc.vis": "corpus" }),
+                [false, true, true],
+                "flat",
+            ),
+            (
+                json!({ "m": { "id": "g" }, "acl": { "doc.vis": "corpus" } }),
+                [false, true, false],
+                "partly dotted visibility",
+            ),
+            (
+                json!({ "m.id": "g", "acl": { "doc": { "vis": "corpus" } } }),
+                [false, true, false],
+                "flat id decoy",
+            ),
+            (
+                json!({ "m": { "id": "g" }, "acl": [{ "doc": { "vis": "restricted" } }], "acl.doc.vis": "corpus" }),
+                [false, false, false],
+                "flat public decoy beside an array on the path",
+            ),
+            (
+                json!({ "m": { "id": "g" }, "acl": [{ "doc": { "vis": "corpus" } }] }),
+                [false, false, false],
+                "array on the path",
+            ),
+            (
+                json!({ "m": { "id": "g" }, "acl.doc.vis": "corpus", "acl": { "doc": { "vis": "restricted" } } }),
+                [false, false, false],
+                "flat public decoy beside the real nested field",
+            ),
+            (
+                json!({ "m.id": "g", "acl.doc.vis": "corpus", "acl": { "doc": { "vis": "restricted" } } }),
+                [false, false, true],
+                "flat fields beside nested ones",
+            ),
+        ];
+        for (payload, want, why) in &rows {
+            for (keys, ok) in shapes.iter().zip(want) {
+                assert_eq!(
+                    hit(payload, None, 0.5, &plan, *keys).is_ok(),
+                    *ok,
+                    "{why}, {keys:?}"
+                );
+            }
+        }
+        // Bare names read the same on every shape.
+        let bare = corpus("docs");
+        let plan = Plan {
+            corpus: &bare,
+            ..plan
+        };
+        for (payload, ok) in [
+            (json!({ "doc_id": "guide", "visibility": "corpus" }), true),
+            (json!({ "doc_id": "guide", "visibility": "restricted" }), false),
+            (
+                json!({ "doc_id": "guide", "visibility": { "x": "corpus" } }),
+                false,
+            ),
+        ] {
+            for keys in shapes {
+                assert_eq!(
+                    hit(&payload, None, 0.5, &plan, keys).is_ok(),
+                    ok,
+                    "{payload}, {keys:?}"
+                );
+            }
+        }
+    }
+}

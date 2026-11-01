@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use super::{
     Hit,
     filter::{Checked, Op},
-    store::{self, Plan},
+    hit_check,
+    store::Plan,
 };
 
 const DEFAULT_TENANT: &str = "default_tenant";
@@ -92,7 +93,13 @@ pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
                 .and_then(Value::as_f64)
                 .ok_or("chroma hit has no distance")?;
             let text = docs.get(i).and_then(Value::as_str).map(str::to_owned);
-            store::hit(metas.get(i).unwrap_or(&Value::Null), text, score, p)
+            hit_check::hit(
+                metas.get(i).unwrap_or(&Value::Null),
+                text,
+                score,
+                p,
+                hit_check::Keys::Literal,
+            )
         })
         .collect()
 }

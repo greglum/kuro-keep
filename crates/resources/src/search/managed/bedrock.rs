@@ -17,7 +17,8 @@ use super::{Call, Failure, KnowledgeBase, sigv4, url_with, with_service_source};
 use crate::search::{
     Hit,
     filter::{Checked, Op},
-    store::{self, Plan},
+    hit_check,
+    store::Plan,
 };
 
 /// A knowledge base id: 10 letters or digits (the `Retrieve` reference's pattern).
@@ -133,7 +134,7 @@ pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
         .map(|r| {
             let score = r["score"].as_f64().ok_or("bedrock result has no score")?;
             let text = r["content"]["text"].as_str().map(str::to_owned);
-            let h = store::hit(&r["metadata"], text, score, p)?;
+            let h = hit_check::hit(&r["metadata"], text, score, p, hit_check::Keys::Literal)?;
             Ok(with_service_source(h, None, location(&r["location"])))
         })
         .collect()

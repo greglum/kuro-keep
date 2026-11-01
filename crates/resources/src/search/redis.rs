@@ -19,8 +19,9 @@ use serde_json::{Map, Value, json};
 use super::{
     Hit,
     filter::{Checked, Kind, Op},
+    hit_check,
     resp::{self, Reply},
-    store::{self, Plan, StoreWire, failed},
+    store::{Plan, StoreWire, failed},
 };
 use crate::{
     connection::{AuthKind, secrets},
@@ -181,7 +182,13 @@ pub fn hits(reply: &Reply, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
             .remove(SCORE)
             .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()))
             .ok_or("redis result has no distance")?;
-        out.push(store::hit(&Value::Object(payload), None, score, p)?);
+        out.push(hit_check::hit(
+            &Value::Object(payload),
+            None,
+            score,
+            p,
+            hit_check::Keys::Literal,
+        )?);
     }
     Ok(out)
 }
