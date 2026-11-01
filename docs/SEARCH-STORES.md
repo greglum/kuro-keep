@@ -126,13 +126,17 @@ verified live (below). Answer: `data[]` with `distance` and the output fields fl
   /advanced-concepts/dialects/, redis.io/docs/latest/commands/ft.search/ and /commands/auth/
   (fetched 2026-10-30).
 
-The Redis transport is the middleware's own (about 200 lines, `resp.rs`), not the `redis` crate.
+The Redis transport is the middleware's own (`resp.rs`, about 250 lines with its tests), not the `redis` crate.
 The crate (1.8.1, BSD-3-Clause) can take a caller-opened stream, but it reads replies without a
 size bound, so a byte-counting wrapper would be needed anyway; one command needs only a small
 RESP2 codec. `resp.rs` resolves the host, checks every address with the egress rules, connects to
 a checked address, adds TLS with rustls and the platform's roots for `rediss://`, and reads replies
 against the same cap as the HTTP stores (a bulk or array count past the remaining budget is
-refused before it is read; nesting is limited to four levels).
+refused before it is read; every parsed array element is also charged 32 bytes, about its size in
+memory, so a reply of many tiny elements cannot hold more than the cap; nesting is limited to four
+levels). Reply values are text: declared numbers and booleans are converted for the hit check, but
+the document id and visibility fields stay strings even when also declared as numbers, so a grant
+for `007` never matches a document `7`.
 
 **MongoDB Atlas Vector Search is deferred** (Greg, 2026-10-30). It has no HTTP query API (the Atlas Data API reached
 end of life on 2025-09-30), and the `mongodb` crate (3.9.1) resolves every host itself with the

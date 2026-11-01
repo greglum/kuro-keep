@@ -1,10 +1,12 @@
 //! Admission accounting: idempotency keys, estimates and the reservation transaction.
 //!
 //! Estimator: tokens = `input_tokens` + max_tokens (0 for embeddings). Cost uses the revision's
-//! pricing in micro-dollars per million tokens, rounded up. Estimates are holds, not invoices;
-//! settlement replaces them with provider-reported usage. An unresolved operation holds the
-//! most it can still be billed instead (`ledger::Terminal::unresolved`), from the request's byte
-//! bound (`request_input_bound`) and any usage reported before the end.
+//! pricing in micro-dollars per million tokens, rounded up, or a managed search's flat
+//! per-query price. Estimates are holds, not invoices; settlement replaces them with
+//! provider-reported usage. An unresolved token-priced operation holds the most it can still be
+//! billed instead (`ledger::Terminal::unresolved`), from the request's byte bound
+//! (`request_input_bound`) and any usage reported before the end; managed search retains its
+//! fixed per-query price.
 
 use kernel::{ApiError, ApiResult, Code, Kernel, sha256_hex};
 use sqlx::PgConnection;
@@ -178,6 +180,9 @@ pub struct Reserve<'a> {
     pub est_tokens: i64,
     pub pricing: Option<Pricing>,
     pub est_output: i64,
+    /// A fixed price for the whole operation (a managed search's per-query price), used instead
+    /// of token pricing.
+    pub flat_cost_micros: Option<i64>,
 }
 
 pub enum Reservation {
@@ -249,6 +254,7 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
     }
 
     let est_cost = match (cost_limit, r.pricing) {
+        _ if r.flat_cost_micros.is_some() => r.flat_cost_micros,
         (Some(_), None) => {
             return Err(ApiError::with_message(
                 Code::Unavailable,

@@ -1,4 +1,4 @@
-//! Vector stores reached through a search connection: Qdrant, OpenSearch k-NN, Elasticsearch kNN,
+//! Search connections, read at admission ([`resolve`]), and the vector stores reached through them: Qdrant, OpenSearch k-NN, Elasticsearch kNN,
 //! Chroma, Weaviate, Milvus and Pinecone over HTTP, and Redis over RESP (`redis`). The middleware embeds the query (an accounted `model.embed`); the store ranks.
 //! Each adapter builds one request from a [`Plan`] and reads hits from the answer.
 //!
@@ -43,19 +43,47 @@ pub struct StoreWire {
     pub(super) base_url: String,
     pub(super) auth: Auth,
     pub(super) reach: egress::Reach,
+    /// Azure AI Search's `api-version`.
+    pub(super) api_version: Option<String>,
+    /// Bedrock Knowledge Bases: the signing region.
+    pub(super) region: Option<String>,
 }
 
 /// Read the vector resource's connection: it exists, is a store, is enabled, and its endpoint
 /// passes the egress policy (with the https rule for credentials).
-pub async fn resolve(conn: &mut sqlx::PgConnection, id: &str) -> ApiResult<StoreWire> {
+/// `fixtures`: the server's `dev_fixture_providers`, which alone admits a loopback Bedrock
+/// Knowledge Bases endpoint.
+pub async fn resolve(conn: &mut sqlx::PgConnection, id: &str, fixtures: bool) -> ApiResult<StoreWire> {
     let row = connection::load(conn, id)
         .await?
         .ok_or_else(|| ApiError::internal("vector resource names a missing connection"))?;
     if !row.enabled || !row.protocol.is_store() {
         return Err(ApiError::new(Code::Unavailable));
     }
-    let base_url = row.base_url.clone().unwrap_or_default();
-    let credential = row.auth.0.kind != AuthKind::None;
+    // Bedrock Knowledge Bases: the region's endpoint unless the connection names one; every
+    // request is signed, so it counts as a credential (https off loopback).
+    let base_url = match (row.protocol, &row.base_url) {
+        (Protocol::BedrockKb, None) => match row.region.as_deref() {
+            Some(r) if crate::config::is_region(r) => {
+                format!("https://bedrock-agent-runtime.{r}.amazonaws.com")
+            }
+            _ => {
+                tracing::error!("stored bedrock_kb region fails validation");
+                return Err(ApiError::new(Code::Unavailable));
+            }
+        },
+        _ => row.base_url.clone().unwrap_or_default(),
+    };
+    // Signed headers carry the host role's session token: only Bedrock endpoints receive them.
+    if row.protocol == Protocol::BedrockKb {
+        let region = row.region.as_deref().unwrap_or("");
+        super::managed::bedrock::endpoint_ok(&base_url, region, fixtures).map_err(|cause| {
+            tracing::error!(cause, "stored bedrock_kb endpoint is not a bedrock endpoint");
+            ApiError::new(Code::Unavailable)
+                .fix("An operator must edit the connection's base_url to a Bedrock endpoint.")
+        })?;
+    }
+    let credential = row.auth.0.kind != AuthKind::None || row.protocol == Protocol::BedrockKb;
     if row.protocol == Protocol::Redis {
         egress::check_redis_url(&base_url, row.allow_private_network, credential).map_err(|e| {
             tracing::error!(cause = e.0, "stored redis endpoint fails the egress policy");
@@ -72,6 +100,8 @@ pub async fn resolve(conn: &mut sqlx::PgConnection, id: &str) -> ApiResult<Store
             allow_private: row.allow_private_network,
             private_only: false,
         },
+        api_version: row.api_version.clone(),
+        region: row.region.clone(),
     })
 }
 
@@ -278,7 +308,7 @@ fn order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 /// `all_corpus` corpora too.
 pub fn hit(payload: &Value, text: Option<String>, score: f64, plan: &Plan<'_>) -> Result<Hit, &'static str> {
     let f = &plan.corpus.fields;
-    let document_id = text_of(lookup(payload, &f.document)).ok_or("store hit has no document id")?;
+    let document_id = text_of(checked(payload, &f.document)?).ok_or("store hit has no document id")?;
     if let Some((name, public, granted)) = plan.visibility() {
         let open = checked(payload, name)?.and_then(Value::as_str) == Some(public);
         if !open && !granted.contains(&document_id) {

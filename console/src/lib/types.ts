@@ -95,7 +95,18 @@ export function credentialsOf(r: Resource): [string, CredentialView][] {
 }
 
 /** Search stores, reached by search resources (`search.query`), never by model resources. */
-export type StoreProtocol = 'qdrant' | 'opensearch' | 'elasticsearch' | 'chroma' | 'weaviate' | 'milvus' | 'pinecone' | 'redis';
+export type StoreProtocol =
+  | 'qdrant'
+  | 'opensearch'
+  | 'elasticsearch'
+  | 'chroma'
+  | 'weaviate'
+  | 'milvus'
+  | 'pinecone'
+  | 'redis'
+  | 'azure_ai_search'
+  | 'bedrock_kb'
+  | 'vertex_ai_search';
 export const STORE_PROTOCOLS: StoreProtocol[] = [
   'qdrant',
   'opensearch',
@@ -105,6 +116,9 @@ export const STORE_PROTOCOLS: StoreProtocol[] = [
   'milvus',
   'pinecone',
   'redis',
+  'azure_ai_search',
+  'bedrock_kb',
+  'vertex_ai_search',
 ];
 export type ConnectionProtocol = 'openai_compatible' | 'bedrock' | 'anthropic' | 'gemini' | 'cohere' | StoreProtocol;
 export type ConnectionPreset =

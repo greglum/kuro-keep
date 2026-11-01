@@ -88,9 +88,14 @@ pub struct VectorConfig {
     /// Schema holding `corpora`, `documents` and `chunks` (see deploy/local/seed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
-    /// A search connection (`qdrant`, `opensearch`, `elasticsearch` or `chroma`).
+    /// A search connection: a vector store or a managed retrieval service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// Managed retrieval: the price of one query in micro-dollars, reserved and settled against
+    /// the app's allowance (0 for a service billed by capacity). Required on a managed
+    /// connection, refused elsewhere (`search::config::check_for`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub micros_per_query: Option<i64>,
     /// How each corpus maps onto the store's collections or indexes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corpora: Vec<crate::search::config::StoreCorpus>,

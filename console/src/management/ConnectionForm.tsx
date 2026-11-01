@@ -307,6 +307,11 @@ function EndpointFields({ spec, existing, formId }: { spec: PresetSpec; existing
             <small id={`${formId}-version`}>
               Sent as the <code>anthropic-version</code> header. Leave empty for {spec.defaultApiVersion ?? '2023-06-01'}.
             </small>
+          ) : spec.protocol === 'azure_ai_search' ? (
+            <small id={`${formId}-version`}>
+              Sent as <code>api-version</code> on search requests. Leave empty for {spec.defaultApiVersion}. Use a dated search
+              API version supported by the service.
+            </small>
           ) : (
             <small id={`${formId}-version`}>
               A URL with <code>/openai/deployments/</code> needs a dated version such as 2024-10-21. A URL ending in{' '}
@@ -327,9 +332,11 @@ function EndpointFields({ spec, existing, formId }: { spec: PresetSpec; existing
       <p id={`${formId}-private`} class="small">
         For servers on this machine or a private network, over http or https. Link-local and cloud metadata addresses are always
         refused.{' '}
-        {spec.protocol === 'openai_compatible'
-          ? 'Models on a private connection without a key may be unpriced; a key or a public address means they need pricing.'
-          : 'Models on this provider always need pricing.'}
+        {spec.protocol === 'azure_ai_search' || spec.protocol === 'bedrock_kb' || spec.protocol === 'vertex_ai_search'
+          ? 'Managed search resources need a reviewed per-query cost bound. Account for hosting, indexing and storage costs separately.'
+          : spec.protocol === 'openai_compatible'
+            ? 'Models on a private connection without a key may be unpriced; a key or a public address means they need pricing.'
+            : 'Models on this provider always need pricing.'}
       </p>
     </>
   );

@@ -235,22 +235,28 @@ pub async fn reconcile(
         ));
     }
     let mut tx = db.begin().await?;
-    // Settling a priced model without a stated cost derives it from the recorded revision's
-    // pricing, so a reconciled obligation never counts as free against a cost limit.
+    // Settling a priced operation without a stated cost derives it: a model from the recorded
+    // revision's token pricing, a managed search from its `micros_per_query`, anything else from
+    // the reservation's own estimate. A reconciled obligation never counts as free against a cost
+    // limit or the deployment ceiling.
     let mut cost = b.cost_micros;
     if b.to == "settled" && cost.is_none() {
-        let row: Option<(String, i32)> = sqlx::query_as(
-            "SELECT resource_id, resource_revision FROM paid_operations WHERE request_id = $1 FOR UPDATE",
+        let row: Option<(String, i32, Option<i64>)> = sqlx::query_as(
+            "SELECT resource_id, resource_revision, est_cost_micros FROM paid_operations
+              WHERE request_id = $1 FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((resource, revision)) = row
-            && let (_, ResourceConfig::Model(m), _) = load_revision(&mut tx, &resource, revision).await?
-            && let Some(p) = m.pricing
-        {
+        if let Some((resource, revision, estimate)) = row {
             let (input, output) = (b.input_tokens.unwrap_or(0), b.output_tokens.unwrap_or(0));
-            cost = Some(cost_micros(&p, input, output));
+            cost = match load_revision(&mut tx, &resource, revision).await?.1 {
+                ResourceConfig::Model(m) if m.pricing.is_some() => {
+                    m.pricing.map(|p| cost_micros(&p, input, output))
+                }
+                ResourceConfig::Vector(v) if v.micros_per_query.is_some() => v.micros_per_query,
+                _ => estimate,
+            };
         }
     }
     let changed = sqlx::query(

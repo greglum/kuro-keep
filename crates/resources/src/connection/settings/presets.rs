@@ -139,6 +139,25 @@ pub(super) fn rules(p: Preset) -> PresetRules {
             auth: &[None, Basic],
             ..store(base)
         },
+        // Managed retrieval (`search/managed/`). Azure: an admin or query key in `api-key`, or a
+        // Microsoft Entra token as a static bearer secret, like Vertex AI's.
+        Preset::AzureAiSearch => PresetRules {
+            protocol: Protocol::AzureAiSearch,
+            auth: &[ApiKeyHeader, Bearer],
+            default_header: Some("api-key"),
+            ..store(base)
+        },
+        // Signed with the host role's credentials; no secret.
+        Preset::BedrockKb => PresetRules {
+            protocol: Protocol::BedrockKb,
+            auth: &[None],
+            ..store(base)
+        },
+        Preset::VertexAiSearch => PresetRules {
+            protocol: Protocol::VertexAiSearch,
+            auth: &[Bearer],
+            ..store(base)
+        },
     }
 }
 
@@ -203,6 +222,61 @@ pub(super) fn check_vertex(base_url: &str) -> Result<(), ApiError> {
     } else {
         Err(ApiError::validation(
             "vertex_ai base_url must be https://{host}/v1/projects/{project}/locations/{location}",
+        ))
+    }
+}
+
+/// A segment of a resource path: 1-63 lowercase letters, digits, `-` or `_`.
+fn is_path_id(s: &str) -> bool {
+    (1..=63).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+}
+
+fn url_path(base_url: &str) -> Option<String> {
+    url::Url::parse(base_url)
+        .ok()
+        .filter(|u| u.query().is_none() && u.fragment().is_none())
+        .map(|u| u.path().trim_end_matches('/').to_owned())
+}
+
+/// Azure AI Search: the service endpoint (`https://{service}.search.windows.net`, no path) and a
+/// dated `api_version` (`YYYY-MM-DD` or `YYYY-MM-DD-preview`).
+pub(super) fn check_azure_search(base_url: &str, api_version: &str) -> Result<(), ApiError> {
+    let (date, rest) = api_version.split_at_checked(10).unwrap_or((api_version, "x"));
+    let dated = date.char_indices().all(|(i, c)| {
+        if i == 4 || i == 7 {
+            c == '-'
+        } else {
+            c.is_ascii_digit()
+        }
+    }) && (rest.is_empty() || rest == "-preview");
+    if !dated {
+        return Err(ApiError::validation(
+            "azure_ai_search needs a dated api_version (YYYY-MM-DD or YYYY-MM-DD-preview)",
+        ));
+    }
+    if url_path(base_url).as_deref() != Some("") {
+        return Err(ApiError::validation(
+            "azure_ai_search base_url is the service endpoint, https://{service}.search.windows.net, with no path",
+        ));
+    }
+    Ok(())
+}
+
+/// Vertex AI Search: the engine the corpora's serving configs belong to,
+/// `https://{host}/v1/projects/{project}/locations/{location}/collections/{collection}/engines/{engine}`.
+/// The adapter appends `/servingConfigs/{collection}:search`.
+pub(super) fn check_vertex_search(base_url: &str) -> Result<(), ApiError> {
+    let path = url_path(base_url).unwrap_or_default();
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let ok = matches!(segs.as_slice(), ["v1", "projects", p, "locations", l, "collections", c, "engines", e]
+        if [p, l, c, e].iter().all(|s| is_path_id(s)));
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::validation(
+            "vertex_ai_search base_url must be https://{host}/v1/projects/{project}/locations/{location}/collections/{collection}/engines/{engine}",
         ))
     }
 }
@@ -323,6 +397,43 @@ mod tests {
         r.base_url = Some("redis://cache.internal:6379".into());
         r.allow_private_network = true;
         assert!(r.normalize().is_err(), "AUTH needs rediss");
+
+        let mut a = store(
+            Protocol::AzureAiSearch,
+            Preset::AzureAiSearch,
+            key(AuthKind::ApiKeyHeader),
+        );
+        a.normalize().expect("azure ai search");
+        assert_eq!(
+            (a.auth.header.as_deref(), a.api_version.as_deref()),
+            (Some("api-key"), Some(crate::search::managed::azure::API_VERSION))
+        );
+        for (url, version) in [
+            ("https://search.example.com/indexes", "2026-04-01"),
+            ("https://search.example.com", "latest"),
+        ] {
+            a.base_url = Some(url.into());
+            a.api_version = Some(version.into());
+            assert!(a.normalize().is_err(), "{url} {version}");
+        }
+        let mut b = store(Protocol::BedrockKb, Preset::BedrockKb, Auth::default());
+        b.base_url = None;
+        assert!(b.normalize().is_err(), "bedrock_kb needs a region");
+        b.region = Some("us-west-2".into());
+        b.normalize().expect("bedrock_kb");
+        b.base_url = Some("http://10.0.0.5".into());
+        b.allow_private_network = true;
+        assert!(b.normalize().is_err(), "signed requests need https off loopback");
+        let mut v = store(
+            Protocol::VertexAiSearch,
+            Preset::VertexAiSearch,
+            key(AuthKind::Bearer),
+        );
+        assert!(v.normalize().is_err(), "vertex_ai_search names the engine");
+        v.base_url = Some(
+            "https://discoveryengine.googleapis.com/v1/projects/p-1/locations/global/collections/default_collection/engines/handbook_app".into(),
+        );
+        v.normalize().expect("vertex_ai_search");
         let mut plain = store(Protocol::Opensearch, Preset::Opensearch, key(AuthKind::Basic));
         plain.base_url = Some("http://search.internal:9200".into());
         plain.allow_private_network = true;

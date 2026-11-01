@@ -93,7 +93,10 @@ refuses an unknown key, an undeclared filter field and an op the field does not 
 ## Search resources
 
 Vector resources carry one entry, `search.query`: its options, `tier`, `adapter` and the filter ops
-per field type. Each corpus lists its own filter fields. Contract: [SEARCH.md](SEARCH.md).
+per field type. `tier` is `vector` (the middleware embeds the query) or `managed` (Azure AI Search,
+Bedrock Knowledge Bases, Vertex AI Search rank the query text); managed entries cap `k` at 100 and,
+on Bedrock, the query at 20,000 characters. Each corpus lists its own filter fields. Contract:
+[SEARCH.md](SEARCH.md); managed wire details: [SEARCH-MANAGED.md](SEARCH-MANAGED.md).
 
 ## Provider options on `model.generate`
 

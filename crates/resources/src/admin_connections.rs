@@ -135,6 +135,7 @@ pub async fn create(
             allow_private_network: b.allow_private_network,
         };
         s.normalize()?;
+        s.check_deployment(state.kernel.config.dev_fixture_providers)?;
         check_secret(&state, &s.auth).await?;
         let mut tx = db.begin().await?;
         let sql = format!(
@@ -247,6 +248,7 @@ pub async fn patch(
         let reach = b.base_url.is_some() || b.auth.is_some() || b.allow_private_network.is_some();
         if settings || reach {
             s.normalize()?;
+            s.check_deployment(state.kernel.config.dev_fixture_providers)?;
             check_secret(&state, &s.auth).await?;
         }
         // Going public (the flag, or an endpoint that is or resolves to a public address) or

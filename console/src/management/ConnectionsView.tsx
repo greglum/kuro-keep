@@ -1,5 +1,5 @@
 /**
- * Connections at `#/resources/connections[/id]`: how model resources reach a provider. The list
+ * Connections at `#/resources/connections[/id]`: how resources reach a provider. The list
  * shows each connection's provider, endpoint and key reference; a connection's page shows its
  * settings, edits them, turns it on or off, and lists the resources that use it. Keys appear
  * only as `{ref, set}`.
@@ -16,15 +16,16 @@ import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { ConnectionForm } from './ConnectionForm.tsx';
 import { AUTH_LABELS, presetOf } from './connectionPresets.ts';
-import { connectionHref, modelSettings, resourceHref } from './catalog.ts';
+import { connectionHref, resourceHref } from './catalog.ts';
 
 export function ConnectionsView({ id, nav }: { id: string | undefined; nav: ComponentChildren }) {
   return id ? <ConnectionDetail key={id} id={id} /> : <ConnectionList nav={nav} />;
 }
 
-const endpoint = (c: Connection) => (c.protocol === 'bedrock' ? c.region : c.base_url);
+const endpoint = (c: Connection) => c.base_url ?? (presetOf(c).regionOnly ? c.region : undefined);
 
 function KeyRef({ c }: { c: Connection }) {
+  if (presetOf(c).regionOnly) return <span>Server host role</span>;
   const s = c.auth.secret;
   if (c.auth.kind === 'none' || !s) return <span class="dim">No key</span>;
   return (
@@ -44,7 +45,7 @@ function ConnectionList({ nav }: { nav: ComponentChildren }) {
   return (
     <Page
       title="Connections"
-      intro={<p>How model resources reach a provider: endpoint or region, and where the server reads the key.</p>}
+      intro={<p>How resources reach a provider: endpoint or region, and where the server reads the key.</p>}
     >
       {nav}
       <Section title="Registered" panel={false}>
@@ -52,7 +53,7 @@ function ConnectionList({ nav }: { nav: ComponentChildren }) {
           {(page) =>
             page.items.length === 0 ? (
               <Empty>
-                <p>No connections yet. Add one below, then point model resources at it.</p>
+                <p>No connections yet. Add one below, then point a resource at it.</p>
               </Empty>
             ) : (
               <DataTable
@@ -99,7 +100,7 @@ function ConnectionDetail({ id }: { id: string }) {
       requestAll<Resource>('/admin/resources', { signal }),
     ]);
     const connection = c.data.items.find((x) => x.id === id);
-    const resources = r.data.items.filter((x) => modelSettings(x).connection === id);
+    const resources = r.data.items.filter((x) => x.config?.['connection'] === id);
     return { data: { connection, resources } as Detail, requestId: c.requestId };
   });
   const back = { href: href('resources', 'connections'), label: 'Connections' };
@@ -128,7 +129,10 @@ function ConnectionDetail({ id }: { id: string }) {
       <Section title="Resources using it" panel={false}>
         {resources.length === 0 ? (
           <Empty>
-            <p>No resources use this connection yet. Choose it when you add a language or embedding model.</p>
+            <p>
+              No resources use this connection yet. Choose it when you add{' '}
+              {presetOf(c).search ? 'a search resource' : 'a model resource'}.
+            </p>
           </Empty>
         ) : (
           <ul class="rows rows-panel">
@@ -171,7 +175,7 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
           </dd>
         </div>
         <div>
-          <dt>{c.protocol === 'bedrock' ? 'Region' : 'Base URL'}</dt>
+          <dt>{spec.regionOnly && !c.base_url ? 'Region' : 'Base URL'}</dt>
           <dd>
             <code>{endpoint(c) ?? ''}</code>
           </dd>
@@ -184,26 +188,40 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
             </dd>
           </div>
         )}
-        {c.protocol !== 'bedrock' && (
-          <>
-            <div>
-              <dt>Key</dt>
-              <dd>
-                {c.auth.kind === 'none' ? null : <span>{AUTH_LABELS[c.auth.kind]}: </span>}
-                <KeyRef c={c} />
-                {c.auth.kind === 'api_key_header' && c.auth.header && (
-                  <span class="dim">
-                    {' '}
-                    in <code>{c.auth.header}</code>
-                  </span>
-                )}
-              </dd>
-            </div>
-            <div>
-              <dt>Network</dt>
-              <dd>{c.allow_private_network ? 'Private addresses allowed' : 'Public https only'}</dd>
-            </div>
-          </>
+        {spec.regionOnly && c.base_url && (
+          <div>
+            <dt>Region</dt>
+            <dd>
+              <code>{c.region}</code>
+            </dd>
+          </div>
+        )}
+        {spec.regionOnly && (
+          <div>
+            <dt>Credentials</dt>
+            <dd>Server host role</dd>
+          </div>
+        )}
+        {!spec.regionOnly && (
+          <div>
+            <dt>Key</dt>
+            <dd>
+              {c.auth.kind === 'none' ? null : <span>{AUTH_LABELS[c.auth.kind]}: </span>}
+              <KeyRef c={c} />
+              {c.auth.kind === 'api_key_header' && c.auth.header && (
+                <span class="dim">
+                  {' '}
+                  in <code>{c.auth.header}</code>
+                </span>
+              )}
+            </dd>
+          </div>
+        )}
+        {(!spec.regionOnly || c.base_url) && (
+          <div>
+            <dt>Network</dt>
+            <dd>{c.allow_private_network ? 'Private addresses allowed' : 'Public https only'}</dd>
+          </div>
         )}
         <div>
           <dt>Status</dt>

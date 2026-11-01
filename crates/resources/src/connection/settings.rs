@@ -30,10 +30,14 @@ pub enum Protocol {
     Pinecone,
     /// Redis query engine (Redis 8, Redis Stack): RESP over TCP, not HTTP (`search/redis.rs`).
     Redis,
+    /// Managed retrieval (`search.query` only; `search/managed/`): the service ranks.
+    AzureAiSearch,
+    BedrockKb,
+    VertexAiSearch,
 }
 
 impl Protocol {
-    /// A vector store reached over HTTP: serves `search.query`, never a model capability.
+    /// A search connection (a vector store or a managed service): serves `search.query`, never a model capability.
     pub fn is_store(self) -> bool {
         matches!(
             self,
@@ -45,7 +49,13 @@ impl Protocol {
                 | Self::Milvus
                 | Self::Pinecone
                 | Self::Redis
-        )
+        ) || self.is_managed()
+    }
+
+    /// A managed retrieval service: it ranks and owns its index, and the middleware sends the
+    /// query text instead of a query embedding.
+    pub fn is_managed(self) -> bool {
+        matches!(self, Self::AzureAiSearch | Self::BedrockKb | Self::VertexAiSearch)
     }
 }
 
@@ -71,6 +81,9 @@ pub enum Preset {
     Milvus,
     Pinecone,
     Redis,
+    AzureAiSearch,
+    BedrockKb,
+    VertexAiSearch,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,7 +121,8 @@ pub struct Settings {
     pub preset: Option<Preset>,
     pub base_url: Option<String>,
     pub region: Option<String>,
-    /// Sent as the `api-version` query parameter (Azure OpenAI's dated API).
+    /// Sent as the `api-version` query parameter (Azure OpenAI's and Azure AI Search's dated
+    /// APIs), or as Anthropic's `anthropic-version` header.
     pub api_version: Option<String>,
     pub auth: Auth,
     pub allow_private_network: bool,
@@ -168,16 +182,46 @@ impl Settings {
         if self.protocol == Protocol::Anthropic && self.api_version.is_none() {
             self.api_version = Some(crate::model::anthropic::DEFAULT_VERSION.to_owned());
         }
+        if self.protocol == Protocol::AzureAiSearch && self.api_version.is_none() {
+            self.api_version = Some(crate::search::managed::azure::API_VERSION.to_owned());
+        }
         self.validate_auth()?;
+        let region_ok = |r: Option<&str>| {
+            r.is_some_and(|r| {
+                !r.is_empty()
+                    && r.len() <= 32
+                    && r.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            })
+        };
         match self.protocol {
+            // Signed with the host role's credentials (SigV4) at the region's
+            // `bedrock-agent-runtime` endpoint, or at `base_url` (a VPC endpoint or a test double).
+            Protocol::BedrockKb => {
+                if !region_ok(self.region.as_deref()) {
+                    return Err(bad("bedrock_kb needs a region"));
+                }
+                if self.api_version.is_some() || self.auth.kind != AuthKind::None {
+                    return Err(bad(
+                        "bedrock_kb takes a region and an optional base_url; credentials come from the host role",
+                    ));
+                }
+                match self.base_url.as_deref() {
+                    Some(raw) => {
+                        egress::check_url(raw, self.allow_private_network, true).map_err(|e| bad(e.0))?;
+                        // A loopback test double also needs `dev_fixture_providers`, checked by
+                        // the caller (`Settings::check_deployment`) and at every search.
+                        let region = self.region.as_deref().unwrap_or("");
+                        crate::search::managed::bedrock::endpoint_ok(raw, region, true).map_err(bad)?;
+                    }
+                    None if self.allow_private_network => {
+                        return Err(bad("bedrock_kb takes allow_private_network only with a base_url"));
+                    }
+                    None => {}
+                }
+            }
             Protocol::Bedrock => {
-                let region = self.region.as_deref().unwrap_or("");
-                let ok = !region.is_empty()
-                    && region.len() <= 32
-                    && region
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-                if !ok {
+                if !region_ok(self.region.as_deref()) {
                     return Err(bad("bedrock needs a region"));
                 }
                 if self.base_url.is_some() || self.api_version.is_some() || self.auth.kind != AuthKind::None {
@@ -225,9 +269,14 @@ impl Settings {
             return Err(bad("gemini needs the gemini_api or vertex_ai preset"));
         }
         if self.api_version.is_some()
-            && !matches!(self.protocol, Protocol::OpenaiCompatible | Protocol::Anthropic)
+            && !matches!(
+                self.protocol,
+                Protocol::OpenaiCompatible | Protocol::Anthropic | Protocol::AzureAiSearch
+            )
         {
-            return Err(bad("api_version applies to openai_compatible and anthropic only"));
+            return Err(bad(
+                "api_version applies to openai_compatible, anthropic and azure_ai_search only",
+            ));
         }
         if let Some(v) = &self.api_version
             && (v.is_empty() || v.len() > 40 || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
@@ -239,6 +288,23 @@ impl Settings {
             Some(Preset::AzureOpenai) => super::azure::check(base_url, self.api_version.as_deref())?,
             Some(Preset::VertexAi) => presets::check_vertex(base_url)?,
             _ => {}
+        }
+        match self.protocol {
+            Protocol::AzureAiSearch => {
+                presets::check_azure_search(base_url, self.api_version.as_deref().unwrap_or(""))?;
+            }
+            Protocol::VertexAiSearch => presets::check_vertex_search(base_url)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Rules that depend on the server config, run after [`Settings::normalize`] on save: a
+    /// loopback Bedrock Knowledge Bases endpoint needs `dev_fixture_providers`.
+    pub fn check_deployment(&self, fixtures: bool) -> Result<(), ApiError> {
+        if let (Protocol::BedrockKb, Some(raw)) = (self.protocol, self.base_url.as_deref()) {
+            let region = self.region.as_deref().unwrap_or("");
+            crate::search::managed::bedrock::endpoint_ok(raw, region, fixtures).map_err(bad)?;
         }
         Ok(())
     }

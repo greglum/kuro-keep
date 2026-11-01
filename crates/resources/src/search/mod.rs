@@ -5,14 +5,18 @@
 //!
 //! Both need the operation's three grants plus app and user corpus grants; restricted documents
 //! need a user document grant, enforced by the store before ranking (pgvector's SQL `WHERE`, a
-//! store's query filter: `store`). The query embedding is an accounted `model.embed` on the
-//! corpus's embedding resource, charged to the app's budget, so the app and user also need
-//! `model.embed` grants on that resource. Queries, vectors and document text are never logged.
+//! store's query filter: `store`, a managed service's filter: `managed`). On the vector tier
+//! (`vector_tier`) the query embedding is an accounted `model.embed` on the corpus's embedding
+//! resource, charged to the app's budget, so the app and user also need `model.embed` grants on
+//! that resource. On the managed tier the service gets the query text, and the resource's
+//! per-query price is reserved and settled instead. Queries, vectors and document text are never
+//! logged.
 
 pub mod chroma;
 pub mod config;
 pub mod elastic;
 pub mod filter;
+pub mod managed;
 pub mod milvus;
 pub mod pgvector;
 pub mod pinecone;
@@ -20,6 +24,7 @@ pub mod qdrant;
 mod redis;
 mod resp;
 pub mod store;
+mod vector_tier;
 pub mod view;
 pub mod weaviate;
 
@@ -34,23 +39,18 @@ use kernel::{
     ApiError, ApiResult, Code, PathArgs,
     authz::Operation,
     context::{AppSession, RequestCtx},
-    sha256_hex,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    accounting::text_tokens,
     body::Keys,
-    config::{ModelConfig, ResourceConfig},
-    embed,
-    model::EmbedPurpose,
-    paid::{self, Spec},
+    config::ResourceConfig,
+    paid,
     requests::{self, Ask},
     state::{Client, State},
 };
 use filter::{Checked, Op, Term};
-use pgvector::CorpusMeta;
 
 /// One ranked chunk, in the store's order.
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +118,8 @@ struct Found {
     corpus: String,
     k: u32,
     hits: Vec<Hit>,
+    /// `vector` (the middleware embeds the query) or `managed` (the service ranks the text).
+    tier: &'static str,
     adapter: &'static str,
     score_order: &'static str,
     all_corpus: bool,
@@ -154,7 +156,7 @@ pub async fn query(
             "corpus": f.corpus,
             "results": results,
             "trace": {
-                "tier": "vector",
+                "tier": f.tier,
                 "adapter": f.adapter,
                 "score_order": f.score_order,
                 "visibility": if f.all_corpus { "all_corpus" } else { "filtered_before_ranking" },
@@ -235,23 +237,6 @@ async fn respond(
     }
 }
 
-/// The embedding resource's revision must match what the corpus was embedded with.
-fn compatible(meta: &CorpusMeta, m: &ModelConfig) -> ApiResult<()> {
-    let ok = m.embed.as_ref().is_some_and(|e| {
-        e.model == meta.embedding_model
-            && e.version == meta.model_version
-            && i64::from(e.dimensions) == i64::from(meta.dimension)
-    });
-    if ok {
-        Ok(())
-    } else {
-        Err(ApiError::with_message(
-            Code::UnsupportedCapability,
-            "The corpus embeddings do not match the embedding resource's model, version or dimension.",
-        ))
-    }
-}
-
 /// Where one corpus lives once the grants passed.
 enum Target {
     Pgvector {
@@ -320,7 +305,7 @@ async fn search(
     .await?;
     // A store connection is read here, before anything is reserved: disabled is `503`.
     let store_wire = match &vcfg.connection {
-        Some(id) => Some(store::resolve(&mut tx, id).await?),
+        Some(id) => Some(store::resolve(&mut tx, id, state.kernel.config.dev_fixture_providers).await?),
         None => None,
     };
     tx.commit().await?;
@@ -335,7 +320,11 @@ async fn search(
                 .await?
                 .ok_or_else(|| ApiError::new(Code::NotFound))?;
             let schema = schema.to_owned();
-            (Target::Pgvector { pool, schema }, meta, pgvector::declared())
+            (
+                Target::Pgvector { pool, schema },
+                Some(meta),
+                pgvector::declared(),
+            )
         }
         (None, Some(wire)) => {
             if ask.op == Operation::VectorSearch {
@@ -348,13 +337,12 @@ async fn search(
                 .find(|c| c.id == b.corpus)
                 .cloned()
                 .ok_or_else(|| ApiError::new(Code::NotFound))?;
-            let meta = CorpusMeta {
-                embedding_resource: corpus.embedding_resource.clone(),
-                embedding_model: corpus.embedding_model.clone(),
-                model_version: corpus.model_version.clone(),
-                dimension: i32::try_from(corpus.dimension).unwrap_or(i32::MAX),
-            };
             let declared = config::declared(&corpus);
+            // A managed service embeds (or not) itself: no query embedding, no meta.
+            let meta = match wire.protocol.is_managed() {
+                true => None,
+                false => Some(vector_tier::store_meta(&corpus)?),
+            };
             let corpus = Box::new(corpus);
             (Target::Store { wire, corpus }, meta, declared)
         }
@@ -363,7 +351,8 @@ async fn search(
     let max_k = vcfg
         .max_matches
         .unwrap_or(limits.vector_max_matches)
-        .min(limits.vector_max_matches);
+        .min(limits.vector_max_matches)
+        .min(if meta.is_none() { managed::MAX_K } else { u32::MAX });
     if b.k == 0 || b.k > max_k {
         return Err(ApiError::validation(format!("k must be 1-{max_k}"))
             .field("/k")
@@ -396,95 +385,41 @@ async fn search(
         terms.splice(0..0, fixed);
     }
 
-    // The query embedding is authorized as `model.embed` for this app and user, and checked
-    // against the corpus before anything is reserved.
-    let mut tx = db.begin().await?;
-    let spec = Spec {
-        resource: &meta.embedding_resource,
-        op: Operation::ModelEmbed,
-        input_hash: sha256_hex(format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            ask.op.as_str(),
-            ask.resource,
-            b.corpus,
-            b.k,
-            json!(filter_key),
-            b.query
-        )),
-        input_tokens: text_tokens([b.query.as_str()]),
-        max_tokens: 0,
-    };
-    let paid = paid::reserve_in(
-        &mut tx,
-        state,
-        ask,
-        &key,
-        spec,
-        |m, _| compatible(&meta, m),
-        queue,
-    )
-    .await?;
-    tx.commit().await?;
-    let ticket = match paid.ticket(db, ask.ctx.id).await {
-        Ok(t) => t,
-        Err(duplicate) => return Ok(Err(duplicate)),
-    };
-    let id = ticket.request_id;
-    let embedded = embed::run(state, ticket, vec![b.query.clone()], EmbedPurpose::Query, false).await?;
-    let qvec = embedded
-        .result
-        .vectors
-        .first()
-        .ok_or_else(|| ApiError::new(Code::UpstreamFailed))?;
-    let (hits, adapter, score_order, all_corpus) = match &target {
-        Target::Pgvector { pool, schema } => {
-            let documents = pgvector::allowed_documents(&terms);
-            let rank = pgvector::Rank {
-                schema,
-                corpus: &b.corpus,
-                restricted: &restricted,
-                documents: documents.as_deref(),
-                qvec,
-                dimension: meta.dimension,
+    match (target, meta) {
+        (Target::Store { wire, corpus }, None) => {
+            let price = vcfg
+                .micros_per_query
+                .ok_or_else(|| ApiError::internal("managed search resource has no price"))?;
+            let ready = managed::Ready {
+                key,
+                queue,
+                revision: rev,
+                price,
+                query: b.query,
                 k: b.k,
-                timeout_ms: limits.sql_timeout_ms,
-            };
-            (
-                pgvector::rank(pool, rank).await?,
-                "pgvector",
-                "higher_is_better",
-                false,
-            )
-        }
-        Target::Store { wire, corpus } => {
-            let plan = store::Plan {
+                terms,
+                filter_key,
+                restricted,
+                wire,
                 corpus,
-                vector: qvec,
-                k: b.k,
-                terms: &terms,
-                restricted: &restricted,
             };
-            let timeout = std::time::Duration::from_millis(limits.sql_timeout_ms);
-            let secrets = &state.kernel.config.connection_secrets_dir;
-            let hits = store::rank(wire, &plan, timeout, secrets).await?;
-            let all = corpus.visibility == config::Visibility::AllCorpus;
-            (
-                hits,
-                view::adapter(wire.protocol),
-                plan.score_order(wire.protocol),
-                all,
-            )
+            managed::run(state, ask, ready).await
         }
-    };
-    requests::finish(db, id, "ok").await;
-    Ok(Ok(Found {
-        request_id: id,
-        corpus: b.corpus,
-        k: b.k,
-        hits,
-        adapter,
-        score_order,
-        all_corpus,
-        usage: embedded.terminal.usage(),
-    }))
+        (target, Some(meta)) => {
+            let ready = vector_tier::Ready {
+                key,
+                queue,
+                corpus: b.corpus,
+                query: b.query,
+                k: b.k,
+                terms,
+                filter_key,
+                restricted,
+                target,
+                meta,
+            };
+            vector_tier::run(state, ask, ready).await
+        }
+        _ => Err(ApiError::internal("a pgvector corpus has no embedding metadata")),
+    }
 }

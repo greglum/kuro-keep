@@ -2372,7 +2372,9 @@ name = "resources"
 version = "1.0.0"
 dependencies = [
  "aws-config",
+ "aws-credential-types",
  "aws-sdk-bedrockruntime",
+ "aws-sigv4",
  "axum",
  "base64 0.23.1",
  "futures",

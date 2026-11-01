@@ -117,16 +117,30 @@ pub fn check_redis_url(raw: &str, allow_private: bool, credential: bool) -> Resu
     let _ = as_http.set_password(url.password());
     as_http.set_query(url.query());
     as_http.set_fragment(url.fragment());
+    // The adapter connects to `url`'s host as written. A host the `http` parser reads as an IP
+    // literal but that is not written in that literal's own form (`127.0.0.1.`, `0x7f.1`,
+    // `2130706433`) would pass the checks as that address, then go to the resolver as a name;
+    // refuse it.
+    if matches!(as_http.host(), Some(Host::Ipv4(_) | Host::Ipv6(_))) && as_http.host_str() != url.host_str() {
+        return Err(Refused(
+            "a redis base_url IP address must be written as a plain literal (no trailing dot or other form)",
+        ));
+    }
     check_parsed(as_http, allow_private, credential)?;
     Ok(url)
 }
 
-fn check_parsed(url: Url, allow_private: bool, credential: bool) -> Result<Url, Refused> {
-    let loopback = match url.host() {
+/// Whether `url`'s host is a loopback IP literal (`127.0.0.0/8`, `::1`).
+pub fn is_loopback_literal(url: &Url) -> bool {
+    match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
         _ => false,
-    };
+    }
+}
+
+fn check_parsed(url: Url, allow_private: bool, credential: bool) -> Result<Url, Refused> {
+    let loopback = is_loopback_literal(&url);
     match url.scheme() {
         "https" => {}
         "http" if credential && !loopback => {
@@ -401,6 +415,14 @@ mod tests {
             check_redis_url("redis://cache.internal:6379", true, true).is_err(),
             "AUTH needs TLS"
         );
+        // Not loopback literals as written: the adapter would resolve them as names.
+        for odd in [
+            "redis://127.0.0.1.:6379",
+            "redis://0x7f.1:6379",
+            "redis://2130706433:6379",
+        ] {
+            assert!(check_redis_url(odd, true, true).is_err(), "{odd}");
+        }
     }
 
     #[test]

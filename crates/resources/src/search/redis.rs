@@ -155,6 +155,9 @@ pub fn hits(reply: &Reply, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
         .iter()
         .map(|m| (m.name.as_str(), m.kind))
         .collect();
+    let exact: Vec<&str> = std::iter::once(p.corpus.fields.document.as_str())
+        .chain(p.visibility().map(|(name, _, _)| name))
+        .collect();
     let mut out = Vec::new();
     // [total, key, fields, key, fields, …]
     for pair in items.get(1..).unwrap_or_default().chunks(2).take(p.k as usize) {
@@ -166,7 +169,12 @@ pub fn hits(reply: &Reply, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
             let (Some(k), Some(v)) = (kv.first().and_then(text), kv.get(1).and_then(text)) else {
                 return Err("redis result field is not text");
             };
-            let kind = kinds.iter().find(|(n, _)| *n == k).map(|(_, kind)| *kind);
+            // The id and visibility fields stay text even when also declared as numbers: the
+            // grant and visibility checks compare strings ("007" is not 7).
+            let kind = kinds
+                .iter()
+                .find(|(n, _)| *n == k && !exact.contains(&k.as_str()))
+                .map(|(_, kind)| *kind);
             payload.insert(k, typed(&v, kind));
         }
         let score = payload
@@ -352,5 +360,32 @@ mod tests {
             ])),
         ]));
         assert!(hits(&leaked, &plan).is_err());
+
+        // An id field also declared as a number stays text: "007" is not 7.
+        let mut numeric_id = c.clone();
+        numeric_id.metadata.push(crate::search::config::MetaField {
+            name: "doc_id".into(),
+            kind: Kind::Number,
+        });
+        let p = Plan {
+            corpus: &numeric_id,
+            ..plan
+        };
+        let reply = Reply::Array(Some(vec![
+            Reply::Int(1),
+            b("doc:3"),
+            Reply::Array(Some(vec![
+                b("doc_id"),
+                b("007"),
+                b("visibility"),
+                b("corpus"),
+                b("team"),
+                b("field"),
+                b(SCORE),
+                b("0.2"),
+            ])),
+        ]));
+        let h = hits(&reply, &p).expect("hits");
+        assert_eq!(h[0].document_id, "007");
     }
 }

@@ -7,7 +7,17 @@ connection rules below, checked on save and again before each search, with the s
 resolver. Redis is not HTTP: its `rediss://` and `redis://` URLs are checked as `https` and `http`,
 and its connection (`search/resp.rs`) resolves the host itself, checks every address with the same
 rule and connects only to a checked address. MongoDB is deferred because its driver resolves
-hosts itself and cannot be held to these rules. Code: `crates/resources/src/egress.rs`
+hosts itself and cannot be held to these rules. Managed retrieval connections (Azure AI Search,
+Bedrock Knowledge Bases, Vertex AI Search) follow the same rules through the same pinned client,
+and always count as sending a credential, so they need `https` off loopback IP literals; Bedrock's
+endpoint is the region's `bedrock-agent-runtime` host unless the connection sets `base_url`, which
+may only name that host, its `-fips` twin or its interface VPC endpoint (or, with
+`dev_fixture_providers`, a loopback literal), since it receives the role's signed session token. One
+exception, the same one the Bedrock model adapter already has: the host role's AWS credentials
+are read by `aws-config` from the instance metadata service with its own client, outside this
+policy. That is the only path to a metadata address; apps and connections still cannot reach it.
+Redis also refuses an IP host not written as a plain literal (`127.0.0.1.`, `0x7f.1`), which
+would pass the address check and then be resolved as a name. Code: `crates/resources/src/egress.rs`
 (model connections) and `crates/resources/src/sql/host.rs` (SQL databases).
 
 ## Model connections

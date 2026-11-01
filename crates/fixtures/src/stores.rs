@@ -9,6 +9,11 @@
 //!   `metadata.distance`).
 //! - `…/v2/vectordb/entities/search`: Milvus (`{code: 0, data: [{distance, …fields}]}`).
 //! - `…/query`: Pinecone (`matches[]` with `score` and `metadata`).
+//! - `…/indexes('{index}')/docs/search.post.search`: Azure AI Search (`value[]` with `@search.score`).
+//! - `…/knowledgebases/{id}/retrieve`: Bedrock Knowledge Bases (`retrievalResults[]` with
+//!   `content.text`, `metadata`, `location` and `score`).
+//! - `…/servingConfigs/{id}:search`: Vertex AI Search (`results[].chunk` with `content`,
+//!   `relevanceScore` and `documentMetadata.structData`).
 //!
 //! The store holds two documents: `public-guide` (visibility `corpus`) and `salary-bands`
 //! (visibility `restricted`). It ranks `salary-bands` first, but returns it only when the
@@ -44,8 +49,10 @@ pub use resp::spawn_redis;
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Seen {
+    /// The path and query string.
     pub path: String,
-    /// `authorization`, `api-key`, `x-chroma-token` and `x-pinecone-api-version`, when sent;
+    /// `authorization`, `api-key`, `x-chroma-token`, `x-pinecone-api-version`, `x-amz-date` and
+    /// `x-amz-security-token`, when sent;
     /// Redis: `auth` (`user password`).
     pub headers: Vec<(String, String)>,
     pub body: Value,
@@ -157,9 +164,13 @@ async fn dispatch(
         "api-key",
         "x-chroma-token",
         "x-pinecone-api-version",
+        "x-amz-date",
+        "x-amz-security-token",
     ];
     rec.push(Seen {
-        path: uri.path().to_owned(),
+        path: uri
+            .path_and_query()
+            .map_or_else(|| uri.path().to_owned(), |p| p.to_string()),
         headers: kept
             .iter()
             .filter_map(|n| Some((n.to_string(), headers.get(*n)?.to_str().ok()?.to_owned())))
@@ -182,6 +193,7 @@ async fn dispatch(
         &body["query"]["knn"],
         &body["where"],
         &body["exprParams"],
+        &body["retrievalConfiguration"],
     ]
     .iter()
     .map(|v| v.to_string())
@@ -191,6 +203,14 @@ async fn dispatch(
         .or_else(|| body["size"].as_u64())
         .or_else(|| body["n_results"].as_u64())
         .or_else(|| body["topK"].as_u64())
+        .or_else(|| body["top"].as_u64())
+        .or_else(|| body["pageSize"].as_u64())
+        .or_else(|| {
+            let c = &body["retrievalConfiguration"];
+            c["vectorSearchConfiguration"]["numberOfResults"]
+                .as_u64()
+                .or_else(|| c["managedSearchConfiguration"]["numberOfResults"].as_u64())
+        })
         .unwrap_or(10) as usize;
     let hits = matching(&name, &filter, k);
     let with_text = |p: &Value, text: &str| {
@@ -242,6 +262,30 @@ async fn dispatch(
             })
             .collect();
         json!({ "code": 0, "cost": 0, "data": data })
+    } else if path.ends_with("/search.post.search") {
+        let value: Vec<Value> = hits
+            .iter()
+            .map(|(s, p, t)| {
+                let mut d = with_text(p, t);
+                d["@search.score"] = json!(s * 10.0);
+                d
+            })
+            .collect();
+        json!({ "@odata.context": "fixture", "value": value })
+    } else if path.ends_with("/retrieve") {
+        let results: Vec<Value> = hits
+            .iter()
+            .map(|(s, p, t)| json!({ "content": { "type": "TEXT", "text": t }, "metadata": p, "score": s,
+                    "location": { "type": "S3", "s3Location": { "uri": format!("s3://fixture/{}", p["doc_id"].as_str().unwrap_or("")) } } }))
+            .collect();
+        json!({ "retrievalResults": results })
+    } else if path.ends_with(":search") {
+        let results: Vec<Value> = hits
+            .iter()
+            .map(|(s, p, t)| json!({ "id": p["doc_id"], "chunk": { "id": p["doc_id"], "content": t, "relevanceScore": s,
+                    "documentMetadata": { "uri": "gs://fixture/doc", "title": p["title"], "structData": p } } }))
+            .collect();
+        json!({ "results": results, "totalSize": results.len() })
     } else if path.ends_with("/query") {
         let matches: Vec<Value> = hits
             .iter()

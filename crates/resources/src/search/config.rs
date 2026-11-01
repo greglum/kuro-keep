@@ -15,8 +15,9 @@ pub struct StoreCorpus {
     /// The corpus id apps send and corpus grants name.
     pub id: String,
     pub title: String,
-    /// Qdrant, Weaviate or Milvus collection, OpenSearch, Elasticsearch or Redis index, Chroma
-    /// collection id (UUID), Pinecone namespace.
+    /// Qdrant, Weaviate or Milvus collection, OpenSearch, Elasticsearch, Redis or Azure AI Search
+    /// index, Chroma collection id (UUID), Pinecone namespace, Bedrock knowledge base id, Vertex AI
+    /// Search serving config id.
     pub collection: String,
     /// Chroma: the tenant and database in the collection's path (Chroma's defaults when unset).
     /// Weaviate: the tenant of a multi-tenant collection. Milvus: the database (`dbName`).
@@ -32,12 +33,21 @@ pub struct StoreCorpus {
     /// trace (`dot` is Milvus `IP` and Pinecone `dotproduct`; `euclid` is `L2` and `euclidean`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<Metric>,
-    /// The embedding resource that embeds queries, and the model, version and dimension the
-    /// store's vectors were made with; a mismatch refuses the search before anything is sent.
-    pub embedding_resource: String,
-    pub embedding_model: String,
-    pub model_version: String,
-    pub dimension: u32,
+    /// Vector stores: the embedding resource that embeds queries, and the model, version and
+    /// dimension the store's vectors were made with; a mismatch refuses the search before
+    /// anything is sent. Managed services embed (or not) themselves and take none of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<u32>,
+    /// Bedrock Knowledge Bases: `custom` (the default; `vectorSearchConfiguration`) or `managed`
+    /// (a fully managed knowledge base; `managedSearchConfiguration`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge_base: Option<super::managed::KnowledgeBase>,
     pub fields: Fields,
     pub visibility: Visibility,
     /// Metadata fields apps may filter on and receive. Nothing else in the payload is returned.
@@ -108,12 +118,13 @@ pub fn is_field(s: &str) -> bool {
 /// `_` and `-`, starting with a letter or digit. No wildcard, comma or `_all`, so it names one
 /// collection or index.
 fn is_segment(s: &str) -> bool {
-    !s.contains(':') && is_redis_index(s)
+    !s.contains(':') && is_index_name(s)
 }
 
-/// [`is_segment`] that also takes `:`, common in Redis index names. Redis only: `FT.SEARCH` takes
-/// the index as its own argument, never in a URL (`check_for`).
-fn is_redis_index(s: &str) -> bool {
+/// [`is_segment`] that also takes `:`, common in Redis index names. The generic save rule; `:` is
+/// then refused on every protocol but Redis, whose `FT.SEARCH` takes the index as its own
+/// argument, never in a URL (`check_for`).
+fn is_index_name(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
         && s.len() <= 128
@@ -179,18 +190,27 @@ fn check_corpus(c: &StoreCorpus) -> Result<(), String> {
     if !is_corpus_id(&c.id) || c.title.is_empty() || c.title.len() > 200 {
         return Err("id must be 1-64 letters, digits, '-' or '_', and title 1-200 characters".into());
     }
-    if !is_redis_index(&c.collection) && c.collection != PINECONE_DEFAULT {
-        return Err("collection must be one name of letters, digits, '.', '_' or '-'".into());
+    if !is_index_name(&c.collection) && c.collection != PINECONE_DEFAULT {
+        return Err(
+            "collection must be one name of letters, digits, '.', '_' or '-' (and ':' on Redis)".into(),
+        );
     }
     for s in [&c.tenant, &c.database].into_iter().flatten() {
         if !is_segment(s) {
             return Err("tenant and database must be names of letters, digits, '.', '_' or '-'".into());
         }
     }
-    if c.embedding_model.is_empty() || c.model_version.is_empty() || !(1..=16_000).contains(&c.dimension) {
+    // Required on vector stores and refused on managed services (`check_for`).
+    if c.embedding_model.as_ref().is_some_and(String::is_empty)
+        || c.model_version.as_ref().is_some_and(String::is_empty)
+        || c.dimension.is_some_and(|d| !(1..=16_000).contains(&d))
+    {
         return Err("embedding_model, model_version and a dimension of 1-16000 are required".into());
     }
-    if !is_connection_id(&c.embedding_resource) {
+    if c.embedding_resource
+        .as_ref()
+        .is_some_and(|r| !is_connection_id(r))
+    {
         return Err("embedding_resource must be a resource id".into());
     }
     if let Visibility::Field { public, .. } = &c.visibility
@@ -226,8 +246,25 @@ fn check_corpus(c: &StoreCorpus) -> Result<(), String> {
 /// Save rules that depend on the connection's protocol.
 pub fn check_for(c: &VectorConfig, protocol: crate::connection::Protocol) -> Result<(), String> {
     use crate::connection::Protocol as P;
+    if protocol.is_managed() {
+        return super::managed::check_for(c, protocol);
+    }
+    if c.micros_per_query.is_some() {
+        return Err("micros_per_query applies to managed retrieval connections only".into());
+    }
     for corpus in &c.corpora {
         let id = &corpus.id;
+        let embedding = [
+            corpus.embedding_model.is_some(),
+            corpus.model_version.is_some(),
+            corpus.dimension.is_some(),
+            corpus.embedding_resource.is_some(),
+        ];
+        if embedding.contains(&false) || corpus.knowledge_base.is_some() {
+            return Err(format!(
+                "corpus {id:?}: a vector store needs embedding_resource, embedding_model, model_version and dimension, and takes no knowledge_base"
+            ));
+        }
         match protocol {
             P::Opensearch | P::Elasticsearch | P::Milvus | P::Redis if corpus.vector_field.is_none() => {
                 return Err(format!("corpus {id:?}: this store needs vector_field"));
@@ -286,7 +323,7 @@ pub fn check_for(c: &VectorConfig, protocol: crate::connection::Protocol) -> Res
 }
 
 /// Every store field name a corpus mapping uses.
-fn names(c: &StoreCorpus) -> impl Iterator<Item = &String> {
+pub(super) fn names(c: &StoreCorpus) -> impl Iterator<Item = &String> {
     let f = &c.fields;
     let vis = match &c.visibility {
         Visibility::Field { name, .. } => Some(name),

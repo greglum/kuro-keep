@@ -96,12 +96,18 @@ impl Paid {
         match self {
             Self::Go(t) => Ok(*t),
             Self::Duplicate { request_id, state } => {
-                requests::finish(db, this_request, "duplicate").await;
-                let body = json!({ "duplicate": true, "request_id": request_id, "billing_state": state });
-                Err(Json(body).into_response())
+                Err(duplicate(db, this_request, request_id, &state).await)
             }
         }
     }
+}
+
+/// The answer to a repeated key: the original's status. The duplicate request's own row is closed
+/// as `duplicate`; nothing is dispatched or replayed.
+pub async fn duplicate(db: &PgPool, this_request: Uuid, original: Uuid, state: &str) -> Response {
+    requests::finish(db, this_request, "duplicate").await;
+    let body = json!({ "duplicate": true, "request_id": original, "billing_state": state });
+    Json(body).into_response()
 }
 
 /// What is being paid for: `op` on `resource`, with the request's input hash and estimate.
@@ -173,6 +179,7 @@ pub async fn reserve_in(
         est_tokens: estimate_tokens(input_tokens, max_tokens),
         est_output: i64::from(max_tokens),
         pricing: model.pricing,
+        flat_cost_micros: None,
     };
     Ok(match reserve(conn, r, &state.kernel).await? {
         Reservation::Duplicate { request_id, state } => Paid::Duplicate { request_id, state },

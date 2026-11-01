@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use kernel::config::Limits;
 use serde_json::{Map, Value, json};
 
-use super::{config, filter::Kind, pgvector};
+use super::{config, filter::Kind, managed, pgvector};
 use crate::{
     config::{ResourceConfig, VectorConfig},
     connection::Protocol,
@@ -25,6 +25,9 @@ pub fn adapter(p: Protocol) -> &'static str {
         Protocol::Milvus => "milvus",
         Protocol::Pinecone => "pinecone",
         Protocol::Redis => "redis",
+        Protocol::AzureAiSearch => "azure_ai_search",
+        Protocol::BedrockKb => "bedrock_kb",
+        Protocol::VertexAiSearch => "vertex_ai_search",
         _ => "unknown",
     }
 }
@@ -51,22 +54,35 @@ fn corpus_filters(cfg: &VectorConfig, corpus: &str) -> Value {
     filters(&declared.into_iter().map(|d| (d.name, d.kind)).collect::<Vec<_>>())
 }
 
-/// The `search.query` matrix entry (`adapter`: `pgvector` or the store's protocol).
+/// The `search.query` matrix entry (`adapter`: `pgvector` or the connection's protocol, as
+/// [`adapter`] names it). Managed services cap `k` at [`managed::MAX_K`] and may cap the query.
 pub fn matrix(cfg: &VectorConfig, adapter: &str, limits: &Limits) -> Value {
-    let max_k = cfg
+    let managed = [
+        Protocol::AzureAiSearch,
+        Protocol::BedrockKb,
+        Protocol::VertexAiSearch,
+    ]
+    .into_iter()
+    .find(|p| self::adapter(*p) == adapter);
+    let mut max_k = cfg
         .max_matches
         .unwrap_or(limits.vector_max_matches)
         .min(limits.vector_max_matches);
+    let mut max_query = limits.model_max_input_chars;
+    if let Some(p) = managed {
+        max_k = max_k.min(managed::MAX_K);
+        max_query = managed::max_query_chars(p).map_or(max_query, |m| m.min(max_query));
+    }
     json!({
         "search.query": {
             "options": {
                 "corpus": { "type": "string" },
-                "query": { "type": "string", "minLength": 1, "maxLength": limits.model_max_input_chars },
+                "query": { "type": "string", "minLength": 1, "maxLength": max_query },
                 "k": { "type": "integer", "minimum": 1, "maximum": max_k },
                 "filter": { "type": "array", "maxItems": super::filter::MAX_TERMS,
                             "items": { "required": ["field", "op", "value"] } },
             },
-            "tier": "vector",
+            "tier": if managed.is_some() { "managed" } else { "vector" },
             "adapter": adapter,
             "filter_ops": { "string": ops(Kind::String), "number": ops(Kind::Number),
                             "integer": ops(Kind::Integer), "bool": ops(Kind::Bool) },

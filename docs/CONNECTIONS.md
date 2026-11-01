@@ -20,10 +20,10 @@ All are operator-only on the management origin, CSRF-checked like other admin wr
 audited (`connection.create`, `connection.update`). The audit detail never carries `auth`; an
 update records the changed field names and, when `base_url` changes, its old and new values.
 
-| Route | Purpose |
-| --- | --- |
-| `GET /api/v1/admin/connections` | List (`limit`, `cursor`); secrets shown as `{ref, set}` |
-| `POST /api/v1/admin/connections` | Create: `id`, `display_name`, `protocol`, `preset`, `base_url`, `region`, `api_version`, `auth`, `allow_private_network` (default false), `enabled` |
+| Route                                  | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /api/v1/admin/connections`        | List (`limit`, `cursor`); secrets shown as `{ref, set}`                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `POST /api/v1/admin/connections`       | Create: `id`, `display_name`, `protocol`, `preset`, `base_url`, `region`, `api_version`, `auth`, `allow_private_network` (default false), `enabled`                                                                                                                                                                                                                                                                                                                      |
 | `PATCH /api/v1/admin/connections/{id}` | Change `display_name`, `base_url`, `region`, `api_version`, `auth`, `allow_private_network`, `enabled`; omitted fields keep their values and an explicit `null` clears `base_url` (back to the preset default), `region` or `api_version`. An empty patch is `422`. Protocol and preset are fixed. A patch of only `display_name` and `enabled` skips the settings checks, so a row saved under older rules can still be renamed or disabled; admission still refuses it |
 
 ## Protocols and presets
@@ -49,12 +49,12 @@ only). `vllm`, `ollama`, `hf_tgi` and no preset send `max_tokens`.
 
 On the other protocols (adapters: [ADAPTERS.md](ADAPTERS.md)):
 
-| Preset | Protocol | Default `base_url` | Auth | Capabilities |
-| --- | --- | --- | --- | --- |
-| `anthropic` | `anthropic` | `https://api.anthropic.com` | `api_key_header`, `x-api-key` by default | generate |
-| `gemini_api` | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `api_key_header`, `x-goog-api-key` by default | generate, embed |
-| `vertex_ai` | `gemini` | none: `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}` | `bearer` | generate, embed |
-| `cohere` | `cohere` | `https://api.cohere.com` | `bearer` | generate, embed |
+| Preset       | Protocol    | Default `base_url`                                                                              | Auth                                          | Capabilities    |
+| ------------ | ----------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------- | --------------- |
+| `anthropic`  | `anthropic` | `https://api.anthropic.com`                                                                     | `api_key_header`, `x-api-key` by default      | generate        |
+| `gemini_api` | `gemini`    | `https://generativelanguage.googleapis.com/v1beta`                                              | `api_key_header`, `x-goog-api-key` by default | generate, embed |
+| `vertex_ai`  | `gemini`    | none: `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}` | `bearer`                                      | generate, embed |
+| `cohere`     | `cohere`    | `https://api.cohere.com`                                                                        | `bearer`                                      | generate, embed |
 
 The `anthropic` protocol never serves `model.embed` (Anthropic has no embeddings API), with or
 without a preset; `gemini` needs one of its two presets, since they differ in URL shape and
@@ -90,18 +90,22 @@ checked 2026-10-29). The Azure v1 chat reference lists the same field and deprec
 
 A search connection serves `search.query` to vector resources and no model capability; a model
 resource on one is refused on save, and a vector resource needs one. Each store protocol has a
-preset of the same name, with no default `base_url` (self-hosted or managed):
+preset of the same name. Store endpoints are operator-provided; Bedrock Knowledge Bases derives
+its default endpoint from the required region:
 
-| Preset | Auth kinds | Default header |
-| --- | --- | --- |
-| `qdrant` | `none`, `api_key_header`, `bearer` | `api-key` |
-| `opensearch` | `none`, `basic`, `bearer` | |
-| `elasticsearch` | `api_key`, `basic`, `bearer`, `none` | |
-| `chroma` | `none`, `api_key_header`, `bearer` | `x-chroma-token` |
-| `weaviate` | `none`, `bearer` | |
-| `milvus` | `none`, `bearer` (`user:password` or an API key) | |
-| `pinecone` | `api_key_header` | `api-key` |
-| `redis` | `none`, `basic` | |
+| Preset             | Auth kinds                                       | Default header   |
+| ------------------ | ------------------------------------------------ | ---------------- |
+| `qdrant`           | `none`, `api_key_header`, `bearer`               | `api-key`        |
+| `opensearch`       | `none`, `basic`, `bearer`                        |                  |
+| `elasticsearch`    | `api_key`, `basic`, `bearer`, `none`             |                  |
+| `chroma`           | `none`, `api_key_header`, `bearer`               | `x-chroma-token` |
+| `weaviate`         | `none`, `bearer`                                 |                  |
+| `milvus`           | `none`, `bearer` (`user:password` or an API key) |                  |
+| `pinecone`         | `api_key_header`                                 | `api-key`        |
+| `redis`            | `none`, `basic`                                  |                  |
+| `azure_ai_search`  | `api_key_header`, `bearer`                       | `api-key`        |
+| `bedrock_kb`       | host role SigV4 (`none` in connection config)    |                  |
+| `vertex_ai_search` | `bearer`                                         |                  |
 
 Two auth kinds exist for these stores only. `basic` sends `Authorization: Basic` with the base64 of
 the referenced secret, which holds `user:password` (on `redis`, the same secret is sent as `AUTH
@@ -118,7 +122,8 @@ and with a credential only a loopback IP literal. Redis TLS verifies the server 
 platform's roots; a private CA bundle (Redis Cloud's `redis_ca.pem`) is not offered. The https
 rule for credentials, the egress policy and the scoped secret references apply as for model
 connections. AWS SigV4 (Amazon OpenSearch Service) is not supported. A search client is built per
-request, so an edit or a rotated key applies to the next search. Corpus mapping: [SEARCH.md](SEARCH.md).
+request, so an edit or a rotated key applies to the next search. Managed retrieval connection
+setup and credential limits: [SEARCH-MANAGED.md](SEARCH-MANAGED.md). Corpus mapping: [SEARCH.md](SEARCH.md).
 
 ## Credentials
 

@@ -13,24 +13,44 @@ checks per store: [SEARCH-STORES.md](SEARCH-STORES.md).
 `POST /_mw/api/v1/search/{resource}/query` with an `Idempotency-Key` (the query embedding is paid):
 
 ```json
-{ "corpus": "handbook", "query": "visitor hours", "k": 5,
-  "filter": [{ "field": "year", "op": "gte", "value": 2020 },
-             { "field": "document_id", "op": "in", "value": ["public-guide", "maps"] }] }
+{
+  "corpus": "handbook",
+  "query": "visitor hours",
+  "k": 5,
+  "filter": [
+    { "field": "year", "op": "gte", "value": 2020 },
+    { "field": "document_id", "op": "in", "value": ["public-guide", "maps"] }
+  ]
+}
 ```
 
 Answer:
 
 ```json
 {
-  "request_id": "…", "corpus": "handbook",
-  "results": [{
-    "text": "Trail maps and visitor hours…",
-    "source": { "document_id": "public-guide", "title": "Public guide", "uri": "handbook/public", "chunk": 0 },
-    "score": 0.81,
-    "metadata": { "year": 2023 }
-  }],
-  "trace": { "tier": "vector", "adapter": "qdrant", "score_order": "higher_is_better",
-             "visibility": "filtered_before_ranking", "k_requested": 5, "k_returned": 1 },
+  "request_id": "…",
+  "corpus": "handbook",
+  "results": [
+    {
+      "text": "Trail maps and visitor hours…",
+      "source": {
+        "document_id": "public-guide",
+        "title": "Public guide",
+        "uri": "handbook/public",
+        "chunk": 0
+      },
+      "score": 0.81,
+      "metadata": { "year": 2023 }
+    }
+  ],
+  "trace": {
+    "tier": "vector",
+    "adapter": "qdrant",
+    "score_order": "higher_is_better",
+    "visibility": "filtered_before_ranking",
+    "k_requested": 5,
+    "k_returned": 1
+  },
   "usage": { "state": "settled", "input_tokens": 3, "…": "…" }
 }
 ```
@@ -80,12 +100,12 @@ grants both on `docs-vector`, and the end-to-end checks call both routes.
 
 A list of terms, ANDed. Each names a field the corpus declares, an op and a value:
 
-| Field type | Ops | Value |
-| --- | --- | --- |
-| `string` | `eq`, `in` | a string of 1-256 characters; `in`: a list of 1-64 |
-| `number` | `eq`, `in`, `gt`, `gte`, `lt`, `lte` | a JSON number; `in`: a list of 1-64 |
-| `integer` | `eq`, `in`, `gt`, `gte`, `lt`, `lte` | a whole JSON number; `in`: a list of 1-64 |
-| `bool` | `eq` | `true` or `false` |
+| Field type | Ops                                  | Value                                              |
+| ---------- | ------------------------------------ | -------------------------------------------------- |
+| `string`   | `eq`, `in`                           | a string of 1-256 characters; `in`: a list of 1-64 |
+| `number`   | `eq`, `in`, `gt`, `gte`, `lt`, `lte` | a JSON number; `in`: a list of 1-64                |
+| `integer`  | `eq`, `in`, `gt`, `gte`, `lt`, `lte` | a whole JSON number; `in`: a list of 1-64          |
+| `bool`     | `eq`                                 | `true` or `false`                                  |
 
 Every corpus declares `document_id` (string). A store corpus adds its declared `metadata` fields;
 pgvector has `document_id` only. At most 16 terms. No `ne`, `nin`, `not`, `or`, `exists`, prefix
@@ -147,23 +167,37 @@ A vector resource takes either the pgvector form (`database_url`, `schema`) or t
 {
   "connection": "qdrant-main",
   "max_matches": 20,
-  "corpora": [{
-    "id": "handbook", "title": "Field handbook",
-    "collection": "handbook-v3",
-    "vector_field": "embedding",
-    "metric": "cosine",
-    "embedding_resource": "embed-small", "embedding_model": "text-embedding-3-small",
-    "model_version": "1", "dimension": 1536,
-    "fields": { "document": "doc_id", "text": "body", "title": "title", "source": "url" },
-    "visibility": { "field": { "name": "visibility", "public": "corpus" } },
-    "metadata": [{ "name": "year", "type": "number" }, { "name": "team", "type": "string" }],
-    "fixed_filter": [{ "field": "team", "op": "eq", "value": "field" }]
-  }]
+  "corpora": [
+    {
+      "id": "handbook",
+      "title": "Field handbook",
+      "collection": "handbook-v3",
+      "vector_field": "embedding",
+      "metric": "cosine",
+      "embedding_resource": "embed-small",
+      "embedding_model": "text-embedding-3-small",
+      "model_version": "1",
+      "dimension": 1536,
+      "fields": {
+        "document": "doc_id",
+        "text": "body",
+        "title": "title",
+        "source": "url"
+      },
+      "visibility": { "field": { "name": "visibility", "public": "corpus" } },
+      "metadata": [
+        { "name": "year", "type": "number" },
+        { "name": "team", "type": "string" }
+      ],
+      "fixed_filter": [{ "field": "team", "op": "eq", "value": "field" }]
+    }
+  ]
 }
 ```
 
 - `collection`: the Qdrant, Weaviate or Milvus collection, the OpenSearch, Elasticsearch or Redis
-  index (one name: no wildcard or comma), the Chroma collection id (a UUID), or the Pinecone
+  index (one name: no wildcard or comma; letters, digits, `.`, `_` and `-`, plus `:` in Redis index
+  names only, since only Redis takes the index outside a URL), the Chroma collection id (a UUID), or the Pinecone
   namespace (`__default__` for the default one; the connection's base URL is the index host).
   Chroma also takes `tenant` and `database` (default `default_tenant` and `default_database`);
   Weaviate takes `tenant` (a multi-tenant collection); Milvus takes `database` (`dbName`).
@@ -206,20 +240,38 @@ Search resources carry a `search.query` entry, in `GET /_mw/api/v1/app` (when `s
 granted) and at `GET /api/v1/admin/resources/{id}/capabilities`:
 
 ```json
-{ "search.query": {
-    "options": { "corpus": { "type": "string" }, "query": { "type": "string", "minLength": 1, "maxLength": 32000 },
-                 "k": { "type": "integer", "minimum": 1, "maximum": 20 },
-                 "filter": { "type": "array", "maxItems": 16, "items": { "required": ["field", "op", "value"] } } },
-    "tier": "vector", "adapter": "qdrant",
-    "filter_ops": { "string": ["eq", "in"], "number": ["eq", "in", "gt", "gte", "lt", "lte"],
-                    "integer": ["eq", "in", "gt", "gte", "lt", "lte"], "bool": ["eq"] },
-    "max_in_values": 64 } }
+{
+  "search.query": {
+    "options": {
+      "corpus": { "type": "string" },
+      "query": { "type": "string", "minLength": 1, "maxLength": 32000 },
+      "k": { "type": "integer", "minimum": 1, "maximum": 20 },
+      "filter": {
+        "type": "array",
+        "maxItems": 16,
+        "items": { "required": ["field", "op", "value"] }
+      }
+    },
+    "tier": "vector",
+    "adapter": "qdrant",
+    "filter_ops": {
+      "string": ["eq", "in"],
+      "number": ["eq", "in", "gt", "gte", "lt", "lte"],
+      "integer": ["eq", "in", "gt", "gte", "lt", "lte"],
+      "bool": ["eq"]
+    },
+    "max_in_values": 64
+  }
+}
 ```
 
-## Not in round 5 so far
+## Managed retrieval and limits
 
-Managed retrieval (Azure AI Search, Bedrock Knowledge Bases, Vertex AI Search) is round 5c; it will
-answer the same shape with `trace.tier: "managed"`. MongoDB Atlas Vector Search is deferred: it
+Round 5c adds Azure AI Search, Bedrock Knowledge Bases and Vertex AI Search with the same result
+shape and `trace.tier: "managed"`. They use reviewed per-query pricing and no separate embedding
+resource. Setup, accounting and acceptance limits: [SEARCH-MANAGED.md](SEARCH-MANAGED.md).
+
+MongoDB Atlas Vector Search is deferred: it
 has no HTTP query API, and the `mongodb` driver resolves hosts itself, so it cannot be held to the
 egress rules; a loopback SOCKS5 egress proxy is the documented future route
 ([SEARCH-STORES.md](SEARCH-STORES.md)). Milvus needs 3.0 or later (filter templating over REST);
