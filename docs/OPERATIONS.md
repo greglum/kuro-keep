@@ -56,7 +56,9 @@ checks `linux/arm64`, stages new config and site.env as `*.next` and runs the ne
 `check-config` on them. If the image's `io.middleware.schema` label differs from the running
 image's, it takes a recovery set with the running image first and stops if that fails.
 Then it swaps config, site.env, `.env` and `current` (keeping `*.prev` of each), waits for
-health, and checks `/readyz` and `x-mw-release` through Caddy. An image change must not change
+health, recreates Caddy when the Caddyfile it serves differs from the new release's (the file is
+bind-mounted through `current`, so a running Caddy keeps the old one), and checks `/readyz` and
+`x-mw-release` through Caddy. An image change must not change
 the active frontend release; if the header changes, or anything fails, it restores the previous
 files and release and exits non-zero. `promote.sh` repeats both checks through public DNS.
 

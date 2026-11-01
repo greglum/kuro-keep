@@ -183,6 +183,14 @@ recreate=()
 [[ $(cat "$config" "$site_env" 2>/dev/null | sha256sum) != "$config_before" ]] && recreate=(--force-recreate)
 "${COMPOSE[@]}" up -d --remove-orphans "${recreate[@]}" --wait --wait-timeout 180 \
   || restore "compose did not become healthy"
+# The Caddyfile is bind-mounted through the current symlink, so a running Caddy keeps the file it
+# started with. Recreate it when the file it serves differs from this release's.
+if ! "${COMPOSE[@]}" exec -T caddy cat /etc/caddy/Caddyfile </dev/null 2>/dev/null \
+  | cmp -s - "$ROOT/current/caddy/Caddyfile"; then
+  log "Caddyfile changed: recreating caddy"
+  "${COMPOSE[@]}" up -d --no-deps --force-recreate --wait --wait-timeout 180 caddy \
+    || restore "caddy did not become healthy with the new Caddyfile"
+fi
 
 # 6. Verify through Caddy with the real certificate: readiness and release identity.
 # Caddy may still be obtaining a certificate on first start, so allow up to two minutes.
