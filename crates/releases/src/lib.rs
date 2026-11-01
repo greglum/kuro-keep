@@ -1,6 +1,6 @@
 //! Releases: artifact staging and validation, activation and rollback, release-pinned serving,
 //! the public egress guard, operator previews, console static files, backup and the packer.
-//! See docs/ARCHITECTURE.md (Releases, Operations, HTTP routes) for the contract.
+//! See docs/RELEASES.md and docs/ARCHITECTURE.md (Operations, HTTP routes) for the contract.
 
 mod admin;
 mod app_origin;
@@ -16,6 +16,7 @@ mod manifest;
 pub mod openapi;
 pub mod pack;
 mod preview;
+mod reserve;
 mod retention;
 mod routing;
 mod upload;
@@ -41,6 +42,7 @@ pub(crate) struct Shared {
     pub kernel: Kernel,
     pub egress: Arc<Egress>,
     pub manifests: db::ManifestCache,
+    pub reservations: Arc<reserve::DiskReservations>,
 }
 
 /// Lets the server flush the egress counters after the HTTP drain on shutdown.
@@ -73,13 +75,7 @@ pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
             .await
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    // Uploads interrupted by a restart never finished validation. Their staging files go, and
-    // their rows are closed so the id is free unless the artifact directory already exists.
-    clear_staging(&c.staging_dir).await?;
-    sqlx::query("UPDATE releases SET state = 'rejected', reason = 'upload interrupted by a restart' WHERE state = 'staged'")
-        .execute(&kernel.db)
-        .await
-        .map_err(|e| format!("cannot close interrupted uploads: {e}"))?;
+    clear_interrupted_uploads(&kernel).await?;
     let egress = Arc::new(Egress::new(
         kernel.db.clone(),
         c.limits.public_egress_budget_bytes,
@@ -90,6 +86,7 @@ pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
         kernel: kernel.clone(),
         egress: egress.clone(),
         manifests: db::ManifestCache::default(),
+        reservations: Arc::default(),
     });
     let upload = Router::new()
         .route(
@@ -124,7 +121,12 @@ pub async fn stage_file(
     archive: &std::path::Path,
 ) -> ApiResult<serde_json::Value> {
     let source = upload::Source::File(archive.to_path_buf());
-    upload::stage_release(kernel, Actor::Cli, app, source).await
+    // The CLI is its own process and cannot see the server's reservations, nor the server its
+    // extraction. It keeps room for one server body arriving meanwhile: free disk must cover
+    // `min_free_disk_bytes + upload_compressed_bytes + upload_unpacked_bytes`.
+    let slack = kernel.config.limits.upload_compressed_bytes;
+    let reservations = Arc::new(reserve::DiskReservations::new(db::free_disk_bytes, slack));
+    upload::stage_release(kernel, &reservations, Actor::Cli, app, source).await
 }
 
 /// `middleware release-activate`: the route's compare-and-set, audited as the CLI. Returns the
@@ -138,10 +140,14 @@ pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> 
     admin::app_head(kernel, app).await
 }
 
-/// Holds the staging lock, waiting for a `release-stage` CLI upload already in progress, so a
-/// restart never removes its files.
-async fn clear_staging(dir: &std::path::Path) -> Result<(), String> {
-    let path = dir.to_path_buf();
+/// Uploads interrupted by a restart never finished validation. Their staging files go, and their
+/// rows are closed so the id is free unless the artifact directory already exists. Both happen
+/// under the staging lock, waiting for a `release-stage` CLI upload already in progress, so a
+/// restart never removes its files or closes its `staged` row. Assumes no other server process
+/// uses this staging directory (deploys stop the old server first; docs/OPERATIONS.md).
+async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
+    let dir = &kernel.config.staging_dir;
+    let path = dir.clone();
     let _lock = tokio::task::spawn_blocking(move || upload::lock_staging(&path, true))
         .await
         .map_err(|e| e.to_string())?
@@ -156,6 +162,10 @@ async fn clear_staging(dir: &std::path::Path) -> Result<(), String> {
         };
         removed.map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
     }
+    sqlx::query("UPDATE releases SET state = 'rejected', reason = 'upload interrupted by a restart' WHERE state = 'staged'")
+        .execute(&kernel.db)
+        .await
+        .map_err(|e| format!("cannot close interrupted uploads: {e}"))?;
     Ok(())
 }
 

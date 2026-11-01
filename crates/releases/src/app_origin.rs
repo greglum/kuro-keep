@@ -1,4 +1,4 @@
-//! Serving on an app origin, in the order docs/ARCHITECTURE.md fixes: platform paths, pinned
+//! Serving on an app origin, in the order docs/RELEASES.md fixes: platform paths, pinned
 //! `/_r/<release>/` files, then the active release's manifest routing. Protected apps need an
 //! app session with user-app access for every file; every public-app byte passes the egress guard.
 

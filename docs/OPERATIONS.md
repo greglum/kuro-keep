@@ -60,6 +60,19 @@ health, and checks `/readyz` and `x-mw-release` through Caddy. An image change m
 the active frontend release; if the header changes, or anything fails, it restores the previous
 files and release and exits non-zero. `promote.sh` repeats both checks through public DNS.
 
+Two servers never run at once. The Compose file runs one `middleware` service with no rolling
+update, so `docker compose up` stops the old container (SIGTERM, then SIGKILL after the 30 s
+`stop_grace_period`) before it starts the new one; the Kubernetes manifest uses `Recreate` for
+the same reason. Server startup relies on this: it clears the staging directory and closes every
+`staged` row, which would break an upload still running in another server on the same data
+directory. So never start a second `serve` against the same `data/`. A console upload still
+arriving when a promotion restarts the server is lost: a 1 GiB body can take up to about
+17 minutes and the stop allows 30 seconds. It has no release row yet, so the client sees only
+its connection close and the new server deletes its staging file. An upload the restart caught
+while extracting is listed as rejected with "upload interrupted by a restart". Upload either
+again afterwards. `release-stage` is not affected, since
+`stage-frontend.sh` holds `state/promote.lock` too and startup waits for its staging lock.
+
 ## Image rollback
 
 `deploy/promote.sh rollback` returns to `state/previous` and records the image it left in
@@ -141,7 +154,17 @@ release; do not copy the set off by hand as root.
   An upload needs free space of at least `min_free_disk_bytes + upload_compressed_bytes` to start
   receiving (3 GiB with the production config) and `min_free_disk_bytes + upload_unpacked_bytes`
   to start extracting (5 GiB), else `503 storage_pressure`; plan for 6 GiB so one upload can
-  hold both its archive and its files. Extraction runs one upload at a time. `middleware
+  hold both its archive and its files. Each other upload in progress adds its reservation to
+  those thresholds (1 GiB per body still arriving, 3 GiB for the one extracting), measured
+  after an upload's own archive is on disk. So on a volume sized for one upload, a second body
+  started during a first is admitted (it needs 4 GiB), and the first upload's extraction then
+  needs 6 GiB beside its own archive and gets `503 storage_pressure`: upload it again once the
+  second finishes. The server receives at most 4 bodies at once and 2 per principal, else
+  `503 overloaded`, so slow bodies cannot hold every slot. `middleware release-stage` cannot
+  see the server's reservations, nor the server its extraction, so the CLI needs
+  `min_free_disk_bytes + upload_compressed_bytes + upload_unpacked_bytes` (6 GiB) to start
+  extracting. That covers one console body arriving meanwhile; more than one can still bring
+  free disk below `min_free_disk_bytes`. Extraction runs one upload at a time. `middleware
   release-stage` tries 5 times (4 retries over about 30 s) while another upload is extracting
   (`503 overloaded`), then fails with a message saying so.
   Validated releases keep their files until retired, and the hourly prune removes a retired

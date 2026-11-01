@@ -1,4 +1,4 @@
-//! Release manifest schema (docs/ARCHITECTURE.md, Releases) and its validation. Every check here
+//! Release manifest schema (docs/RELEASES.md) and its validation. Every check here
 //! runs before a release can be validated; serving trusts only manifests that passed it.
 
 use std::{

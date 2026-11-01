@@ -32,6 +32,7 @@ use crate::{
     archive::{self, Extracted},
     db,
     hash::digest_file,
+    reserve::{Claim, DiskReservations, Refused, Reservation},
 };
 
 const ACTION: &str = "release.upload";
@@ -111,7 +112,7 @@ pub async fn upload(
         .await;
         return Err(ctx.err(Code::Forbidden));
     }
-    let body = stage_release(k, actor, &app, Source::Body(req.into_body())).await?;
+    let body = stage_release(k, &st.reservations, actor, &app, Source::Body(req.into_body())).await?;
     Ok((StatusCode::CREATED, Json(body)).into_response())
 }
 
@@ -122,10 +123,12 @@ const MIN_UPLOAD_RATE: u64 = 1 << 20;
 const MAX_REASON_CHARS: usize = 512;
 
 /// The archive being staged. An uploaded one lives in the staging directory and is removed when
-/// this is dropped, including when the client disconnects mid-body.
+/// this is dropped, including when the client disconnects mid-body. While its body is still
+/// arriving it also holds a disk reservation for the compressed limit.
 struct ArchiveFile {
     path: PathBuf,
     owned: bool,
+    receiving: Option<Reservation>,
 }
 
 impl Drop for ArchiveFile {
@@ -142,9 +145,16 @@ impl Drop for ArchiveFile {
 /// The caller has already authorized `actor`.
 ///
 /// The body is received without the staging lock, since receiving can take minutes and the
-/// compressed limit bounds what it writes. Extraction, placement and cleanup then run under the
-/// lock in their own task, which finishes even if the client goes away.
-pub(crate) async fn stage_release(k: &Kernel, actor: Actor, app: &str, source: Source) -> ApiResult<Value> {
+/// compressed limit bounds what it writes; `reservations` keeps concurrent bodies and the
+/// extraction from promising the same free disk twice. Extraction, placement and cleanup then
+/// run under the lock in their own task, which finishes even if the client goes away.
+pub(crate) async fn stage_release(
+    k: &Kernel,
+    reservations: &Arc<DiskReservations>,
+    actor: Actor,
+    app: &str,
+    source: Source,
+) -> ApiResult<Value> {
     let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM apps WHERE id = $1)")
         .bind(app)
         .fetch_one(&k.db)
@@ -153,31 +163,51 @@ pub(crate) async fn stage_release(k: &Kernel, actor: Actor, app: &str, source: S
         return Err(ApiError::new(Code::NotFound));
     }
     let l = &k.config.limits;
+    let dir = &k.config.staging_dir;
     let upload_id = Uuid::now_v7();
     let (archive, received) = match source {
         Source::Body(body) => {
-            // Best effort: concurrent bodies are not counted here, but the locked check before
-            // extraction is exact.
-            if !has_room(k, l.upload_compressed_bytes)? {
-                refused(k, actor, app, "storage_pressure").await;
-                return Err(ApiError::new(Code::StoragePressure));
-            }
-            let archive = ArchiveFile {
-                path: k.config.staging_dir.join(format!("{upload_id}.archive")),
+            let claim = Claim::Body(actor.principal());
+            let receiving =
+                match reservations.reserve(dir, l.min_free_disk_bytes, l.upload_compressed_bytes, claim)? {
+                    Ok(r) => r,
+                    Err(why) => return Err(refuse_reservation(k, actor, app, why).await),
+                };
+            let path = k.config.staging_dir.join(format!("{upload_id}.archive"));
+            // Created synchronously, before the guard that removes it exists: an async create
+            // cancelled by a client disconnect could finish after the guard's drop and leave an
+            // empty file behind.
+            let created = std::fs::File::create(&path);
+            let mut archive = ArchiveFile {
+                path,
                 owned: true,
+                receiving: Some(receiving),
             };
             let idle = Duration::from_secs(l.request_timeout_secs);
             let total = upload_deadline(l.upload_compressed_bytes, l.request_timeout_secs);
-            let received = receive(body, &archive.path, l.upload_compressed_bytes, idle, total).await;
+            let received = match created {
+                Ok(file) => {
+                    let file = tokio::fs::File::from_std(file);
+                    receive(body, file, l.upload_compressed_bytes, idle, total).await
+                }
+                Err(e) => Err(staging_failed(e)),
+            };
+            // What was written now counts against free disk directly.
+            archive.receiving = None;
             (archive, received)
         }
         Source::File(path) => {
             let checked = check_file(&path, l.upload_compressed_bytes).await;
-            (ArchiveFile { path, owned: false }, checked)
+            let archive = ArchiveFile {
+                path,
+                owned: false,
+                receiving: None,
+            };
+            (archive, checked)
         }
     };
-    let (k, app) = (k.clone(), app.to_owned());
-    tokio::spawn(async move { finish(&k, actor, &app, upload_id, archive, received).await })
+    let (k, app, reservations) = (k.clone(), app.to_owned(), reservations.clone());
+    tokio::spawn(async move { finish(&k, &reservations, actor, &app, upload_id, archive, received).await })
         .await
         .map_err(ApiError::internal)?
 }
@@ -188,18 +218,29 @@ fn upload_deadline(limit: u64, request_timeout_secs: u64) -> Duration {
     Duration::from_secs((limit / MIN_UPLOAD_RATE).max(request_timeout_secs))
 }
 
-/// Free disk covers `extra` bytes on top of `min_free_disk_bytes`.
-fn has_room(k: &Kernel, extra: u64) -> ApiResult<bool> {
-    let free = db::free_disk_bytes(&k.config.staging_dir).map_err(ApiError::internal)?;
-    Ok(free >= k.config.limits.min_free_disk_bytes.saturating_add(extra))
-}
-
 async fn refused(k: &Kernel, actor: Actor, app: &str, reason: &str) {
     audit::refused_by(&k.db, actor, ACTION, ("app", app), json!({"reason": reason})).await;
 }
 
+async fn refuse_reservation(k: &Kernel, actor: Actor, app: &str, why: Refused) -> ApiError {
+    match why {
+        Refused::Busy => {
+            refused(k, actor, app, "uploads_receiving").await;
+            ApiError::with_message(
+                Code::Overloaded,
+                "Too many release uploads are arriving at once. Try again when one finishes.",
+            )
+        }
+        Refused::NoRoom => {
+            refused(k, actor, app, "storage_pressure").await;
+            ApiError::new(Code::StoragePressure)
+        }
+    }
+}
+
 async fn finish(
     k: &Kernel,
+    reservations: &Arc<DiskReservations>,
     actor: Actor,
     app: &str,
     upload_id: Uuid,
@@ -207,7 +248,7 @@ async fn finish(
     received: Result<(), Failure>,
 ) -> ApiResult<Value> {
     let result = match received {
-        Ok(()) => stage_locked(k, actor, app, upload_id, &archive.path).await?,
+        Ok(()) => stage_locked(k, reservations, actor, app, upload_id, &archive.path).await?,
         Err(f) => Err(f),
     };
     drop(archive);
@@ -246,10 +287,11 @@ async fn finish(
 
 type Staged = (String, String, Extracted);
 
-/// Under the staging lock: check room for every unpacked byte, then extract, place, and remove
+/// Under the staging lock: reserve room for every unpacked byte, then extract, place, and remove
 /// the staging directory. The outer `Err` is a refusal that records no release row.
 async fn stage_locked(
     k: &Kernel,
+    reservations: &Arc<DiskReservations>,
     actor: Actor,
     app: &str,
     upload_id: Uuid,
@@ -262,10 +304,17 @@ async fn stage_locked(
             "Another release upload is in progress. Try again when it finishes.",
         ));
     };
-    if !has_room(k, k.config.limits.upload_unpacked_bytes)? {
-        refused(k, actor, app, "storage_pressure").await;
-        return Err(ApiError::new(Code::StoragePressure));
-    }
+    let l = &k.config.limits;
+    let dir = &k.config.staging_dir;
+    let _unpacking = match reservations.reserve(
+        dir,
+        l.min_free_disk_bytes,
+        l.upload_unpacked_bytes,
+        Claim::Extraction,
+    )? {
+        Ok(r) => r,
+        Err(why) => return Err(refuse_reservation(k, actor, app, why).await),
+    };
     let staging = k.config.staging_dir.join(upload_id.to_string());
     let result = stage(k, app, upload_id, archive, &staging, actor).await;
     if tokio::fs::try_exists(&staging).await.unwrap_or(false) {
@@ -403,22 +452,22 @@ async fn stage(
     Ok((release, digest, extracted))
 }
 
-/// Stream the request body to `path`, refusing more than `limit` bytes, a read that stalls for
+fn staging_failed(e: std::io::Error) -> Failure {
+    tracing::error!(error = %e, "staging write failed");
+    reject("the upload could not be staged", None)
+}
+
+/// Stream the request body to `file`, refusing more than `limit` bytes, a read that stalls for
 /// longer than `idle`, or a body still arriving after `max_duration`. Upload is outside the request
 /// timeout, so these limits are what free its admission permit when a client stops or trickles.
 async fn receive(
     body: axum::body::Body,
-    path: &FsPath,
+    mut file: tokio::fs::File,
     limit: u64,
     idle: Duration,
     max_duration: Duration,
 ) -> Result<(), Failure> {
     let deadline = tokio::time::Instant::now() + max_duration;
-    let staging_failed = |e: std::io::Error| {
-        tracing::error!(error = %e, "staging write failed");
-        reject("the upload could not be staged", None)
-    };
-    let mut file = tokio::fs::File::create(path).await.map_err(staging_failed)?;
     let mut stream = body.into_data_stream();
     let mut total = 0u64;
     loop {

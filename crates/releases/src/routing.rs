@@ -1,4 +1,4 @@
-//! Manifest routing for one release, steps 2 to 5 of the serving order in docs/ARCHITECTURE.md:
+//! Manifest routing for one release, steps 2 to 5 of the serving order in docs/RELEASES.md:
 //! redirects, the trailing-slash rule, rewrites and `/` to the entry, stable paths, then the
 //! dot-path 404 or the extensionless SPA fallback. Files resolve only through the manifest.
 
