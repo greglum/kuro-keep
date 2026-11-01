@@ -1,13 +1,90 @@
 //! Release manifest schema (docs/ARCHITECTURE.md, Releases) and its validation. Every check here
 //! runs before a release can be validated; serving trusts only manifests that passed it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    marker::PhantomData,
+};
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, SeqAccess, Visitor},
+};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
+/// Largest `manifest.json` accepted. The portfolio's manifest is about 62 KiB (344 files); this
+/// leaves room for an app near `upload_max_files` (25,000) with ordinary path lengths, and keeps
+/// the parsed manifest to tens of megabytes even when it is all file entries.
+pub const MAX_MANIFEST_BYTES: u64 = 8 << 20;
+/// Most entries in each of `routing.redirects`, `routing.rewrites` and `stable_paths`, and in
+/// redirects and rewrites together.
 const MAX_RULES: usize = 2_000;
+/// Most entries in `cache` and in `cross_origin_resource`. Both are scanned per request.
+const MAX_SMALL_LIST: usize = 256;
 const MAX_HEADER_VALUE: usize = 256;
+
+/// A list that stops deserializing at its cap, so an oversized list is refused before it is
+/// built rather than counted after.
+struct Bounded<T> {
+    field: &'static str,
+    max: usize,
+    item: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for Bounded<T> {
+    type Value = Vec<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "a list of at most {} items", self.max)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = seq.next_element()? {
+            if out.len() == self.max {
+                return Err(de::Error::custom(format!(
+                    "{} has more than {} entries",
+                    self.field, self.max
+                )));
+            }
+            out.push(item);
+        }
+        Ok(out)
+    }
+}
+
+fn bounded<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+    field: &'static str,
+    max: usize,
+) -> Result<Vec<T>, D::Error> {
+    d.deserialize_seq(Bounded {
+        field,
+        max,
+        item: PhantomData,
+    })
+}
+
+fn redirects<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Redirect>, D::Error> {
+    bounded(d, "routing.redirects", MAX_RULES)
+}
+
+fn rewrites<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Rewrite>, D::Error> {
+    bounded(d, "routing.rewrites", MAX_RULES)
+}
+
+fn stable_paths<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    bounded(d, "stable_paths", MAX_RULES)
+}
+
+fn cache_rules<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<CacheRule>, D::Error> {
+    bounded(d, "cache", MAX_SMALL_LIST)
+}
+
+fn cross_origin<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    bounded(d, "cross_origin_resource", MAX_SMALL_LIST)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,11 +97,11 @@ pub struct Manifest {
     pub files: BTreeMap<String, FileEntry>,
     #[serde(default)]
     pub routing: Routing,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "stable_paths")]
     pub stable_paths: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "cache_rules")]
     pub cache: Vec<CacheRule>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "cross_origin")]
     pub cross_origin_resource: Vec<String>,
 }
 
@@ -38,9 +115,9 @@ pub struct FileEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Routing {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "redirects")]
     pub redirects: Vec<Redirect>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "rewrites")]
     pub rewrites: Vec<Rewrite>,
     #[serde(default)]
     pub trailing_slash: TrailingSlash,
@@ -189,7 +266,14 @@ impl Manifest {
         }
         let r = &self.routing;
         if r.redirects.len() + r.rewrites.len() > MAX_RULES || self.stable_paths.len() > MAX_RULES {
-            return Err("too many routing rules".into());
+            return Err(format!(
+                "routing.redirects and routing.rewrites together, and stable_paths, allow at most {MAX_RULES} entries"
+            ));
+        }
+        if self.cache.len() > MAX_SMALL_LIST || self.cross_origin_resource.len() > MAX_SMALL_LIST {
+            return Err(format!(
+                "cache and cross_origin_resource allow at most {MAX_SMALL_LIST} entries each"
+            ));
         }
         if let Some(spa) = &r.spa_fallback
             && !has(spa)

@@ -137,8 +137,18 @@ release; do not copy the set off by hand as root.
 - `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml ps`
   and `... logs --since 1h middleware`. The proxy's access log drops query strings, cookies,
   authorization and forwarding headers and truncates client addresses.
-- Disk: `df -h /srv/middleware /`. Below `min_free_disk_bytes` the middleware refuses uploads and
-  paid work.
+- Disk: `df -h /srv/middleware /`. Below `min_free_disk_bytes` the middleware refuses paid work.
+  An upload needs free space of at least `min_free_disk_bytes + upload_compressed_bytes` to start
+  receiving (3 GiB with the production config) and `min_free_disk_bytes + upload_unpacked_bytes`
+  to start extracting (5 GiB), else `503 storage_pressure`; plan for 6 GiB so one upload can
+  hold both its archive and its files. Extraction runs one upload at a time. `middleware
+  release-stage` tries 5 times (4 retries over about 30 s) while another upload is extracting
+  (`503 overloaded`), then fails with a message saying so.
+  Validated releases keep their files until retired, and the hourly prune removes a retired
+  release's files only `retention_days` (30) after it is retired. To free space now after
+  `503 storage_pressure`: retire the release, then remove `data/artifacts/<app>/<release>/` by
+  hand. That is safe: a retired release never serves or activates again, and backups copy only
+  validated releases.
 - Egress: `/usr/local/libexec/mw-egress-quota status`. Past the monthly quota the host drops its
   replies to visitors on ports 80 and 443 until the 1st (UTC). Calls the containers make (OIDC,
   ACME, backups, model providers) and SSM are not counted or blocked. Raising the quota is a cost

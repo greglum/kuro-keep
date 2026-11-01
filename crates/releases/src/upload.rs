@@ -2,8 +2,8 @@
 //! `middleware release-stage` CLI: take the archive (streamed to staging and counted against
 //! `upload_compressed_bytes`, or a local file checked against the same limit), extract and verify
 //! it off the async runtime, claim the release id, rename into `artifacts/<app>/<release>/`, make
-//! files read-only, then mark it validated. Every rejection records a `rejected` row with a safe
-//! reason; the active release never changes.
+//! files read-only, then mark it validated. Extraction runs one upload at a time. Every
+//! rejection records a `rejected` row with a safe reason; the active release never changes.
 
 use std::{
     path::{Path as FsPath, PathBuf},
@@ -115,11 +115,36 @@ pub async fn upload(
     Ok((StatusCode::CREATED, Json(body)).into_response())
 }
 
+/// Archive bytes per second an upload must average, so a trickle cannot hold its staging file and
+/// admission permit for days: the 1 GiB default limit gets about 17 minutes.
+const MIN_UPLOAD_RATE: u64 = 1 << 20;
+/// Longest stored rejection reason, in characters. Reasons can quote names from the archive.
+const MAX_REASON_CHARS: usize = 512;
+
+/// The archive being staged. An uploaded one lives in the staging directory and is removed when
+/// this is dropped, including when the client disconnects mid-body.
+struct ArchiveFile {
+    path: PathBuf,
+    owned: bool,
+}
+
+impl Drop for ArchiveFile {
+    fn drop(&mut self) {
+        if self.owned {
+            // Nothing to report: a missing file is already the wanted state, and restart clears
+            // the staging directory anyway.
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Stage and validate one archive for `app`, recording the release row and the audit event.
 /// The caller has already authorized `actor`.
+///
+/// The body is received without the staging lock, since receiving can take minutes and the
+/// compressed limit bounds what it writes. Extraction, placement and cleanup then run under the
+/// lock in their own task, which finishes even if the client goes away.
 pub(crate) async fn stage_release(k: &Kernel, actor: Actor, app: &str, source: Source) -> ApiResult<Value> {
-    let refused =
-        |reason: &str| audit::refused_by(&k.db, actor, ACTION, ("app", app), json!({"reason": reason}));
     let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM apps WHERE id = $1)")
         .bind(app)
         .fetch_one(&k.db)
@@ -127,36 +152,65 @@ pub(crate) async fn stage_release(k: &Kernel, actor: Actor, app: &str, source: S
     if !exists {
         return Err(ApiError::new(Code::NotFound));
     }
-    let free = db::free_disk_bytes(&k.config.staging_dir).map_err(ApiError::internal)?;
-    if free < k.config.limits.min_free_disk_bytes {
-        refused("storage_pressure").await;
-        return Err(ApiError::new(Code::StoragePressure));
-    }
+    let l = &k.config.limits;
     let upload_id = Uuid::now_v7();
-    let staging = k.config.staging_dir.join(upload_id.to_string());
-    let limit = k.config.limits.upload_compressed_bytes;
-    let (archive_path, checked, owned) = match source {
+    let (archive, received) = match source {
         Source::Body(body) => {
-            let path = k.config.staging_dir.join(format!("{upload_id}.archive"));
-            let idle = Duration::from_secs(k.config.limits.request_timeout_secs);
-            let received = receive(body, &path, limit, idle).await;
-            (path, received, true)
+            // Best effort: concurrent bodies are not counted here, but the locked check before
+            // extraction is exact.
+            if !has_room(k, l.upload_compressed_bytes)? {
+                refused(k, actor, app, "storage_pressure").await;
+                return Err(ApiError::new(Code::StoragePressure));
+            }
+            let archive = ArchiveFile {
+                path: k.config.staging_dir.join(format!("{upload_id}.archive")),
+                owned: true,
+            };
+            let idle = Duration::from_secs(l.request_timeout_secs);
+            let total = upload_deadline(l.upload_compressed_bytes, l.request_timeout_secs);
+            let received = receive(body, &archive.path, l.upload_compressed_bytes, idle, total).await;
+            (archive, received)
         }
         Source::File(path) => {
-            let checked = check_file(&path, limit).await;
-            (path, checked, false)
+            let checked = check_file(&path, l.upload_compressed_bytes).await;
+            (ArchiveFile { path, owned: false }, checked)
         }
     };
-    let result = match checked {
-        Ok(()) => stage(k, app, upload_id, &archive_path, &staging, actor).await,
+    let (k, app) = (k.clone(), app.to_owned());
+    tokio::spawn(async move { finish(&k, actor, &app, upload_id, archive, received).await })
+        .await
+        .map_err(ApiError::internal)?
+}
+
+/// The whole-body deadline: the compressed limit at `MIN_UPLOAD_RATE`, never below the request
+/// timeout.
+fn upload_deadline(limit: u64, request_timeout_secs: u64) -> Duration {
+    Duration::from_secs((limit / MIN_UPLOAD_RATE).max(request_timeout_secs))
+}
+
+/// Free disk covers `extra` bytes on top of `min_free_disk_bytes`.
+fn has_room(k: &Kernel, extra: u64) -> ApiResult<bool> {
+    let free = db::free_disk_bytes(&k.config.staging_dir).map_err(ApiError::internal)?;
+    Ok(free >= k.config.limits.min_free_disk_bytes.saturating_add(extra))
+}
+
+async fn refused(k: &Kernel, actor: Actor, app: &str, reason: &str) {
+    audit::refused_by(&k.db, actor, ACTION, ("app", app), json!({"reason": reason})).await;
+}
+
+async fn finish(
+    k: &Kernel,
+    actor: Actor,
+    app: &str,
+    upload_id: Uuid,
+    archive: ArchiveFile,
+    received: Result<(), Failure>,
+) -> ApiResult<Value> {
+    let result = match received {
+        Ok(()) => stage_locked(k, actor, app, upload_id, &archive.path).await?,
         Err(f) => Err(f),
     };
-    if owned {
-        let _ = tokio::fs::remove_file(&archive_path).await;
-    }
-    if tokio::fs::try_exists(&staging).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-    }
+    drop(archive);
     match result {
         Ok((release, digest, extracted)) => {
             let detail =
@@ -171,6 +225,7 @@ pub(crate) async fn stage_release(k: &Kernel, actor: Actor, app: &str, source: S
             release,
             digest,
         }) => {
+            let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
             sqlx::query(
                 "INSERT INTO releases (upload_id, app_id, release_id, state, reason, archive_sha256, uploaded_by)
                  VALUES ($1, $2, $3, 'rejected', $4, $5, $6)",
@@ -183,9 +238,60 @@ pub(crate) async fn stage_release(k: &Kernel, actor: Actor, app: &str, source: S
             .bind(actor.principal())
             .execute(&k.db)
             .await?;
-            refused(&reason).await;
+            refused(k, actor, app, &reason).await;
             Err(ApiError::with_message(code, reason))
         }
+    }
+}
+
+type Staged = (String, String, Extracted);
+
+/// Under the staging lock: check room for every unpacked byte, then extract, place, and remove
+/// the staging directory. The outer `Err` is a refusal that records no release row.
+async fn stage_locked(
+    k: &Kernel,
+    actor: Actor,
+    app: &str,
+    upload_id: Uuid,
+    archive: &FsPath,
+) -> ApiResult<Result<Staged, Failure>> {
+    let Some(_lock) = lock_staging(&k.config.staging_dir, false).map_err(ApiError::internal)? else {
+        refused(k, actor, app, "upload_in_progress").await;
+        return Err(ApiError::with_message(
+            Code::Overloaded,
+            "Another release upload is in progress. Try again when it finishes.",
+        ));
+    };
+    if !has_room(k, k.config.limits.upload_unpacked_bytes)? {
+        refused(k, actor, app, "storage_pressure").await;
+        return Err(ApiError::new(Code::StoragePressure));
+    }
+    let staging = k.config.staging_dir.join(upload_id.to_string());
+    let result = stage(k, app, upload_id, archive, &staging, actor).await;
+    if tokio::fs::try_exists(&staging).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+    }
+    Ok(result)
+}
+
+/// One release upload at a time per deployment: an exclusive, non-blocking `flock` on the staging
+/// directory, kept while the returned handle lives. It covers the server and the
+/// `release-stage` CLI alike (each opens the directory itself) and ends if the process dies.
+/// `None` means another upload holds it; waiting would hold an admission permit, so uploads
+/// refuse instead.
+/// With `wait`, it blocks until the lock is free (run that off the async runtime).
+pub(crate) fn lock_staging(dir: &FsPath, wait: bool) -> std::io::Result<Option<std::fs::File>> {
+    use rustix::{fs::FlockOperation, io::Errno};
+    let handle = std::fs::File::open(dir)?;
+    let op = if wait {
+        FlockOperation::LockExclusive
+    } else {
+        FlockOperation::NonBlockingLockExclusive
+    };
+    match rustix::fs::flock(&handle, op) {
+        Ok(()) => Ok(Some(handle)),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -297,10 +403,17 @@ async fn stage(
     Ok((release, digest, extracted))
 }
 
-/// Stream the request body to `path`, refusing more than `limit` bytes or a read that stalls
-/// for longer than `idle`. Upload is outside the request timeout, so the stall limit is what
-/// frees its admission permit when a client stops sending.
-async fn receive(body: axum::body::Body, path: &FsPath, limit: u64, idle: Duration) -> Result<(), Failure> {
+/// Stream the request body to `path`, refusing more than `limit` bytes, a read that stalls for
+/// longer than `idle`, or a body still arriving after `max_duration`. Upload is outside the request
+/// timeout, so these limits are what free its admission permit when a client stops or trickles.
+async fn receive(
+    body: axum::body::Body,
+    path: &FsPath,
+    limit: u64,
+    idle: Duration,
+    max_duration: Duration,
+) -> Result<(), Failure> {
+    let deadline = tokio::time::Instant::now() + max_duration;
     let staging_failed = |e: std::io::Error| {
         tracing::error!(error = %e, "staging write failed");
         reject("the upload could not be staged", None)
@@ -309,9 +422,17 @@ async fn receive(body: axum::body::Body, path: &FsPath, limit: u64, idle: Durati
     let mut stream = body.into_data_stream();
     let mut total = 0u64;
     loop {
-        let next = tokio::time::timeout(idle, stream.next())
-            .await
-            .map_err(|_| reject("the upload stalled", None))?;
+        let wake = deadline.min(tokio::time::Instant::now() + idle);
+        let next = tokio::time::timeout_at(wake, stream.next()).await.map_err(|_| {
+            if wake == deadline {
+                reject(
+                    format!("the upload took longer than {} seconds", max_duration.as_secs()),
+                    None,
+                )
+            } else {
+                reject("the upload stalled", None)
+            }
+        })?;
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|_| reject("the upload was interrupted", None))?;
         total += chunk.len() as u64;

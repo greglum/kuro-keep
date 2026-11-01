@@ -5,9 +5,9 @@
 //! the host, reached through the scoped SSM deployer role, can exec into the container
 //! (docs/ARCHITECTURE.md, "Operator CLI").
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
-use kernel::{ApiError, Kernel, secret::SecretRef};
+use kernel::{ApiError, Code, Kernel, secret::SecretRef};
 use serde_json::{Map, Value};
 
 pub async fn run(kernel: &Kernel, command: &str, args: &[String]) -> Result<(), String> {
@@ -29,9 +29,7 @@ pub async fn run(kernel: &Kernel, command: &str, args: &[String]) -> Result<(), 
         }
         ("app-ensure", _) => app_ensure(kernel, args).await?,
         ("release-stage", [app, archive]) => {
-            let staged = releases::stage_file(kernel, app, Path::new(archive))
-                .await
-                .map_err(|e| api("release rejected", e))?;
+            let staged = stage_with_retry(kernel, app, Path::new(archive)).await?;
             println!("{staged}");
         }
         ("release-activate", _) => release_activate(kernel, args).await?,
@@ -129,6 +127,36 @@ fn split_flag(args: &[String], flag: &str) -> Result<(Option<String>, Vec<String
         }
     }
     Ok((value, rest))
+}
+
+/// Tries before `release-stage` gives up while another upload holds the staging lock. The waits
+/// double from 2 s, so the last try starts about 30 s after the first.
+const STAGE_TRIES: u32 = 5;
+
+/// Uploads run one at a time (`503 overloaded` otherwise). Every publish reaches the server
+/// through this command, so it is the one place that waits and retries.
+async fn stage_with_retry(kernel: &Kernel, app: &str, archive: &Path) -> Result<Value, String> {
+    let mut attempt = 1;
+    loop {
+        match releases::stage_file(kernel, app, archive).await {
+            Ok(staged) => return Ok(staged),
+            Err(e) if e.code == Code::Overloaded && attempt < STAGE_TRIES => {
+                let wait = Duration::from_secs(1 << attempt);
+                eprintln!(
+                    "release-stage: another release upload is in progress; try {attempt} of {STAGE_TRIES} failed, retrying in {}s",
+                    wait.as_secs()
+                );
+                tokio::time::sleep(wait).await;
+                attempt += 1;
+            }
+            Err(e) if e.code == Code::Overloaded => {
+                return Err(format!(
+                    "release rejected: another release upload was still in progress after {STAGE_TRIES} tries; publish again when it finishes"
+                ));
+            }
+            Err(e) => return Err(api("release rejected", e)),
+        }
+    }
 }
 
 fn api(what: &str, e: ApiError) -> String {

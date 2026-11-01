@@ -208,18 +208,25 @@ impl Env {
         headers: &[(&str, &str)],
         body: Vec<u8>,
     ) -> Reply {
+        self.send_body(method, host, path, headers, Body::from(body))
+            .await
+    }
+
+    pub async fn send_body(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Body,
+    ) -> Reply {
         // Built from parts so origin-form paths such as `//evil.com/` stay paths.
         let uri = axum::http::Uri::builder().path_and_query(path).build().unwrap();
         let mut b = Request::builder().method(method).uri(uri).header("host", host);
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
-        let res = self
-            .router
-            .clone()
-            .oneshot(b.body(Body::from(body)).unwrap())
-            .await
-            .unwrap();
+        let res = self.router.clone().oneshot(b.body(body).unwrap()).await.unwrap();
         let (parts, body) = res.into_parts();
         Reply {
             status: parts.status,
@@ -240,6 +247,14 @@ impl Env {
         let s = self.admin_session();
         let path = format!("/api/v1/admin/apps/{app}/releases");
         self.send("POST", CONSOLE, &path, &[("x-test-session", &s)], archive)
+            .await
+    }
+
+    /// An upload whose body the test streams.
+    pub async fn upload_body(&self, app: &str, body: Body) -> Reply {
+        let s = self.admin_session();
+        let path = format!("/api/v1/admin/apps/{app}/releases");
+        self.send_body("POST", CONSOLE, &path, &[("x-test-session", &s)], body)
             .await
     }
 

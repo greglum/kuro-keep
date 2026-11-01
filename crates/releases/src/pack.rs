@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::{
     hash::digest_file,
-    manifest::{CacheRule, FileEntry, MANIFEST_FILE, Manifest, Routing},
+    manifest::{CacheRule, FileEntry, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, Routing},
 };
 
 const MAX_PATH_LEN: usize = 512;
@@ -133,7 +133,23 @@ pub fn pack(
         cross_origin_resource: spec.cross_origin_resource,
     };
     manifest.validate(app, MAX_PATH_LEN)?;
+    // The archive holds the manifest as well; the server counts every entry.
+    let max_files = kernel::config::Limits::default().upload_max_files;
+    if manifest.files.len() + 1 > max_files {
+        return Err(format!(
+            "{} files is more than the default upload limit of {} entries, manifest included",
+            manifest.files.len(),
+            max_files
+        ));
+    }
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest.json would be {} bytes, more than the {} MiB the server accepts",
+            manifest_bytes.len(),
+            MAX_MANIFEST_BYTES >> 20
+        ));
+    }
     let io = |e: io::Error| format!("cannot write {}: {e}", out.display());
     let file = File::create(out).map_err(io)?;
     let gz = flate2::GzBuilder::new()

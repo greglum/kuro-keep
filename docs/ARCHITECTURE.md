@@ -90,7 +90,20 @@ Upload: `POST /api/v1/admin/apps/{app}/releases` on the management origin, body 
 `.tar.gz` with `manifest.json` at the root. Limits come from config (defaults: 1 GiB compressed,
 3 GiB unpacked, 25 000 files, path length 512). Rejected: absolute paths, `..`, symlinks/hard
 links/devices, duplicate paths after normalization, case-only collisions, missing or extra files,
-digest or size mismatch, a `release` id already used for the app.
+digest or size mismatch, a `release` id already used for the app. `manifest.json` may be at most
+8 MiB (the portfolio's is about 62 KiB) and list no more files than the file limit; each list is
+capped while it is parsed, so an oversized one is refused before it is built: `routing.redirects`,
+`routing.rewrites` (also 2 000 together) and `stable_paths` at 2 000 entries, `cache` and
+`cross_origin_resource` at 256. A body is received without any lock, after a best-effort check
+that free disk covers `min_free_disk_bytes` plus `upload_compressed_bytes`. It must arrive within
+`upload_compressed_bytes` / 1 MiB/s (about 17 minutes for 1 GiB, never under the request
+timeout), and no read may stall past the request timeout. Extraction and placement then run one
+at a time per deployment under a lock on the staging directory, shared with the `release-stage`
+CLI, after an exact check that free disk covers `min_free_disk_bytes` plus
+`upload_unpacked_bytes` (else `503 storage_pressure`). A second upload reaching that step
+meanwhile is refused with `503 overloaded`; the CLI tries 5 times before failing. That step and
+its cleanup finish even if the client disconnects, and a server restart waits for the lock
+before clearing staging. Stored rejection reasons are cut to 512 characters.
 
 ```json
 {
@@ -261,6 +274,11 @@ was marked `unresolved`. Otherwise only an operator reconciliation (with a reaso
 - Retention: hourly, in bounded batches. Request metadata and audit events older than
   `retention_days` are deleted (audit events by `access::prune`), except unresolved operations
   and idempotency records still inside their window. Expired sessions and login flows go too.
+  Rejected upload rows go after `retention_days`. They normally leave no files; a placement that
+  failed after the rename leaves `artifacts/<app>/<release>/` for an operator to remove. The files of a release
+  retired more than `retention_days` ago are removed from `artifacts/<app>/` (a retired release
+  never serves or activates again); the row stays for the release list. Active, validated and
+  staged releases keep their files.
 - Sign-in cost: an origin serves `/auth/*` or `/_mw/auth/*` only when login is enabled
   (`login`, default on for the management origin, off for app origins; preview never), else
   404. At most 200 unexpired login flows per host, so a flood on one host cannot refuse sign-in
@@ -268,7 +286,9 @@ was marked `unresolved`. Otherwise only an operator reconciliation (with a reaso
 - Instance credentials: no container can reach the instance metadata service (hop limit 1 and a
   host forward-drop rule); host scripts use the instance role. A model resource that calls
   Bedrock needs a deliberate host-side credential path first.
-- Admission refuses new paid and upload work when free disk is below `min_free_disk_bytes`.
+- Admission refuses new paid work when free disk is below `min_free_disk_bytes`, and an upload
+  unless free disk covers that plus `upload_compressed_bytes` (before receiving) and plus
+  `upload_unpacked_bytes` (before extracting).
 - Operator CLI: `middleware <command>` inside the host's middleware container. `app-ensure <app>
   <display_name> <public|protected> [--header-policy file.json]` creates or updates an app,
   `release-stage <app> <archive>` stages a local archive, `release-status <app>` reads the active

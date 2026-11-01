@@ -14,10 +14,9 @@ use std::{
 
 use crate::{
     hash::hash_copy,
-    manifest::{FileEntry, MANIFEST_FILE, Manifest, valid_rel_path, valid_release_id},
+    manifest::{FileEntry, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, valid_rel_path, valid_release_id},
 };
 
-const MAX_MANIFEST_BYTES: u64 = 32 << 20;
 /// Tar bytes allowed per entry beyond its file data: the header block plus a long name or PAX
 /// record within `upload_max_path_len`.
 const HEADER_ALLOWANCE: u64 = 1536;
@@ -198,6 +197,9 @@ pub fn extract(archive: &Path, dest: &Path, app: &str, limits: &Limits) -> Resul
         files.insert(path, got);
     }
     let manifest = read_manifest(dest, &mut files)?;
+    if manifest.files.len() > limits.max_files {
+        return Err(format!("manifest lists more than {} files", limits.max_files));
+    }
     manifest.validate(app, limits.max_path_len)?;
     compare(&manifest, &files)?;
     Ok(Extracted {
@@ -210,7 +212,12 @@ pub fn extract(archive: &Path, dest: &Path, app: &str, limits: &Limits) -> Resul
 fn read_manifest(dest: &Path, files: &mut BTreeMap<String, FileEntry>) -> Result<Manifest, Reject> {
     match files.remove(MANIFEST_FILE) {
         None => return Err("archive has no manifest.json at its root".into()),
-        Some(m) if m.size > MAX_MANIFEST_BYTES => return Err("manifest.json is too large".into()),
+        Some(m) if m.size > MAX_MANIFEST_BYTES => {
+            return Err(format!(
+                "manifest.json is larger than {} MiB",
+                MAX_MANIFEST_BYTES >> 20
+            ));
+        }
         Some(_) => {}
     }
     let text =

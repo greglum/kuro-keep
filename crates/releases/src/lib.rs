@@ -16,6 +16,7 @@ mod manifest;
 pub mod openapi;
 pub mod pack;
 mod preview;
+mod retention;
 mod routing;
 mod upload;
 
@@ -137,7 +138,14 @@ pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> 
     admin::app_head(kernel, app).await
 }
 
+/// Holds the staging lock, waiting for a `release-stage` CLI upload already in progress, so a
+/// restart never removes its files.
 async fn clear_staging(dir: &std::path::Path) -> Result<(), String> {
+    let path = dir.to_path_buf();
+    let _lock = tokio::task::spawn_blocking(move || upload::lock_staging(&path, true))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
     let mut entries = tokio::fs::read_dir(dir).await.map_err(|e| e.to_string())?;
     while let Some(e) = entries.next_entry().await.map_err(|e| e.to_string())? {
         let p = e.path();
@@ -163,7 +171,8 @@ async fn fallback(State(st): State<Arc<Shared>>, ctx: RequestCtx, req: Request) 
     .into_response()
 }
 
-/// Retention: expired preview records and old rejected uploads, in bounded batches.
+/// Retention: expired preview records, old rejected uploads and the files of releases retired
+/// more than `retention_days` ago, in bounded batches.
 pub async fn prune(kernel: &Kernel) {
     let l = &kernel.config.limits;
     let batch = i64::from(l.retention_batch);
@@ -190,4 +199,5 @@ pub async fn prune(kernel: &Kernel) {
     if let Err(e) = rejected {
         tracing::warn!(error = %e, "release retention prune failed");
     }
+    retention::remove_retired(kernel).await;
 }

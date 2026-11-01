@@ -112,6 +112,13 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
     })
     .to_string();
     let array_manifest = format!("[{}0]", "0,".repeat(48 * 1024));
+    // Lists stop deserializing at their cap, before they are built in full.
+    let long_list = serde_json::json!({
+        "schema": 1, "app": app, "release": "bad", "base": "/_r/bad/", "entry": "index.html",
+        "files": {"index.html": {"sha256": support::sha(index), "size": index.len()}},
+        "cross_origin_resource": vec!["index.html"; 257],
+    })
+    .to_string();
     let cases: Vec<(&str, Vec<u8>)> = vec![
         (
             "traversal",
@@ -189,6 +196,16 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
                 true,
             ),
         ),
+        (
+            "long list",
+            raw_tar(
+                &[
+                    Raw::File(b"manifest.json", long_list.as_bytes()),
+                    Raw::File(b"index.html", index),
+                ],
+                false,
+            ),
+        ),
         // tar reads long-name records whole before any entry check; the reader budget stops it.
         (
             "long name header",
@@ -218,7 +235,7 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
             .fetch_one(&e.kernel.db)
             .await
             .unwrap();
-    assert_eq!(rejected, 8);
+    assert_eq!(rejected, 9);
     // The wrong-digest case still names its release from a manifest with fields the display
     // parse does not know about; the array manifest names none.
     let named: Vec<Option<String>> = sqlx::query_scalar(
@@ -230,6 +247,17 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
     .unwrap();
     assert_eq!(named[3].as_deref(), Some("bad"), "wrong digest: {named:?}");
     assert_eq!(named[6], None, "array manifest: {named:?}");
+    let reason: String = sqlx::query_scalar(
+        "SELECT reason FROM releases WHERE app_id = $1 AND state = 'rejected' ORDER BY upload_id OFFSET 7 LIMIT 1",
+    )
+    .bind(&app)
+    .fetch_one(&e.kernel.db)
+    .await
+    .unwrap();
+    assert!(
+        reason.contains("cross_origin_resource has more than 256 entries"),
+        "{reason}"
+    );
     assert_eq!(e.active_release(&app).await.as_deref(), Some("good"));
     assert!(!e.kernel.config.artifacts_dir.join(&app).join("bad").exists());
 }
@@ -352,4 +380,79 @@ async fn cli_stage_and_activate_are_audited_without_a_principal() {
         uploaders.len() == 2 && uploaders.iter().all(Option::is_none),
         "{uploaders:?}"
     );
+}
+
+#[tokio::test]
+async fn uploads_run_one_at_a_time() {
+    let app = unique("u");
+    let e = env(&[(&app, "public")]).await;
+    // Another upload (here, the CLI's) holds the staging lock.
+    let held = std::fs::File::open(&e.kernel.config.staging_dir).unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    let busy = e.upload(&app, site(&app, "v1")).await;
+    assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", busy.body);
+    assert_eq!(busy.json()["error"]["code"], "overloaded");
+    drop(held);
+    assert_eq!(e.upload(&app, site(&app, "v1")).await.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn prune_removes_files_of_long_retired_releases_only() {
+    let app = unique("t");
+    let e = env(&[(&app, "public")]).await;
+    for rel in ["old", "recent", "live"] {
+        assert_eq!(e.upload(&app, site(&app, rel)).await.status, StatusCode::CREATED);
+    }
+    assert_eq!(e.activate(&app, "live", 0).await.status, StatusCode::OK);
+    for rel in ["old", "recent"] {
+        assert_eq!(e.retire(&app, rel).await.status, StatusCode::OK);
+    }
+    sqlx::query(
+        "UPDATE releases SET retired_at = now() - interval '31 days' WHERE app_id = $1 AND release_id = 'old'",
+    )
+    .bind(&app)
+    .execute(&e.kernel.db)
+    .await
+    .unwrap();
+    releases::prune(&e.kernel).await;
+    let dir = e.kernel.config.artifacts_dir.join(&app);
+    assert!(!dir.join("old").exists());
+    assert!(dir.join("recent/index.html").exists());
+    assert!(dir.join("live/index.html").exists());
+    assert_eq!(e.get(&app_host(&app), "/").await.body, "<html>live</html>");
+}
+
+#[tokio::test]
+async fn a_body_still_arriving_does_not_hold_the_staging_lock() {
+    let app = unique("s");
+    let e = env(&[(&app, "public")]).await;
+    let archive = site(&app, "v1");
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) });
+    let upload = e.upload_body(&app, axum::body::Body::from_stream(stream));
+    let probe = async {
+        let staging = e.kernel.config.staging_dir.clone();
+        tx.send(Ok(archive[..100].to_vec().into())).await.unwrap();
+        // Wait until the server has written the first chunk to its archive file.
+        let mut started = false;
+        for _ in 0..500 {
+            started = std::fs::read_dir(&staging).unwrap().flatten().any(|f| {
+                f.file_name().to_string_lossy().ends_with(".archive")
+                    && f.metadata().is_ok_and(|m| m.len() > 0)
+            });
+            if started {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(started, "the upload never started receiving");
+        let probe = std::fs::File::open(&staging).unwrap();
+        rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect("another stage can take the lock while this body arrives");
+        drop(probe);
+        tx.send(Ok(archive[100..].to_vec().into())).await.unwrap();
+        drop(tx);
+    };
+    let (reply, ()) = tokio::join!(upload, probe);
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
 }
