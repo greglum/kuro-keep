@@ -105,20 +105,40 @@ export function takeEndedSession(): boolean {
   }
 }
 
+/**
+ * The server revokes the session and answers `{redirect}`, the identity provider's sign-out URL.
+ * The browser must navigate there itself: only a top-level visit carries the provider's cookies,
+ * so only that ends its session and makes the next sign-in ask for the password again.
+ */
 export async function signOut(): Promise<void> {
   try {
     localStorage.removeItem(SEEN);
   } catch {
     // Nothing stored.
   }
+  let target: string | null = null;
   try {
-    const res = await fetch(signOutPath(), { method: 'POST', credentials: 'same-origin', headers: mutationHeaders() });
-    // Only an explicit pre-handler CSRF refusal is safe to retry. A redirect can fail after revocation.
+    const post = () => fetch(signOutPath(), { method: 'POST', credentials: 'same-origin', headers: mutationHeaders() });
+    let res = await post();
+    // Only an explicit pre-handler CSRF refusal is safe to retry; any other failure may follow revocation.
     if (res.status === 403 && (await errorFrom(res)).code === 'csrf_failed' && (await refreshCsrf())) {
-      await fetch(signOutPath(), { method: 'POST', credentials: 'same-origin', headers: mutationHeaders() });
+      res = await post();
     }
+    if (res.ok) target = await redirectFrom(res);
   } finally {
-    location.reload();
+    if (target) location.assign(target);
+    else location.reload();
+  }
+}
+
+/** The sign-out answer's URL, when it is a same-origin path or an http(s) URL. */
+async function redirectFrom(res: Response): Promise<string | null> {
+  try {
+    const body = (await res.json()) as { redirect?: unknown };
+    const url = body.redirect;
+    return typeof url === 'string' && /^(https?:\/\/|\/(?![/\\]))/i.test(url) ? url : null;
+  } catch {
+    return null;
   }
 }
 

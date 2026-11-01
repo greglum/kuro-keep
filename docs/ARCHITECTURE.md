@@ -132,7 +132,11 @@ Serving on an app origin, in order:
 
 Management-origin responses (console files, `/api/v1`, `/auth`) carry a fixed policy set by the server: CSP `default-src 'self'` with `connect-src 'self'`, `frame-src` limited to the preview origin and `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, a restrictive `Permissions-Policy`, and HSTS when cookies are `Secure`. Documents carry `x-mw-release: <app>@<release>` and `x-mw-request-id`. Release-scoped files are
 immutable and cacheable; documents are `no-cache`. Security headers (CSP, frame policy, HSTS, etc.)
-are app configuration set by the operator, not manifest content. Apps with `asset_visibility =
+are app configuration set by the operator, not manifest content. Every app-origin response,
+`/_mw/*` and refusals included, gets a baseline where the operator's policy sets none:
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and CSP
+`frame-ancestors 'none'` (left out when the operator sets a CSP or `X-Frame-Options`). Nothing
+frames an app origin; the console frames only the preview origin. Apps with `asset_visibility =
 "protected"` require an app session with user-app access for every file, including `/_r/`.
 
 Public egress guard: anonymous static bytes served per calendar month are counted and persisted;

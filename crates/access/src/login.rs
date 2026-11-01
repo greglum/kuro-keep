@@ -3,6 +3,7 @@
 //! Preview origins have no login; preview sessions come from one-time preview tokens.
 
 use axum::{
+    Json,
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
@@ -298,8 +299,10 @@ async fn callback_inner(
     Ok(response)
 }
 
-/// Revoke the current session, clear the cookie and leave through the issuer when it offers
-/// RP-initiated logout. CSRF was already checked by the session layer.
+/// Revoke the current session, clear the cookie and answer `{redirect}`: the issuer's
+/// RP-initiated logout URL when it offers one, else `/`. The caller navigates the browser there.
+/// A `fetch` that followed a redirect would reach the issuer without its cookies and leave the
+/// issuer session signed in. CSRF was already checked by the session layer.
 pub(crate) async fn logout(
     State(st): State<AccessState>,
     ctx: RequestCtx,
@@ -328,10 +331,10 @@ pub(crate) async fn logout(
     }
     let home = format!("{}/", ctx.origin.public_url.trim_end_matches('/'));
     let location = st.oidc.end_session_url(&home).await.unwrap_or_else(|| "/".into());
-    let mut response = redirect(StatusCode::SEE_OTHER, &location)?;
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, clear_session_cookie(config));
+    let mut response = Json(json!({ "redirect": location })).into_response();
+    let h = response.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.append(header::SET_COOKIE, clear_session_cookie(config));
     Ok(response)
 }
 

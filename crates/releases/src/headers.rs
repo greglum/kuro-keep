@@ -1,7 +1,9 @@
 //! Response headers on app and preview origins. An app's `header_policy` is operator
 //! configuration: a flat JSON object of header name to string value, e.g.
 //! `{"content-security-policy": "default-src 'self'", "x-frame-options": "DENY"}`.
-//! Headers this crate owns for correctness or session safety cannot be overridden by it.
+//! Headers this crate owns for correctness or session safety cannot be overridden by it. The
+//! server adds a baseline (`nosniff`, a referrer policy, `frame-ancestors 'none'`) to every
+//! app-origin response where this policy sets none (server/src/management_headers.rs).
 
 use axum::{
     http::{HeaderMap, HeaderName, HeaderValue},

@@ -59,7 +59,7 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `POST /admin/operations/{id}/reconcile` `{to, reason, input_tokens?, output_tokens?, cost_micros?}` | operator | `to` is `settled` (with both token counts) or `released_no_charge` (with none); `reason` is 1-500 characters. Answers `{request_id, state}`; a row that is not `unresolved` is `409` |
 | `GET /admin/audit?action=&target_kind=&target_id=&actor=&outcome=` | operator | Items `{id, at, actor, action, target_kind, target_id, outcome, request_id, detail}`, newest first; `outcome` is `success` or `refused` |
 | `POST /admin/previews` `{app, release}` | operator | `{url, expires_in}`: a one-time URL on the preview origin, valid for `expires_in` seconds |
-| `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` (no `/api/v1` prefix) | any | OIDC |
+| `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` (no `/api/v1` prefix) | any | OIDC. Logout (CSRF) revokes the session, clears the cookie and answers `{redirect}`: the issuer's sign-out URL, or `/` when it has none. The client navigates the browser there, because only a top-level visit carries the issuer's cookies and ends its session |
 
 App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need CSRF):
 
@@ -75,7 +75,8 @@ App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need 
 | `POST /models/{resource}/decide` (`Idempotency-Key`) `{input, context?}` | One typed decision (`model.decide`): `{request_id, result, finish_reason?, usage}` (`usage.native` as for generate). `result` is a label (string), a score (number in [0, 1]) or JSON matching the resource's schema. An answer outside the contract is still charged and answers `422 decision_invalid` without the model's text; a provider failure is `502 upstream_failed`. Contract and billing: [DECISIONS.md](DECISIONS.md) |
 | `GET /requests/{id}`; `GET /usage` | Caller's own request status and the app's period usage |
 
-Also on app origins: `/_mw/auth/login|callback|logout`, and `/_mw/operator`, which redirects to the
+Also on app origins: `/_mw/auth/login|callback|logout` (logout answers as on the management
+origin), and `/_mw/operator`, which redirects to the
 management origin. Public apps never need a session to read files.
 
 Preview origin: `GET /_preview/{token}` exchanges a one-time token (60 s, single use, bound to the

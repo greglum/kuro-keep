@@ -4,13 +4,17 @@ import { configure, setCsrfToken, signOut } from "../console/src/lib/api.ts";
 
 const csrfFailure = () =>
   Response.json({ error: { code: "csrf_failed" } }, { status: 403 });
+const LOGOUT_URL =
+  "https://auth.example.test/logout?client_id=c&logout_uri=https%3A%2F%2Fconsole.example.test%2F";
+const signedOut = () => Response.json({ redirect: LOGOUT_URL });
 const cases = [
   {
     name: "stale token recovers",
     first: csrfFailure,
     refresh: () => Response.json({ csrf_token: "fresh" }),
-    retry: () => new Response(null, { status: 303 }),
+    retry: signedOut,
     calls: 3,
+    assigned: LOGOUT_URL,
   },
   {
     name: "second CSRF refusal stops",
@@ -40,8 +44,20 @@ const cases = [
     calls: 2,
   },
   {
-    name: "successful redirect needs no refresh",
-    first: () => new Response(null, { status: 303 }),
+    name: "success navigates the browser to the issuer logout",
+    first: signedOut,
+    calls: 1,
+    assigned: LOGOUT_URL,
+  },
+  {
+    name: "success without an issuer logout goes home",
+    first: () => Response.json({ redirect: "/" }),
+    calls: 1,
+    assigned: "/",
+  },
+  {
+    name: "unsafe redirect value only reloads",
+    first: () => Response.json({ redirect: "javascript:alert(1)" }),
     calls: 1,
   },
   {
@@ -56,19 +72,19 @@ const cases = [
     calls: 1,
   },
   {
-    name: "post-revocation redirect failure is never retried",
+    name: "network failure is never retried",
     first: () => {
-      throw new TypeError("redirect blocked after revocation");
+      throw new TypeError("network failure after revocation");
     },
     calls: 1,
     rejects: true,
   },
   {
-    name: "post-retry redirect failure is never retried",
+    name: "network failure on the retry is never retried",
     first: csrfFailure,
     refresh: () => Response.json({ csrf_token: "fresh" }),
     retry: () => {
-      throw new TypeError("redirect blocked after revocation");
+      throw new TypeError("network failure after revocation");
     },
     calls: 3,
     rejects: true,
@@ -84,6 +100,7 @@ for (const mode of ["management", "app"]) {
       const session = `${apiBase}${mode === "app" ? "/app" : "/me"}`;
       const calls = [];
       let reloads = 0;
+      const assigned = [];
       let cleared = 0;
       t.mock.method(globalThis, "fetch", async (url, options = {}) => {
         calls.push({ url, options });
@@ -113,6 +130,9 @@ for (const mode of ["management", "app"]) {
         value: {
           reload() {
             reloads++;
+          },
+          assign(url) {
+            assigned.push(url);
           },
         },
       });
@@ -144,7 +164,9 @@ for (const mode of ["management", "app"]) {
       setCsrfToken("stale");
       if (scenario.rejects) await assert.rejects(signOut(), TypeError);
       else await signOut();
-      assert.equal(reloads, 1);
+      // Exactly one navigation: to the logout URL on success, a reload otherwise.
+      assert.deepEqual(assigned, scenario.assigned ? [scenario.assigned] : []);
+      assert.equal(reloads, scenario.assigned ? 0 : 1);
       assert.equal(cleared, 1);
       assert.equal(calls.length, scenario.calls);
       if (scenario.calls > 1) assert.equal(calls[1].url, session);

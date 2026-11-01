@@ -147,10 +147,12 @@ async fn mutations_need_csrf_token_and_origin_and_logout_revokes() {
     let out = e
         .mutate(Method::POST, &e.mgmt, "/auth/logout", &op, json!({}))
         .await;
-    assert_eq!(out.status, 303);
+    // The browser itself must reach the issuer's logout with its cookies, so the answer is the
+    // URL to navigate to, never a redirect a fetch would follow.
+    assert_eq!((out.status, out.location.as_deref()), (200, None));
     assert!(
-        out.location
-            .as_deref()
+        out.body["redirect"]
+            .as_str()
             .is_some_and(|l| l.starts_with(&format!("{}/end_session", e.issuer)))
     );
     assert_eq!(

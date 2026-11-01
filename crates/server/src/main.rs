@@ -103,9 +103,9 @@ pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle), String> {
             axum::http::StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(limits.request_timeout_secs),
         ));
-    // Outermost first: origin resolution (cheap, no I/O), then the management header set, so every
-    // management-origin response carries it, including admission 503s and session or CSRF
-    // refusals, then admission, then sessions.
+    // Outermost first: origin resolution (cheap, no I/O), then the origin header sets, so every
+    // management-origin and app-origin response carries them, including admission 503s and
+    // session or CSRF refusals, then admission, then sessions.
     let router = bounded
         .merge(releases.upload)
         .layer(middleware::from_fn(origin_paths::guard))
