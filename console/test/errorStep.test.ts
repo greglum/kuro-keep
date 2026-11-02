@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ErrorKind } from '../src/lib/api.ts';
-import { errorStep, isAlert, showsMessage, STEP_TEXT, stepAction } from '../src/components/errorStep.ts';
+import { errorStep, focusAfterRetry, isAlert, showsMessage, STEP_TEXT, stepAction } from '../src/components/errorStep.ts';
 
 test('errorStep sends a repeated CSRF refusal to sign in, not to an operator', () => {
   const step = (kind: string, code = '', field = '') => errorStep({ kind, code, field } as Parameters<typeof errorStep>[0]);
@@ -63,4 +63,11 @@ test('isAlert announces failures as alerts and leaves fixable input and stale da
   for (const [kind, alert] of Object.entries(alerts)) {
     assert.equal(isAlert({ kind: kind as ErrorKind }), alert, kind);
   }
+});
+
+test('focusAfterRetry moves focus only when a retried load succeeds', () => {
+  assert.equal(focusAfterRetry('ok', true), true);
+  assert.equal(focusAfterRetry('ok', false), false, 'a first or background load leaves focus alone');
+  assert.equal(focusAfterRetry('error', true), false, 'a failed retry leaves focus on its alert');
+  assert.equal(focusAfterRetry('loading', true), false);
 });

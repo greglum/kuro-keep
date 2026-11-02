@@ -7,8 +7,8 @@
 //! and the output cap is `generationConfig.maxOutputTokens`. Embeddings are in `gemini_embed`.
 //!
 //! The stream has no end marker: each `data:` chunk is a `GenerateContentResponse`, the last
-//! candidate chunk carries `finishReason`, and `usageMetadata` may repeat on every chunk (the
-//! last one wins). A stream that ends cleanly after a normal finish reason gets `Done`; one that
+//! candidate chunk carries `finishReason`, and `usageMetadata` may repeat on every chunk (each
+//! count keeps its largest value, `keep_larger`). A stream that ends cleanly after a normal finish reason gets `Done`; one that
 //! ends without a finish reason stays unresolved. Charge evidence follows `openai.rs`.
 
 use serde_json::{Value, json};

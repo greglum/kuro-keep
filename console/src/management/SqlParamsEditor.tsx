@@ -2,7 +2,7 @@
  * The typed parameters of one SQL operation, in binding order: the first binds $1, the first ?,
  * or @P1. Text needs a maximum length; whole numbers take optional bounds.
  */
-import type { ParamDraft, ParamType } from './sqlConfig.ts';
+import { paramsEmptyText, type ParamDraft, type ParamType } from './sqlConfig.ts';
 
 const TYPE_LABEL: Record<ParamType, string> = { text: 'Text', int: 'Whole number', bool: 'Yes or no', date: 'Date' };
 
@@ -21,11 +21,12 @@ export function SqlParamsEditor({
   onAdd: () => void;
   onRemove: (key: string) => void;
 }) {
+  const empty = paramsEmptyText(params);
   return (
     <fieldset class="field">
       <legend>Parameters</legend>
-      {params.length === 0 ? (
-        <p class="small">None. Add one for each placeholder.</p>
+      {empty !== null ? (
+        <p class="small">{empty}</p>
       ) : (
         <ol class="sql-params">
           {params.map((p, i) => {

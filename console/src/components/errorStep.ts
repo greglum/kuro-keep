@@ -51,6 +51,11 @@ export const showsMessage = (error: Pick<ApiError, 'kind' | 'code' | 'field'>) =
 /** Validation and conflict read as warnings; everything else is an error announced as an alert. */
 export const isAlert = (error: Pick<ApiError, 'kind'>) => error.kind !== 'validation' && error.kind !== 'conflict';
 
+/** Whether a view's reload moves focus: only a load that succeeded after "Try again". A first
+ *  load or a background reload must not pull focus from someone mid-task, and a failed retry
+ *  leaves focus where it is, since its alert announces itself. */
+export const focusAfterRetry = (status: 'loading' | 'error' | 'ok', retried: boolean) => retried && status === 'ok';
+
 /** The sentence each step leads with; State.tsx adds the link or button. A repeated CSRF refusal
  *  must read as a session problem, never as a missing grant. */
 export const STEP_TEXT: Record<NonNullable<ErrorStep>, string> = {

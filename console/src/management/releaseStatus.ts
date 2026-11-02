@@ -1,6 +1,7 @@
 /** Release list reading shared by the overview and an app's page. */
 import { request, requestAll, type Page } from '../lib/api.ts';
-import type { Release } from '../lib/types.ts';
+import type { Load } from '../lib/loadState.ts';
+import type { App, Me, Release } from '../lib/types.ts';
 
 export interface ReleaseList {
   items: Release[];
@@ -67,4 +68,16 @@ export function activate(appId: string, release: string, expected_version: numbe
 
 export function retire(appId: string, release: string) {
   return request<Release>(`${appPath(appId)}/releases/${encodeURIComponent(release)}/retire`, { method: 'POST' });
+}
+
+/** An app page's gate: `known` lets its releases load, `missing` shows "not found". Releases load
+ *  only for an app known to exist, so an unknown ID never sends a request that 404s. An operator's
+ *  app is known once the app list has loaded and holds it; a publisher's, when it is one of theirs. */
+export function appPresence(me: Pick<Me, 'is_operator' | 'publisher_apps'>, appId: string, app: Load<App | null>) {
+  if (!me.is_operator) {
+    const known = me.publisher_apps.includes(appId);
+    return { known, missing: !known };
+  }
+  const loaded = app.status === 'ok';
+  return { known: loaded && app.data !== null, missing: loaded && app.data === null };
 }

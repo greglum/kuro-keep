@@ -8,8 +8,10 @@ resolver. Redis is not HTTP: its `rediss://` and `redis://` URLs are checked as 
 and its connection (`search/resp.rs`) resolves the host itself, checks every address with the same
 rule and connects only to a checked address. MongoDB is deferred because its driver resolves
 hosts itself and cannot be held to these rules. Managed retrieval connections (Azure AI Search,
-Bedrock Knowledge Bases, Vertex AI Search) follow the same rules through the same pinned client,
-and always count as sending a credential, so they need `https` off loopback IP literals; Bedrock's
+Bedrock Knowledge Bases, Vertex AI Search) follow the same rules through the same pinned client.
+Bedrock Knowledge Bases always counts as sending a credential, so it needs `https` off loopback IP
+literals; Azure AI Search and Vertex AI Search count as sending one when their auth kind is not
+`none` (with `auth: none` and no preset they may use `http` like any other connection); Bedrock's
 endpoint is the region's `bedrock-agent-runtime` host unless the connection sets `base_url`, which
 may only name that host, its `-fips` twin or its interface VPC endpoint (or, with
 `dev_fixture_providers`, a loopback literal), since it receives the role's signed session token. One
@@ -22,7 +24,9 @@ would pass the address check and then be resolved as a name. Code: `crates/resou
 
 ## Model connections
 
-Connection endpoints must use `https` unless `allow_private_network` is set. Link-local
+Connection endpoints must use `https` unless `allow_private_network` is set, and a connection that
+sends a credential (auth kind not `none`) needs `https` whatever that flag says, except to a
+loopback IP literal (`127.0.0.0/8`, `::1`). Link-local
 (`169.254.0.0/16`, `fe80::/10`, which hold the metadata service), `fd00:ec2::254`, unspecified
 (`0.0.0.0/8`, `::`), multicast, broadcast and reserved addresses are always refused, as are the
 IPv6 transition and deprecated ranges 6to4 (`2002::/16`), Teredo (`2001::/32`), IPv4-compatible

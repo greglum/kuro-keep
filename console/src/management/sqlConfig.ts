@@ -67,6 +67,11 @@ export interface ParamDraft {
   max: string;
 }
 
+/** The line SqlParamsEditor shows instead of the list when an operation has no parameters, or
+ *  null when it lists them. */
+export const paramsEmptyText = (params: readonly ParamDraft[]): string | null =>
+  params.length === 0 ? 'None. Add one for each placeholder.' : null;
+
 export interface OperationDraft {
   key: string;
   name: string;

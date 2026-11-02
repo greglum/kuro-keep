@@ -6,7 +6,7 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { fieldName, saveReturnHash, signInHref, type ApiError } from '../lib/api.ts';
 import type { ActionState, Load } from '../lib/hooks.ts';
-import { errorStep, isAlert, isFieldConflict, showsMessage, stepAction } from './errorStep.ts';
+import { errorStep, focusAfterRetry, isAlert, isFieldConflict, showsMessage, stepAction } from './errorStep.ts';
 
 export function RequestId({ id }: { id: string | null | undefined }) {
   if (!id) return null;
@@ -163,8 +163,7 @@ export function Show<T>({
 }) {
   const [retried, setRetried] = useState(false);
   useEffect(() => {
-    // Only success moves focus. A second failure leaves it on the h1; its alert announces itself.
-    if (load.status !== 'ok' || !retried) return;
+    if (!focusAfterRetry(load.status, retried)) return;
     setRetried(false);
     if (retryFocus) document.getElementById(retryFocus)?.focus();
   }, [load.status, retried, retryFocus]);

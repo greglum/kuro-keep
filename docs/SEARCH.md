@@ -124,9 +124,12 @@ corpus's fields as `filters: {name: {type, ops}}`.
 property and the reverse, so declare Weaviate `int` properties as `integer`. Elsewhere it filters
 like `number`.
 
-Values always travel as data: JSON values in the store's filter object, or bound parameters for
-pgvector, Milvus (`exprParams`) and Redis (`PARAMS`), whose filters are query text. That text holds
-only operator-checked field names, operators and parameter names, never a value. Field names come
+Values travel as data in most stores: JSON values in the store's filter object, or bound
+parameters for pgvector, Milvus (`exprParams`) and Redis (`PARAMS`), whose filters are query text.
+That text holds only operator-checked field names, operators and parameter names, never a value.
+Azure AI Search (OData) and Vertex AI Search take no parameters, so their adapters write values
+into the filter text as escaped literals; the escapers are the injection surface there
+([SEARCH-MANAGED.md](SEARCH-MANAGED.md), "Filters and escapers"). Field names come
 from the operator's mapping, never from the request.
 
 ## Visibility
@@ -288,6 +291,8 @@ MongoDB Atlas Vector Search is deferred: it
 has no HTTP query API, and the `mongodb` driver resolves hosts itself, so it cannot be held to the
 egress rules; a loopback SOCKS5 egress proxy is the documented future route
 ([SEARCH-STORES.md](SEARCH-STORES.md)). Milvus needs 3.0 or later (filter templating over REST);
-on 2.6, filtered searches fail with `502`. Hybrid and keyword search, reranking, vendor
-passthrough options, ingestion into stores, OpenSearch with AWS SigV4, Weaviate GraphQL, Redis JSON
+on 2.6, filtered searches fail with `502`. Azure AI Search searches by keyword (simple query
+syntax over the index's searchable fields) and, with `vector_field`, runs a hybrid search
+([SEARCH-MANAGED.md](SEARCH-MANAGED.md)). Keyword and hybrid search on the self-hosted stores,
+reranking, vendor passthrough options, ingestion into stores, OpenSearch with AWS SigV4, Weaviate GraphQL, Redis JSON
 indexes (unverified) and custom CA bundles for Redis TLS are not offered.

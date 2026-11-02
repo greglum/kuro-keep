@@ -12,9 +12,9 @@ The adapter posts `{base}/chat/completions` with `stream: true` and
 `usage` to usage, and treats a chunk with `error` or `"object": "error"`, or a finish reason
 other than `stop`, `length`, `content_filter`, `tool_calls`, `function_call` or TGI's legacy
 `eos_token` and `stop_sequence`, as a provider failure. Usage settles an operation only when the
-stream ended with `[DONE]`; a stream without usage is never given synthetic usage, and a stream
-that fails, times out, loses its client or ends without `[DONE]` is recorded `unresolved` even if
-usage arrived. Embeddings post `{base}/embeddings`, place vectors by `index`, and require the
+stream ended with `[DONE]`, even if the client left before the end; a stream without usage is never
+given synthetic usage, and a stream that fails, times out or ends without `[DONE]` is recorded
+`unresolved` even if usage arrived. Embeddings post `{base}/embeddings`, place vectors by `index`, and require the
 configured dimension and `usage.prompt_tokens`.
 
 Response size caps: an embed body may be at most 64 KiB plus 32 bytes per input per dimension
@@ -52,9 +52,10 @@ bodies and provider error text are never logged.
   a body that ends cleanly after a `finishReason` of `STOP`, `MAX_TOKENS`, `SAFETY`,
   `RECITATION`, `LANGUAGE`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `IMAGE_SAFETY` or
   `CONTINUATION` ends normally; any other finish reason or an `error` chunk fails, and a body
-  that ends without a finish reason is unresolved. Usage is the last `usageMetadata` with both
+  that ends without a finish reason is unresolved. Usage is the `usageMetadata` with both
   `promptTokenCount` (plus `toolUsePromptTokenCount`) and `candidatesTokenCount` (plus
-  `thoughtsTokenCount`, billed as output); after a finish reason, a missing
+  `thoughtsTokenCount`, billed as output) that reports the most output tokens: a later one replaces
+an earlier one unless its output count is smaller; after a finish reason, a missing
   `candidatesTokenCount` is 0 (a thinking model can spend the whole cap on thoughts). Parts marked `thought` are not streamed. Embeddings:
   the Gemini API posts one `{base}/models/{model}:batchEmbedContents` with one request per input
   (`model: models/{model}`, `content.parts[0].text`, `embedContentConfig.outputDimensionality`)

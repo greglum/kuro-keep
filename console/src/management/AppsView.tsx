@@ -18,6 +18,7 @@ import {
   Show,
 } from '../components/State.tsx';
 import { ReleasesPanel } from './Releases.tsx';
+import { appPresence } from './releaseStatus.ts';
 
 export function AppsView({ me, route }: { me: Me; route: string[] }) {
   const appId = route[0];
@@ -164,9 +165,7 @@ function AppDetail({ me, appId }: { me: Me; appId: string }) {
     reload,
   );
   const a = app.status === 'ok' ? app.data : null;
-  // Releases load only for an app known to exist, so an unknown ID never sends a request that 404s.
-  const known = me.is_operator ? a !== null : me.publisher_apps.includes(appId);
-  const missing = me.is_operator ? app.status === 'ok' && !a : !known;
+  const { known, missing } = appPresence(me, appId, app);
   return (
     <Page
       title={a?.display_name ?? appId}

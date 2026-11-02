@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { activeOf, isRollback, readyRelease } from '../src/management/releaseStatus.ts';
+import { activeOf, appPresence, isRollback, readyRelease } from '../src/management/releaseStatus.ts';
 
 const rel = (release: string, created_at: number, state = 'validated') => ({ upload_id: `u-${release}`, release, state, created_at }) as never;
 const list = (active: string | null, ...items: never[]) => ({ items, active_release: active, release_version: 3 });
@@ -29,4 +29,17 @@ test('readyRelease is the newest validated release newer than the live one', () 
   assert.equal(name(readyRelease(list('2.0', rel('1.0', 10), rel('2.0', 20)))), null);
   assert.equal(name(readyRelease(list('2.0', rel('2.0', 20), rel('3.0', 30), rel('4.0', 40, 'rejected')))), '3.0');
   assert.equal(name(readyRelease(list('2.0', rel('2.0', 20), rel('3.0', 30, 'retired')))), null);
+});
+
+test('appPresence loads releases only for an app known to exist', () => {
+  const operator = { is_operator: true, publisher_apps: [] };
+  const publisher = { is_operator: false, publisher_apps: ['shop'] };
+  const app = { id: 'shop' } as never;
+  const ok = (data: unknown) => ({ status: 'ok', data, requestId: 'r' }) as never;
+  assert.deepEqual(appPresence(operator, 'shop', { status: 'loading' }), { known: false, missing: false }, 'not known before the list loads');
+  assert.deepEqual(appPresence(operator, 'shop', ok(app)), { known: true, missing: false });
+  assert.deepEqual(appPresence(operator, 'gone', ok(null)), { known: false, missing: true });
+  assert.deepEqual(appPresence(operator, 'shop', { status: 'error' } as never), { known: false, missing: false });
+  assert.deepEqual(appPresence(publisher, 'shop', ok(null)), { known: true, missing: false });
+  assert.deepEqual(appPresence(publisher, 'other', ok(null)), { known: false, missing: true }, 'a publisher never loads an app not theirs');
 });

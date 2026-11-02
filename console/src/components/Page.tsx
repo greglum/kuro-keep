@@ -56,13 +56,21 @@ export function SubNav({
   items: { id: string; label: string; count?: number | undefined }[];
 }) {
   // On a narrow screen the strip scrolls sideways; bring the current section into view, again when a
-  // count arrives and widens a link. `block: 'nearest'` keeps the page itself still.
+  // count arrives and widens a link. Only the strip scrolls (scrollIntoView would also move the page
+  // when a late count arrives after the reader has scrolled down).
   const ref = useRef<HTMLElement>(null);
   const counts = items.map((i) => i.count ?? '').join();
   useEffect(() => {
-    ref.current?.querySelector('a[aria-current="page"]')?.scrollIntoView({
-      inline: 'nearest',
-      block: 'nearest',
+    const strip = ref.current?.querySelector('ul');
+    const link = strip?.querySelector<HTMLElement>('a[aria-current="page"]');
+    if (!strip || !link) return;
+    const left = link.offsetLeft;
+    const right = left + link.offsetWidth;
+    const target =
+      left < strip.scrollLeft ? left : right > strip.scrollLeft + strip.clientWidth ? right - strip.clientWidth : null;
+    if (target === null) return;
+    strip.scrollTo({
+      left: target,
       behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
     });
   }, [current, counts]);

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { draftProblem, emptyOperation, emptyParam, statementProblem, type SqlDraft } from '../src/management/sqlConfig.ts';
+import { draftProblem, emptyOperation, emptyParam, paramsEmptyText, statementProblem, type SqlDraft } from '../src/management/sqlConfig.ts';
 import { coerce, readParams } from '../src/app/calls.ts';
 
 const op = (sql: string, params = 0) => ({
@@ -80,4 +80,9 @@ test('readParams reads each parameter under its prefix and stops at the first er
   form.set('dry-limit', 'x');
   assert.deepEqual(readParams(form, params, 'dry-'), { error: 'limit must be a whole number.' });
   assert.deepEqual(readParams(new FormData(), params, 'dry-'), { error: 'region is required.' });
+});
+
+test('paramsEmptyText shows the empty line only for an operation with no parameters', () => {
+  assert.equal(paramsEmptyText([]), 'None. Add one for each placeholder.');
+  assert.equal(paramsEmptyText([emptyParam()]), null);
 });

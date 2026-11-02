@@ -24,7 +24,11 @@ so neither a reboot nor another promotion starts the failed image. To recover:
    `state/current` (the directory name has no `sha256:` prefix).
 2. Start only PostgreSQL if it is not running (after a reboot it is not):
    `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml up -d postgres`.
-3. Restore from the recovery set (below), then `systemctl start middleware`.
+3. Restore from the recovery set (below), then `systemctl restart middleware`. Use `restart`, not
+   `start`: the unit is a oneshot that stays active once it has run, and the failed promotion
+   stopped the containers with compose, not systemd, so `start` on an active unit does nothing.
+   (After a reboot the unit may be inactive, for example while `.env` is `.env.failed`; `restart`
+   covers both cases.)
 
 ## Frontend rollback
 

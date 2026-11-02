@@ -287,7 +287,10 @@ async fn a_late_owner_cannot_dispatch_a_hold_retention_released() {
     let headers = [("idempotency-key", idem.as_str())];
     let call = e.call("POST", &path, &headers, json!({ "inputs": ["hello"] }));
     let sweep = async {
+        let mut tries = 0;
         let id = loop {
+            tries += 1;
+            assert!(tries <= 500, "the second call never reserved");
             let reserved: Option<Uuid> = sqlx::query_scalar(
                 "SELECT request_id FROM paid_operations WHERE resource_id = $1 AND state = 'reserved'",
             )
