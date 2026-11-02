@@ -41,15 +41,22 @@ fn postgres_statements_are_one_query() {
             "SELECT start, load, call FROM events",
             "SELECT unlisten, begin, rollback, copy, \"set\" FROM t WHERE a IN (SELECT 1) AND notify",
             "SELECT pg_advisory_lock(1)",
+            // Write words are refused as bare words only; quoted names and strings pass.
+            "SELECT \"update\", \"delete\", 'insert into t' FROM t",
         ],
     );
     all_refused(
         Engine::Postgres,
         &[
             "DROP TABLE x",
-            // Writes fail the start rule. A writable CTE (`WITH d AS (DELETE ...) SELECT ...`)
-            // passes it: the READ ONLY transaction refuses that (tests/sql_vector.rs).
+            // Writes fail the start rule, and a write word is refused anywhere, so writable
+            // CTEs and a `WITH` whose main statement writes fail too.
             "INSERT INTO t VALUES (1)",
+            "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d",
+            "WITH w AS (INSERT INTO t (a) VALUES (1) RETURNING a) SELECT a FROM w",
+            "WITH x AS (SELECT 1 AS a) UPDATE t SET a = 1 FROM x",
+            "WITH x AS (SELECT 1 AS a) MERGE INTO t USING x ON true WHEN MATCHED THEN DELETE",
+            "SELECT a FROM t FOR UPDATE",
             "UPDATE t SET a = 1",
             "DELETE FROM t",
             // Statements that are not queries fail the start rule.
@@ -110,6 +117,8 @@ fn mysql_statements_are_one_query() {
             "SELECT @x := 1",
             "SELECT a:=1",
             "SELECT a INTO @v FROM v_metrics",
+            "WITH x AS (SELECT 1 AS note) DELETE FROM notes WHERE note IN (SELECT note FROM x)",
+            "WITH x AS (SELECT 1 AS a) UPDATE t, x SET t.a = x.a",
             "SELECT a FROM v_metrics INTO OUTFILE '/tmp/x'",
             // Keywords glued to quotes, numbers and `@` (review of round 3).
             "SELECT `a`INTO OUTFILE '/tmp/x' FROM t",

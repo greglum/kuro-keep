@@ -29,16 +29,33 @@ pub enum Client {
     Model(Arc<Provider>),
 }
 
-/// Clients by (resource, revision), with the wire a model client was built for, and a
-/// generation per resource that [`Shared::retire`] bumps. A client built from state read before
-/// a retire (a key file since rotated, say) is served once but never cached.
+/// Clients by (resource, revision), with the wire a model client was built for and when each was
+/// last used, and a generation per resource that [`Shared::retire`] bumps. A client built from
+/// state read before a retire (a key file since rotated, say) is served once but never cached.
+/// Caching a revision drops the resource's older revisions, and at most `pool_cap` pools (SQL
+/// and vector) stay cached, the least recently used dropped first, so cached pools hold at most
+/// `resource_pools_max` x `resource_pool_max` connections. A dropped pool that a request still
+/// holds keeps its connections until that request ends, bounded by the request deadline.
 #[derive(Default)]
 struct Cache {
-    clients: HashMap<(String, i32), (Client, Option<Wire>)>,
+    clients: HashMap<(String, i32), (Client, Option<Wire>, u64)>,
     generations: HashMap<String, u64>,
+    tick: u64,
+    pool_cap: usize,
+}
+
+fn is_pool(c: &Client) -> bool {
+    matches!(c, Client::Pool(_) | Client::Sql(_))
 }
 
 impl Cache {
+    fn new(pool_cap: usize) -> Self {
+        Self {
+            pool_cap,
+            ..Self::default()
+        }
+    }
+
     fn generation(&self, resource: &str) -> u64 {
         self.generations.get(resource).copied().unwrap_or(0)
     }
@@ -47,32 +64,68 @@ impl Cache {
         *self.generations.entry(resource.to_owned()).or_insert(0) += 1;
     }
 
-    /// The decision behind [`Shared::store`]: the client to use, and one to close.
+    /// A cached client and its wire, marked as just used.
+    fn get(&mut self, key: &(String, i32)) -> Option<(Client, Option<Wire>)> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.clients.get_mut(key).map(|e| {
+            e.2 = tick;
+            (e.0.clone(), e.1.clone())
+        })
+    }
+
+    /// The decision behind [`Shared::store`]: the client to use, and the ones to close.
     fn put(
         &mut self,
         key: (String, i32),
         generation: u64,
         client: Client,
         wire: Option<Wire>,
-    ) -> (Client, Option<Client>) {
-        use std::collections::hash_map::Entry;
+    ) -> (Client, Vec<Client>) {
         // Retired since the build began, or a newer revision is cached: serve without caching.
         if self.generation(&key.0) != generation
             || self.clients.keys().any(|(id, rev)| *id == key.0 && *rev > key.1)
         {
-            return (client, None);
+            return (client, Vec::new());
         }
-        match self.clients.entry(key) {
-            Entry::Occupied(e) if e.get().1 == wire => (e.get().0.clone(), Some(client)),
-            Entry::Occupied(mut e) => {
-                e.insert((client.clone(), wire));
-                (client, None)
+        self.tick += 1;
+        if let Some(e) = self.clients.get_mut(&key) {
+            e.2 = self.tick;
+            if e.1 == wire {
+                return (e.0.clone(), vec![client]);
             }
-            Entry::Vacant(e) => {
-                e.insert((client.clone(), wire));
-                (client, None)
+            *e = (client.clone(), wire, self.tick);
+            return (client, Vec::new());
+        }
+        // Older revisions of this resource are superseded.
+        let mut gone: Vec<(String, i32)> = self
+            .clients
+            .keys()
+            .filter(|(id, rev)| *id == key.0 && *rev < key.1)
+            .cloned()
+            .collect();
+        let pooled = is_pool(&client);
+        self.clients.insert(key, (client.clone(), wire, self.tick));
+        let mut closed: Vec<Client> = gone
+            .drain(..)
+            .filter_map(|k| self.clients.remove(&k))
+            .map(|e| e.0)
+            .collect();
+        if pooled {
+            while self.clients.values().filter(|e| is_pool(&e.0)).count() > self.pool_cap {
+                let Some(oldest) = self
+                    .clients
+                    .iter()
+                    .filter(|(_, e)| is_pool(&e.0))
+                    .min_by_key(|(_, e)| e.2)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                closed.extend(self.clients.remove(&oldest).map(|e| e.0));
             }
         }
+        (client, closed)
     }
 }
 
@@ -99,7 +152,7 @@ impl Shared {
         let slots = l.model_max_concurrency;
         let queue = slots + l.model_queue_depth;
         Arc::new(Self {
-            clients: Mutex::new(Cache::default()),
+            clients: Mutex::new(Cache::new(l.resource_pools_max)),
             queue: Arc::new(Semaphore::new(queue)),
             slots: Arc::new(Semaphore::new(slots)),
             tracker: TaskTracker::new(),
@@ -121,12 +174,20 @@ impl Shared {
     ) -> Result<Client, ApiError> {
         let key = (resource.to_owned(), revision);
         let generation = {
-            let cache = self.lock();
-            if let Some((c, _)) = cache.clients.get(&key) {
-                return Ok(c.clone());
+            let mut cache = self.lock();
+            if let Some((c, _)) = cache.get(&key) {
+                return Ok(c);
             }
             cache.generation(resource)
         };
+        if let Some(r) = cfg.database_ref() {
+            crate::sql::database_ref::check(r, &self.kernel)
+                .await
+                .map_err(|why| {
+                    tracing::error!(resource, revision, "stored database_url is out of scope");
+                    ApiError::with_message(kernel::Code::Unavailable, why)
+                })?;
+        }
         cfg.check_database_ref(&self.kernel).await.map_err(|_| {
             tracing::error!(resource, revision, "stored database_url is a reserved secret");
             ApiError::with_message(kernel::Code::Unavailable, crate::config::RESERVED_SECRET)
@@ -159,11 +220,11 @@ impl Shared {
         // Read before the build, which reads the credential: a retire during the build (a
         // connection edit after a key rotation) keeps this client out of the cache.
         let generation = {
-            let cache = self.lock();
-            if let Some((Client::Model(p), Some(w))) = cache.clients.get(&key)
-                && w == wire
+            let mut cache = self.lock();
+            if let Some((Client::Model(p), Some(w))) = cache.get(&key)
+                && w == *wire
             {
-                return Ok(p.clone());
+                return Ok(p);
             }
             cache.generation(resource)
         };
@@ -183,10 +244,11 @@ impl Shared {
     /// Cache a client built outside the lock and return the one to use. When a racing build
     /// already cached one for the same wire (always, for a pool), the first stays and the new
     /// one is dropped (a pool is closed); a model client built for a different wire replaces it.
-    /// A client built under an older `generation` is returned without being cached.
+    /// A client built under an older `generation` is returned without being cached. Superseded
+    /// revisions and pools past the cap are closed once their connections return.
     fn store(&self, key: (String, i32), generation: u64, client: Client, wire: Option<Wire>) -> Client {
         let (kept, dropped) = self.lock().put(key, generation, client, wire);
-        if let Some(c) = dropped {
+        for c in dropped {
             self.close(c);
         }
         kept
@@ -194,8 +256,8 @@ impl Shared {
 
     /// Drop cached clients for a resource after disable, revision or an edit of its
     /// connection, and bump its generation so a build already under way is not cached. In-flight
-    /// work keeps its own handle and finishes within its deadline; pools close once their
-    /// connections return.
+    /// work keeps its own handle and finishes within its deadline; a pool's connections close when its
+    /// last handle drops.
     pub fn retire(&self, resource: &str) {
         let retired: Vec<Client> = {
             let mut cache = self.lock();
@@ -204,7 +266,7 @@ impl Shared {
             let keys: Vec<_> = map.keys().filter(|(id, _)| id == resource).cloned().collect();
             keys.into_iter()
                 .filter_map(|k| map.remove(&k))
-                .map(|(c, _)| c)
+                .map(|(c, _, _)| c)
                 .collect()
         };
         for client in retired {
@@ -212,17 +274,12 @@ impl Shared {
         }
     }
 
-    /// Close a pool once its connections return. Model clients need nothing.
+    /// Let go of the cache's handle. A pool's `close()` refuses every later acquire at once, which
+    /// would fail a request that took the pool before eviction and acquires after it (a vector
+    /// search acquires after its paid embedding). Dropping the handle instead lets in-flight work
+    /// finish; the pool's connections close when its last handle drops.
     fn close(&self, client: Client) {
-        match client {
-            Client::Pool(p) => {
-                self.tracker.spawn(async move { p.close().await });
-            }
-            Client::Sql(p) => {
-                self.tracker.spawn(p.close());
-            }
-            Client::Model(_) => {}
-        }
+        drop(client);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -235,10 +292,12 @@ impl Shared {
 /// is not a network address and is allowed. The URL and any parse error stay out of logs.
 async fn pool(kernel: &Kernel, url: &kernel::secret::SecretRef) -> Result<PgPool, ApiError> {
     let l = &kernel.config.limits;
-    let secret = url.resolve_blocking_pool().await.map_err(|e| {
-        tracing::error!(error = %e, "resource credential unavailable");
-        ApiError::new(kernel::Code::Unavailable)
-    })?;
+    let secret = crate::sql::database_ref::resolve(url, kernel)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = e, "resource credential unavailable");
+            ApiError::new(kernel::Code::Unavailable)
+        })?;
     // The parse error can echo the URL, so answer with a fixed message instead.
     let opts: PgConnectOptions = secret
         .expose()
@@ -285,15 +344,38 @@ mod tests {
     /// A client built before a retire (it may hold a rotated-out key) is served but not cached.
     #[tokio::test]
     async fn a_build_that_spans_a_retire_is_not_cached() {
-        let mut cache = Cache::default();
+        let mut cache = Cache::new(8);
         let key = ("res".to_owned(), 1);
         let before = cache.generation("res");
         cache.bump("res");
         let (_, dropped) = cache.put(key.clone(), before, pool(), None);
-        assert!(dropped.is_none());
+        assert!(dropped.is_empty());
         assert!(cache.clients.is_empty(), "stale build cached");
         let (_, dropped) = cache.put(key, cache.generation("res"), pool(), None);
-        assert!(dropped.is_none());
+        assert!(dropped.is_empty());
         assert_eq!(cache.clients.len(), 1, "a build after the retire is cached");
+    }
+
+    /// Cached pools stay within the cap, the least recently used closing first, and a newer
+    /// revision closes the older one.
+    #[tokio::test]
+    async fn cached_pools_are_capped_and_superseded_revisions_close() {
+        let mut cache = Cache::new(2);
+        let key = |id: &str, rev| (id.to_owned(), rev);
+        for id in ["a", "b"] {
+            assert!(cache.put(key(id, 1), 0, pool(), None).1.is_empty());
+        }
+        assert!(cache.get(&key("a", 1)).is_some());
+        let (_, closed) = cache.put(key("c", 1), 0, pool(), None);
+        assert_eq!(closed.len(), 1);
+        assert!(
+            !cache.clients.contains_key(&key("b", 1)),
+            "b was least recently used"
+        );
+        let (_, closed) = cache.put(key("a", 2), 0, pool(), None);
+        assert_eq!(closed.len(), 1);
+        let mut kept: Vec<_> = cache.clients.keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, [key("a", 2), key("c", 1)]);
     }
 }

@@ -8,7 +8,8 @@
 //! usage, `[[usage-then-fail]]` reports one input token per prompt character, then fails before
 //! `done`, `[[hang]]` receives the request but never sends response headers.
 //! `POST /v1/embed` returns hashed bag-of-words vectors (similar texts score closer) of the
-//! requested dimension, plus `input_tokens`; an input containing `[[fail]]` returns 502.
+//! requested dimension, plus `input_tokens`; an input containing `[[fail]]` returns 502, and one
+//! containing `[[hang]]` is received but never answered.
 //! `GET /v1/dispatches` reports how many requests arrived per `x-request-hash` header.
 //!
 //! This file is also compiled into the resources crate's tests (`#[path]`), so it uses only
@@ -229,6 +230,10 @@ async fn embed(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(body):
         .as_array()
         .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
+    if inputs.iter().any(|s| s.contains("[[hang]]")) {
+        // Dropped when the client disconnects.
+        std::future::pending::<()>().await;
+    }
     if inputs.iter().any(|s| s.contains("[[fail]]")) {
         return (
             StatusCode::BAD_GATEWAY,

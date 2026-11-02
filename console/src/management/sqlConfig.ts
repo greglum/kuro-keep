@@ -5,6 +5,7 @@
  */
 import type { Resource } from '../lib/types.ts';
 import { lex } from './sqlLexer.ts';
+import { withDatabaseRef } from './resourceConfig.ts';
 
 export type Engine = 'postgres' | 'mysql' | 'sqlserver';
 export type ParamType = 'text' | 'int' | 'bool' | 'date';
@@ -23,7 +24,7 @@ export const ENGINES: Record<Engine, EngineInfo> = {
   postgres: {
     label: 'PostgreSQL',
     placeholder: '$1, $2, …',
-    rule: "Start with SELECT, WITH, TABLE or VALUES, one query. Number parameters $1, $2 in the order declared. A number may repeat; the highest equals the parameter count. Use '…' strings (no $$ quoting). Each run is read-only and rolled back, and its advisory locks and settings are reset.",
+    rule: "Start with SELECT, WITH, TABLE or VALUES, one query. Number parameters $1, $2 in the order declared. A number may repeat; the highest equals the parameter count. Use '…' strings (no $$ quoting). INSERT, UPDATE, DELETE and MERGE are refused anywhere (writable CTEs and FOR UPDATE included); quote a column named like one. Each run is read-only and rolled back, and its advisory locks and settings are reset.",
     connection: 'A secret holding a URL such as postgres://reader:…@host:5432/db.',
     connectionExample: 'file:/run/secrets/facts-reader',
     schema: 'The only schema on the search path.',
@@ -31,7 +32,7 @@ export const ENGINES: Record<Engine, EngineInfo> = {
   mysql: {
     label: 'MySQL / MariaDB',
     placeholder: '?',
-    rule: 'Start with SELECT or WITH. Each ? binds the next parameter in order, so a value used twice is declared twice. A ? inside quotes does not count. DDL, SET, INTO, :=, @variables and GET_LOCK are refused on save, since MySQL commits DDL through a read-only transaction.',
+    rule: 'Start with SELECT or WITH. Each ? binds the next parameter in order, so a value used twice is declared twice. A ? inside quotes does not count. DDL, SET, INTO, :=, @variables, GET_LOCK, and INSERT, UPDATE, DELETE and MERGE anywhere (FOR UPDATE and the INSERT() function included) are refused on save, since MySQL commits DDL through a read-only transaction.',
     connection: 'A secret holding a URL such as mysql://reader:…@host:3306/db.',
     connectionExample: 'file:/run/secrets/facts-reader',
     schema: 'The default database (USE).',
@@ -197,6 +198,9 @@ export function placeholdersUsed(engine: Engine, sql: string): number {
   return engine === 'mysql' ? ns.length : Math.max(0, ...ns);
 }
 
+/** Data-changing words the server refuses anywhere in a PostgreSQL or MySQL statement. */
+const WRITES = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
+
 const IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
 export const isIdent = (s: string) => IDENT.test(s);
 
@@ -214,6 +218,10 @@ export function statementProblem(engine: Engine, op: OperationDraft): string | n
   const first = lexed.tokens.find((t) => !(t.kind === 'punct' && t.text === '('));
   if (first?.kind !== 'word' || !starts.includes(first.text))
     return `A ${ENGINES[engine].label} statement must start with ${starts.join(', ')}.`;
+  // SQL Server refuses these as reserved keywords on the server.
+  const write = engine === 'sqlserver' ? undefined : lexed.tokens.find((t) => t.kind === 'word' && WRITES.has(t.text));
+  if (write && 'text' in write)
+    return `${write.text} is not allowed in a ${ENGINES[engine].label} operation; quote a column of that name.`;
   return null;
 }
 
@@ -240,4 +248,34 @@ export function draftProblem(d: SqlDraft): string | null {
     }
   }
   return null;
+}
+
+export type Settings = { config: Record<string, unknown> } | { problem: string };
+
+/** Settings typed in the JSON view, when they are an object. */
+export function parseSettings(text: string): Settings {
+  try {
+    const v: unknown = JSON.parse(text);
+    if (v && typeof v === 'object' && !Array.isArray(v)) return { config: v as Record<string, unknown> };
+  } catch {
+    // Reported below.
+  }
+  return { problem: 'Settings must be a valid JSON object.' };
+}
+
+/** The config to save or try: from the form, or from the JSON view when `json` is set, with the
+ * database reference typed or kept. */
+export function sqlSettings(d: SqlDraft, json: string | null, dbRef: string, currentRef: string | undefined): Settings {
+  let config: Record<string, unknown>;
+  if (json === null) {
+    const p = draftProblem(d);
+    if (p) return { problem: p };
+    config = configOf(d);
+  } else {
+    const p = parseSettings(json);
+    if ('problem' in p) return p;
+    config = { ...p.config };
+  }
+  const problem = withDatabaseRef(config, dbRef, currentRef);
+  return problem ? { problem } : { config };
 }

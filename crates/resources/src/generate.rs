@@ -85,7 +85,7 @@ pub async fn handler(
     };
     let ticket = match paid.ticket(&state.kernel.db, ctx.id).await {
         Ok(t) => t,
-        Err(duplicate) => return duplicate,
+        Err(duplicate) => return *duplicate,
     };
     let model = match &admitted.config {
         ResourceConfig::Model(m) => m.generate.as_ref().map(|g| g.model.clone()).unwrap_or_default(),

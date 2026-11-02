@@ -83,11 +83,15 @@ PostgreSQL 14's `SEARCH` and `CYCLE` clauses on a recursive `WITH` are refused t
 main query's `SELECT` follows a word; order or filter in the main query instead.
 
 A PostgreSQL statement must start with `SELECT`, `WITH`, `TABLE` or `VALUES` (after any opening
-parentheses). It has no denied words, so columns named `start`, `load` or `call` pass. sqlx
+parentheses), and may not contain the bare words `INSERT`, `UPDATE`, `DELETE` or `MERGE`
+anywhere, which refuses writable CTEs (`WITH d AS (DELETE ... RETURNING a) SELECT a FROM d`), a
+`WITH` whose main statement writes, and `FOR UPDATE`; quote a column of one of those names.
+Other statement words are not denied, so columns named `start`, `load` or `call` pass. sqlx
 prepares every statement, so PostgreSQL runs exactly one, and the start rule refuses every
 statement that is not a query (`COPY`, `SET`, `DO`, `PREPARE`, `LISTEN`, `LOAD`, `CALL`,
-transaction control). `BEGIN READ ONLY` refuses writes, DDL, `SELECT ... INTO`, `FOR UPDATE`,
-`nextval()` and writable CTEs (`WITH w AS (INSERT ...) SELECT ...`, checked live 2026-10-30).
+transaction control). Behind these rules, `BEGIN READ ONLY` refuses writes, DDL,
+`SELECT ... INTO`, `FOR UPDATE`, `nextval()`, `lo_create()` and writable CTEs (checked live
+2026-10-30 and 2026-11-01).
 
 A query can still change its session through functions. A `SET` through `set_config` is undone by
 the rollback. A session advisory lock is not: `query_to_xml('select pg_advisory_lock(42)', ...)`
@@ -115,8 +119,10 @@ MySQL and MariaDB commit DDL through `START TRANSACTION READ ONLY` (checked 2026
 MySQL's `WITH ... DELETE` were refused with error 1792), and `SET`, user variables and named
 locks persist on the pooled connection after the rollback. So a MySQL statement must start with
 `SELECT` or `WITH` (after any opening parentheses) and may not contain `INTO` (user variables,
-server files), `:=`, any variable (`@x`, `@@x`), or `GET_LOCK` (bare or quoted; MySQL accepts
-`` `GET_LOCK`(...) ``). MySQL has no statement that clears all user variables, and sqlx 0.9 does
+server files), `:=`, any variable (`@x`, `@@x`), `GET_LOCK` (bare or quoted; MySQL accepts
+`` `GET_LOCK`(...) ``), or the bare words `INSERT`, `UPDATE`, `DELETE` and `MERGE` (so a
+`WITH ... DELETE` is refused at save; this also refuses `FOR UPDATE` and the `INSERT()` string
+function). MySQL has no statement that clears all user variables, and sqlx 0.9 does
 not send `COM_RESET_CONNECTION`. `LAST_INSERT_ID(expr)` leaves harmless session state: a
 later operation on the same pooled connection may read that number back.
 

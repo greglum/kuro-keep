@@ -2,6 +2,7 @@
 //! per-engine pool, and the effective limits. Each engine module runs the statement under its own
 //! read-only guard (see docs/SQL.md).
 
+pub(crate) mod database_ref;
 pub(crate) mod host;
 mod lexer;
 mod mssql;
@@ -116,10 +117,12 @@ pub async fn connect(kernel: &Kernel, cfg: &SqlConfig, max: u32) -> Result<Pool,
         ApiError::with_message(Code::Unavailable, why)
     })?;
     let l = &kernel.config.limits;
-    let secret = cfg.database_url.resolve_blocking_pool().await.map_err(|e| {
-        tracing::error!(error = %e, "resource credential unavailable");
-        ApiError::new(Code::Unavailable)
-    })?;
+    let secret = database_ref::resolve(&cfg.database_url, kernel)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = e, "resource credential unavailable");
+            ApiError::new(Code::Unavailable)
+        })?;
     let acquire = Duration::from_secs(l.resource_pool_acquire_secs);
     let invalid = || ApiError::internal("resource database URL is invalid");
     Ok(match cfg.engine {

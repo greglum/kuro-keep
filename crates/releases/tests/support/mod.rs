@@ -277,6 +277,17 @@ impl Env {
             .await
     }
 
+    /// The release list route's first page.
+    pub async fn releases(&self, app: &str) -> serde_json::Value {
+        let s = self.admin_session();
+        let path = format!("/api/v1/admin/apps/{app}/releases");
+        let r = self
+            .send("GET", CONSOLE, &path, &[("x-test-session", &s)], vec![])
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        r.json()
+    }
+
     pub async fn active_release(&self, app: &str) -> Option<String> {
         sqlx::query_scalar("SELECT active_release FROM apps WHERE id = $1")
             .bind(app)

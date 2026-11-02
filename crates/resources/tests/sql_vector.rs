@@ -19,8 +19,7 @@ fn sql_config(reader: &str, max_bytes: u64, timeout_ms: u64) -> Value {
             { "name": "by_region", "sql": "SELECT region, month, visits, conversion_rate, is_forecast FROM v_region_metrics WHERE region = $1 ORDER BY month",
               "params": [{ "name": "region", "type": "text", "required": true, "max_len": 64 }] },
             { "name": "all_metrics", "sql": "SELECT region, name, month, visits FROM v_region_metrics ORDER BY region, month", "max_rows": 4 },
-            { "name": "write_note", "sql": "WITH w AS (INSERT INTO facts.internal_notes (note) VALUES ($1) RETURNING note) SELECT note FROM w",
-              "params": [{ "name": "note", "type": "text", "required": true, "max_len": 64 }] },
+            { "name": "write_note", "sql": "SELECT lo_create(0)::text AS note" },
             { "name": "base_table", "sql": "SELECT note FROM facts.internal_notes" },
             { "name": "control_table", "sql": "SELECT count(*)::int AS n FROM public.principals" },
             { "name": "sleepy", "sql": "SELECT pg_sleep(5)::text AS slept" }
@@ -81,7 +80,7 @@ async fn ac04_sql_params_are_bound_writes_refused_results_capped_and_timeout_can
         .await
         .unwrap();
     for (op, body) in [
-        ("write_note", json!({ "params": { "note": "x" } })),
+        ("write_note", json!({})),
         ("base_table", json!({})),
         ("control_table", json!({})),
     ] {
@@ -95,9 +94,16 @@ async fn ac04_sql_params_are_bound_writes_refused_results_capped_and_timeout_can
         .unwrap();
     assert_eq!(before, after);
 
-    // The writable CTE passes the statement rules, so a login that may write is held back by the
-    // READ ONLY transaction alone. The superuser URL with another application_name is not the
+    // `lo_create` writes but passes the statement rules (a writable CTE does not), so a login
+    // that may write is held back by the READ ONLY transaction alone. The superuser URL with another application_name is not the
     // control URL by value, so the resource saves.
+    let objects = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_largeobject_metadata")
+            .fetch_one(e.db())
+            .await
+            .unwrap()
+    };
+    let objects_before = objects().await;
     let mut writer_url = e.base_url.clone();
     writer_url.set_query(Some("application_name=mw-test-writer"));
     let writer = e.secret_value("sql-writer", writer_url.as_str());
@@ -110,10 +116,24 @@ async fn ac04_sql_params_are_bound_writes_refused_results_capped_and_timeout_can
             "POST",
             &format!("/_mw/api/v1/sql/{rw}/write_note"),
             &[],
-            json!({ "params": { "note": "x" } }),
+            json!({}),
         )
         .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+    assert_eq!(objects().await, objects_before, "READ ONLY refused lo_create");
+    // A writable CTE is refused at save, before any run.
+    let mut cte = sql_config(&writer, 1 << 20, 300);
+    cte["operations"] = json!([{ "name": "cte",
+        "sql": "WITH w AS (INSERT INTO facts.internal_notes (note) VALUES ('x') RETURNING note) SELECT note FROM w" }]);
+    let (s, v) = e
+        .call(
+            "POST",
+            &format!("/api/v1/admin/resources/{rw}/revisions"),
+            &[],
+            json!({ "config": cte }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     let after: i64 = sqlx::query_scalar("SELECT count(*) FROM facts.internal_notes")
         .fetch_one(e.db())
         .await

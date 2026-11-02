@@ -362,12 +362,7 @@ async fn stage(
     .await
     .map_err(ApiError::internal)?;
     let digest = digest.map_err(ApiError::internal)?;
-    let extracted = extracted.map_err(|reason| Failure::Rejected {
-        code: Code::ValidationFailed,
-        reason,
-        release: named,
-        digest: Some(digest.clone()),
-    })?;
+    let extracted = extracted.map_err(|e| e.into_failure(named, &digest))?;
     let release = extracted.manifest.release.clone();
     let manifest = serde_json::to_value(&extracted.manifest).map_err(ApiError::internal)?;
     let claimed = sqlx::query(

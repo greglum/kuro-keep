@@ -39,6 +39,7 @@ type ReleaseRow = (
     OffsetDateTime,
     Option<OffsetDateTime>,
     Option<OffsetDateTime>,
+    Option<OffsetDateTime>,
 );
 
 async fn authorize(st: &Shared, ctx: &RequestCtx, s: &ManagementSession, app: &str) -> ApiResult<()> {
@@ -69,7 +70,7 @@ pub async fn list(
     let limit = page_limit(q.limit);
     let rows: Vec<ReleaseRow> = sqlx::query_as(
         "SELECT upload_id, release_id, state, reason, file_count, unpacked_bytes, uploaded_by,
-                created_at, validated_at, retired_at
+                created_at, validated_at, retired_at, last_activated_at
            FROM releases WHERE app_id = $1 AND ($2::uuid IS NULL OR upload_id < $2)
           ORDER BY upload_id DESC LIMIT $3",
     )
@@ -84,12 +85,13 @@ pub async fn list(
     let items: Vec<Value> = rows
         .into_iter()
         .map(
-            |(id, release, state, reason, files, bytes, by, created, validated, retired)| {
+            |(id, release, state, reason, files, bytes, by, created, validated, retired, last_activated)| {
+                let is_active = release.is_some() && release == active && state == "validated";
                 json!({
                     "upload_id": id,
                     "release": release,
                     "state": state,
-                    "active": release.is_some() && release == active && state == "validated",
+                    "active": is_active,
                     "reason": reason,
                     "file_count": files,
                     "unpacked_bytes": bytes,
@@ -97,6 +99,8 @@ pub async fn list(
                     "created_at": created.unix_timestamp(),
                     "validated_at": validated.map(|t| t.unix_timestamp()),
                     "retired_at": retired.map(|t| t.unix_timestamp()),
+                    // When the active release was last made active; null on every other item.
+                    "active_since": last_activated.filter(|_| is_active).map(|t| t.unix_timestamp()),
                 })
             },
         )
@@ -186,9 +190,10 @@ pub(crate) async fn activate_release(
     .fetch_one(&mut *tx)
     .await?;
     // Once activated, a release's pinned files may serve on the app origin for good (until
-    // retired), so pages loaded from it keep working after a later activation.
+    // retired), so pages loaded from it keep working after a later activation. `activated_at`
+    // keeps that first activation; `last_activated_at` moves on every one, rollbacks included.
     sqlx::query(
-        "UPDATE releases SET activated_at = coalesce(activated_at, now())
+        "UPDATE releases SET activated_at = coalesce(activated_at, now()), last_activated_at = now()
           WHERE app_id = $1 AND release_id = $2 AND state = 'validated'",
     )
     .bind(app)

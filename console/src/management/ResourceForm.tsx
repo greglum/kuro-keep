@@ -1,7 +1,7 @@
 /**
  * Create a resource or a new revision of one. The server takes `{id, kind, display_name, config}`
  * or `{config, expected_revision}` and derives the operations from the config. The database
- * connection is a reference (`env:NAME` or `file:/path`) inside the config; the console never
+ * connection is a reference (`env:MW_NAME` or `file:/path`) inside the config; the console never
  * receives a credential value, and a blank field on a revision keeps the current reference.
  * A search resource keeps its vectors in pgvector (a database reference and schema) or in a
  * vector store reached through a search connection, with its corpora mapped in the settings.
@@ -10,12 +10,11 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Connection, type Resource, type ResourceKind } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldProps } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps } from '../components/State.tsx';
 import { supports } from './connectionPresets.ts';
+import { MANAGED, resourceConfig, storeTemplate } from './resourceConfig.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 
-/** A secret reference: `env:NAME` or `file:/path`, never the value. */
-export const REF = /^(env:[A-Za-z_][A-Za-z0-9_]*|file:\/\S+)$/;
 const NEEDS_DB: Record<ResourceKind, boolean> = { sql: true, vector: true, model: false };
 
 /** The stored config with each `{ref, set}` view turned back into its reference string. */
@@ -27,46 +26,9 @@ function editableConfig(r: Resource | undefined): Record<string, unknown> {
   return out;
 }
 
-/** Stores whose corpora need `vector_field`; Qdrant and Weaviate take it only for a named vector. */
-const NEEDS_VECTOR_FIELD: ReadonlySet<string> = new Set(['opensearch', 'elasticsearch', 'milvus', 'redis']);
-/** A placeholder collection per store where the generic name would not save. */
-const COLLECTION: Partial<Record<string, string>> = {
-  chroma: '00000000-0000-0000-0000-000000000000',
-  pinecone: '__default__',
-  weaviate: 'Handbook',
-  bedrock_kb: 'KB12345678',
-  vertex_ai_search: 'default_search',
-};
-const MANAGED: ReadonlySet<string> = new Set(['azure_ai_search', 'bedrock_kb', 'vertex_ai_search']);
-
-/** A starting corpus mapping for a new store resource on `protocol`, shaped so it passes that
- * store's save rules; docs/SEARCH.md describes each field. */
-function storeTemplate(protocol: string | undefined): Record<string, unknown> {
-  const fields: Record<string, string> = { document: 'doc_id', text: 'text', title: 'title', source: 'url' };
-  const managed = MANAGED.has(protocol ?? '');
-  // These services return chunk text separately from mapped metadata.
-  if (protocol === 'chroma' || protocol === 'bedrock_kb' || protocol === 'vertex_ai_search') delete fields['text'];
-  return {
-    ...(managed ? { micros_per_query: null } : {}),
-    corpora: [
-      {
-        id: 'handbook',
-        title: 'Handbook',
-        collection: (protocol && COLLECTION[protocol]) ?? 'handbook',
-        ...(protocol && NEEDS_VECTOR_FIELD.has(protocol) ? { vector_field: 'embedding' } : {}),
-        ...(!managed
-          ? { embedding_resource: 'embedding-model', embedding_model: 'model-name', model_version: '1', dimension: 1024 }
-          : {}),
-        fields,
-        visibility: { field: { name: 'visibility', public: 'corpus' } },
-        metadata: [{ name: 'year', type: 'number' }],
-      },
-    ],
-  };
-}
-
 type Store = 'pgvector' | 'connection';
 const NO_CONNECTIONS: Connection[] = [];
+const templateFor = (p: string | undefined) => JSON.stringify(storeTemplate(p), null, 2);
 
 export function ResourceForm({
   kind,
@@ -90,7 +52,6 @@ export function ResourceForm({
   const protocol = stores.find((c) => c.id === connId)?.protocol;
   const needsDb = NEEDS_DB[kind] && (kind !== 'vector' || store === 'pgvector');
   const usesStore = kind === 'vector' && store === 'connection';
-  const templateFor = (p: string | undefined) => JSON.stringify(storeTemplate(p), null, 2);
   const initial = JSON.stringify(usesStore && !existing ? storeTemplate(protocol) : editableConfig(existing), null, 2);
   // The settings text and the template it last showed: a new store resource follows the chosen
   // connection's template until the operator types, and typed settings are never replaced
@@ -127,52 +88,22 @@ export function ResourceForm({
 
   const submit = (form: HTMLFormElement) => {
     const f = new FormData(form);
-    let config: unknown;
-    try {
-      config = JSON.parse(String(f.get('config') || '{}'));
-    } catch {
-      setProblem('Settings must be valid JSON.');
+    const built = resourceConfig({
+      configText: String(f.get('config') || '{}'),
+      store: usesStore ? { connection: String(f.get('connection') ?? ''), protocol } : null,
+      needsDb,
+      databaseUrl: String(f.get('database_url') ?? ''),
+      currentRef: current?.ref,
+    });
+    if ('problem' in built) {
+      setProblem(built.problem);
       return;
-    }
-    if (!config || typeof config !== 'object' || Array.isArray(config)) {
-      setProblem('Settings must be a JSON object.');
-      return;
-    }
-    const cfg = config as Record<string, unknown>;
-    if (usesStore) {
-      const id = String(f.get('connection') ?? '');
-      if (!id) {
-        setProblem('Choose a search connection.');
-        return;
-      }
-      cfg['connection'] = id;
-      delete cfg['database_url'];
-      // Mirrors the server's range (search/managed/mod.rs); the server still checks every save.
-      const price = cfg['micros_per_query'];
-      if (MANAGED.has(protocol ?? '') && !(Number.isInteger(price) && (price as number) >= 0 && (price as number) <= 1_000_000)) {
-        setProblem(
-          'Set micros_per_query to a whole number from 0 to 1000000: the reviewed price of one query in millionths of a dollar.',
-        );
-        return;
-      }
-    } else if (needsDb) {
-      const v = String(f.get('database_url') ?? '').trim();
-      if (v && !REF.test(v)) {
-        setProblem('The database connection must be a reference such as env:NAME or file:/run/secrets/name, not a value.');
-        return;
-      }
-      if (v) cfg['database_url'] = v;
-      else if (current) cfg['database_url'] = current.ref;
-      else {
-        setProblem('The database connection needs a reference.');
-        return;
-      }
     }
     setProblem('');
     void run(
       existing
-        ? { config: cfg, expected_revision: existing.current_revision }
-        : { id: f.get('id'), kind, display_name: f.get('display_name'), config: cfg },
+        ? { config: built.config, expected_revision: existing.current_revision }
+        : { id: f.get('id'), kind, display_name: f.get('display_name'), config: built.config },
     );
   };
 
@@ -197,7 +128,7 @@ export function ResourceForm({
               spellcheck={false}
               {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`)}
             />
-            <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} />
+            <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} fix={fieldFix(state, 'id')} />
           </label>
           <label class="field">
             <span>Name</span>
@@ -272,7 +203,7 @@ export function ResourceForm({
             type="text"
             autocomplete="off"
             spellcheck={false}
-            placeholder="env:NAME or file:/run/secrets/name"
+            placeholder="env:MW_NAME or file:/run/secrets/name"
             required={!existing}
           />
           <small>

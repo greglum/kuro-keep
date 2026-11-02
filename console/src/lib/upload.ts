@@ -5,6 +5,25 @@
  */
 import { ApiError, apiUrl, mutationHeaders } from './api.ts';
 
+/** The archive's media type, from its file name. */
+export function archiveType(name: string): string {
+  return /\.(tar\.gz|tgz)$/i.test(name) ? 'application/gzip' : 'application/x-tar';
+}
+
+/** A refused upload as an ApiError, from the envelope when the body is one. */
+export function uploadError(status: number, responseText: string, requestId: string): ApiError {
+  let body: unknown = null;
+  try {
+    body = JSON.parse(responseText);
+  } catch {
+    body = null;
+  }
+  const e = (body as { error?: { code?: string; message?: string; request_id?: string; field?: string; fix?: string } } | null)
+    ?.error;
+  const message = e?.message ?? `The server answered ${status} without details.`;
+  return new ApiError(status, e?.code ?? '', message, e?.request_id ?? requestId, { field: e?.field ?? '', fix: e?.fix ?? '' });
+}
+
 export function uploadRelease<T>(
   app: string,
   file: File,
@@ -14,8 +33,7 @@ export function uploadRelease<T>(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', apiUrl(`/admin/apps/${encodeURIComponent(app)}/releases`));
-    const gzip = /\.(tar\.gz|tgz)$/i.test(file.name);
-    xhr.setRequestHeader('content-type', gzip ? 'application/gzip' : 'application/x-tar');
+    xhr.setRequestHeader('content-type', archiveType(file.name));
     xhr.setRequestHeader('accept', 'application/json');
     for (const [k, v] of Object.entries(mutationHeaders())) xhr.setRequestHeader(k, v);
     xhr.upload.addEventListener('progress', (e) => {
@@ -28,24 +46,17 @@ export function uploadRelease<T>(
     );
     xhr.addEventListener('load', () => {
       const requestId = xhr.getResponseHeader('x-mw-request-id') ?? '';
-      let body: unknown = null;
-      try {
-        body = JSON.parse(xhr.responseText);
-      } catch {
-        body = null;
-      }
       if (xhr.status >= 200 && xhr.status < 300) {
+        let body: unknown = null;
+        try {
+          body = JSON.parse(xhr.responseText);
+        } catch {
+          body = null;
+        }
         resolve({ data: body as T, requestId });
         return;
       }
-      const e = (body as { error?: { code?: string; message?: string; request_id?: string } } | null)?.error;
-      const err = new ApiError(
-        xhr.status,
-        e?.code ?? '',
-        e?.message ?? `The server answered ${xhr.status} without details.`,
-        e?.request_id ?? requestId,
-      );
-      reject(err);
+      reject(uploadError(xhr.status, xhr.responseText, requestId));
     });
     xhr.send(file);
   });

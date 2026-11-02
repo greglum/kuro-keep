@@ -92,13 +92,13 @@ pub enum Paid {
 impl Paid {
     /// The ticket, or (for a duplicate key) the original's status as the response. The
     /// duplicate request's own row is closed as `duplicate`; nothing is dispatched or replayed.
-    /// The error is the finished response every caller returns as is, once per request.
-    #[allow(clippy::result_large_err)]
-    pub async fn ticket(self, db: &PgPool, this_request: Uuid) -> Result<Ticket, Response> {
+    /// The error is the finished response (boxed, as it is large) every caller returns as is,
+    /// once per request.
+    pub async fn ticket(self, db: &PgPool, this_request: Uuid) -> Result<Ticket, Box<Response>> {
         match self {
             Self::Go(t) => Ok(*t),
             Self::Duplicate { request_id, state } => {
-                Err(duplicate(db, this_request, request_id, &state).await)
+                Err(Box::new(duplicate(db, this_request, request_id, &state).await))
             }
         }
     }

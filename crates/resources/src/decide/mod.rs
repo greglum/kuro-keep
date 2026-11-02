@@ -108,7 +108,7 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
     let (paid, _) = paid::admit(state, ask, headers, spec, |_, _| Ok(())).await?;
     let ticket = match paid.ticket(&state.kernel.db, ask.ctx.id).await {
         Ok(t) => t,
-        Err(duplicate) => return Ok(duplicate),
+        Err(duplicate) => return Ok(*duplicate),
     };
     let id = ticket.request_id;
     let (result, terminal, native) = run(state, ticket, parsed).await?;

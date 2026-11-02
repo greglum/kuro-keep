@@ -272,10 +272,10 @@ function AppHealth({ fleet }: { fleet: Fleet }) {
                 {a.active_release ? (
                   <>
                     <code>{a.active_release}</code> live
-                    {/* The release list has no activation time, only when the upload was validated. */}
-                    {active?.validated_at ? (
+                    {/* `Time` reads relatively ("3 hours ago"), so "since" would not fit. */}
+                    {active?.active_since ? (
                       <>
-                        , validated <Time value={active.validated_at} />
+                        , activated <Time value={active.active_since} />
                       </>
                     ) : null}
                   </>

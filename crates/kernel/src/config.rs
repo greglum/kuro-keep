@@ -127,6 +127,9 @@ pub struct Limits {
     pub model_max_items: usize,
     /// Connections per SQL or vector resource pool.
     pub resource_pool_max: u32,
+    /// SQL and vector pools kept at once across every resource; the least recently used closes
+    /// first. With `resource_pool_max`, this bounds the connections resources hold.
+    pub resource_pools_max: usize,
     pub resource_pool_acquire_secs: u64,
     pub idempotency_window_secs: u64,
     pub idempotency_future_skew_secs: u64,
@@ -168,6 +171,7 @@ impl Default for Limits {
             model_queue_depth: 16,
             model_max_items: 64,
             resource_pool_max: 4,
+            resource_pools_max: 8,
             resource_pool_acquire_secs: 5,
             idempotency_window_secs: 24 * 3600,
             idempotency_future_skew_secs: 60,
@@ -294,6 +298,7 @@ impl Config {
             l.model_queue_depth as u64,
             l.model_max_items as u64,
             u64::from(l.resource_pool_max),
+            l.resource_pools_max as u64,
             l.resource_pool_acquire_secs,
             l.idempotency_window_secs,
             u64::from(l.retention_days),

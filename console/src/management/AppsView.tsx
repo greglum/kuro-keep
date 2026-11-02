@@ -6,7 +6,7 @@ import type { App, Me } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ActionStatus, Empty, ErrorNotice, FieldError, fieldError, fieldProps, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, ErrorNotice, FieldError, fieldError, fieldFix, fieldProps, Show } from '../components/State.tsx';
 import { ReleasesPanel } from './Releases.tsx';
 
 export function AppsView({ me, route }: { me: Me; route: string[] }) {
@@ -121,7 +121,7 @@ function RegisterApp({ onDone }: { onDone: () => void }) {
           <small id="app-new-id-help">
             Lowercase letters, digits and hyphens. Must match an app origin in the server config.
           </small>
-          <FieldError id="app-new-id-error" message={fieldError(state, 'id')} />
+          <FieldError id="app-new-id-error" message={fieldError(state, 'id')} fix={fieldFix(state, 'id')} />
         </label>
         <label class="field">
           <span>Name</span>

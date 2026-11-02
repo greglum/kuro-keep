@@ -34,7 +34,7 @@ the console, or run the proof below, which does all of it through the API.
 ## End-to-end proof
 
 ```
-PLAYWRIGHT_CORE=<playwright-core dir> AXE_CORE=<axe-core dir> scripts/e2e-local.sh --fresh --stack-dir .local/e2e-export
+CHROME_PATH=<chrome-headless-shell> PLAYWRIGHT_CORE=<playwright-core dir> AXE_CORE=<axe-core dir> scripts/e2e-local.sh --fresh --stack-dir .local/e2e-export
 ```
 
 Inputs in `.local/e2e/`: `portfolio.tar.gz` (a `middleware pack` release `5.0.0-test1`) and

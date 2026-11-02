@@ -86,19 +86,36 @@ pub async fn mark_dispatched(db: &PgPool, id: Uuid) -> Result<bool, sqlx::Error>
     Ok(n == 1)
 }
 
+/// Follows a `moved AS (UPDATE paid_operations ... RETURNING period, state, cost_micros)` CTE:
+/// adds the cost of a row that became `settled` to its period's running total in the same
+/// statement, so the total and the row commit together, and returns how many rows moved. Every
+/// transition into `settled` goes through it; a settled row never changes state or cost again.
+const ADD_SETTLED: &str = ", total AS (
+    INSERT INTO paid_period_totals AS t (period, settled_cost_micros)
+    SELECT period, COALESCE(cost_micros, 0) FROM moved WHERE state = 'settled'
+    ON CONFLICT (period) DO UPDATE SET settled_cost_micros = t.settled_cost_micros + EXCLUDED.settled_cost_micros)
+  SELECT count(*) FROM moved";
+
 /// Record the owner's terminal state. Returns whether this call changed the row.
 pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Result<bool, sqlx::Error> {
     let q = match t {
-        Terminal::Settled { input, output, cost } => sqlx::query(
-            "UPDATE paid_operations
-                SET state = 'settled', input_tokens = $2, output_tokens = $3, cost_micros = $4,
-                    finished_at = now()
-              WHERE request_id = $1 AND state IN ('dispatched', 'unresolved')",
-        )
-        .bind(id)
-        .bind(input)
-        .bind(output)
-        .bind(cost),
+        Terminal::Settled { input, output, cost } => {
+            let moved: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "WITH moved AS (
+                   UPDATE paid_operations
+                      SET state = 'settled', input_tokens = $2, output_tokens = $3, cost_micros = $4,
+                          finished_at = now()
+                    WHERE request_id = $1 AND state IN ('dispatched', 'unresolved')
+                RETURNING period, state, cost_micros){ADD_SETTLED}"
+            )))
+            .bind(id)
+            .bind(input)
+            .bind(output)
+            .bind(cost)
+            .fetch_one(db)
+            .await?;
+            return Ok(moved == 1);
+        }
         Terminal::NoCharge => sqlx::query(
             "UPDATE paid_operations SET state = 'released_no_charge', finished_at = now()
               WHERE request_id = $1 AND state IN ('reserved', 'dispatched')",
@@ -145,13 +162,15 @@ pub async fn reconcile<'e>(
         Reconcile::Settled { input, output, cost } => ("settled", Some(input), Some(output), cost),
         Reconcile::NoCharge => ("released_no_charge", None, None, None),
     };
-    let n = sqlx::query(
-        "UPDATE paid_operations
-            SET state = $2, input_tokens = COALESCE($3, input_tokens), output_tokens = COALESCE($4, output_tokens),
-                cost_micros = COALESCE($5, cost_micros), reconciled_by = $6, reconcile_reason = $7,
-                reconciled_at = now(), finished_at = COALESCE(finished_at, now())
-          WHERE request_id = $1 AND state = 'unresolved'",
-    )
+    let moved: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "WITH moved AS (
+           UPDATE paid_operations
+              SET state = $2, input_tokens = COALESCE($3, input_tokens), output_tokens = COALESCE($4, output_tokens),
+                  cost_micros = COALESCE($5, cost_micros), reconciled_by = $6, reconcile_reason = $7,
+                  reconciled_at = now(), finished_at = COALESCE(finished_at, now())
+            WHERE request_id = $1 AND state = 'unresolved'
+        RETURNING period, state, cost_micros){ADD_SETTLED}"
+    )))
     .bind(id)
     .bind(state)
     .bind(input)
@@ -159,10 +178,9 @@ pub async fn reconcile<'e>(
     .bind(cost)
     .bind(actor)
     .bind(reason)
-    .execute(db)
-    .await?
-    .rows_affected();
-    Ok(n == 1)
+    .fetch_one(db)
+    .await?;
+    Ok(moved == 1)
 }
 
 /// Every open operation becomes `unresolved` with `reason`: startup recovery

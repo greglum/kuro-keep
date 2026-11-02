@@ -64,7 +64,10 @@ the active frontend release; if the header changes, or anything fails, it restor
 files and release and exits non-zero. After a schema change it does not: the new image may already
 have migrated the database, which the previous image refuses, so it stops the server and Caddy
 (PostgreSQL stays up for the restore), leaves the new release's files in place, prints the
-recovery set it took, and exits non-zero; restore per RECOVERY.md. `promote.sh` repeats both checks through public DNS. It assumes its roles for
+recovery set it took, and exits non-zero; restore per RECOVERY.md.
+`bash deploy/host/tests/apply-release-probe.sh` checks these failure paths (bad config, unhealthy
+image with and without a schema change, bad Caddyfile) on a laptop: it runs the real script against
+a temporary `MW_ROOT` with stub `docker` and `curl`. Production never sets `MW_ROOT`. `promote.sh` repeats both checks through public DNS. It assumes its roles for
 15 minutes and assumes them again while it waits, so a long promotion does not outlive them.
 
 Two servers never run at once. The Compose file runs one `middleware` service with no rolling

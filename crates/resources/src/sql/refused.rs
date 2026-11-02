@@ -3,9 +3,11 @@
 //! same name passes.
 //!
 //! Every engine: the statement starts with a query word (after any opening parentheses) and is
-//! one query (`second_statement`). PostgreSQL needs no denied words: sqlx prepares every
-//! statement, so PostgreSQL runs exactly one, and the start rule leaves only queries.
-//! `BEGIN READ ONLY` refuses writes, DDL and writable CTEs, and after the rollback the run
+//! one query (`second_statement`), and the data-changing words (`WRITES`) are refused anywhere,
+//! so a writable CTE (`WITH d AS (DELETE ... RETURNING a) SELECT a FROM d`) or a `WITH` whose
+//! main statement writes fails at save. sqlx prepares every PostgreSQL statement, so PostgreSQL
+//! runs exactly one, and the start rule leaves only queries. `BEGIN READ ONLY` still refuses
+//! writes and DDL behind these rules (a function such as `lo_create`), and after the rollback the run
 //! releases session advisory locks and resets settings (`postgres.rs`), since a function that
 //! runs SQL text (`query_to_xml`, `ts_stat`) can take a lock no word list sees. Other server
 //! functions (`set_config`, `pg_read_file`, `dblink_exec`, `pg_terminate_backend`) are left to
@@ -14,6 +16,11 @@
 use super::lexer::Token;
 use super::tsql_keywords::{RESERVED, SELECT_GRAMMAR, has};
 use crate::config::Engine;
+
+/// Data-changing statement words, refused on PostgreSQL and MySQL (SQL Server refuses them as
+/// reserved keywords). `UPDATE` also refuses a `FOR UPDATE` row lock, which the read-only
+/// transaction refuses anyway, and on MySQL the `INSERT(...)` string function.
+const WRITES: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE"];
 
 /// Words a MySQL operation may not contain. With the `SELECT`/`WITH` start rule (MySQL commits
 /// DDL through `START TRANSACTION READ ONLY`: checked 2026-10-30 on 8.4 and MariaDB 11), this
@@ -78,7 +85,16 @@ pub fn refused(engine: Engine, toks: &[Token]) -> Option<String> {
             });
         }
     }
-    if let Some(w) = toks.iter().filter_map(word).find(|w| denied.contains(w)) {
+    let writes = if engine == Engine::Sqlserver {
+        &[][..]
+    } else {
+        WRITES
+    };
+    if let Some(w) = toks
+        .iter()
+        .filter_map(word)
+        .find(|w| denied.contains(w) || writes.contains(w))
+    {
         return Some(format!(
             "{w} is not allowed in a {name} operation (quote a column of that name)"
         ));

@@ -378,7 +378,7 @@ impl Env {
 
     /// Poll until the operation leaves `reserved`/`dispatched` (owner tasks run detached from the response).
     pub async fn wait_terminal(&self, id: Uuid) -> (String, Option<String>) {
-        for _ in 0..100 {
+        for _ in 0..300 {
             if let Some((s, r)) = self.op_state(id).await
                 && !matches!(s.as_str(), "reserved" | "dispatched")
             {

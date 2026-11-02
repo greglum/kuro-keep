@@ -7,14 +7,18 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
 };
 
+use kernel::Code;
+
 use crate::{
     hash::hash_copy,
     manifest::{FileEntry, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, valid_rel_path, valid_release_id},
+    receive::staging_failed,
+    upload::Failure,
 };
 
 /// Tar bytes allowed per entry beyond its file data: the header block plus a long name or PAX
@@ -61,6 +65,49 @@ pub struct Extracted {
 /// A safe, user-facing rejection reason.
 pub type Reject = String;
 
+/// Why extraction stopped: the archive's fault (`422`, recorded as a rejected upload), or a
+/// write into the staging directory that failed, which is the server's.
+pub enum ExtractError {
+    Rejected(Reject),
+    Write(io::Error),
+}
+
+impl ExtractError {
+    /// The upload outcome: a rejection naming `release` and `digest`, or `storage_pressure` /
+    /// `internal` for a failed write, the same as a failed staging-file write.
+    pub(crate) fn into_failure(self, release: Option<String>, digest: &str) -> Failure {
+        match self {
+            Self::Rejected(reason) => Failure::Rejected {
+                code: Code::ValidationFailed,
+                reason,
+                release,
+                digest: Some(digest.to_owned()),
+            },
+            Self::Write(e) => staging_failed(e),
+        }
+    }
+}
+
+/// An extracted file that remembers whether a write to it failed, so `hash_copy`'s one error can
+/// be told apart from a read of the archive.
+struct Dest {
+    file: File,
+    failed: bool,
+}
+
+impl Write for Dest {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let r = self.file.write(buf);
+        self.failed |= r.is_err();
+        r
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let r = self.file.flush();
+        self.failed |= r.is_err();
+        r
+    }
+}
+
 /// Normalize a raw archive path: strip `./`, collapse empty and `.` segments, refuse absolute
 /// paths, `..` and anything `valid_rel_path` rejects.
 pub fn normalize(raw: &[u8], max_len: usize) -> Result<Option<String>, Reject> {
@@ -93,7 +140,27 @@ fn sniff_gzip(path: &Path) -> io::Result<bool> {
 }
 
 /// Extract `archive` into the empty directory `dest`, then compare it with its manifest.
-pub fn extract(archive: &Path, dest: &Path, app: &str, limits: &Limits) -> Result<Extracted, Reject> {
+pub fn extract(archive: &Path, dest: &Path, app: &str, limits: &Limits) -> Result<Extracted, ExtractError> {
+    let mut write_error = None;
+    unpack(archive, dest, app, limits, &mut write_error).map_err(|reason| match write_error {
+        Some(e) => ExtractError::Write(e),
+        None => ExtractError::Rejected(reason),
+    })
+}
+
+/// `extract`, with a failed write into `dest` stored in `write_error` (its returned reason is
+/// then a placeholder never shown).
+fn unpack(
+    archive: &Path,
+    dest: &Path,
+    app: &str,
+    limits: &Limits,
+    write_error: &mut Option<io::Error>,
+) -> Result<Extracted, Reject> {
+    let mut write_failed = |e: io::Error| -> Reject {
+        *write_error = Some(e);
+        "staging write failed".into()
+    };
     let io_reject = |e: io::Error| -> Reject {
         if e.to_string().contains(OVER_BUDGET) {
             return OVER_BUDGET.into();
@@ -182,14 +249,19 @@ pub fn extract(archive: &Path, dest: &Path, app: &str, limits: &Limits) -> Resul
         allowed.set(allowed.get().saturating_add(declared.div_ceil(512) * 512));
         let target = dest.join(&path);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(io_reject)?;
+            fs::create_dir_all(parent).map_err(&mut write_failed)?;
         }
-        let mut out = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&target)
-            .map_err(io_reject)?;
-        let got = hash_copy(&mut (&mut entry).take(declared), &mut out).map_err(io_reject)?;
+            .map_err(&mut write_failed)?;
+        let mut out = Dest { file, failed: false };
+        let got = match hash_copy(&mut (&mut entry).take(declared), &mut out) {
+            Ok(got) => got,
+            Err(e) if out.failed => return Err(write_failed(e)),
+            Err(e) => return Err(io_reject(e)),
+        };
         if got.size != declared {
             return Err(format!("archive entry {path:?} is truncated"));
         }
@@ -293,8 +365,35 @@ pub fn make_read_only(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::normalize;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{ExtractError, Limits, extract, normalize};
+
+    /// A destination the server cannot write is its own fault, never "could not be read".
+    #[test]
+    fn a_failed_destination_write_is_not_an_archive_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.tar");
+        let mut tar = tar::Builder::new(std::fs::File::create(&archive).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(2);
+        header.set_cksum();
+        tar.append_data(&mut header, "a.txt", &b"hi"[..]).unwrap();
+        tar.finish().unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let limits = Limits {
+            max_files: 10,
+            max_unpacked: 1024,
+            max_path_len: 255,
+        };
+        let got = extract(&archive, &dest, "app", &limits);
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(got, Err(ExtractError::Write(_))));
+    }
 
     #[test]
     fn normalize_refuses_traversal_and_absolute_paths() {
@@ -306,5 +405,8 @@ mod tests {
             Err("archive contains an absolute path".to_owned())
         );
         assert_eq!(normalize(b"./a//./b.js", 255), Ok(Some("a/b.js".to_owned())));
+        // A name past the filesystem's per-name limit is an archive fault, not a write error.
+        let long = format!("{}/x.js", "a".repeat(256));
+        assert!(normalize(long.as_bytes(), 512).is_err());
     }
 }

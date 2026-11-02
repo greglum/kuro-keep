@@ -322,14 +322,20 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
 /// Every app's cost obligations for `period`, counted as `reserve` counts one app's, must leave
 /// room for `cost` under the deployment's monthly ceiling. One transaction lock serializes the
 /// check across apps; it is taken after the app's budget row, as every reservation takes them.
+/// Settled cost comes from the period's running total (`paid_period_totals`, kept by `ledger`
+/// in the statement that settles a row), so the check sums only open and unresolved holds, a few
+/// rows found by an index on `state`, instead of the whole month. One statement reads both, so a settle
+/// is seen either as its hold or as its cost, never both or neither.
 async fn deployment_ceiling(conn: &mut PgConnection, period: Date, cost: i64, ceiling: u64) -> ApiResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(CEILING_LOCK)
         .execute(&mut *conn)
         .await?;
-    let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT {USED_COST} FROM paid_operations WHERE {COUNTS_IN_PERIOD}"
-    )))
+    let used: i64 = sqlx::query_scalar(
+        "SELECT (COALESCE((SELECT settled_cost_micros FROM paid_period_totals WHERE period = $1), 0)
+               + COALESCE((SELECT SUM(COALESCE(est_cost_micros, 0)) FROM paid_operations
+                            WHERE state IN ('reserved', 'dispatched', 'unresolved')), 0))::bigint",
+    )
     .bind(period)
     .fetch_one(&mut *conn)
     .await?;
@@ -346,7 +352,8 @@ async fn deployment_ceiling(conn: &mut PgConnection, period: Date, cost: i64, ce
 
 /// What counts against a budget for the period in `$1`: settled usage in its own period, and
 /// every open or unresolved hold until it is resolved, whatever its period. `reserve` (one app)
-/// and `deployment_ceiling` (every app) share it.
+/// counts these rows; `deployment_ceiling` (every app) counts the same obligations from the
+/// period's settled total plus the open and unresolved holds.
 const COUNTS_IN_PERIOD: &str =
     "((period = $1 AND state = 'settled') OR state IN ('reserved', 'dispatched', 'unresolved'))";
 

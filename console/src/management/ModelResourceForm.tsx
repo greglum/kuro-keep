@@ -11,24 +11,15 @@ import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { Connection, Resource } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldProps } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps } from '../components/State.tsx';
 import { presetOf, supports } from './connectionPresets.ts';
 import { modelSettings } from './catalog.ts';
 import { pricingRule, type PricingRule } from './pricingRule.ts';
 import { DecideFields } from './DecideFields.tsx';
-import { buildOutput, draftOf } from './decideContract.ts';
+import { draftOf } from './decideContract.ts';
+import { CAPS, modelConfig, text, type Cap } from './modelConfig.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 
-type Cap = 'model.generate' | 'model.embed' | 'model.decide';
-const CAPS: { id: Cap; label: string }[] = [
-  { id: 'model.generate', label: 'Generate text' },
-  { id: 'model.embed', label: 'Embeddings' },
-  { id: 'model.decide', label: 'Decisions' },
-];
-
-const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
-/** USD per million tokens to micro-dollars per million tokens. */
-const micros = (usd: string) => Math.round(Number(usd) * 1_000_000);
 const usd = (m: number | undefined) => (m == null ? '' : String(m / 1_000_000));
 
 /** Why pricing is required or not, shown above the price fields. */
@@ -98,49 +89,20 @@ export function ModelResourceForm({
 
   const submit = (form: HTMLFormElement) => {
     const f = new FormData(form);
-    const fail = (msg: string) => setProblem(msg);
     setTried(true);
-    if (caps.length === 0) return fail('Choose at least one capability.');
-    const config: Record<string, unknown> = {};
-    if (source === 'connection') {
-      if (!chosen) return fail('Choose a connection that serves the checked capabilities.');
-      config['connection'] = chosen.id;
-    } else {
-      config['provider'] = provider;
-      if (provider === 'bedrock') config['region'] = text(f, 'region');
-      else config['endpoint'] = text(f, 'endpoint');
-    }
-    if (caps.includes('model.generate')) config['generate'] = { model: text(f, 'generate_model') };
-    if (caps.includes('model.embed'))
-      config['embed'] = {
-        model: text(f, 'embed_model'),
-        version: text(f, 'embed_version'),
-        dimensions: Number(text(f, 'embed_dimensions')),
-      };
-    if (caps.includes('model.decide')) {
-      const built = buildOutput(decide);
-      if (built.error) return fail(built.error);
-      const cap = text(f, 'decide_max_tokens');
-      config['decide'] = { model: text(f, 'decide_model'), ...(cap ? { max_tokens: Number(cap) } : {}), output: built.output };
-    }
-    const input = text(f, 'price_in');
-    const output = text(f, 'price_out');
-    if (input || output) {
-      if (!input || !output) return fail('Pricing needs both the input and the output price.');
-      config['pricing'] = { input_micros_per_mtok: micros(input), output_micros_per_mtok: micros(output) };
-    } else if (needsPricing)
-      return fail(
-        source === 'inline'
-          ? 'An inline Bedrock resource needs pricing.'
-          : 'This connection sends a key, reaches a public address or goes to a paid provider, so the resource needs pricing.',
-      );
-    const timeout = text(f, 'timeout_secs');
-    if (timeout) config['timeout_secs'] = Number(timeout);
+    const built = modelConfig(f, {
+      caps,
+      connection: chosen?.id,
+      provider: source === 'inline' ? provider : null,
+      decide,
+      needsPricing,
+    });
+    if ('problem' in built) return setProblem(built.problem);
     setProblem('');
     void run(
       existing
-        ? { config, expected_revision: existing.current_revision }
-        : { id: text(f, 'id'), kind: 'model', display_name: text(f, 'display_name'), config },
+        ? { config: built.config, expected_revision: existing.current_revision }
+        : { id: text(f, 'id'), kind: 'model', display_name: text(f, 'display_name'), config: built.config },
     );
   };
 
@@ -165,7 +127,7 @@ export function ModelResourceForm({
               spellcheck={false}
               {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`)}
             />
-            <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} />
+            <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} fix={fieldFix(state, 'id')} />
           </label>
           <label class="field">
             <span>Name</span>

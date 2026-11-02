@@ -171,8 +171,13 @@ pub fn valid_rel_path(p: &str, max_len: usize) -> bool {
         && p.len() <= max_len
         && !p.starts_with('/')
         && !p.chars().any(|c| c == '\\' || c.is_control())
-        && p.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+        // 255 bytes is the per-name limit of common filesystems; a longer name would fail at
+        // extraction as a write error instead of an archive rejection.
+        && p.split('/').all(|s| !s.is_empty() && s != "." && s != ".." && s.len() <= MAX_NAME_BYTES)
 }
+
+/// Longest single path component, in bytes.
+const MAX_NAME_BYTES: usize = 255;
 
 /// A route pattern segment: a literal or a `<name>` parameter matching one segment.
 #[derive(Debug, PartialEq, Eq)]

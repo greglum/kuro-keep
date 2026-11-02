@@ -19,6 +19,9 @@ test('statementProblem applies the server rules in order', () => {
   assert.equal(statementProblem('mysql', op("SELECT '?', ?", 1)), null);
   assert.match(statementProblem('postgres', op('DELETE FROM t')) ?? '', /must start with SELECT, WITH, TABLE, VALUES/);
   assert.match(statementProblem('mysql', op('TABLE t')) ?? '', /must start with SELECT, WITH\./);
+  assert.match(statementProblem('postgres', op('WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d')) ?? '', /DELETE is not allowed/);
+  assert.match(statementProblem('mysql', op('SELECT a FROM t FOR UPDATE')) ?? '', /UPDATE is not allowed/);
+  assert.equal(statementProblem('postgres', op('SELECT "update", \'delete\' FROM t')), null);
 });
 
 test('draftProblem names the operation and the first refusal', () => {

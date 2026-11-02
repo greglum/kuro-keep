@@ -46,6 +46,8 @@ export interface Release {
   created_at?: number | null;
   validated_at?: number | null;
   retired_at?: number | null;
+  /** When the active release was last made active, rollbacks included. Null on other items. */
+  active_since?: number | null;
   reason?: string | null;
   file_count?: number | null;
   unpacked_bytes?: number | null;

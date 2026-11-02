@@ -47,6 +47,12 @@ async fn seed(admin: &url::Url) -> MySqlPool {
             created, stamped, meta FROM mw_facts.metrics",
         "CREATE USER IF NOT EXISTS 'mw_reader'@'%' IDENTIFIED BY 'reader-dev-only'",
         "GRANT SELECT ON mw_facts.v_metrics TO 'mw_reader'@'%'",
+        // A function that writes, called from a plain SELECT: the statement rules pass it, so
+        // only READ ONLY stops it. Binary logging needs this to create a function that writes.
+        "SET GLOBAL log_bin_trust_function_creators = 1",
+        "DROP FUNCTION IF EXISTS mw_facts.add_note",
+        "CREATE FUNCTION mw_facts.add_note(n VARCHAR(64)) RETURNS INT NOT DETERMINISTIC MODIFIES SQL DATA
+            BEGIN INSERT INTO mw_facts.notes (note) VALUES (n); RETURN 1; END",
     ];
     for sql in statements {
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
@@ -84,7 +90,7 @@ fn ops(mariadb: bool) -> Value {
                      { "name": "from", "type": "date" }] },
         { "name": "all_rows", "sql": "SELECT region, month FROM v_metrics ORDER BY region, month", "max_rows": 2 },
         { "name": "base_table", "sql": "SELECT note FROM notes" },
-        { "name": "write_note", "sql": "WITH x AS (SELECT ? AS note) DELETE FROM notes WHERE note IN (SELECT note FROM x)",
+        { "name": "write_note", "sql": "SELECT add_note(?) AS n",
           "params": [{ "name": "note", "type": "text", "required": true, "max_len": 64 }] },
         { "name": "slow", "sql": "SELECT COUNT(*) AS n FROM big a, big b, big c WHERE a.n + b.n + c.n = 3001" },
         { "name": "loose_group", "sql": "SELECT region, month FROM metrics GROUP BY region" },
@@ -194,8 +200,8 @@ async fn mysql_reads_are_typed_guarded_capped_and_timed() {
         (Some(2), &json!(true))
     );
 
-    // The reader cannot reach base tables; a login that can is still held by READ ONLY (MySQL
-    // 1792; MariaDB has no WITH ... DELETE and answers a syntax error).
+    // The reader cannot reach base tables; a login that can write is still held by READ ONLY
+    // (error 1792) when a function it calls writes.
     let (s, v) = e.call("POST", &path(&res, "base_table"), &[], json!({})).await;
     assert_eq!(
         (s, v["error"]["code"].as_str()),
@@ -216,14 +222,17 @@ async fn mysql_reads_are_typed_guarded_capped_and_timed() {
         (StatusCode::BAD_GATEWAY, Some("upstream_failed")),
         "{v}"
     );
-    assert_eq!(count().await.unwrap(), before);
+    assert_eq!(count().await.unwrap(), before, "READ ONLY refused the write");
 
     // DDL commits through START TRANSACTION READ ONLY (checked on MySQL 8.4 and MariaDB 11), so
-    // a statement that is not a query is refused at save, even for a login with DDL rights.
+    // a statement that is not a query, or that writes, is refused at save, even for a login with
+    // DDL rights.
     for ddl in [
         "DROP TABLE notes",
         "CREATE TABLE notes_copy (a INT)",
         "SET time_zone = '+05:00'",
+        // Writes are refused at save too, a `WITH ... DELETE` included.
+        "WITH x AS (SELECT 'x' AS note) DELETE FROM notes WHERE note IN (SELECT note FROM x)",
     ] {
         let mut c = cfg(&owner, 1 << 20);
         c["operations"] = json!([{ "name": "ddl", "sql": ddl }]);

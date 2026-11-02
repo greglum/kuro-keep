@@ -104,7 +104,7 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     tx.commit().await?;
     let ticket = match paid.ticket(db, ask.ctx.id).await {
         Ok(t) => t,
-        Err(duplicate) => return Ok(Err(duplicate)),
+        Err(duplicate) => return Ok(Err(*duplicate)),
     };
     let id = ticket.request_id;
     let embedded = embed::run(state, ticket, vec![r.query.clone()], EmbedPurpose::Query, false).await?;

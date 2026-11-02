@@ -242,19 +242,25 @@ impl ResourceConfig {
         caps.into_iter().map(String::from).collect()
     }
 
+    /// A SQL or pgvector resource's `database_url`.
+    pub fn database_ref(&self) -> Option<&SecretRef> {
+        match self {
+            Self::Sql(c) => Some(&c.database_url),
+            Self::Vector(c) => c.database_url.as_ref(),
+            Self::Model(_) => None,
+        }
+    }
+
     /// Refuse a SQL or vector `database_url` that is the control database URL or the OIDC client
     /// secret from the deployment config: by reference, or by resolved value when both resolve.
-    /// Values are compared, never logged or answered. Secrets resolve on the blocking pool.
+    /// Values are compared, never logged or answered. Secrets resolve on the blocking pool. The
+    /// reference must first be in scope (`sql::database_ref`), checked before anything is read.
     pub async fn check_database_ref(&self, kernel: &Kernel) -> Result<(), ApiError> {
-        let r = match self {
-            Self::Sql(c) => &c.database_url,
-            Self::Vector(c) => match &c.database_url {
-                Some(r) => r,
-                None => return Ok(()),
-            },
-            Self::Model(_) => return Ok(()),
+        let Some(r) = self.database_ref() else {
+            return Ok(());
         };
-        let value = r.resolve_blocking_pool().await.ok();
+        crate::sql::database_ref::check(r, kernel).await.map_err(bad)?;
+        let value = crate::sql::database_ref::resolve(r, kernel).await.ok();
         let c = &kernel.config;
         let reserved = std::iter::once(&c.database_url).chain(c.oidc.client_secret.as_ref());
         for s in reserved {
@@ -286,14 +292,15 @@ impl ResourceConfig {
 }
 
 /// Replace every top-level `database_url` with `{ref, set}`; resolved values never leave. `set`
-/// resolves the reference on the blocking pool.
-pub async fn redact(config: &Value) -> Value {
+/// reads the reference under its scope (`sql::database_ref`): one out of scope (stored before
+/// that rule) answers `false` without reading the file or variable.
+pub async fn redact(kernel: &Kernel, config: &Value) -> Value {
     let mut out = config.clone();
     if let Some(obj) = out.as_object_mut()
         && let Some(Value::String(r)) = obj.get("database_url").cloned()
     {
         let set = match SecretRef::try_from(r.clone()) {
-            Ok(s) => s.resolve_blocking_pool().await.is_ok(),
+            Ok(s) => crate::sql::database_ref::resolve(&s, kernel).await.is_ok(),
             Err(_) => false,
         };
         obj.insert("database_url".into(), json!({ "ref": r, "set": set }));

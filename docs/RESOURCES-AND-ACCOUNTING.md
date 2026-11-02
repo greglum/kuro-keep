@@ -8,7 +8,9 @@ values never enter the DB, API responses, logs or audit. A `file:` reference mus
 file of at most 16 KiB (symlinks are followed, as secret mounts use them); devices, FIFOs and
 directories are refused without being read. Connection credentials (model and store connections)
 are narrower: `env:MW_CONN_*`, or a file inside `connection_secrets_dir` with no symlink anywhere
-in its path. Disabling a resource blocks new admission
+in its path. A SQL or pgvector resource's `database_url` follows the same file rules with a wider
+scope: `env:MW_*`, or a file inside `/run/secrets` or `connection_secrets_dir`; any other
+reference is refused on save (`422`) and when a pool is built (`503`). Disabling a resource blocks new admission
 and drops its pool/client; in-flight work keeps its deadline.
 
 SQL: operator-defined named operations with typed parameters (`text`, `int`, `bool`, `date`) bound
@@ -53,7 +55,11 @@ transaction that locks the app's budget-period row, sums every reserved, dispatc
 row plus the period's settled rows, and inserts only if the estimate fits. When
 `limits.model_monthly_cost_micros` is set, the same transaction also takes one deployment-wide
 lock and refuses a call whose cost hold would take every app's cost obligations for the month
-past it (`allowance_exhausted`); it is off by default.
+past it (`allowance_exhausted`); it is off by default. The ceiling reads the month's settled cost
+from a running total (`paid_period_totals`, one row per period) plus the cost holds of every
+reserved, dispatched and unresolved row, so its cost stays flat as the month fills. The ledger
+adds a row's cost to that total in the same statement that makes the row `settled` (an owner's
+settle or an operator's reconciliation); a settled row never changes again.
 
 The estimate is the output cap plus an estimate of the input shaped like a BPE pre-tokenizer:
 each run of ASCII letters at four bytes a token, each run of digits at three, spaces after the

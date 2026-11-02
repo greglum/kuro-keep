@@ -9,16 +9,16 @@ import { useEffect, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Resource } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldProps } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps } from '../components/State.tsx';
 import type { ParamField } from '../app/SqlPanel.tsx';
-import { REF } from './ResourceForm.tsx';
 import {
   ENGINES,
   ENGINE_IDS,
   configOf,
   draftFromConfig,
   draftOf,
-  draftProblem,
+  parseSettings,
+  sqlSettings,
   type Engine,
   type SqlDraft,
 } from './sqlConfig.ts';
@@ -26,18 +26,6 @@ import { SqlOperationsEditor, sqlFieldId, type SqlCursor } from './SqlOperations
 import { SqlSchemaBrowser } from './SqlSchemaBrowser.tsx';
 import { SqlDryRun, savedOperations, type TryOperation } from './SqlDryRun.tsx';
 import { SubmitButton } from '../components/Controls.tsx';
-
-type Parsed = { config: Record<string, unknown> } | { problem: string };
-
-function parseJson(text: string): Parsed {
-  try {
-    const v: unknown = JSON.parse(text);
-    if (v && typeof v === 'object' && !Array.isArray(v)) return { config: v as Record<string, unknown> };
-  } catch {
-    // Reported below.
-  }
-  return { problem: 'Settings must be a valid JSON object.' };
-}
 
 function tryOperations(d: SqlDraft): TryOperation[] {
   return d.operations.map((o) => ({
@@ -92,25 +80,7 @@ export function SqlResourceForm({
   const info = ENGINES[draft.engine];
 
   /** The config to save or try, with the connection reference, or why it cannot be sent. */
-  const build = (): Parsed => {
-    let config: Record<string, unknown>;
-    if (json === null) {
-      const p = draftProblem(draft);
-      if (p) return { problem: p };
-      config = configOf(draft);
-    } else {
-      const p = parseJson(json);
-      if ('problem' in p) return p;
-      config = { ...p.config };
-    }
-    const ref = dbRef.trim();
-    if (ref && !REF.test(ref))
-      return { problem: 'The database connection must be a reference such as env:NAME or file:/run/secrets/name, not a value.' };
-    if (ref) config['database_url'] = ref;
-    else if (current) config['database_url'] = current.ref;
-    else return { problem: 'The database connection needs a reference.' };
-    return { config };
-  };
+  const build = () => sqlSettings(draft, json, dbRef, current?.ref);
 
   const toggleJson = () => {
     if (json === null) {
@@ -118,7 +88,7 @@ export function SqlResourceForm({
       setProblem('');
       return;
     }
-    const p = parseJson(json);
+    const p = parseSettings(json);
     if ('problem' in p) return setProblem(p.problem);
     setDraft(draftFromConfig(p.config));
     setJson(null);
@@ -140,7 +110,7 @@ export function SqlResourceForm({
   };
   const cursorOp = cursor ? draft.operations.find((o) => o.key === cursor.key) : undefined;
 
-  const jsonOps = json === null ? null : parseJson(json);
+  const jsonOps = json === null ? null : parseSettings(json);
   const operations = jsonOps === null ? tryOperations(draft) : 'config' in jsonOps ? savedOperations(jsonOps.config) : [];
 
   return (
@@ -173,7 +143,7 @@ export function SqlResourceForm({
                 spellcheck={false}
                 {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`)}
               />
-              <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} />
+              <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} fix={fieldFix(state, 'id')} />
             </label>
             <label class="field">
               <span>Name</span>
@@ -214,7 +184,7 @@ export function SqlResourceForm({
             type="text"
             autocomplete="off"
             spellcheck={false}
-            placeholder={`env:NAME or ${info.connectionExample}`}
+            placeholder={`env:MW_NAME or ${info.connectionExample}`}
             required={!existing}
             value={dbRef}
             onInput={(e) => setDbRef(e.currentTarget.value)}

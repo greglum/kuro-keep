@@ -97,7 +97,7 @@ pub async fn list(
         .flatten();
     let mut items = Vec::with_capacity(rows.len());
     for (_, mut item) in rows {
-        item["config"] = redact(&item["config"]).await;
+        item["config"] = redact(&state.kernel, &item["config"]).await;
         items.push(item);
     }
     Ok(Json(json!({ "items": items, "cursor": next })))
@@ -163,7 +163,7 @@ pub async fn create(
         let ev = Event::success(actor, ctx.id, "resource.create", ("resource", &b.id), json!({ "kind": b.kind, "revision": 1 }));
         audit::record(&mut *tx, ev).await?;
         tx.commit().await?;
-        Ok(json!({ "id": b.id, "kind": b.kind, "current_revision": 1, "config": redact(&cfg.to_value()).await }))
+        Ok(json!({ "id": b.id, "kind": b.kind, "current_revision": 1, "config": redact(&state.kernel, &cfg.to_value()).await }))
     }
     .await;
     match result {
@@ -277,7 +277,7 @@ pub async fn revise(
         let ev = Event::success(actor, ctx.id, "resource.revise", ("resource", &id), json!({ "revision": next }));
         audit::record(&mut *tx, ev).await?;
         tx.commit().await?;
-        Ok(json!({ "id": id, "current_revision": next, "capabilities": cfg.capabilities(), "config": redact(&cfg.to_value()).await }))
+        Ok(json!({ "id": id, "current_revision": next, "capabilities": cfg.capabilities(), "config": redact(&state.kernel, &cfg.to_value()).await }))
     }
     .await;
     match result {

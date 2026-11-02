@@ -22,7 +22,9 @@ It must arrive within
 timeout), and no read may stall past the request timeout. Extraction and placement then run one
 at a time per deployment under a lock on the staging directory, shared with the `release-stage`
 CLI, after a check that free disk covers `min_free_disk_bytes`, `upload_unpacked_bytes` and the
-other reservations (else `503 storage_pressure`). A second upload reaching that step
+other reservations (else `503 storage_pressure`). A write that fails during staging or
+extraction (a full disk, for example) is a server fault, `503 storage_pressure` or `500`, and records
+no rejected row; only a malformed archive is a `422` rejection. A second upload reaching that step
 meanwhile is refused with `503 overloaded`; the CLI tries 5 times before failing. That step and
 its cleanup finish even if the client disconnects, and a server restart waits for the lock
 before clearing staging and closing `staged` rows. Stored rejection reasons are cut to 512 characters.
@@ -54,6 +56,9 @@ active release is `apps.active_release`, and it stays `validated` (the release l
 into a staging directory, verified, then renamed into `artifacts/<app>/<release>/` and made
 read-only. Activation is `UPDATE apps SET active_release = $new, release_version = release_version + 1
 WHERE id = $app AND release_version = $expected`; a stale `expected` returns `409 conflict`.
+The same transaction stamps the release: `activated_at` keeps its first activation (what lets
+`/_r/<release>/` serve), and `last_activated_at` moves on every activation, rollbacks included.
+The release list reports the latter as `active_since` on the active release.
 The operator CLI (`release-stage`, `release-activate`; see Operations) calls the same staging and
 activation functions as these routes, so its archives meet the same limits and checks.
 

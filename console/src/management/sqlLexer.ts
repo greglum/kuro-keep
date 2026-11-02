@@ -1,7 +1,8 @@
 /**
  * The statement lexer from `crates/resources/src/sql/lexer.rs`, mirrored so placeholder counts,
  * comments and the start rule match the server while typing (docs/SQL-STATEMENTS.md).
- * The server stays the authority: its denied words and statement-shape rules are not repeated.
+ * The server stays the authority. sqlConfig.ts repeats only its write words; the other denied
+ * words and the statement-shape rules are not repeated.
  */
 import type { Engine } from './sqlConfig.ts';
 

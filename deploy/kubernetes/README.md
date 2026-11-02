@@ -15,6 +15,10 @@ Before applying:
    kubectl -n middleware create secret generic postgres-secrets --from-file=postgres_password \
      --from-file=control_db_url --from-file=sql_reader_url
    ```
+   Kubernetes secret volumes store each key as a symlink, and resource `database_url` files are
+   opened without following symlinks. So point SQL and vector resources at an `env:MW_*`
+   variable (for example `env:MW_SQL_READER_URL` set from `middleware-secrets` with
+   `secretKeyRef`), not at `file:/run/secrets/sql_reader_url`.
 2. Set the image digest in `deploy/kustomization.yaml` (`images[0].digest`) and the hosts in
    `configmap.yaml`.
 3. `kubectl apply -k deploy`

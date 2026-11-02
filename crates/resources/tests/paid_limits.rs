@@ -159,6 +159,111 @@ async fn the_deployment_ceiling_refuses_before_reserving() {
     assert_eq!((reserved, e.rec.total()), (0, 0), "nothing reserved or sent");
 }
 
+/// This period's running settled total and the sum it stands for. Other tests' fixtures insert
+/// settled rows directly, so callers compare changes, not the two values.
+async fn settled_totals(e: &Env) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT COALESCE((SELECT settled_cost_micros FROM paid_period_totals
+                           WHERE period = date_trunc('month', now())::date), 0),
+                COALESCE((SELECT SUM(COALESCE(cost_micros, 0)) FROM paid_operations
+                           WHERE state = 'settled' AND period = date_trunc('month', now())::date), 0)::bigint",
+    )
+    .fetch_one(e.db())
+    .await
+    .unwrap()
+}
+
+/// The request id of `res`'s newest paid operation, once its owner task has finished.
+async fn finished_op(e: &Env, res: &str) -> uuid::Uuid {
+    let id = sqlx::query_scalar(
+        "SELECT request_id FROM paid_operations WHERE resource_id = $1 ORDER BY reserved_at DESC LIMIT 1",
+    )
+    .bind(res)
+    .fetch_one(e.db())
+    .await
+    .unwrap();
+    e.wait_terminal(id).await;
+    id
+}
+
+/// Settling and reconciling to `settled` each add the row's cost to the period's running total,
+/// in step with the settled rows it stands for.
+#[tokio::test]
+async fn the_settled_total_moves_with_settle_and_reconcile() {
+    let (e, res) = model_env(|_| {}).await;
+    let before = settled_totals(&e).await;
+    let (s, v) = generate(&e, &res, "hello world", 8).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let settled = finished_op(&e, &res).await;
+    assert_eq!(e.op_state(settled).await.unwrap().0, "settled");
+    let (s, v) = generate(&e, &res, "hello [[no-usage]]", 8).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let stuck = finished_op(&e, &res).await;
+    assert_eq!(e.op_state(stuck).await.unwrap().0, "unresolved");
+    // 5 input and 5 output tokens at 1 and 2 micro-dollars: 15, derived from the pricing.
+    let body =
+        json!({ "to": "settled", "reason": "provider console", "input_tokens": 5, "output_tokens": 5 });
+    let url = format!("/api/v1/admin/operations/{stuck}/reconcile");
+    let (s, v) = e.call("POST", &url, &[], body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mine: i64 = sqlx::query_scalar(
+        "SELECT SUM(cost_micros)::bigint FROM paid_operations WHERE resource_id = $1 AND state = 'settled'",
+    )
+    .bind(&res)
+    .fetch_one(e.db())
+    .await
+    .unwrap();
+    let after = settled_totals(&e).await;
+    assert!(mine > 15, "both calls settled with a cost: {mine}");
+    assert_eq!((after.0 - before.0, after.1 - before.1), (mine, mine));
+}
+
+/// Removes this test's ledger rows from earlier or current runs, and their cost from the totals,
+/// so its large prices never reach a later run's ceiling.
+async fn forget_ceiling_rows(e: &Env) {
+    sqlx::query(
+        "WITH gone AS (DELETE FROM paid_operations WHERE resource_id LIKE 'ceiling-total-%'
+                       RETURNING period, state, cost_micros),
+              cost AS (SELECT period, SUM(COALESCE(cost_micros, 0))::bigint AS c FROM gone
+                        WHERE state = 'settled' GROUP BY period)
+         UPDATE paid_period_totals t SET settled_cost_micros = GREATEST(t.settled_cost_micros - cost.c, 0)
+           FROM cost WHERE t.period = cost.period",
+    )
+    .execute(e.db())
+    .await
+    .unwrap();
+}
+
+/// The ceiling counts settled cost, which it reads from the period's running total: a call that
+/// fits next to every open hold no longer fits once an earlier call has settled. One token costs
+/// 10^10 micro-dollars, so the 10^9 left over is more than every other test spends.
+#[tokio::test]
+async fn the_deployment_ceiling_counts_settled_cost() {
+    const PER_TOKEN: i64 = 10_000_000_000;
+    // "hello world" with 8 output tokens holds 11 input and 8 output tokens.
+    let hold = 19 * PER_TOKEN;
+    let e = env(|l| l.model_monthly_cost_micros = Some((hold + 1_000_000_000) as u64)).await;
+    forget_ceiling_rows(&e).await;
+    let res = unique("ceiling-total-");
+    let mut config = e.model_config(16);
+    config["pricing"] = json!({ "input_micros_per_mtok": PER_TOKEN * 1_000_000, "output_micros_per_mtok": PER_TOKEN * 1_000_000 });
+    e.create_resource(&res, "model", config).await;
+    e.grant(&res, "model.generate").await;
+    e.budget(1_000_000, None, 50).await;
+    let (s, v) = generate(&e, &res, "hello world", 8).await;
+    assert_eq!(s, StatusCode::OK, "the first call fits: {v}");
+    let first = finished_op(&e, &res).await;
+    assert_eq!(e.op_state(first).await.unwrap().0, "settled");
+    let (s, v) = generate(&e, &res, "hello world", 8).await;
+    forget_ceiling_rows(&e).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("allowance_exhausted")),
+        "{v}"
+    );
+    assert_eq!(e.rec.total(), 1, "only the first call was sent");
+}
+
 /// One ledger row and its request row for `app`: (period, state, est/input/output tokens, cost).
 type Ledger<'a> = (time::Date, &'a str, (i64, Option<i64>, Option<i64>), Option<i64>);
 

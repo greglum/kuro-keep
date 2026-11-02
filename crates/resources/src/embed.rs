@@ -183,7 +183,7 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
     .await?;
     let ticket = match paid.ticket(&state.kernel.db, ask.ctx.id).await {
         Ok(t) => t,
-        Err(duplicate) => return Ok(duplicate),
+        Err(duplicate) => return Ok(*duplicate),
     };
     let id = ticket.request_id;
     let model_name = ticket.model.embed.as_ref().map(|e| e.model.clone());

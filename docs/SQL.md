@@ -34,7 +34,10 @@ capped by rows, bytes and time. Errors never echo values: a database error is lo
   `experimental_sqlserver = true`. It defaults to off and production configs never set it,
   because the SQL Server adapter has never run against a live server; see "Running the engine
   tests" for the check that lifts this.
-- `database_url`: a secret reference (`env:` or `file:`), never the value. PostgreSQL and MySQL take
+- `database_url`: a secret reference, never the value: `env:MW_*`, or a file inside `/run/secrets`
+  (compose secrets) or `connection_secrets_dir`, read as a regular file of at most 16 KiB with no
+  symlink below that directory. Any other reference is refused on save and on a proposed dry run
+  (`422`), and for a stored revision whenever a pool is built (`503`). PostgreSQL and MySQL take
   a URL (`postgres://reader:...@host:5432/db`, `mysql://reader:...@host:3306/db`). SQL Server takes
   an ADO.NET connection string (`server=tcp:host,1433;database=facts;user=reader;password=...;encrypt=true`)
   or a `jdbc:sqlserver://` string. Named instances need an explicit port.
@@ -102,7 +105,10 @@ Time limits and cancellation:
   MySQL's `ROLLBACK` run outside it. A connection that did not finish cleanly is never reused.
 
 Pools: one per (resource, revision), built on first use and retired when the resource is revised or
-disabled. PostgreSQL and MySQL use sqlx pools; SQL Server uses a small pool in `mssql_pool.rs`
+disabled; caching a newer revision closes the older one. At most `resource_pools_max` (default 8)
+SQL and vector pools stay cached across every resource, the least recently used closing first
+(once its connections return), so cached pools hold at most `resource_pools_max` x
+`resource_pool_max` connections. PostgreSQL and MySQL use sqlx pools; SQL Server uses a small pool in `mssql_pool.rs`
 (semaphore of `resource_pool_max` connections, `resource_pool_acquire_secs` wait then `503
 overloaded`, idle connections dropped after five minutes).
 
@@ -166,7 +172,7 @@ engine's own name (`data_type` for PostgreSQL and SQL Server, `COLUMN_TYPE` such
 for MySQL). `warnings` is empty except on SQL Server, where it names each write permission the
 login holds (`INSERT`, `UPDATE`, `DELETE`, `EXECUTE`, `CONTROL`, `ALTER ...`, `CREATE ...`, ...).
 Errors: `404 not_found` (no such resource), `422 unsupported_capability` (not a SQL resource),
-`502 upstream_failed`, `503 unavailable` (credential missing, address refused, a stored `database_url` that is the control database URL or OIDC client secret, or a SQL Server resource without `experimental_sqlserver`).
+`502 upstream_failed`, `503 unavailable` (credential missing, address refused, a stored `database_url` that is out of scope or is the control database URL or OIDC client secret, or a SQL Server resource without `experimental_sqlserver`).
 
 ## Dry run
 
@@ -234,7 +240,7 @@ statement kept running should be read. Then also try each refused case in
 against the real parser. Until then the flag stays off outside tests.
 
 Covered: parameter binding of every type, value mapping, row and byte caps, the read-only guard
-(MySQL: a login that may write is still refused inside `READ ONLY`, DDL is refused at save, and
+(MySQL: DDL and writes are refused at save, and
 the pinned `sql_mode` holds under an `ANSI_QUOTES,NO_BACKSLASH_ESCAPES` server default),
 timeouts (MySQL and MariaDB: nothing left running; SQL Server: the test prints how long
 `sys.dm_exec_requests` still shows the statement), schema browsing and dry runs. Verified live on

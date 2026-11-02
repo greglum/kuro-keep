@@ -170,6 +170,12 @@ input[type='radio'] {
   font-weight: 500;
   margin: 0;
 }
+/* The server's fix under its refusal reads as the field's hint, not as a second error. */
+.field-error-fix {
+  display: block;
+  color: var(--muted-foreground);
+  font-weight: 400;
+}
 progress {
   accent-color: var(--primary);
   vertical-align: middle;

@@ -180,6 +180,11 @@ export function fieldError(state: ActionState<unknown>, name: string): string {
   return state.status === 'error' && state.error.field !== '' && fieldName(state.error.field) === name ? state.error.message : '';
 }
 
+/** The server's fix for that same refusal, or '' when it gives none. */
+export function fieldFix(state: ActionState<unknown>, name: string): string {
+  return fieldError(state, name) && state.status === 'error' ? state.error.fix : '';
+}
+
 /** Attributes that tie a control to its FieldError: `describedBy` is the control's own help. */
 export function fieldProps(message: string, id: string, describedBy?: string) {
   const ids = [describedBy, message ? id : ''].filter(Boolean).join(' ');
@@ -189,9 +194,10 @@ export function fieldProps(message: string, id: string, describedBy?: string) {
 /**
  * The server's refusal of one field, under that field. It moves focus to the field's control when
  * it appears, so the control's description reads the message. Pair it with `fieldProps` on the
- * control and name the field in ActionStatus `inline`, so the message is not said twice.
+ * control and name the field in ActionStatus `inline`, so the message is not said twice. The
+ * server's `fix` shows under the message as the field's hint, inside the same described element.
  */
-export function FieldError({ id, message }: { id: string; message: string }) {
+export function FieldError({ id, message, fix = '' }: { id: string; message: string; fix?: string }) {
   const ref = useRef<HTMLElement>(null);
   useEffect(() => {
     if (message) ref.current?.closest('.field')?.querySelector<HTMLElement>('input, select, textarea')?.focus();
@@ -200,6 +206,7 @@ export function FieldError({ id, message }: { id: string; message: string }) {
   return (
     <small ref={ref} id={id} class="field-error">
       {message}
+      {fix && <span class="field-error-fix">{fix}</span>}
     </small>
   );
 }

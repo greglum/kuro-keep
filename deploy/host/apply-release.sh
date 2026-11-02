@@ -18,7 +18,8 @@
 # Nothing here clears a lock, skips a health check or continues after a failed step.
 set -euo pipefail
 
-ROOT=/srv/middleware
+# MW_ROOT exists only for deploy/host/tests/apply-release-probe.sh; production never sets it.
+ROOT=${MW_ROOT:-/srv/middleware}
 STATE=$ROOT/state
 COMPOSE=(docker compose --project-directory "$ROOT" -f "$ROOT/current/compose.yaml")
 IMAGE_RE='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'

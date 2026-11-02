@@ -17,7 +17,7 @@ fn config(reader: &str) -> Value {
             { "name": "by_region", "sql": "SELECT region, month, visits FROM v_region_metrics WHERE region = $1 ORDER BY month",
               "params": [{ "name": "region", "type": "text", "required": true, "max_len": 64 }] },
             { "name": "all_metrics", "sql": "SELECT region, month FROM v_region_metrics ORDER BY region, month" },
-            { "name": "write_note", "sql": "WITH w AS (INSERT INTO facts.internal_notes (note) VALUES ('x') RETURNING note) SELECT note FROM w" }
+            { "name": "write_note", "sql": "SELECT lo_create(0)::text AS note" }
         ]
     })
 }
@@ -221,6 +221,18 @@ async fn database_urls_never_reuse_the_control_database_or_oidc_secret() {
             "{kind} {url}"
         );
     }
+    // Any other environment variable or host file is out of scope, refused before it is read.
+    for url in ["env:HOME", "file:/etc/hosts"] {
+        let mut cfg = config(&reader);
+        cfg["database_url"] = json!(url);
+        let body = json!({ "id": unique("res"), "kind": "sql", "display_name": "x", "config": cfg });
+        let (s, v) = e.call("POST", "/api/v1/admin/resources", &[], body).await;
+        assert_eq!(
+            (s, v["error"]["message"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(OUT_OF_SCOPE)),
+            "{url}"
+        );
+    }
 
     let res = unique("sqlr");
     e.create_resource(&res, "sql", config(&reader)).await;
@@ -294,7 +306,40 @@ async fn database_urls_never_reuse_the_control_database_or_oidc_secret() {
         (s, v["error"]["message"].as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, Some(RESERVED))
     );
+
+    // A stored reference out of scope (an existing host file) is never read: its pool is refused
+    // and the listing shows it as not set.
+    sqlx::query(
+        "UPDATE resource_revisions SET config = jsonb_set(config, '{database_url}', '\"file:/etc/hosts\"')
+          WHERE resource_id = $1",
+    )
+    .bind(&res)
+    .execute(e.db())
+    .await
+    .unwrap();
+    let (s, v) = e.call("GET", &format!("{base}/schema"), &[], Value::Null).await;
+    assert_eq!(
+        (s, v["error"]["message"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some(OUT_OF_SCOPE))
+    );
+    let mut cursor = String::new();
+    let item = loop {
+        let url = format!("/api/v1/admin/resources?limit=200{cursor}");
+        let (_, v) = e.call("GET", &url, &[], Value::Null).await;
+        let items = v["items"].as_array().unwrap();
+        if let Some(i) = items.iter().find(|i| i["id"] == res.as_str()) {
+            break i.clone();
+        }
+        cursor = format!("&cursor={}", v["cursor"].as_str().expect("resource listed"));
+    };
+    assert_eq!(
+        item["config"]["database_url"],
+        json!({ "ref": "file:/etc/hosts", "set": false })
+    );
 }
+
+const OUT_OF_SCOPE: &str =
+    "database_url must be env:MW_* or a file inside /run/secrets or connection_secrets_dir";
 
 /// SQL Server resources need `experimental_sqlserver`: refused on save, on a proposed dry run,
 /// and when a pool is built for a stored revision.
