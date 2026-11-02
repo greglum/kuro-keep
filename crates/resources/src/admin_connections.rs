@@ -14,32 +14,12 @@ use kernel::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use uuid::Uuid;
 
 use crate::{
+    admin_resources::{ListQuery, refused, yes},
     connection::{self, Auth, COLUMNS, Preset, Protocol, Row, Settings, secrets},
     state::State,
 };
-
-#[derive(Deserialize)]
-pub struct ListQuery {
-    limit: Option<i64>,
-    cursor: Option<String>,
-}
-
-async fn refused(
-    db: &PgPool,
-    actor: Uuid,
-    action: &str,
-    target: &str,
-    ctx: &RequestCtx,
-    e: ApiError,
-) -> ApiError {
-    let detail = json!({ "code": e.code.as_str() });
-    audit::refused(db, actor, ctx.id, action, ("connection", target), detail).await;
-    e
-}
 
 /// A connection credential must be in the connection scope (`connection::secrets`). The
 /// error names the rule, never the reference.
@@ -99,10 +79,6 @@ pub struct CreateBody {
     enabled: bool,
 }
 
-fn yes() -> bool {
-    true
-}
-
 #[utoipa::path(post, path = "/api/v1/admin/connections", tag = "connections", request_body = serde_json::Value, responses((status = 200, description = "The connection", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn create(
     AxState(state): AxState<State>,
@@ -160,7 +136,7 @@ pub async fn create(
     .await;
     match result {
         Ok(v) => Ok(Json(v)),
-        Err(e) => Err(refused(db, actor, "connection.create", &b.id, &ctx, e).await),
+        Err(e) => Err(refused(db, actor, "connection.create", ("connection", &b.id), &ctx, e).await),
     }
 }
 
@@ -289,6 +265,6 @@ pub async fn patch(
     .await;
     match result {
         Ok(v) => Ok(Json(v)),
-        Err(e) => Err(refused(db, actor, "connection.update", &id, &ctx, e).await),
+        Err(e) => Err(refused(db, actor, "connection.update", ("connection", &id), &ctx, e).await),
     }
 }

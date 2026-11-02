@@ -27,10 +27,8 @@ timeout is ambiguous. Request and response bodies and provider error text are ne
 
 ## Anthropic, Gemini and Cohere adapters
 
-Same rules as the OpenAI-compatible adapter: the shared SSE reader enforces the same stream and
-embed caps, only a connect or build failure is `not_sent`, every status and mid-stream failure is
-ambiguous, usage is never synthesized and settles only a stream that ended normally, and
-bodies and provider error text are never logged.
+Same caps, charge evidence and logging rules as the OpenAI-compatible adapter (the shared SSE
+reader); usage settles only a stream that ended normally.
 
 - **Anthropic Messages** (`model/anthropic.rs`). `POST {base}/v1/messages` with `model`,
   `max_tokens`, `messages` (roles `user` and `assistant`), top-level `system` and `stream: true`.
@@ -96,43 +94,21 @@ embedding models other than `gemini-embedding-001`.
 
 ## Provider options and native values
 
-The contract is in [CAPABILITIES.md](CAPABILITIES.md). What each adapter sends and reads:
+The contract, the options each preset offers and the native fields each protocol returns are in
+[CAPABILITIES.md](CAPABILITIES.md). What the vendor references say, behind those choices:
 
-- **OpenAI-compatible.** `provider_options.openai_compatible.reasoning_effort` goes out as the
-  top-level `reasoning_effort` (presets `openai` and `azure_openai`). The Chat Completions reference
-  lists `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max` and says not every reasoning
-  model supports every value; `max_completion_tokens` covers reasoning tokens. The middleware
-  accepts up to `xhigh` and refuses `max`, which Azure offers only on the Responses API. Azure's reasoning
-  page lists the same values per model (`max` only on the Responses API for GPT-6 and GPT-5.6,
-  `minimal` only on the original GPT-5 models). OpenAI's own per-model limits were not confirmed
-  (its guide was not readable); the operator enables the option per model resource. Native: the
-  finish reason, `usage.prompt_tokens_details.cached_tokens` and
-  `usage.completion_tokens_details.reasoning_tokens` from the final usage chunk.
-- **Anthropic.** `provider_options.anthropic.thinking` goes out as the top-level `thinking`:
-  `{type: enabled, budget_tokens}` (at least 1024 and below `max_tokens`, checked at admission),
-  `{type: adaptive}` or `{type: disabled}`. `enabled` is refused by Claude 4.7 and later and is the
-  only form on Claude 4.5 models; thinking tokens count toward `max_tokens` and bill as output.
-  `display`, `output_config` and the `between_tools` form are not offered. Thinking deltas are
-  still never streamed. Native: `stop_reason`, `cache_creation_input_tokens`,
-  `cache_read_input_tokens` and `output_tokens_details.thinking_tokens` (final `message_delta`).
-- **Gemini.** `provider_options.gemini.thinkingConfig` goes out as
-  `generationConfig.thinkingConfig`: `thinkingBudget` (-1 dynamic, 0 off, at most 32768, the
-  largest documented range, 2.5 Pro) or `thinkingLevel` (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`), never
-  both (a documented error). `thinkingBudget` is deprecated from Gemini 3 and refused by Gemini 4;
-  `thinkingLevel` needs Gemini 3 or later. The thinking guide says the output cap includes thought
-  tokens; the `generateContent` reference does not say so (an inference for that endpoint). Vertex
-  AI's thinking page does not say it either, so on `vertex_ai` a `thinkingBudget` of -1 or at least
-  `max_tokens` is refused (CAPABILITIES.md).
-  `includeThoughts` is not offered. Native: `finishReason`, `cachedContentTokenCount`,
-  `thoughtsTokenCount` and `toolUsePromptTokenCount`. Whether Vertex AI's `FinishReason` enum
-  matches the Gemini API's was not checked.
-- **Cohere** takes no provider options. Native: `finish_reason`, `usage.tokens.input_tokens`,
-  `usage.tokens.output_tokens` and `usage.cached_tokens` from `message-end`.
-- **Bedrock** takes no provider options. Native: `messageStop.stopReason`, and
-  `cacheReadInputTokens` and `cacheWriteInputTokens` from the metadata event.
-
-A finish reason that is not a plain token of 1-64 ASCII letters, digits or `_` is dropped, so a
-self-hosted endpoint cannot put text into responses or the request record.
+- **OpenAI-compatible** `reasoning_effort`: the Chat Completions reference lists `none` through
+  `xhigh` and `max`, and says not every reasoning model supports every value;
+  `max_completion_tokens` covers reasoning tokens. `max` is refused: Azure offers it only on the
+  Responses API (GPT-6 and GPT-5.6), and `minimal` only on the original GPT-5 models. OpenAI's own
+  per-model limits were not confirmed (its guide was not readable).
+- **Anthropic** `thinking`: `{type: enabled}` is refused by Claude 4.7 and later and is the only
+  form on Claude 4.5 models; thinking tokens count toward `max_tokens` and bill as output.
+- **Gemini** `thinkingConfig`: `thinkingBudget` (largest documented range 32768, 2.5 Pro) is
+  deprecated from Gemini 3 and refused by Gemini 4; `thinkingLevel` needs Gemini 3 or later;
+  sending both is a documented error. The thinking guide says the output cap includes thought
+  tokens; the `generateContent` reference and Vertex AI's thinking page do not. Whether Vertex AI's
+  `FinishReason` enum matches the Gemini API's was not checked.
 
 Sources (checked 2026-10-30): OpenAI Chat Completions create reference,
 developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create (no

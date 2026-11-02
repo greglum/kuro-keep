@@ -18,7 +18,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sqlx",
- "time",
  "tokio",
  "toml",
  "tower",
@@ -964,7 +963,6 @@ dependencies = [
  "futures",
  "jsonwebtoken",
  "rand",
- "serde",
  "serde_json",
  "sha2 0.11.1",
  "tokio",
@@ -1582,7 +1580,6 @@ dependencies = [
  "sha2 0.11.1",
  "sqlx",
  "thiserror",
- "time",
  "tokio",
  "toml",
  "tracing",
@@ -3006,7 +3003,6 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
- "tokio-util",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -3046,7 +3042,6 @@ dependencies = [
  "tokio",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]

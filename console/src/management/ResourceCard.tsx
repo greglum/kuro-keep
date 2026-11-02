@@ -12,8 +12,6 @@ import { TableRegion } from '../components/Table.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
 import { ModelResourceForm } from './ModelResourceForm.tsx';
 import { SqlResourceForm } from './SqlResourceForm.tsx';
-import { SqlSchemaBrowser } from './SqlSchemaBrowser.tsx';
-import { SqlDryRun, savedOperations } from './SqlDryRun.tsx';
 import { connectionHref, modelSettings, providerOf, type Group } from './catalog.ts';
 import { DEFAULT_MAX_TOKENS, outputSummary } from './decideContract.ts';
 
@@ -68,7 +66,6 @@ export function ResourceCard({
         ))}
       </dl>
       {r.kind === 'vector' && <Corpora resourceId={r.id} />}
-      {r.kind === 'sql' && !editing && <SqlTools r={r} />}
       <div class="form-actions">
         <button
           type="button"
@@ -213,19 +210,6 @@ function Facts({
         <dt>Operations</dt>
         <dd>{r.capabilities.length ? r.capabilities.map((c) => <code key={c}>{c} </code>) : 'None'}</dd>
       </div>
-    </>
-  );
-}
-
-/** Schema and dry run against the saved revision. Each opens on demand: both query the database. */
-function SqlTools({ r }: { r: Resource }) {
-  return (
-    <>
-      <SqlSchemaBrowser resourceId={r.id} revision={r.current_revision} />
-      <details class="corpora">
-        <summary>Try an operation</summary>
-        <SqlDryRun key={r.current_revision} resourceId={r.id} idBase={`try-${r.id}`} operations={savedOperations(r.config)} />
-      </details>
     </>
   );
 }

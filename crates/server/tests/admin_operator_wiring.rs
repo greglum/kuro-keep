@@ -266,6 +266,8 @@ async fn admin_routes_refuse_non_operators_except_publisher_release_routes() {
             if !listed || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 wrong.push(format!("{method} {template} as publisher: {status} {body}"));
             }
+            // The `{}` body would fail validation (422) on a route that parsed it before
+            // authorizing, so 403 here also proves the check comes first.
             let (status, body) = env.call(&user, method, &concrete(template, &other)).await;
             if status != StatusCode::FORBIDDEN || body["error"]["code"] != "forbidden" {
                 wrong.push(format!("{method} {template} on another app: {status} {body}"));

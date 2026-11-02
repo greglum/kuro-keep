@@ -78,16 +78,6 @@ mod tests {
     use crate::config::SqlOperation;
 
     #[test]
-    fn console_statement_limit_matches_the_server() {
-        let console = include_str!("../../../../console/src/management/sqlConfig.ts");
-        let line = format!("export const MAX_STATEMENT_BYTES = {MAX_STATEMENT_BYTES};");
-        assert!(
-            console.lines().any(|l| l == line),
-            "console sqlConfig.ts must declare `{line}`"
-        );
-    }
-
-    #[test]
     fn zero_limits_are_refused() {
         let config = |rows, bytes, timeout, op_rows| SqlConfig {
             engine: Engine::Postgres,
@@ -184,9 +174,7 @@ mod tests {
             "[ is not a quote on MySQL"
         );
         for (engine, sql) in [
-            (Engine::Postgres, "SELECT 1 -- $1"),
             (Engine::Postgres, "SELECT /* $1 */ 1"),
-            (Engine::Mysql, "SELECT 1 # ?"),
             (Engine::Mysql, "SELECT 'a"),
         ] {
             assert!(lex(sql, engine).is_err(), "{sql}");

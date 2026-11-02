@@ -25,37 +25,16 @@ comments is simpler than following each engine's comment rules.
 
 ## Statement lexer
 
-The rules run on tokens from a lexer per engine (`lexer.rs`; the console mirrors it in
-`console/src/management/sqlLexer.ts` for placeholder counts, comments and the start rule). It
-splits tokens at every boundary the engine sees, with or without whitespace, so a keyword glued
-to a quote, bracket or variable (`[a]DELETE`, `'a'EXEC`) is still a word of its own. Where the
-engines may disagree on a boundary, the lexer refuses instead of guessing.
+The rules run on tokens from a lexer per engine; its module comment in
+`crates/resources/src/sql/lexer.rs` lists the token rules. The console does not repeat them; a save
+the server refuses shows its message. What operators meet:
 
-- Characters: outside quotes only ASCII is read. Space, tab, LF and CR separate tokens; any other
-  control character (form feed, `\u0001`, DEL) and every non-ASCII character (a BOM, a
-  zero-width space, a non-breaking space, a letter such as `é`) is refused, since an engine may
-  read it as whitespace and join or split words the lexer saw differently. A name with
-  non-ASCII letters must be quoted (`"naïve"`, `` `naïve` ``, `[naïve]`); strings and quoted
-  names may hold any character. Words are uppercased as ASCII, the same in Rust and TypeScript.
-- Strings: `'...'` everywhere, a doubled quote stays inside. MySQL also takes backslash escapes
-  in `'...'` and `"..."`; PostgreSQL only in `E'...'`.
-- Quoted identifiers: `"..."` on PostgreSQL and SQL Server, `` `...` `` on MySQL (where `"..."`
-  is a string), `[...]` on SQL Server (a doubled `]]` stays inside). An unclosed quote or bracket
-  is refused.
-- Numbers: digits, an optional `.` and digits, an optional `e` with an optional sign and digits;
-  `0x` then zero or more hex digits (SQL Server reads `0x` alone as an empty binary constant, so
-  `0xWAITFOR` would be `0x` and `WAITFOR`). On every engine a number glued to a name character
-  or a quote is refused (`1DELETE`, `0xKILL`, `1eWAITFOR`, `1.eINSERT`, `1'a'`): add a space, or
-  quote a name that starts with a digit (MySQL allows `1a` as a name). PostgreSQL 16's `1_000`
-  digit separators and `0b101` and `0o17` literals are refused by the same rule.
-- Words: an ASCII letter or `_` (or `#` on SQL Server), then letters, digits, `_` and `$` (and
-  `@` and `#` on SQL Server, where `a@b` is one name).
-- Variables: `@x` and `@@x` on MySQL and SQL Server. PostgreSQL treats `@` as an operator.
-- Operators: a run of operator characters is one token (`::`, `->>`, `?|`, `#>>`, `:=`). On
-  PostgreSQL `?` is an operator; on MySQL it is the placeholder.
-- PostgreSQL dollar quoting (`$$...$$`, `$tag$...$tag$`) and `U&'...'` Unicode escapes are
-  refused; plain `'...'` strings cover every operation, and `$` followed by digits is a
-  placeholder.
+- The lexer splits at every boundary the engine sees, so `[a]DELETE` and `'a'EXEC` still yield the
+  keyword. Where engines may disagree it refuses instead of guessing: outside quotes only ASCII is
+  allowed (quote a name with other letters), and a number glued to a name character or a quote
+  (`1DELETE`, `0xKILL`, `1'a'`) is refused; add a space, or quote a name that starts with a digit.
+- PostgreSQL dollar quoting (`$$`, `$tag$`) and `U&'...'` escapes are refused; plain `'...'`
+  strings cover every operation.
 
 The lexer assumes each engine's default quoting, and each run pins it: MySQL sets `sql_mode =
 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,PIPES_AS_CONCAT'`
@@ -93,20 +72,13 @@ transaction control). Behind these rules, `BEGIN READ ONLY` refuses writes, DDL,
 `SELECT ... INTO`, `FOR UPDATE`, `nextval()`, `lo_create()` and writable CTEs (checked live
 2026-10-30 and 2026-11-01).
 
-A query can still change its session through functions. A `SET` through `set_config` is undone by
-the rollback. A session advisory lock is not: `query_to_xml('select pg_advisory_lock(42)', ...)`
-and `ts_stat('select pg_advisory_lock(43)')` run SQL text, every login may `EXECUTE` both by
-default, and the lock outlives the `ROLLBACK` (checked live on PostgreSQL 17 and 18). So after
-the rollback each run sends `SELECT pg_catalog.pg_advisory_unlock_all(); RESET ALL`
-(schema-qualified, so no function earlier on the search path can stand in), and closes the
-connection instead of returning it to the pool if that fails. A lock is held only while its run
-lasts, so no word list for advisory functions is kept. Two consequences for operators: an
-operation an operator writes can still take an advisory lock for its own run, so two runs (or a
-run and another client of the same database) that lock the same key wait on each other until the
-statement timeout; and revoking `EXECUTE` on the advisory functions from the reader login makes
-the unlock itself fail, so every run closes its connection instead of reusing it (correct, but
-each run then pays a new connection). `setseed()` leaves its seed on the pooled
-connection; it is harmless, since it only changes what a later `random()` returns.
+A query can still change its session through functions. A `set_config` is undone by the
+rollback; a session advisory lock taken through `query_to_xml` or `ts_stat` is not (checked live on
+PostgreSQL 17 and 18), so each run then sends `SELECT pg_catalog.pg_advisory_unlock_all(); RESET
+ALL` and closes the connection if that fails (SQL.md, "Read-only guards"). For operators: two runs
+that lock the same key wait on each other until the statement timeout, and revoking `EXECUTE` on
+the advisory functions from the reader login makes every run close its connection. `setseed()`
+leaves a harmless seed on the pooled connection.
 
 Other server functions (`pg_read_file`, `dblink_exec`, `lo_import`) are left to the login's
 grants: a reader login has no `EXECUTE` on them unless someone grants it. `pg_terminate_backend`
@@ -126,30 +98,15 @@ function). MySQL has no statement that clears all user variables, and sqlx 0.9 d
 not send `COM_RESET_CONNECTION`. `LAST_INSERT_ID(expr)` leaves harmless session state: a
 later operation on the same pooled connection may read that number back.
 
-Checked live 2026-10-30 through the run's own sequence (`START TRANSACTION READ ONLY`, statement,
-`ROLLBACK`): on MariaDB 11.8, a login with `SELECT` and `INSERT` on a sequence is refused
-`SELECT NEXT VALUE FOR s`, `SELECT NEXTVAL(s)` and `SELECT SETVAL(s, 100)` with error 1792 (the
-same login advances it outside a read-only transaction), and the sequence is unchanged
-afterwards; `LASTVAL` and `PREVIOUS VALUE FOR` only read. So no sequence words are denied. On
-MySQL 8.4, `SELECT ... FOR UPDATE SKIP LOCKED` is refused for a `SELECT`-only login (error
-1142) and with error 1792 for a login that may also `UPDATE`; MariaDB 11.8 refuses it with 1792.
-`FOR SHARE` and `LOCK IN SHARE MODE` run on MySQL and hold shared row locks only until the
-rollback.
+Checked live 2026-10-30 through the run's own sequence: MariaDB 11.8 refuses `NEXT VALUE FOR`,
+`NEXTVAL` and `SETVAL` inside it with error 1792, so no sequence words are denied; MySQL 8.4 and
+MariaDB 11.8 refuse `FOR UPDATE SKIP LOCKED` (1142 or 1792); `FOR SHARE` and `LOCK IN SHARE MODE`
+run on MySQL and hold shared row locks only until the rollback.
 
-SQL Server is experimental: the server refuses `engine: sqlserver` on save, on a proposed dry
-run and when a pool is built unless its config sets `experimental_sqlserver = true` (default
-off, never set in production), because the adapter has not run against a live server
-([SQL.md](SQL.md), "Running the engine tests"). SQL Server has no read-only transaction, and
+SQL Server is experimental ([SQL.md](SQL.md), "Configuration"). It has no read-only transaction, and
 T-SQL runs several statements without `;`, so its rule is an allowlist over reserved keywords.
 Every word that is a T-SQL reserved keyword (Microsoft's list of 185, stored in
-`tsql_keywords.rs`) is refused unless it belongs to a `SELECT` query:
-
-`ALL AND ANY AS ASC BETWEEN BY CASE COALESCE COLLATE CONTAINS CONTAINSTABLE CONVERT CROSS
-CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DESC DISTINCT ELSE END ESCAPE
-EXCEPT EXISTS FETCH FOR FREETEXT FREETEXTTABLE FROM FULL GROUP HAVING IN INNER INTERSECT IS JOIN
-LEFT LIKE NOT NULL NULLIF OF ON OPTION OR ORDER OUTER OVER PERCENT PIVOT RIGHT SELECT
-SESSION_USER SOME SYSTEM_USER TABLESAMPLE THEN TOP TRY_CONVERT UNION UNPIVOT USER VALUES WHEN
-WHERE WITH WITHIN`
+`tsql_keywords.rs`) is refused unless it belongs to a `SELECT` query (`SELECT_GRAMMAR` there).
 
 None of these starts a statement except `SELECT` and `WITH`, which the one-query rule follows,
 and `FETCH`, which is allowed only as paging (`ROWS` or `ROW`, then `FETCH NEXT|FIRST`, then a
@@ -171,18 +128,15 @@ telling it from a linked-server object needs a parser: alias the table and write
 `alias.column`.
 
 These rules work on tokens, not a parse tree. They guard against mistakes; read-only safety
-rests on each resource's login having `SELECT` on its approved views and nothing else. The same
-holds for the reserved `database_url` check ([SQL.md](SQL.md), "Configuration"): it compares the
-reference and the exact resolved value with the control database URL and the OIDC client
-secret, so another spelling of the same credential passes it.
+rests on each resource's login having `SELECT` on its approved views and nothing else.
 
 ## Before deploying a rule change
 
 Stored revisions are checked again when they load, so a revision the new rules refuse stops
 working at deploy. A change to the pinned MySQL `sql_mode` matters too: with `ONLY_FULL_GROUP_BY`
 a stored MySQL operation with a loose `GROUP BY` (a selected column neither grouped nor
-aggregated) fails at run time, not at save. The pin is new in this release, so dry-run each stored
-MySQL operation before deploying it, and before any later change to the pin. This query on the control database lists the current revisions' operations
+aggregated) fails at run time, not at save, so dry-run each stored MySQL operation before any
+change to the pin. This query on the control database lists the current revisions' operations
 that the rules above may refuse. It is a candidate finder (a regular expression cannot follow
 quotes): run a dry run of each hit, and after deploy watch the log for "stored revision fails a
 save rule". Every SQL Server revision is listed, since the reserved-keyword rule and the

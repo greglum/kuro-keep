@@ -2,8 +2,7 @@
 //! `model.embed` on the corpus's embedding resource) and pgvector or a vector store ranks.
 
 use axum::response::Response;
-use kernel::{ApiError, ApiResult, Code, authz::Operation, sha256_hex};
-use serde_json::{Value, json};
+use kernel::{ApiError, ApiResult, Code, authz::Operation};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Found, Target, config, filter::Checked, pgvector, pgvector::CorpusMeta, store, view};
@@ -26,8 +25,8 @@ pub(super) struct Ready {
     pub k: u32,
     /// The operator's fixed filter first, then the app's terms.
     pub terms: Vec<Checked>,
-    /// The request's own terms, for the idempotency hash.
-    pub filter_key: Vec<(String, &'static str, Vec<Value>)>,
+    /// The request's idempotency input hash.
+    pub input_hash: String,
     pub restricted: Vec<String>,
     pub target: Target,
     pub meta: CorpusMeta,
@@ -78,15 +77,7 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     let spec = Spec {
         resource: &r.meta.embedding_resource,
         op: Operation::ModelEmbed,
-        input_hash: sha256_hex(format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            ask.op.as_str(),
-            ask.resource,
-            r.corpus,
-            r.k,
-            json!(r.filter_key),
-            r.query
-        )),
+        input_hash: r.input_hash.clone(),
         input_tokens: text_tokens([r.query.as_str()]),
         max_tokens: 0,
     };

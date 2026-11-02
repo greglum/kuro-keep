@@ -14,7 +14,7 @@ use super::{
     Hit,
     filter::{Checked, Op},
     hit_check,
-    store::Plan,
+    store::{self, Plan},
 };
 
 /// The expression and its parameters, built together so a placeholder always has its value.
@@ -89,14 +89,7 @@ pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
     if v["code"].as_i64() != Some(0) {
         return Err("milvus answered with an error code");
     }
-    let data = v["data"].as_array().ok_or("milvus answer has no data")?;
-    data.iter()
-        .take(p.k as usize)
-        .map(|d| {
-            let score = d["distance"].as_f64().ok_or("milvus hit has no distance")?;
-            hit_check::hit(d, None, score, p, hit_check::Keys::Literal)
-        })
-        .collect()
+    store::hits_at(v, ("/data", "/distance", ""), hit_check::Keys::Literal, p)
 }
 
 #[cfg(test)]

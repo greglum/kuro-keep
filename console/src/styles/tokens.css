@@ -1,3 +1,24 @@
+/* Inter, Latin and Latin Extended only (the console has no other scripts). */
+@font-face {
+  font-family: 'Inter Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url(@fontsource-variable/inter/files/inter-latin-ext-wght-normal.woff2) format('woff2-variations');
+  unicode-range:
+    U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F,
+    U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Inter Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url(@fontsource-variable/inter/files/inter-latin-wght-normal.woff2) format('woff2-variations');
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122,
+    U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
 /* Design tokens copied from the hosting site's token file.
    That file uses Tailwind variant syntax; this copy states the same values in plain CSS
    so the console builds without Tailwind or the portfolio checkout. A repository check compares
@@ -12,7 +33,6 @@
   --background: #f5f5f7;
   --card: #ffffff;
   --muted: #e8e8ed;
-  --elevated: #ffffff;
   --foreground: #1d1d1f;
   --muted-foreground: #636368;
   --border: #d2d2d7;
@@ -20,8 +40,6 @@
   --primary: #22685e;
   --primary-hover: #19524b;
   --primary-foreground: #ffffff;
-  --accent: #6d55c8;
-  --accent-foreground: #ffffff;
   --ring: #2b8579;
   --destructive: #a5261e;
   --caution: oklch(0.93 0.07 90);
@@ -37,7 +55,6 @@
   --header-h: 3rem;
 
   --duration-fast: 150ms;
-  --duration-base: 200ms;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -49,7 +66,6 @@
     --background: #161617;
     --card: #1d1d1f;
     --muted: #2a2a2d;
-    --elevated: #242426;
     --foreground: #f5f5f7;
     --muted-foreground: #a1a1a6;
     --border: #38383b;
@@ -57,8 +73,6 @@
     --primary: #73bbad;
     --primary-hover: #95d2c6;
     --primary-foreground: #000000;
-    --accent: #c4b1f0;
-    --accent-foreground: #000000;
     --ring: #9cd5c9;
     --destructive: #ffb7b8;
     --caution: oklch(0.36 0.07 90);
@@ -74,7 +88,6 @@
     --background: #161617;
     --card: #1d1d1f;
     --muted: #2a2a2d;
-    --elevated: #242426;
     --foreground: #f5f5f7;
     --muted-foreground: #a1a1a6;
     --border: #38383b;
@@ -82,8 +95,6 @@
     --primary: #73bbad;
     --primary-hover: #95d2c6;
     --primary-foreground: #000000;
-    --accent: #c4b1f0;
-    --accent-foreground: #000000;
     --ring: #9cd5c9;
     --destructive: #ffb7b8;
     --caution: oklch(0.36 0.07 90);

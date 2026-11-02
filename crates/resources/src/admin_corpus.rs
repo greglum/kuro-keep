@@ -232,10 +232,6 @@ async fn change(
     .await;
     match result {
         Ok(v) => Ok(Json(v)),
-        Err(e) => {
-            let detail = json!({ "code": e.code.as_str() });
-            audit::refused(db, actor, ctx.id, action, ("corpus", &target), detail).await;
-            Err(e)
-        }
+        Err(e) => Err(crate::admin_resources::refused(db, actor, action, ("corpus", &target), &ctx, e).await),
     }
 }

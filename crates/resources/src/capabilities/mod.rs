@@ -256,7 +256,7 @@ pub fn matrix(model: &ModelConfig, shape: Shape, limits: &Limits, ops: &[Operati
             json!({
                 "options": {
                     "system": { "type": "string" },
-                    "messages": { "type": "array", "minItems": 1, "maxItems": limits.model_max_items },
+                    "messages": { "type": "array", "minItems": 1, "maxItems": kernel::config::MODEL_MAX_ITEMS },
                     "max_tokens": { "type": "integer", "minimum": 1, "maximum": limits.model_max_output_tokens },
                     "provider_options": opts,
                 },
@@ -270,7 +270,7 @@ pub fn matrix(model: &ModelConfig, shape: Shape, limits: &Limits, ops: &[Operati
             "model.embed".into(),
             json!({
                 "options": {
-                    "inputs": { "type": "array", "minItems": 1, "maxItems": limits.model_max_items },
+                    "inputs": { "type": "array", "minItems": 1, "maxItems": kernel::config::MODEL_MAX_ITEMS },
                     "purpose": { "enum": ["document", "query"], "default": "document", "applied": shape.purpose_applied() },
                     "dimensions": { "const": e.dimensions },
                 },
@@ -339,18 +339,20 @@ pub async fn admin(
         .ok_or_else(|| ctx.err(Code::NotFound))?;
     let (_, cfg, _) = load_revision(&mut conn, &id, rev).await?;
     if let ResourceConfig::Vector(v) = &cfg {
-        let adapter = match &v.connection {
-            Some(c) => connection::load(&mut conn, c)
-                .await?
-                .map(|r| crate::search::view::adapter(r.protocol))
-                .ok_or_else(|| ApiError::internal("vector resource names a missing connection"))?,
-            None => "pgvector",
+        let protocol = match &v.connection {
+            Some(c) => Some(
+                connection::load(&mut conn, c)
+                    .await?
+                    .ok_or_else(|| ApiError::internal("vector resource names a missing connection"))?
+                    .protocol,
+            ),
+            None => None,
         };
         let limits = &state.kernel.config.limits;
         return Ok(Json(json!({
             "id": id,
             "revision": rev,
-            "capabilities": crate::search::view::matrix(v, adapter, limits),
+            "capabilities": crate::search::view::matrix(v, protocol, limits),
             "available_provider_options": {},
         })));
     }

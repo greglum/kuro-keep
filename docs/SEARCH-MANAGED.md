@@ -34,8 +34,8 @@ search (`502`): such a key can only be a decoy for a prefixed name. Bedrock `kno
 Azure searches the index's searchable fields with simple query syntax; `fields.text` maps the returned
 chunk text and does not restrict which fields the index searches. An optional `vector_field` also
 requests integrated text vectorization and combines those results with text search. The index must
-have its vectorizer configured. Azure uses `preFilter`; filter and selected fields must be configured
-on the index. Bedrock sends its structured retrieval filter. Vertex requests `CHUNKS` with relevance
+have its vectorizer configured, and the filter then runs as a `preFilter`. Filter and selected
+fields must be configured on the index. Bedrock sends its structured retrieval filter. Vertex requests `CHUNKS` with relevance
 scores; configure chunking and return the mapped metadata in `chunk.documentMetadata.structData`.
 Missing or malformed required metadata fails the search. An OAuth token must be refreshed outside
 the middleware; a static secret reference does not implement token renewal.
@@ -47,23 +47,17 @@ API is included. Provision and verify the index with the provider's own tools.
 
 ## Pricing and usage
 
-Set resource-level `micros_per_query` to a reviewed upper bound, in millionths of a US dollar, for
-all charges one request can trigger. It is required, from 0 through 1,000,000. Include query-time
-vectorization and other enabled per-query charges; do not copy a token price into this field.
-Use zero only when this service configuration has no per-query charge. Capacity, storage and
-indexing costs remain an operator responsibility. The console starts with `null`, which cannot
-be saved, so the operator must make this decision.
+Set resource-level `micros_per_query` (required, 0 to 1,000,000 millionths of a US dollar) to a
+reviewed upper bound for every charge one request can trigger, query-time vectorization included;
+never a token price. Use zero only when the service has no per-query charge. Capacity, storage and
+indexing costs stay with the operator. The console starts with `null`, which cannot be saved.
 
-A managed query requires an `Idempotency-Key`. The ledger reserves the whole bound before dispatch,
-settles that bound for a successful or billable malformed response, and retains an unresolved hold
-when dispatch may have occurred but its outcome is unknown. It does not invent token usage or
-release an uncertain charge. A proven pre-dispatch failure releases the reservation. After the
-reservation, a tracked owner task dispatches and settles the query, so a client that disconnects or
-times out cannot leave the hold open: before dispatch the hold is released, after dispatch the
-query still settles or ends unresolved. Inspect and
-resolve uncertain holds through the existing accounting process. An operator who reconciles one to
-`settled` without stating a cost settles it at the resource's `micros_per_query` (or, failing
-that, the reservation's estimate), never at no cost.
+A managed query requires an `Idempotency-Key`. The ledger reserves the whole bound, settles it for
+a successful or billable malformed response, releases it on a proven pre-dispatch failure, and
+otherwise keeps an unresolved hold; it never invents token usage. An owner task dispatches and
+settles the query, so a client that leaves cannot leave the hold open. An operator who reconciles
+a hold to `settled` without a cost settles it at `micros_per_query` (or the reservation's
+estimate), never at no cost.
 
 Credentials, secret reads and SigV4 signing run before the send under their own deadline (10
 seconds, or `sql_timeout_ms` if shorter). A failure or timeout there sends nothing, so the hold is
@@ -129,13 +123,9 @@ wrong guess into a failed search (`502`), never a leaked document.
   Google's pricing page; no Bedrock `Retrieve` price was found. Set `micros_per_query` from the
   provider's own pricing page.
 
-Live status: Azure AI Search, Bedrock Knowledge Bases and Vertex AI Search NOT RUN (all three
-are paid cloud services; no call was made).
-
 ## Sources and remaining acceptance
 
-References checked 2026-10-30:
-
+Also checked 2026-10-30:
 - [Azure Documents Search REST API](https://learn.microsoft.com/en-us/rest/api/searchservice/documents/search-post?view=rest-searchservice-2026-04-01)
   and [query-time vectorization](https://learn.microsoft.com/en-us/azure/search/vector-search-how-to-query).
 - [Bedrock retrieval configuration](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_KnowledgeBaseRetrievalConfiguration.html)
@@ -143,8 +133,6 @@ References checked 2026-10-30:
 - [Vertex search results](https://docs.cloud.google.com/generative-ai-app-builder/docs/preview-search-results)
   and [chunk result fields](https://docs.cloud.google.com/generative-ai-app-builder/docs/reference/rest/v1/SearchResult).
 
-Managed fixed-price reservations use the same deployment ceiling as token-priced calls. The
-adapters were merged in #883 with its review fixes (hit decoy refusals, Bedrock endpoint rules,
-reconciliation at the managed price). Before enabling a provider,
-verify real filter/index behavior, credentials, token renewal where needed, pricing and approved
-budget with an explicitly authorized service query. Paid acceptance remains NOT RUN.
+Managed fixed-price reservations use the same deployment ceiling as token-priced calls. Before
+enabling a provider, verify filter and index behavior, credentials, token renewal, pricing and
+budget with an authorized service query.

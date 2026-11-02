@@ -186,14 +186,7 @@ impl Settings {
             self.api_version = Some(crate::search::managed::azure::API_VERSION.to_owned());
         }
         self.validate_auth()?;
-        let region_ok = |r: Option<&str>| {
-            r.is_some_and(|r| {
-                !r.is_empty()
-                    && r.len() <= 32
-                    && r.chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-            })
-        };
+        let region_ok = |r: Option<&str>| r.is_some_and(crate::config::is_region);
         match self.protocol {
             // Signed with the host role's credentials (SigV4) at the region's
             // `bedrock-agent-runtime` endpoint, or at `base_url` (a VPC endpoint or a test double).

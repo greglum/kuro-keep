@@ -20,7 +20,6 @@ use axum::{
 use kernel::Kernel;
 
 pub use admin_apps::ensure_app;
-pub use admin_grants::is_publisher;
 pub use principals::bootstrap_operator;
 pub use session::{clear_session_cookie, create_session, session_cookie, session_layer};
 
@@ -46,7 +45,7 @@ pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
     let limits = &kernel.config.limits;
     let login_starts = ratelimit::RateLimiter::new(
         f64::from(limits.login_starts_burst),
-        1.0 / limits.login_start_refill_secs as f64,
+        1.0 / kernel::config::LOGIN_START_REFILL_SECS as f64,
     );
     let state = AccessState {
         kernel,
@@ -61,7 +60,6 @@ pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
         .route("/_mw/auth/login", get(login::login))
         .route("/_mw/auth/callback", get(login::callback))
         .route("/_mw/auth/logout", post(login::logout))
-        .route("/_mw/operator", get(login::operator_redirect))
         .route("/api/v1/me", get(principals::me))
         .route("/api/v1/admin/principals", get(principals::list))
         .route("/api/v1/admin/principals/{id}", patch(principals::update))

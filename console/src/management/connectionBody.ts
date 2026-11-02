@@ -3,7 +3,7 @@
  * only the fields that changed. Each returns a problem to show instead when the form cannot be sent.
  */
 import type { AuthKind, Connection } from '../lib/types.ts';
-import { SECRET_REF, baseUrlProblem, type PresetSpec } from './connectionPresets.ts';
+import { SECRET_REF, type PresetSpec } from './connectionPresets.ts';
 
 export type Body = Record<string, unknown>;
 
@@ -25,8 +25,6 @@ export function createBody(spec: PresetSpec, f: FormData, kind: AuthKind): Body 
   }
   const base = text(f, 'base_url');
   if (base) body['base_url'] = base;
-  const urlProblem = baseUrlProblem(spec, base);
-  if (urlProblem) return urlProblem;
   const version = text(f, 'api_version');
   if (version) body['api_version'] = version;
   const secret = text(f, 'secret');
@@ -47,8 +45,6 @@ export function patchBody(c: Connection, spec: PresetSpec, f: FormData, kind: Au
     const v = text(f, field);
     if (v !== (c[field] ?? '')) body[field] = v === '' ? null : v;
   }
-  const urlProblem = 'base_url' in body ? baseUrlProblem(spec, text(f, 'base_url')) : '';
-  if (urlProblem) return urlProblem;
   if (!spec.regionOnly) {
     const header = text(f, 'header');
     const secret = text(f, 'secret');

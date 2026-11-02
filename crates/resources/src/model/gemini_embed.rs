@@ -13,7 +13,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    EmbedPurpose, EmbedRequest, EmbedResult, ProviderError, auth, embed_cap, gemini::Gemini, read_capped,
+    EmbedPurpose, EmbedRequest, EmbedResult, ProviderError, auth, embed_cap, gemini::Gemini, read_json,
 };
 
 fn task_type(p: EmbedPurpose) -> &'static str {
@@ -44,9 +44,7 @@ pub async fn embed(g: &Gemini, req: EmbedRequest) -> Result<EmbedResult, Provide
     let url = g.url(&req.model, "batchEmbedContents")?;
     let builder = auth::post(&g.http, &url, g.auth.as_ref(), &json!({ "requests": requests }))?;
     let resp = auth::send(builder).await?;
-    let body = read_capped(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
-    let v: Value =
-        serde_json::from_slice(&body).map_err(|_| ProviderError::ambiguous("invalid provider embed body"))?;
+    let v = read_json(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
     let vectors = v["embeddings"]
         .as_array()
         .ok_or_else(|| ProviderError::ambiguous("provider embed without data"))?
@@ -77,18 +75,16 @@ async fn vertex(g: &Gemini, req: EmbedRequest) -> Result<EmbedResult, ProviderEr
         let sent = async {
             let builder = auth::post(&g.http, &url, g.auth.as_ref(), &body)?;
             let resp = auth::send(builder).await?;
-            read_capped(resp, embed_cap(1, req.dimensions)).await
+            read_json(resp, embed_cap(1, req.dimensions)).await
         }
         .await;
-        let body = sent.map_err(|e| {
+        let v = sent.map_err(|e| {
             if i > 0 && e.no_charge_proof {
                 ProviderError::ambiguous("provider failed after earlier inputs were sent")
             } else {
                 e
             }
         })?;
-        let v: Value = serde_json::from_slice(&body)
-            .map_err(|_| ProviderError::ambiguous("invalid provider embed body"))?;
         let e = &v["predictions"][0]["embeddings"];
         if v["predictions"].as_array().map(Vec::len) != Some(1) {
             return Err(ProviderError::ambiguous("provider embed shape mismatch"));

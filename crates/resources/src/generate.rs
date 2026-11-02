@@ -124,10 +124,10 @@ async fn admit(
         .map(|m| m.content.chars().count())
         .sum::<usize>()
         + parsed.system.as_ref().map_or(0, |s| s.chars().count());
-    if parsed.messages.is_empty() || parsed.messages.len() > limits.model_max_items {
+    if parsed.messages.is_empty() || parsed.messages.len() > kernel::config::MODEL_MAX_ITEMS {
         return Err(ApiError::validation("too many messages or too much input")
             .field("/messages")
-            .fix(format!("Send 1 to {} messages.", limits.model_max_items)));
+            .fix(format!("Send 1 to {} messages.", kernel::config::MODEL_MAX_ITEMS)));
     }
     if chars > limits.model_max_input_chars {
         return Err(ApiError::validation("too many messages or too much input")
@@ -165,8 +165,9 @@ async fn admit(
     Ok((paid, parsed, admitted))
 }
 
+/// How a provider call ended (generate and decide), or why the client left (generate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum End {
+pub(crate) enum End {
     Done,
     Failed { no_charge: bool },
     EndedEarly,
@@ -177,6 +178,29 @@ enum End {
 }
 
 impl End {
+    /// The ledger's terminal state after dispatch intent. Usage settles only a stream the
+    /// provider ended with `Done`, even after the client left: usage seen before a failure or
+    /// deadline may not be the provider's final count. Only the provider's own proof that nothing
+    /// was sent, with nothing streamed, releases without charge. `reason` names an unresolved end.
+    pub(crate) fn terminal(
+        self,
+        usage: Option<(i64, i64)>,
+        nothing_streamed: bool,
+        reason: Self,
+        bound: (i64, i64),
+        pricing: Option<crate::config::Pricing>,
+    ) -> Terminal {
+        match (usage, self) {
+            (Some((input, output)), Self::Done) => Terminal::Settled {
+                input,
+                output,
+                cost: pricing.map(|p| cost_micros(&p, input, output)),
+            },
+            (None, Self::Failed { no_charge: true }) if nothing_streamed => Terminal::NoCharge,
+            (usage, _) => Terminal::unresolved(reason.reason(), usage, bound, pricing),
+        }
+    }
+
     fn reason(self) -> &'static str {
         match self {
             Self::Done => "no_usage",
@@ -246,18 +270,7 @@ async fn own(
         native,
     } = drive(&state, &t, req, &tx).await;
     drop(slot);
-    // After dispatch intent, only the provider's own proof can release without charge. Usage
-    // settles a stream the provider ended with `Done`, even after the client left: usage seen
-    // before a failure or deadline may not be the provider's final count.
-    let terminal = match (usage, end) {
-        (Some((input, output)), End::Done) => Terminal::Settled {
-            input,
-            output,
-            cost: t.model.pricing.map(|p| cost_micros(&p, input, output)),
-        },
-        (None, End::Failed { no_charge: true }) if deltas == 0 => Terminal::NoCharge,
-        (usage, end) => Terminal::unresolved(client.unwrap_or(end).reason(), usage, bound, t.model.pricing),
-    };
+    let terminal = end.terminal(usage, deltas == 0, client.unwrap_or(end), bound, t.model.pricing);
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
     }

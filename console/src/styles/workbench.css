@@ -217,7 +217,6 @@
   .gauge span {
     background: CanvasText;
   }
-  .chip[aria-pressed='true'],
   .goal:has(input:checked),
   .tabs [role='tab'][aria-selected='true'],
   .subnav a[aria-current='page'] {

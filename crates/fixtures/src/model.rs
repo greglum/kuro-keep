@@ -28,7 +28,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -198,15 +198,7 @@ async fn generate(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(bod
         }
         let _ = tx.send(line(json!({ "type": "done" }))).await;
     });
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv()
-            .await
-            .map(|b| (Ok::<_, std::convert::Infallible>(b), rx))
-    });
-    Response::builder()
-        .header("content-type", "application/x-ndjson")
-        .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    serve::stream("application/x-ndjson", rx)
 }
 
 /// FNV-1a, so vectors are stable across runs and Rust versions.

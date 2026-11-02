@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// The model deadline (and the provider read timeout) for every test here.
-const MODEL_TIMEOUT_SECS: u64 = 2;
+const MODEL_TIMEOUT_SECS: u64 = 1;
 
 async fn ready() -> Env {
     ready_with(|_| {}).await

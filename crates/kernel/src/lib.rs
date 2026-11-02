@@ -38,8 +38,8 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 /// the 30-second default request timeout and retention prunes in small batches. Migrations set
 /// their own limits on the connection they run on (`migrate` in the server binary). A
 /// `SET LOCAL statement_timeout` (vector search) still overrides it per transaction.
-/// The backup's snapshot transaction is idle, not one long statement, and `pg_dump` uses its own
-/// connection, so neither is bounded by this.
+/// The backup's snapshot transaction is idle, not one long statement, and the host's `pg_dump`
+/// uses its own connection, so neither is bounded by this.
 const CONTROL_STATEMENT_TIMEOUT: &str = "120s";
 
 impl Kernel {

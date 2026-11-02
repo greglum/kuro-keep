@@ -1,30 +1,20 @@
 /**
- * The operator's first view: is everything serving, what changed, and what needs a decision.
- * Every line comes from an API read made when the view opens; each block loads and fails on its
- * own, so one slow read never blanks the page.
+ * The operator's first view: what needs a decision now. Each line comes from an API read made when
+ * the view opens, and each line links to the screen where the decision is made. A read that fails
+ * says so with its own Try again, so a failure never reads as "nothing needs you".
  */
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
-import { request, requestAll, type AllItems, type Page as ListPage } from '../lib/api.ts';
-import { count, countOf, dollars, heldCost, manyIssuers, personLabel } from '../lib/format.ts';
+import { requestAll, type AllItems, type Page as ListPage } from '../lib/api.ts';
+import { countOf, heldCost } from '../lib/format.ts';
 import { useLoad, type Load } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
-import {
-  credentialsOf,
-  type App,
-  type AuditEvent,
-  type PaidOperation,
-  type Principal,
-  type Resource,
-  type UsageRow,
-} from '../lib/types.ts';
+import { credentialsOf, type App, type PaidOperation, type Resource, type UsageRow } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
-import { Time } from '../components/Controls.tsx';
-import { Announce, Empty, Loading, Show } from '../components/State.tsx';
+import { Announce, ErrorNotice, Loading } from '../components/State.tsx';
 import { ActivateButton } from './ActivateButton.tsx';
 import { loadReleases, readyRelease, type ReleaseList } from './releaseStatus.ts';
-import { auditLabel, outcomeBadge } from './Records.tsx';
-import { loadUsage, share, tokensUsed } from './Usage.tsx';
+import { loadUsage, share } from './Usage.tsx';
 import { resourceHref } from './catalog.ts';
 
 interface Fleet {
@@ -58,22 +48,8 @@ export function OverviewView() {
     requestAll<PaidOperation>('/admin/operations', { signal, query: { state: 'unresolved' } }),
   );
   const [spend, reloadSpend] = useLoad('ov-spend', loadUsage);
-  const [audit, reloadAudit] = useLoad('ov-audit', async (signal) => {
-    const [events, people] = await Promise.all([
-      request<ListPage<AuditEvent>>('/admin/audit', { signal, query: { limit: 60 } }),
-      requestAll<Principal>('/admin/principals', { signal }).then(
-        (p) => p.data.items,
-        () => [] as Principal[],
-      ),
-    ]);
-    const many = manyIssuers(people);
-    const names = new Map(people.map((p) => [p.id, personLabel(p, many)]));
-    // Changes, not sign-ins: those are in the audit log.
-    const changes = events.data.items.filter((e) => !e.action.startsWith('auth.')).slice(0, 8);
-    return { data: { events: changes, names }, requestId: events.requestId };
-  });
 
-  // Usage rows carry only the app ID; name them as the Apps card does once the fleet is in.
+  // Usage rows carry only the app ID; name them once the fleet is in.
   const appNames = new Map(fleet.status === 'ok' ? fleet.data.apps.map((a) => [a.id, a.display_name]) : []);
   const appName = (id: string) => appNames.get(id) || id;
 
@@ -81,7 +57,6 @@ export function OverviewView() {
     reloadFleet();
     reloadUnresolved();
     reloadSpend();
-    reloadAudit();
   };
 
   return (
@@ -98,51 +73,13 @@ export function OverviewView() {
         fleet={fleet}
         unresolved={unresolved}
         spend={spend}
+        retries={[reloadFleet, reloadUnresolved, reloadSpend]}
         appName={appName}
         onActivated={(rel) => {
           if (rel) setLive(`Release ${rel} is live.`);
           reloadFleet();
-          reloadAudit();
         }}
       />
-      <div class="split">
-        <Section title="Apps" aside={<a href={href('apps')}>All apps</a>}>
-          <Show load={fleet} label="Loading apps" retry={reloadFleet}>
-            {(f) => <AppHealth fleet={f} />}
-          </Show>
-        </Section>
-        <Section title="Spending this period" aside={<a href={href('operations', 'usage')}>Allowances</a>}>
-          <Show load={spend} label="Loading usage" retry={reloadSpend}>
-            {(s) => <SpendList rows={s.items} appName={appName} />}
-          </Show>
-        </Section>
-      </div>
-      <Section title="Recent changes" aside={<a href={href('operations', 'audit')}>Audit log</a>}>
-        <Show load={audit} label="Loading recent changes" retry={reloadAudit}>
-          {({ events, names }) =>
-            events.length === 0 ? (
-              <Empty>
-                <p>No changes recorded in the retention window.</p>
-              </Empty>
-            ) : (
-              <ol class="feed">
-                {events.map((e) => (
-                  <li key={e.id}>
-                    <span class="feed-what">
-                      <strong>{auditLabel(e.action)}</strong> <code>{e.target_id}</code>
-                    </span>
-                    <span class="feed-meta">
-                      {outcomeBadge(e.outcome, true)}
-                      <span>{e.actor ? (names.get(e.actor) ?? 'Unknown person') : 'System'}</span>
-                      <Time value={e.at} />
-                    </span>
-                  </li>
-                ))}
-              </ol>
-            )
-          }
-        </Show>
-      </Section>
     </Page>
   );
 }
@@ -151,12 +88,15 @@ function NeedsYou({
   fleet,
   unresolved,
   spend,
+  retries,
   appName,
   onActivated,
 }: {
   fleet: Load<Fleet>;
   unresolved: Load<AllItems<PaidOperation>>;
   spend: Load<ListPage<UsageRow>>;
+  /** Reloads for fleet, unresolved and spend, in that order. */
+  retries: [() => void, () => void, () => void];
   appName: (id: string) => string;
   onActivated: (release: string) => void;
 }) {
@@ -243,96 +183,25 @@ function NeedsYou({
         );
     }
   }
-  const loading = [fleet, unresolved, spend].some((l) => l.status === 'loading');
-  const failed = [fleet, unresolved, spend].filter((l) => l.status === 'error').length;
+  const loads = [fleet, unresolved, spend];
+  const [retryFleet, retryUnresolved, retrySpend] = retries;
+  const failures = [
+    [fleet, retryFleet],
+    [unresolved, retryUnresolved],
+    [spend, retrySpend],
+  ] as const;
+  const loading = loads.some((l) => l.status === 'loading');
+  const failed = loads.some((l) => l.status === 'error');
   return (
     <Section title="Needs you">
       {items.length > 0 ? (
         <ul class="attention">{items}</ul>
       ) : loading ? (
         <Loading label="Checking" />
-      ) : (
+      ) : failed ? null : (
         <p class="all-clear">Nothing needs you. No unresolved charges, no releases waiting, every app enabled and serving.</p>
       )}
-      {failed > 0 && <p class="small">Some checks could not load; their blocks below say why.</p>}
+      {failures.map(([l, retry], i) => (l.status === 'error' ? <ErrorNotice key={i} error={l.error} retry={retry} /> : null))}
     </Section>
-  );
-}
-
-function AppHealth({ fleet }: { fleet: Fleet }) {
-  if (fleet.apps.length === 0)
-    return (
-      <Empty>
-        <p>
-          No apps yet. <a href={href('apps')}>Register one</a>, then upload its first release.
-        </p>
-      </Empty>
-    );
-  return (
-    <ul class="rows">
-      {fleet.apps.map((a) => {
-        const list = fleet.releases[a.id];
-        const active = list?.items.find((r) => r.release === a.active_release);
-        return (
-          <li key={a.id}>
-            <a class="row-main" href={href('apps', a.id)}>
-              <span class="row-title">{a.display_name}</span>
-              <span class="row-sub">
-                {a.active_release ? (
-                  <>
-                    <code>{a.active_release}</code> live
-                    {/* `Time` reads relatively ("3 hours ago"), so "since" would not fit. */}
-                    {active?.active_since ? (
-                      <>
-                        , activated <Time value={active.active_since} />
-                      </>
-                    ) : null}
-                  </>
-                ) : (
-                  'No live release'
-                )}
-              </span>
-            </a>
-            <span class={`badge ${!a.enabled ? 'badge-bad' : a.active_release ? 'badge-ok' : 'badge-off'}`}>
-              {!a.enabled ? 'Disabled' : a.active_release ? 'Serving' : 'Idle'}
-            </span>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-
-function SpendList({ rows, appName }: { rows: UsageRow[]; appName: (id: string) => string }) {
-  if (rows.length === 0)
-    return (
-      <Empty>
-        <p>No apps to show.</p>
-      </Empty>
-    );
-  return (
-    <ul class="rows">
-      {rows.map((row) => {
-        const used = share(row);
-        return (
-          <li key={row.app_id} class="spend">
-            <span class="row-main">
-              <span class="row-title">{appName(row.app_id)}</span>
-              <span class="row-sub">
-                {dollars(row.settled_cost_micros)}
-                {row.cost_limit_micros != null ? ` of ${dollars(row.cost_limit_micros)}` : ''} · {count(tokensUsed(row))}
-                {row.token_limit != null ? ` of ${count(row.token_limit)}` : ''} tokens
-                {row.token_limit == null && row.cost_limit_micros == null ? ' · no limit' : ''}
-              </span>
-            </span>
-            {used != null && (
-              <span class={`gauge${used >= NEAR ? ' gauge-near' : ''}`} aria-hidden="true">
-                <span style={{ inlineSize: `${Math.max(2, Math.min(1, used) * 100)}%` }} />
-              </span>
-            )}
-          </li>
-        );
-      })}
-    </ul>
   );
 }

@@ -1,56 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { draftProblem, emptyOperation, emptyParam, paramsEmptyText, statementProblem, type SqlDraft } from '../src/management/sqlConfig.ts';
-import { coerce, readParams } from '../src/app/calls.ts';
+import { emptyOperation, emptyParam, paramsEmptyText } from '../src/management/sqlConfig.ts';
+import { coerce, readParams, runSearch } from '../src/app/calls.ts';
+import { configure } from '../src/lib/api.ts';
 
 const op = (sql: string, params = 0) => ({
   ...emptyOperation(),
   name: 'by_region',
   sql,
   params: Array.from({ length: params }, (_, i) => ({ ...emptyParam(), name: `p${i}` })),
-});
-
-test('statementProblem applies the server rules in order', () => {
-  assert.equal(statementProblem('postgres', op('SELECT $1, $1', 1)), null);
-  assert.equal(statementProblem('postgres', op('(VALUES (1))')), null);
-  assert.match(statementProblem('postgres', op('SELECT 1; SELECT 2')) ?? '', /one statement/);
-  assert.match(statementProblem('postgres', op('SELECT $2', 1)) ?? '', /Uses 2 \$1 placeholders but declares 1 parameter\./);
-  assert.match(statementProblem('mysql', op('SELECT ?, ?', 1)) ?? '', /Uses 2 \? placeholders/);
-  assert.equal(statementProblem('mysql', op("SELECT '?', ?", 1)), null);
-  assert.match(statementProblem('postgres', op('DELETE FROM t')) ?? '', /must start with SELECT, WITH, TABLE, VALUES/);
-  assert.match(statementProblem('mysql', op('TABLE t')) ?? '', /must start with SELECT, WITH\./);
-  assert.match(statementProblem('postgres', op('WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d')) ?? '', /DELETE is not allowed/);
-  assert.match(statementProblem('mysql', op('SELECT a FROM t FOR UPDATE')) ?? '', /UPDATE is not allowed/);
-  assert.equal(statementProblem('postgres', op('SELECT "update", \'delete\' FROM t')), null);
-});
-
-test('statementProblem counts UTF-8 bytes, as the server does', () => {
-  const quoted = (filler: string) => op(`SELECT '${filler}'`);
-  assert.equal(statementProblem('postgres', quoted('a'.repeat(9991))), null, '10,000 bytes is allowed');
-  assert.match(statementProblem('postgres', quoted('a'.repeat(9992))) ?? '', /up to 10,000 bytes/);
-  // 5,005 characters, 10,001 bytes: under the limit by characters, over it by bytes.
-  assert.match(statementProblem('postgres', quoted('é'.repeat(4996))) ?? '', /up to 10,000 bytes/);
-});
-
-test('draftProblem names the operation and the first refusal', () => {
-  const draft = (patch: Partial<SqlDraft>): SqlDraft => ({
-    engine: 'postgres',
-    schema: 'facts',
-    max_rows: '',
-    max_bytes: '',
-    timeout_ms: '',
-    operations: [op('SELECT $1', 1)],
-    ...patch,
-  });
-  assert.equal(draftProblem(draft({})), null);
-  assert.match(draftProblem(draft({ schema: 'Facts' })) ?? '', /^Schema/);
-  assert.equal(draftProblem(draft({ operations: [] })), 'Add at least one operation.');
-  const twice = op('SELECT 1');
-  assert.match(draftProblem(draft({ operations: [twice, { ...twice, key: 'other' }] })) ?? '', /^by_region: the name/);
-  assert.match(draftProblem(draft({ operations: [{ ...op('SELECT 1'), name: '' }] })) ?? '', /^Operation 1: the name/);
-  const longText = op('SELECT $1', 1);
-  longText.params[0] = { ...emptyParam(), name: 'q', max_len: '0' };
-  assert.match(draftProblem(draft({ operations: [longText] })) ?? '', /text parameter q needs a maximum length/);
 });
 
 test('coerce turns form text into the declared parameter type', () => {
@@ -85,4 +43,31 @@ test('readParams reads each parameter under its prefix and stops at the first er
 test('paramsEmptyText shows the empty line only for an operation with no parameters', () => {
   assert.equal(paramsEmptyText([]), 'None. Add one for each placeholder.');
   assert.equal(paramsEmptyText([emptyParam()]), null);
+});
+
+test('runSearch maps search.query results and falls back to vector search only for a legacy grant', async (t) => {
+  configure({ mode: 'app', apiBase: '/api', basePath: '/', managementOrigin: '', managementBasePath: '/', workbench: null });
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const urls: string[] = [];
+  let queryStatus = 200;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    urls.push(url);
+    if (url.endsWith('/vector/r/search')) return json(200, { matches: [], trace: {} });
+    if (queryStatus !== 200) return json(queryStatus, { error: { code: 'unsupported_capability', message: 'no' } });
+    const source = { document_id: 'd', title: 'T', uri: 'u', chunk: 2 };
+    return json(200, { request_id: 'q1', results: [{ text: 't', source, score: 0.5, metadata: {} }], trace: {} });
+  });
+  const target = { resource: 'r', corpus: 'c', contract: 'search.query' as const };
+  const r = await runSearch(target, 'q', 3);
+  assert.deepEqual(r.data.matches, [{ document_id: 'd', title: 'T', source_ref: 'u', chunk: 2, text: 't', score: 0.5 }]);
+  assert.equal(r.data.request_id, 'q1');
+  queryStatus = 400;
+  await assert.rejects(runSearch(target, 'q', 3), /no/);
+  urls.length = 0;
+  await runSearch({ ...target, legacy: true }, 'q', 3);
+  assert.deepEqual(urls, ['/api/search/r/query', '/api/vector/r/search']);
+  urls.length = 0;
+  await runSearch({ ...target, contract: 'vector.search' }, 'q', 3);
+  assert.deepEqual(urls, ['/api/vector/r/search']);
 });

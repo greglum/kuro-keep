@@ -11,48 +11,18 @@ import { Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { Empty, Show } from '../components/State.tsx';
 
-/** `release.activate` reads as "Release activate"; known actions get plain words. */
-const ACTIONS: Record<string, string> = {
-  'release.activate': 'Release activated',
-  'release.retire': 'Release retired',
-  'release.upload': 'Release uploaded',
-  'grant.create': 'Grant added',
-  'grant.delete': 'Grant removed',
-  'corpus_grant.create': 'Corpus grant added',
-  'corpus_grant.delete': 'Corpus grant removed',
-  'operation.reconcile': 'Charge reconciled',
-  'budget.update': 'Allowance changed',
-  'app.create': 'App registered',
-  'app.update': 'App changed',
-  'resource.create': 'Resource added',
-  'resource.revise': 'Resource revised',
-  'resource.update': 'Resource changed',
-  'principal.update': 'Operator role changed',
-  'preview.create': 'Preview link made',
-  'preview.open': 'Preview opened',
-  'auth.login': 'Signed in',
-  'auth.logout': 'Signed out',
-  'principal.bootstrap_operator': 'First operator added',
-  'control.dump': 'Backup taken',
-};
-
-export function auditLabel(action: string): string {
-  const known = ACTIONS[action];
-  if (known) return known;
-  const words = action.replace(/[._]/g, ' ');
-  return words.charAt(0).toUpperCase() + words.slice(1);
+function outcomeBadge(outcome: AuditEvent['outcome']) {
+  return outcome === 'success' ? <span class="badge badge-ok">Succeeded</span> : <span class="badge badge-off">Refused</span>;
 }
 
-export function outcomeBadge(outcome: AuditEvent['outcome'], quietSuccess = false) {
-  if (outcome === 'success') return quietSuccess ? null : <span class="badge badge-ok">Succeeded</span>;
-  return <span class="badge badge-off">Refused</span>;
-}
+const LIMIT = 50;
 
-function usePaged<T>(path: string, query: Record<string, string | number | undefined>, limit: number) {
+function usePaged<T>(path: string) {
   const [cursors, setCursors] = useState<string[]>([]);
   const cursor = cursors[cursors.length - 1];
-  const key = `${path}?${JSON.stringify(query)}&c=${cursor ?? ''}`;
-  const [load, reload] = useLoad(key, (signal) => request<ListPage<T>>(path, { signal, query: { ...query, limit, cursor } }));
+  const [load, reload] = useLoad(`${path}?c=${cursor ?? ''}`, (signal) =>
+    request<ListPage<T>>(path, { signal, query: { limit: LIMIT, cursor } }),
+  );
   const pager = (next: string | null | undefined) => (
     <div class="form-actions pager">
       {cursors.length > 0 && (
@@ -95,19 +65,19 @@ const outcomeOf = (o: string) => (
   </span>
 );
 
-export function RequestsTable({ app, limit = 50, label }: { app?: string; limit?: number; label: string }) {
-  const { load, reload, pager } = usePaged<RequestRecord>('/admin/requests', { app }, limit);
+export function RequestsTable() {
+  const { load, reload, pager } = usePaged<RequestRecord>('/admin/requests');
   return (
     <Show load={load} label="Loading requests" retry={reload}>
       {(page) => (
         <>
           {page.items.length === 0 ? (
             <Empty>
-              <p>No requests recorded{app ? ` for ${app}` : ''} in the retention window.</p>
+              <p>No requests recorded in the retention window.</p>
             </Empty>
           ) : (
             <DataTable
-              label={`${label} table`}
+              label="Requests table"
               rows={page.items}
               rowKey={(r) => r.id}
               columns={[
@@ -157,7 +127,7 @@ export function RequestsTable({ app, limit = 50, label }: { app?: string; limit?
 }
 
 export function AuditTable() {
-  const { load, reload, pager } = usePaged<AuditEvent>('/admin/audit', {}, 50);
+  const { load, reload, pager } = usePaged<AuditEvent>('/admin/audit');
   const [people] = useLoad('audit-people', (signal) => requestAll<Principal>('/admin/principals', { signal }));
   const all = people.status === 'ok' ? people.data.items : [];
   const many = manyIssuers(all);
@@ -179,11 +149,7 @@ export function AuditTable() {
                 {
                   label: 'Action',
                   head: true,
-                  cell: (a) => (
-                    <>
-                      {auditLabel(a.action)} <code class="dim">{a.action}</code>
-                    </>
-                  ),
+                  cell: (a) => <code>{a.action}</code>,
                 },
                 {
                   label: 'Target',

@@ -38,7 +38,8 @@ use tokio::{sync::oneshot, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounting::{chat_tokens, cost_micros, request_input_bound},
+    accounting::{chat_tokens, request_input_bound},
+    generate::End,
     ledger::{self, Terminal},
     model::{GenerateRequest, Native, ProviderEvent},
     paid::{self, Spec, Ticket},
@@ -137,15 +138,6 @@ async fn run(state: &State, t: Ticket, body: DecideBody) -> ApiResult<(Value, Te
         .map_err(|_| ApiError::internal("decide owner ended without a result"))?
 }
 
-/// How the provider call ended.
-enum End {
-    Done,
-    Failed { no_charge: bool },
-    EndedEarly,
-    Deadline,
-    Shutdown,
-}
-
 async fn own(
     state: State,
     t: Ticket,
@@ -154,15 +146,10 @@ async fn own(
 ) -> ApiResult<(Value, Terminal, Native)> {
     let db = &state.kernel.db;
     let id = t.request_id;
-    // Admission refuses a revision without a decide configuration; if one gets here anyway, the
-    // hold is released without charge, since nothing was sent.
-    let Some(d) = t.model.decide.clone() else {
-        if ledger::finish(db, id, Terminal::NoCharge).await.is_err() {
-            tracing::error!(request_id = %id, "could not release reservation");
-        }
-        requests::finish(db, id, Code::UnsupportedCapability.as_str()).await;
-        return Err(ApiError::new(Code::UnsupportedCapability).request(id));
-    };
+    // The ticket's model is the revision `paid::reserve_in` checked: it refuses one without a
+    // decide configuration before reserving.
+    let d = (t.model.decide.clone())
+        .ok_or_else(|| ApiError::internal("decide ticket has no decide configuration"))?;
     let _slot = paid::dispatch(&state, &t, gone.cancelled())
         .await
         .map_err(ApiError::new)?;
@@ -178,28 +165,8 @@ async fn own(
     let bound = (request_input_bound(&req), i64::from(req.max_tokens));
     let (usage, end, text, native) = drive(&state, &t, req).await;
     let native_finish = native.finish_reason.as_deref();
-    // As in generate: only a stream that ended `Done` settles, and only the provider's proof
-    // that nothing was sent releases without charge.
-    let terminal = match (usage, &end) {
-        (Some((input, output)), End::Done) => Terminal::Settled {
-            input,
-            output,
-            cost: t.model.pricing.map(|p| cost_micros(&p, input, output)),
-        },
-        (None, End::Failed { no_charge: true }) if text.as_ref().is_some_and(String::is_empty) => {
-            Terminal::NoCharge
-        }
-        (usage, end) => {
-            let reason = match end {
-                End::Done => "no_usage",
-                End::Failed { .. } => "provider_error",
-                End::EndedEarly => "stream_ended",
-                End::Deadline => "deadline",
-                End::Shutdown => "shutdown",
-            };
-            Terminal::unresolved(reason, usage, bound, t.model.pricing)
-        }
-    };
+    let nothing_streamed = text.as_ref().is_some_and(String::is_empty);
+    let terminal = end.terminal(usage, nothing_streamed, end, bound, t.model.pricing);
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
     }

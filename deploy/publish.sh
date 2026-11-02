@@ -52,13 +52,13 @@ build)
       --label "io.middleware.schema=$schema" \
       -t "$local_ref" .
 
-  # Smoke check, no network or credentials: platform, the example config, pg_dump 17, console
-  # files and the non-root user.
+  # Smoke check, no network or credentials: platform, the example config, no PostgreSQL
+  # client (the host runs it in the postgres container), console files and the non-root user.
   arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_ref")
   [[ $arch == "$platform" ]] || die "built $arch, expected $platform"
   docker run --rm --network none --read-only --entrypoint sh "$local_ref" -c \
     'middleware check-config --config /app/share/middleware.example.toml &&
-     pg_dump --version | grep -Eq "\(PostgreSQL\) 17\." &&
+     ! command -v pg_dump >/dev/null &&
      test -f /app/console/index.html && test "$(id -u)" = 10001' \
     || die "smoke check failed"
   echo "publish: built and smoke-checked $local_ref ($arch)"

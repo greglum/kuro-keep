@@ -166,9 +166,8 @@ export function ConnectionForm({
                   aria-describedby={spec.keyNote ? `${formId}-key-note` : undefined}
                 />
                 <small>
-                  Where the server reads the key, never the key itself: an <code>env:MW_CONN_&lt;NAME&gt;</code> variable, or{' '}
-                  <code>file:</code> and a path inside the connections directory set in the server’s config (
-                  <code>connection_secrets_dir</code>). Other environment variables and paths are refused.
+                  Where the server reads the key: <code>env:MW_CONN_&lt;NAME&gt;</code> or a <code>file:</code> path in its
+                  connections directory.
                   {current && (
                     <>
                       {' '}
@@ -270,12 +269,7 @@ function EndpointFields({ spec, existing, formId }: { spec: PresetSpec; existing
       </label>
       <p id={`${formId}-private`} class="small">
         For servers on this machine or a private network, over http or https. Link-local and cloud metadata addresses are always
-        refused.{' '}
-        {spec.protocol === 'azure_ai_search' || spec.protocol === 'bedrock_kb' || spec.protocol === 'vertex_ai_search'
-          ? 'Managed search resources need a reviewed per-query cost bound. Account for hosting, indexing and storage costs separately.'
-          : spec.protocol === 'openai_compatible'
-            ? 'Models on a private connection without a key may be unpriced; a key or a public address means they need pricing.'
-            : 'Models on this provider always need pricing.'}
+        refused.
       </p>
     </>
   );

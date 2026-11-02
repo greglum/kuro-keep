@@ -25,7 +25,7 @@ use super::{
     config::{Metric, StoreCorpus, Visibility},
     elastic,
     filter::Checked,
-    milvus, pinecone, qdrant, redis, weaviate,
+    hit_check, milvus, pinecone, qdrant, redis, weaviate,
 };
 use crate::{
     connection::{self, Auth, AuthKind, Protocol},
@@ -190,6 +190,31 @@ pub async fn rank(
         _ => elastic::hits(&answer, plan),
     };
     hits.map_err(failed)
+}
+
+/// Hits from an answer that holds them as an array at `list`, each with its score at `score` and
+/// its record at `record` (JSON pointers; `""` is the hit itself), checked by `hit_check::hit`.
+pub(super) fn hits_at(
+    v: &Value,
+    (list, score, record): (&str, &str, &str),
+    keys: hit_check::Keys,
+    p: &Plan<'_>,
+) -> Result<Vec<Hit>, &'static str> {
+    let items = v
+        .pointer(list)
+        .and_then(Value::as_array)
+        .ok_or("store answer has no hit list")?;
+    items
+        .iter()
+        .take(p.k as usize)
+        .map(|h| {
+            let s = h
+                .pointer(score)
+                .and_then(Value::as_f64)
+                .ok_or("store hit has no score")?;
+            hit_check::hit(h.pointer(record).unwrap_or(&Value::Null), None, s, p, keys)
+        })
+        .collect()
 }
 
 /// A store failure after the query embedding was charged: `502 upstream_failed`. `cause` is

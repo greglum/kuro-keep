@@ -111,7 +111,7 @@ pub(crate) async fn login(
     let discovery = st.oidc.discovery().await?;
     let (state, nonce, verifier, binding) = (random_token(), random_token(), random_token(), random_token());
     let config = &st.kernel.config;
-    let ttl = config.limits.login_flow_ttl_secs;
+    let ttl = kernel::config::LOGIN_FLOW_TTL_SECS;
     let inserted = sqlx::query(
         "INSERT INTO login_flows (state_hash, binding_hash, nonce, pkce_verifier, return_to, host, kind, app_id, expires_at)
          SELECT $1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(secs => $9)
@@ -278,8 +278,7 @@ async fn callback_inner(
             .execute(&mut *tx)
             .await?;
     }
-    let (token, _csrf) =
-        insert_session(&mut tx, config, principal, kind, ctx.app_id(), &ctx.origin.host).await?;
+    let (token, _csrf) = insert_session(&mut tx, principal, kind, ctx.app_id(), &ctx.origin.host).await?;
     let event = Event::success(
         principal,
         ctx.id,
@@ -336,18 +335,4 @@ pub(crate) async fn logout(
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.append(header::SET_COOKIE, clear_session_cookie(config));
     Ok(response)
-}
-
-/// `/_mw/operator` on an app origin sends the browser to the management console.
-pub(crate) async fn operator_redirect(State(st): State<AccessState>, ctx: RequestCtx) -> ApiResult<Response> {
-    if ctx.origin.kind != OriginKind::App {
-        return Err(ctx.err(Code::NotFound));
-    }
-    let config = &st.kernel.config;
-    let target = format!(
-        "{}{}",
-        config.management_origin().public_url.trim_end_matches('/'),
-        config.console_base_path
-    );
-    redirect(StatusCode::FOUND, &target)
 }

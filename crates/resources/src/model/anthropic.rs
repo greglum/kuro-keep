@@ -14,7 +14,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    AuthHeader, EventStream, GenerateRequest, HttpWire, Native, ProviderError, ProviderEvent, Role, auth,
+    AuthHeader, EventStream, GenerateRequest, HttpWire, Native, ProviderError, ProviderEvent, auth,
     sse::{self, Dialect, Item},
 };
 
@@ -65,21 +65,10 @@ impl Anthropic {
 }
 
 fn body(req: &GenerateRequest) -> Value {
-    let messages: Vec<Value> = req
-        .messages
-        .iter()
-        .map(|m| {
-            let role = match m.role {
-                Role::User => "user",
-                Role::Assistant => "assistant",
-            };
-            json!({ "role": role, "content": m.content })
-        })
-        .collect();
     let mut body = json!({
         "model": req.model,
         "max_tokens": req.max_tokens,
-        "messages": messages,
+        "messages": req.messages,
         "stream": true,
     });
     if let Some(system) = &req.system {

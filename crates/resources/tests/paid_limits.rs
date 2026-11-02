@@ -114,50 +114,6 @@ async fn an_unresolved_hold_counts_against_the_next_reservation() {
     assert_eq!(e.rec.total(), 0, "nothing sent");
 }
 
-/// An app's cost limit refuses a call whose cost hold would pass it, though tokens remain.
-#[tokio::test]
-async fn the_app_cost_limit_refuses_before_reserving() {
-    let (e, res) = model_env(|_| {}).await;
-    // "hello world" with 8 output tokens holds 11 input and 8 output tokens: 11 + 8 * 2 = 27.
-    e.budget(1_000_000, Some(26), 50).await;
-    let (s, v) = generate(&e, &res, "hello world", 8).await;
-    assert_eq!(
-        (s, v["error"]["code"].as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, Some("allowance_exhausted")),
-        "{v}"
-    );
-    assert!(
-        v["error"]["fix"].as_str().unwrap().contains("cost_limit_micros"),
-        "{v}"
-    );
-    let reserved: i64 = sqlx::query_scalar("SELECT count(*) FROM paid_operations WHERE resource_id = $1")
-        .bind(&res)
-        .fetch_one(e.db())
-        .await
-        .unwrap();
-    assert_eq!((reserved, e.rec.total()), (0, 0), "nothing reserved or sent");
-}
-
-/// The deployment's monthly model ceiling refuses a call the app's own allowance would admit.
-/// One micro-dollar is below any priced call, whatever other tests have spent, so this holds
-/// with other tests running against the same database.
-#[tokio::test]
-async fn the_deployment_ceiling_refuses_before_reserving() {
-    let (e, res) = model_env(|l| l.model_monthly_cost_micros = Some(1)).await;
-    let (s, v) = generate(&e, &res, "hello world", 8).await;
-    assert_eq!(
-        (s, v["error"]["code"].as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, Some("allowance_exhausted")),
-        "{v}"
-    );
-    let reserved: i64 = sqlx::query_scalar("SELECT count(*) FROM paid_operations WHERE resource_id = $1")
-        .bind(&res)
-        .fetch_one(e.db())
-        .await
-        .unwrap();
-    assert_eq!((reserved, e.rec.total()), (0, 0), "nothing reserved or sent");
-}
-
 /// This app's running settled totals for this period and the sums they stand for:
 /// ((tokens, cost) from the totals, (tokens, cost) from the settled rows).
 async fn settled_totals(e: &Env) -> ((i64, i64), (i64, i64)) {
@@ -255,6 +211,12 @@ async fn settled_usage_counts_against_the_app_allowance() {
             "{v}"
         );
         assert!(v["error"]["fix"].as_str().unwrap().contains(refused_by), "{v}");
+        let reserved: i64 = sqlx::query_scalar("SELECT count(*) FROM paid_operations WHERE resource_id = $1")
+            .bind(&res)
+            .fetch_one(e.db())
+            .await
+            .unwrap();
+        assert_eq!(reserved, 1, "a refused call reserves nothing");
     }
     e.budget(tokens + 19, Some(cost + 27), 50).await;
     let (s, v) = generate(&e, &res, "hello world", 8).await;

@@ -32,12 +32,6 @@
   align-items: center;
   min-height: 2.75rem;
 }
-.split {
-  display: grid;
-  gap: 0 var(--stack-y);
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
-  align-items: start;
-}
 .anchor {
   scroll-margin-top: 1rem;
 }
@@ -77,10 +71,6 @@
 }
 .subnav a:focus-visible {
   outline-offset: -2px;
-}
-.subnav .count {
-  background: var(--destructive);
-  color: var(--background);
 }
 
 /* Row lists: one line per thing, the whole row a link where it leads somewhere. */
@@ -156,39 +146,7 @@ a.row-main:hover .row-title {
   color: var(--muted-foreground);
 }
 
-/* Recent changes. */
-.feed {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.feed li {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 0.25rem 1rem;
-  padding: 0.625rem 0;
-  border-top: 1px solid var(--border);
-}
-.feed li:first-child {
-  border-top: 0;
-}
-.feed-what strong {
-  font-weight: 500;
-}
-.feed-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-  color: var(--muted-foreground);
-  font-size: 0.8125rem;
-}
-
-/* Spending gauge: the text carries the numbers; the bar is a glance. */
-.spend {
-  flex-wrap: wrap;
-}
+/* A gauge: the text carries the numbers; the bar is a glance. */
 .gauge {
   flex: 0 0 8rem;
   height: 0.375rem;
@@ -201,7 +159,4 @@ a.row-main:hover .row-title {
   height: 100%;
   border-radius: inherit;
   background: var(--primary);
-}
-.gauge-near span {
-  background: var(--destructive);
 }

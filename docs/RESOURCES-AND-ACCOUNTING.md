@@ -4,38 +4,17 @@ Part of [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Resource configuration is versioned (`resource_revisions`); a request records the revision it used.
 Credentials are references (`env:NAME` or `file:/run/secrets/name`) resolved at client creation;
-values never enter the DB, API responses, logs or audit. A `file:` reference must name a regular
-file of at most 16 KiB (symlinks are followed, as secret mounts use them); devices, FIFOs and
-directories are refused without being read. Connection credentials (model and store connections)
-are narrower: `env:MW_CONN_*`, or a file inside `connection_secrets_dir` with no symlink anywhere
-in its path. A SQL or pgvector resource's `database_url` follows the same file rules with a wider
-scope: `env:MW_*`, or a file inside `/run/secrets` or `connection_secrets_dir`; any other
-reference is refused on save (`422`) and when a pool is built (`503`). Disabling a resource blocks new admission
-and drops its pool/client; in-flight work keeps its deadline.
+values never enter the DB, API responses, logs or audit. A `file:` reference names a regular file
+of at most 16 KiB. Narrower scopes: connection credentials in [CONNECTIONS.md](CONNECTIONS.md),
+"Credentials", and SQL or pgvector `database_url` in [SQL.md](SQL.md), "Configuration". Disabling
+a resource blocks new admission and drops its pool/client; in-flight work keeps its deadline.
 
-SQL: operator-defined named operations with typed parameters (`text`, `int`, `bool`, `date`) bound
-as parameters, on one of three engines (`engine`: `postgres`, the default, `mysql` for MySQL and
-MariaDB, or `sqlserver`). Each runs under its own read-only guard and time limit (PostgreSQL and
-MySQL: a `READ ONLY` transaction; SQL Server: an always-rolled-back transaction, a read-only
-statement check at save, and a client-enforced deadline), under a resource login that can only
-read approved views. Rows and bytes are capped; exceeding a cap truncates with `truncated: true`.
-Database hosts on link-local or metadata addresses are refused. Operators browse a resource's
-schema and dry-run operations from the console. Engines, guards, value mapping and the operator
-routes: `SQL.md`.
+SQL: operator-defined named operations with typed parameters on PostgreSQL, MySQL or MariaDB,
+or SQL Server, each under a read-only guard, a time limit and row and byte caps ([SQL.md](SQL.md)).
 
-Vector: corpora belong to a vector resource and record `embedding_model`, `model_version`,
-`dimension`. The vectors live in pgvector (the resource's own schema, loaded offline) or in a
-vector store reached through a search connection (Qdrant, OpenSearch, Elasticsearch, Chroma,
-Weaviate, Milvus, Pinecone, Redis),
-whose corpora the resource maps onto collections or indexes. `search.query` searches either
-([SEARCH.md](SEARCH.md)); the original pgvector route keeps `vector.search`. Search needs the
-operation's grants plus app and user corpus grants
-(`/admin/corpus-grants`); restricted documents also need a user document grant. Search embeds
-the query as an accounted `model.embed` on the corpus's embedding resource, which needs the app and
-user `model.embed` grants there, or rejects a mismatched model, version or dimension with
-`unsupported_capability` before anything is reserved. Visibility filters run in the SQL `WHERE`
-before ranking on pgvector, and inside the store's query filter on a store. Search takes an
-`Idempotency-Key` because its embedding is paid.
+Vector: corpora belong to a vector resource, in pgvector or in a store reached through a search
+connection. `search.query` searches either, and the original pgvector route keeps `vector.search`;
+grants, visibility and the paid query embedding are in [SEARCH.md](SEARCH.md).
 
 Models: `generate` (SSE), `embed` and `decide` ([DECISIONS.md](DECISIONS.md)). Provider SDK retries are disabled. SSE events: `start`
 (`request_id`, `model`, `release`, `resource_revision`), `delta` (`text`), `usage`
@@ -51,7 +30,7 @@ policy (connections and SQL databases) in `EGRESS.md`.
 
 Paid operation lifecycle (all in PostgreSQL, one owner task per request):
 `reserved -> dispatched -> settled | released_no_charge | unresolved`. Reservation is a
-transaction that locks the app's budget-period row, adds the app's settled tokens and cost for the
+transaction that locks the app's `app_budgets` row, adds the app's settled tokens and cost for the
 period (a running total, `paid_app_period_totals`, one row per app and period) to the holds of
 its reserved, dispatched and unresolved rows, and inserts only if the estimate fits. When
 `limits.model_monthly_cost_micros` is set, the same transaction also takes one deployment-wide

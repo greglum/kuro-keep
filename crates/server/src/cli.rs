@@ -112,7 +112,7 @@ async fn release_activate(kernel: &Kernel, args: &[String]) -> Result<(), String
 }
 
 /// Remove `flag <value>` from `args`. A flag given twice or without a value is an error.
-fn split_flag(args: &[String], flag: &str) -> Result<(Option<String>, Vec<String>), String> {
+pub(crate) fn split_flag(args: &[String], flag: &str) -> Result<(Option<String>, Vec<String>), String> {
     let mut value = None;
     let mut rest = Vec::new();
     let mut it = args.iter();

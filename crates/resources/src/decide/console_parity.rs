@@ -1,6 +1,6 @@
-//! The console's decision-contract checks (console/src/management/decideContract.ts) copy this
-//! module's save limits so most mistakes show before saving. This test reads that file's
-//! constant block and fails when a copy drifts from the server.
+//! The console (console/src/management/decideContract.ts) shows this module's save limits in its
+//! help text and checks labels before saving. This test reads that file's constant block and fails
+//! when a copy drifts from the server.
 
 use std::collections::HashMap;
 
@@ -8,8 +8,7 @@ use super::{contract, schema};
 
 const CONSOLE: &str = include_str!("../../../../console/src/management/decideContract.ts");
 
-/// `[export] const NAME = <value>;` lines: a product of integers (`16 * 1024`) or a list of
-/// quoted strings.
+/// `[export] const NAME = <value>;` lines whose value is a product of integers (`16 * 1024`).
 fn console_constants() -> HashMap<&'static str, String> {
     CONSOLE
         .lines()
@@ -17,13 +16,8 @@ fn console_constants() -> HashMap<&'static str, String> {
             let rest = line.strip_prefix("export ").unwrap_or(line);
             let (name, value) = rest.strip_prefix("const ")?.split_once(" = ")?;
             let value = value.strip_suffix(';')?;
-            let normalized = if value.starts_with('[') {
-                value.replace('\'', "\"")
-            } else {
-                let product: Option<u64> = value.split('*').map(|n| n.trim().parse::<u64>().ok()).product();
-                product?.to_string()
-            };
-            Some((name, normalized))
+            let product: Option<u64> = value.split('*').map(|n| n.trim().parse::<u64>().ok()).product();
+            Some((name, product?.to_string()))
         })
         .collect()
 }
@@ -39,14 +33,6 @@ fn console_decide_limits_match_the_server() {
         ("MAX_SCHEMA_BYTES", schema::MAX_SCHEMA_BYTES.to_string()),
         ("MAX_DEPTH", schema::MAX_DEPTH.to_string()),
         ("MAX_PROPERTIES", schema::MAX_PROPERTIES.to_string()),
-        ("MAX_ENUM", schema::MAX_ENUM.to_string()),
-        ("MAX_DESCRIPTION", schema::MAX_DESCRIPTION.to_string()),
-        (
-            "TYPES",
-            serde_json::to_string(schema::TYPES)
-                .expect("types")
-                .replace(',', ", "),
-        ),
     ];
     for (name, server) in expected {
         assert_eq!(c.get(name), Some(&server), "console {name} must match the server");

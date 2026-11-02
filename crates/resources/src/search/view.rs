@@ -54,16 +54,11 @@ fn corpus_filters(cfg: &VectorConfig, corpus: &str) -> Value {
     filters(&declared.into_iter().map(|d| (d.name, d.kind)).collect::<Vec<_>>())
 }
 
-/// The `search.query` matrix entry (`adapter`: `pgvector` or the connection's protocol, as
-/// [`adapter`] names it). Managed services cap `k` at [`managed::MAX_K`] and may cap the query.
-pub fn matrix(cfg: &VectorConfig, adapter: &str, limits: &Limits) -> Value {
-    let managed = [
-        Protocol::AzureAiSearch,
-        Protocol::BedrockKb,
-        Protocol::VertexAiSearch,
-    ]
-    .into_iter()
-    .find(|p| self::adapter(*p) == adapter);
+/// The `search.query` matrix entry (`protocol`: the connection's, `None` on pgvector). Managed
+/// services cap `k` at [`managed::MAX_K`] and may cap the query.
+pub fn matrix(cfg: &VectorConfig, protocol: Option<Protocol>, limits: &Limits) -> Value {
+    let adapter = protocol.map_or("pgvector", adapter);
+    let managed = protocol.filter(|p| p.is_managed());
     let mut max_k = cfg
         .max_matches
         .unwrap_or(limits.vector_max_matches)

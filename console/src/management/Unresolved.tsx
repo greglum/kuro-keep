@@ -14,6 +14,7 @@ const reasonText = (r: string) => REASONS[r] ?? r.replace(/_/g, ' ');
 import { Section } from '../components/Page.tsx';
 import { CopyButton, SubmitButton } from '../components/Controls.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
+import { reconcileBody, type Outcome } from './accountingBody.ts';
 
 export function UnresolvedPanel() {
   const [list, reload] = useLoad('unresolved', (signal) =>
@@ -106,8 +107,6 @@ export function UnresolvedPanel() {
   );
 }
 
-type Outcome = 'settled' | 'released_no_charge';
-
 function ReconcileForm({ op, onDone }: { op: PaidOperation; onDone: (outcome: Outcome) => void }) {
   const [outcome, setOutcome] = useState<Outcome>('settled');
   const firstRef = useRef<HTMLInputElement>(null);
@@ -123,15 +122,7 @@ function ReconcileForm({ op, onDone }: { op: PaidOperation; onDone: (outcome: Ou
       class="form reconcile"
       onSubmit={(e) => {
         e.preventDefault();
-        const f = new FormData(e.currentTarget);
-        const body: Record<string, unknown> = { to: outcome, reason: String(f.get('reason') ?? '').trim() };
-        if (outcome === 'settled') {
-          body['input_tokens'] = Number(f.get('input_tokens'));
-          body['output_tokens'] = Number(f.get('output_tokens'));
-          const cost = String(f.get('cost') ?? '').trim();
-          if (cost !== '') body['cost_micros'] = Math.round(Number(cost) * 1_000_000);
-        }
-        void run(body);
+        void run(reconcileBody(outcome, new FormData(e.currentTarget)));
       }}
     >
       <fieldset class="field">

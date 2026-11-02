@@ -2,10 +2,9 @@
 
 Part of the middleware contract (`ARCHITECTURE.md`, "Resources and accounting"). Code:
 `crates/resources/src/sql/` (`mod.rs` shared limits and dispatch, `postgres.rs`, `mysql.rs`,
-`mssql.rs` and `mssql_pool.rs`, `lexer.rs` the statement lexer per engine, `statement.rs`
-save-time rules and placeholders, `refused.rs` statement shapes per engine, `host.rs` database
-addresses, `schema.rs` browsing) and `admin_sql.rs`
-(operator routes).
+`mssql.rs` and `mssql_pool.rs`, `lexer.rs`, `statement.rs` and `refused.rs` the statement rules,
+`database_ref.rs` the `database_url` scope, `host.rs` database addresses, `schema.rs` browsing)
+and `admin_sql.rs` (operator routes).
 
 Apps call operator-defined **named operations** with typed parameters, never free SQL. Results are
 capped by rows, bytes and time. Errors never echo values: a database error is logged by its code
@@ -28,19 +27,19 @@ capped by rows, bytes and time. Errors never echo values: a database error is lo
 }
 ```
 
-- `engine`: `postgres` (default; stored revisions without the field are PostgreSQL), `mysql`
-  (MySQL and MariaDB) or `sqlserver`. `sqlserver` is experimental: it is refused on save (`422`),
-  on a proposed dry run (`422`) and whenever a pool is built (`503`) unless the server config sets
-  `experimental_sqlserver = true`. It defaults to off and production configs never set it,
-  because the SQL Server adapter has never run against a live server; see "Running the engine
-  tests" for the check that lifts this.
+- `engine`: `postgres` (the default), `mysql` (MySQL and MariaDB) or `sqlserver`. `sqlserver` is
+  experimental: refused on save and on a proposed dry run (`422`) and whenever a pool is built
+  (`503`) unless the server config sets `experimental_sqlserver = true`, which production never
+  does, since the adapter has never run against a live server ("Running the engine tests").
 - `database_url`: a secret reference, never the value: `env:MW_*`, or a file inside `/run/secrets`
   (compose secrets) or `connection_secrets_dir`, read as a regular file of at most 16 KiB with no
-  symlink below that directory. Any other reference is refused on save and on a proposed dry run
-  (`422`), and for a stored revision whenever a pool is built (`503`). PostgreSQL and MySQL take
-  a URL (`postgres://reader:...@host:5432/db`, `mysql://reader:...@host:3306/db`). SQL Server takes
-  an ADO.NET connection string (`server=tcp:host,1433;database=facts;user=reader;password=...;encrypt=true`)
-  or a `jdbc:sqlserver://` string. Named instances need an explicit port.
+  symlink below that directory. It may not be the control database URL or the OIDC client secret,
+  by reference or by resolved value (another spelling of the same credential still passes; the
+  login's grants are the real guard). A reference that breaks either rule is `422` on save and on
+  a proposed dry run, and `503` whenever a pool is built for a stored revision. PostgreSQL and
+  MySQL take a URL (`postgres://reader:...@host:5432/db`); SQL Server an ADO.NET connection string
+  (`server=tcp:host,1433;database=facts;user=reader;password=...;encrypt=true`) or a
+  `jdbc:sqlserver://` string. Named instances need an explicit port.
 - `schema`: a lowercase identifier. PostgreSQL: the only schema on the search path. MySQL: the
   default database (`USE`). SQL Server: the schema that is browsed; statements name objects with
   their schema (`facts.v_metrics`), since a login's default schema cannot be set per session.
@@ -56,22 +55,11 @@ capped by rows, bytes and time. Errors never echo values: a database error is lo
 - Parameter types: `text` (needs `max_len` 1-10000), `int` (optional `min`, `max`), `bool`, `date`
   (`YYYY-MM-DD`). A missing optional parameter binds SQL `NULL`.
 
-- `database_url` may not be the deployment's control database URL or OIDC client secret, by
-  reference or by resolved value: refused on save and on a proposed dry run with `422
-  validation_failed`, and again whenever a pool is built for a stored revision (one saved before
-  this rule) with `503 unavailable`; both say "database_url may not be the control database URL
-  or the OIDC client secret". This check guards against mistakes; it cannot know every copy of
-  a secret. What a resource can read or change rests on its login's grants.
-
 ## Statement rules
 
-Every operation is one statement without `;` or comments, with placeholders in the engine's form
-(`$1`, `?`, `@P1`) that match its parameters, checked on save and again when a stored revision
-loads. Every statement is one query that starts with `SELECT` or `WITH` (PostgreSQL also
-`TABLE` or `VALUES`), outside quotes only ASCII is allowed (quote a name with other letters),
-SQL Server allows only the T-SQL reserved keywords a `SELECT` uses, and MySQL refuses what its
-read-only guard lets through. The rules, the lexer they run on, and a
-pre-deploy query for stored revisions a rule change may refuse: [SQL-STATEMENTS.md](SQL-STATEMENTS.md).
+Every operation is one read-only query without `;` or comments, with placeholders in the
+engine's form (`$1`, `?`, `@P1`), checked on save and when a stored revision loads. The rules, and
+a pre-deploy query for revisions a rule change may refuse: [SQL-STATEMENTS.md](SQL-STATEMENTS.md).
 
 ## Read-only guards
 
@@ -91,16 +79,13 @@ Time limits and cancellation:
 - PostgreSQL: a run that is dropped, times out or truncates closes its connection and sends
   `pg_cancel_backend` over a fresh connection, abandoned after 5 seconds (connect included);
   `statement_timeout` is the backstop.
-- MySQL and MariaDB: the same with `KILL QUERY <connection id>` (a login may kill its own
-  threads). `MAX_EXECUTION_TIME` covers `SELECT` only, which is all an operation may be. The
-  setup statements run under the same client deadline. Timeouts (MySQL 3024 or 1028, MariaDB 1969, lock wait 1205, killed 1317) answer
-  `502 upstream_failed` with "The query exceeded its time limit."
+- MySQL and MariaDB: the same with `KILL QUERY <connection id>`. `MAX_EXECUTION_TIME` covers
+  `SELECT` only, which is all an operation may be. Timeouts (MySQL 3024 or 1028, MariaDB 1969,
+  lock wait 1205, killed 1317) answer `502 upstream_failed` with "The query exceeded its time limit."
 - SQL Server has no server-side statement time limit, and a `SELECT`-only login cannot `KILL`.
-  Past `timeout_ms` (plus 250 ms) the client stops waiting and drops the connection; the server
-  may keep running the statement until it next writes to the closed socket. The server-side
-  bound is the login's own limits and Resource Governor (a workload group with
-  `REQUEST_MAX_CPU_TIME_SEC`). `LOCK_TIMEOUT` bounds lock waits (error 1222 answers like a
-  timeout).
+  Past the deadline the client drops the connection; the server may keep running the statement
+  until it next writes to the socket. Bound it with the login's limits and Resource Governor
+  (`REQUEST_MAX_CPU_TIME_SEC`). `LOCK_TIMEOUT` bounds lock waits (1222 answers like a timeout).
 - Every engine: the client-side deadline (`timeout_ms` + 250 ms) bounds reading the rows. On SQL
   Server it bounds the whole run, and on MySQL the setup too. PostgreSQL's setup and rollback and
   MySQL's `ROLLBACK` run outside it. A connection that did not finish cleanly is never reused.
@@ -123,9 +108,8 @@ rustls; `encrypt=true` and certificate trust come from the connection string.
 
 ## Database addresses
 
-Private and loopback addresses are allowed; link-local (the metadata service), unspecified,
-multicast, reserved and IPv6 transition ranges are refused for every engine. See
-[EGRESS.md](EGRESS.md), "SQL databases".
+Private and loopback addresses are allowed; link-local and metadata addresses are refused for every
+engine ([EGRESS.md](EGRESS.md), "SQL databases").
 
 ## Value mapping
 
@@ -197,14 +181,11 @@ not). At most 20 rows, otherwise the usual limits. Answer:
 
 `revision` is `null` for a proposed config. `columns` is empty when no row came back. Errors: `422
 validation_failed` (bad config, unknown operation or parameters), the rest as for schema browsing.
-Each dry run is audited as `resource.dry_run` (`success` or `refused`) with the requested operation name,
-the parameter names (never values), `proposed`, `revision`, and on success `rows`, `truncated` and
-`elapsed_ms`, or on refusal the error `code`. A proposed config also records what was tried,
-read from its JSON before it is validated, so a config the statement rules refuse is recorded
-too: `engine`, `schema`, the `database_url` reference (never its value), and the requested
-operation's `sql`. A field that is not in its valid form (an unknown engine, a schema that is
-not a lowercase identifier, a `database_url` that is not an `env:` or `file:` reference, which
-could be a pasted URL with a password) is recorded as `"invalid"`.
+Each dry run is audited as `resource.dry_run` with the operation name, the parameter names (never
+values), and the outcome. A proposed config also records its `engine`, `schema`, `database_url`
+reference (never its value) and the operation's `sql`, read before validation so a refused config
+is recorded too; a field not in its valid form (which could be a pasted URL) is recorded as
+`"invalid"`.
 
 ## Running the engine tests
 
@@ -241,13 +222,10 @@ statement kept running should be read. Then also try each refused case in
 `sql/refused_tests.rs` by hand against that server, so the reserved-keyword rule is checked
 against the real parser. Until then the flag stays off outside tests.
 
-Covered: parameter binding of every type, value mapping, row and byte caps, the read-only guard
-(MySQL: DDL and writes are refused at save, and
-the pinned `sql_mode` holds under an `ANSI_QUOTES,NO_BACKSLASH_ESCAPES` server default),
-timeouts (MySQL and MariaDB: nothing left running; SQL Server: the test prints how long
-`sys.dm_exec_requests` still shows the statement), schema browsing and dry runs. Verified live on
-2026-10-30: MySQL 8.4 and MariaDB 11.8. SQL Server's batch, value mapping and parameter binding
-also have unit tests in `sql/mssql.rs`; the live SQL Server test has not run (no amd64 host).
+Covered: parameter binding, value mapping, caps, the read-only guard (the pinned MySQL `sql_mode`
+under an `ANSI_QUOTES,NO_BACKSLASH_ESCAPES` default), timeouts, schema browsing and dry runs.
+Verified live on 2026-10-30: MySQL 8.4 and MariaDB 11.8. SQL Server has unit tests in
+`sql/mssql.rs` only.
 
 ## Sources
 

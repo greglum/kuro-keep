@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs ON THE HOST as root. Writes one recovery set and copies it off the host:
-#   1. `middleware backup` inside the running container, then `middleware verify-backup`;
+#   1. `recovery.sh set`: `middleware backup` in the running container with pg_dump from the
+#      postgres container, then `middleware verify-backup`;
 #   2. each file to s3://$BACKUP_BUCKET/backups/<UTC stamp>/ with If-None-Match: * (create only)
 #      and a SHA-256 checksum S3 verifies on receipt;
 #   3. the BackupSucceeded metric that the freshness alarm watches.
@@ -45,10 +46,7 @@ stamp=$(date -u +%Y%m%dT%H%M%SZ)
 in_container=/var/lib/middleware/backups/$stamp
 compose=(docker compose --project-directory "$ROOT" -f "$ROOT/current/compose.yaml")
 
-# The single quotes are intended: "$1" expands inside the container's shell, not here.
-# shellcheck disable=SC2016
-"${compose[@]}" exec -T middleware sh -c \
-  'middleware backup "$1" && middleware verify-backup "$1"' sh "$in_container" </dev/null \
+MW_LOCK_HELD=1 bash "$(dirname "$0")/recovery.sh" set "$in_container" \
   || die "backup or its verification failed; nothing uploaded"
 
 # The container user writes the set, so on the host any of its files could be a symlink to a

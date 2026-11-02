@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     AuthHeader, EmbedRequest, EmbedResult, EventStream, GenerateRequest, Native, OpenAiWire, ProviderError,
-    Role, embed_cap, read_capped, send_error, sse, status_error,
+    auth, chat_messages, embed_cap, read_json, sse,
 };
 
 pub struct OpenAi {
@@ -37,31 +37,20 @@ impl OpenAi {
         }
     }
 
-    fn post(&self, path: &str, body: &Value) -> Result<reqwest::RequestBuilder, ProviderError> {
-        let mut url = url::Url::parse(&format!("{}/{path}", self.base))
-            .map_err(|_| ProviderError::not_sent("connection base_url is invalid"))?;
+    /// Send `body` to `path`, with Azure OpenAI's `api-version` query when the connection sets one.
+    async fn send(&self, path: &str, body: &Value) -> Result<reqwest::Response, ProviderError> {
+        let mut url = format!("{}/{path}", self.base);
         if let Some(v) = &self.api_version {
-            url.query_pairs_mut().append_pair("api-version", v);
+            url = url::Url::parse_with_params(&url, [("api-version", v)])
+                .map_err(|_| ProviderError::not_sent("connection base_url is invalid"))?
+                .into();
         }
-        let mut req = self.http.post(url).json(body);
-        if let Some((name, value)) = &self.auth {
-            req = req.header(name.clone(), value.clone());
-        }
-        Ok(req)
+        auth::send(auth::post(&self.http, &url, self.auth.as_ref(), body)?).await
     }
 
     pub async fn generate(&self, req: GenerateRequest) -> Result<EventStream, ProviderError> {
-        let resp = self
-            .post(
-                "chat/completions",
-                &chat_body(&req, self.max_completion_tokens, self.structured_output),
-            )?
-            .send()
-            .await
-            .map_err(send_error)?;
-        if !resp.status().is_success() {
-            return Err(status_error(resp.status()));
-        }
+        let body = chat_body(&req, self.max_completion_tokens, self.structured_output);
+        let resp = self.send("chat/completions", &body).await?;
         Ok(sse::events(resp, sse::stream_cap(req.max_tokens)))
     }
 
@@ -70,13 +59,8 @@ impl OpenAi {
         if self.sends_dimensions {
             body["dimensions"] = json!(req.dimensions);
         }
-        let resp = self.post("embeddings", &body)?.send().await.map_err(send_error)?;
-        if !resp.status().is_success() {
-            return Err(status_error(resp.status()));
-        }
-        let body = read_capped(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
-        let v: Value = serde_json::from_slice(&body)
-            .map_err(|_| ProviderError::ambiguous("invalid provider embed body"))?;
+        let resp = self.send("embeddings", &body).await?;
+        let v = read_json(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
         embed_result(&v, req.inputs.len(), req.dimensions as usize)
     }
 }
@@ -86,17 +70,6 @@ impl OpenAi {
 /// `response_format: {type: "json_schema", json_schema: {name, schema, strict}}` only when the
 /// preset accepts it (`structured`); otherwise the prompt alone carries the contract.
 fn chat_body(req: &GenerateRequest, max_completion_tokens: bool, structured: bool) -> Value {
-    let mut messages = Vec::with_capacity(req.messages.len() + 1);
-    if let Some(system) = &req.system {
-        messages.push(json!({ "role": "system", "content": system }));
-    }
-    for m in &req.messages {
-        let role = match m.role {
-            Role::User => "user",
-            Role::Assistant => "assistant",
-        };
-        messages.push(json!({ "role": role, "content": m.content }));
-    }
     let cap = if max_completion_tokens {
         "max_completion_tokens"
     } else {
@@ -104,7 +77,7 @@ fn chat_body(req: &GenerateRequest, max_completion_tokens: bool, structured: boo
     };
     let mut body = json!({
         "model": req.model,
-        "messages": messages,
+        "messages": chat_messages(req),
         "stream": true,
         "stream_options": { "include_usage": true },
     });

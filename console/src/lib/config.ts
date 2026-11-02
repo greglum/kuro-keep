@@ -21,8 +21,8 @@ export interface RuntimeConfig {
   managementOrigin: string;
   /** Path the console is served from on the management origin (its `basePath` there). Defaults to `/`. */
   managementBasePath: string;
-  /** Workbench app on its own origin, for the management Workbench view. */
-  workbench: { app: string; url: string } | null;
+  /** Workbench app on its own origin, for the header link. */
+  workbench: { url: string } | null;
 }
 
 const APP_API = '/_mw/api/v1';
@@ -81,9 +81,8 @@ export function parseConfig(raw: Record<string, unknown>): RuntimeConfig {
   const wb = raw['workbench'];
   let workbench: RuntimeConfig['workbench'] = null;
   if (wb && typeof wb === 'object') {
-    const w = wb as Record<string, unknown>;
-    const url = cleanOrigin(w['url']);
-    if (typeof w['app'] === 'string' && url) workbench = { app: w['app'], url };
+    const url = cleanOrigin((wb as Record<string, unknown>)['url']);
+    if (url) workbench = { url };
   }
   return {
     mode,

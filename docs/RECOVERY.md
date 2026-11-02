@@ -24,7 +24,10 @@ so neither a reboot nor another promotion starts the failed image. To recover:
    `state/current` (the directory name has no `sha256:` prefix).
 2. Start only PostgreSQL if it is not running (after a reboot it is not):
    `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml up -d postgres`.
-3. Restore from the recovery set (below), then `systemctl restart middleware`. Use `restart`, not
+3. Restore from the recovery set the promotion named (below: `recovery.sh restore <stamp>`; if
+   `current/host/` predates `recovery.sh`, run the failed release's copy in
+   `releases/<hex digest>/host/`). That builds the copy only; follow restore steps 5 to 9 below.
+   Step 9's `recovery.sh promote` restarts the server with `systemctl restart`. Use `restart`, not
    `start`: the unit is a oneshot that stays active once it has run, and the failed promotion
    stopped the containers with compose, not systemd, so `start` on an active unit does nothing.
    (After a reboot the unit may be inactive, for example while `.env` is `.env.failed`; `restart`
@@ -40,7 +43,7 @@ grants: access revoked after the release was built stays revoked.
 
 ## Backups
 
-`middleware backup` writes a recovery set into an empty directory:
+A recovery set is three files in one directory:
 
 - `control.dump`: `pg_dump --format=custom` of the control database, taken on an exported
   repeatable-read snapshot.
@@ -51,12 +54,15 @@ grants: access revoked after the release was built stays revoked.
   of the snapshot transaction. `snapshot_at` is the moment the restored state describes; the
   steps below measure from it.
 
-`pg_dump` must be on `PATH` (or named by `MW_PG_DUMP`) and at least the server's major version.
-It gets the full connection URI without the password; the password goes through `PGPASSWORD`,
-never the command line.
+`deploy/host/backup.sh` writes one with `recovery.sh set`, which works in two steps. `middleware
+backup <dir>` exports the snapshot, prints `snapshot <id> <database>` and waits. The host then runs `pg_dump`
+in the postgres container on that snapshot, as the control role over the container's socket, and
+writes its output into the set through the middleware container. Only then does it send `done`,
+and the backup writes the tar and the manifest. Without `done` the backup fails. The middleware
+image has no PostgreSQL client, so the dump always comes from the server's own version.
 
-Before trusting a set, run `middleware verify-backup <dir>`. It recomputes every digest and fails
-on any mismatch. Copy the whole directory off the host; a set is only useful complete.
+`middleware verify-backup <dir>` recomputes every digest and fails on any mismatch; `backup.sh`
+runs it before uploading. Copy the whole directory off the host; a set is only useful complete.
 
 ## Interrupted uploads
 
@@ -68,57 +74,67 @@ upload the same release id again; nothing needs removing by hand.
 
 ## Database and artifact restore
 
-Restore is an explicit operator procedure. Always restore into an isolated database and an
-isolated artifact directory first, never over the live ones.
+Restore is an explicit operator procedure. Always restore into an isolated copy first, never over
+the live database and artifacts: the database `mw_restore`, and `data/restore/artifacts` and
+`data/restore/staging` (`/var/lib/middleware/restore/` in the container). On the host, as root:
 
-1. Verify the set: `middleware verify-backup <dir>`.
-2. Create an empty database owned by the control role, add pgvector as the superuser (it is not a
-   trusted extension, so the control role cannot), then restore into it as the control role.
-   `--no-comments` skips `COMMENT ON EXTENSION`, which only the extension's owner may run:
-   ```
-   psql -U postgres -c 'CREATE DATABASE mw_restore OWNER mw_control'
-   psql -U postgres -d mw_restore -c 'CREATE EXTENSION vector'
-   pg_restore --no-owner --no-comments --exit-on-error \
-     --dbname=postgres://mw_control@<host>/mw_restore <dir>/control.dump
-   ```
-3. Before anything starts against it, remove every session and preview from the backup, and hold
-   every resource that does paid work: model resources, and vector resources on a managed search
-   connection (Azure AI Search, Bedrock Knowledge Bases, Vertex AI Search), whose queries are
-   priced and reserved on the vector resource itself:
-   ```sql
-   DELETE FROM sessions; DELETE FROM login_flows;
-   DELETE FROM preview_tokens; DELETE FROM preview_access;
-   UPDATE resources r SET enabled = false
-    WHERE r.enabled
-      AND (r.kind = 'model'
-       OR (r.kind = 'vector' AND EXISTS (
-             SELECT 1 FROM resource_revisions v
-               JOIN connections c ON c.id = v.config->>'connection'
-              WHERE v.resource_id = r.id AND v.revision = r.current_revision
-                AND c.protocol IN ('azure_ai_search', 'bedrock_kb', 'vertex_ai_search'))))
-   RETURNING r.id;
-   ```
-   Save the ids it returns: only resources that were enabled in the backup, so step 9 does not
-   turn on one an operator had disabled. Everyone signs in again. Those resources stay disabled until
-   `idempotency_window_secs` (24 hours by default) has passed since `snapshot_at`. Idempotency
-   keys used after the snapshot are missing from the dump, so a client retrying one sooner would
-   dispatch paid work a second time. Other vector resources need no hold: a pgvector or store search
-   pays only for its query embedding, which is reserved on the embedding model resource.
-4. Extract the artifacts into an empty directory on the same filesystem as the staging directory
-   (releases are moved in by rename):
-   `mkdir <artifacts> && tar -xf <dir>/artifacts.tar -C <artifacts>`.
-5. Write a separate config whose `database_url`, `artifacts_dir` and `staging_dir` point at the
-   restored copies, with non-production hosts. Start the server with it. Startup applies any newer
-   migrations, closes uploads that were mid-flight, and marks every paid operation that was
-   `reserved` or `dispatched` as `unresolved`.
-6. Check the restored state in the console: active release per app (compare with
-   `recovery-manifest.json`), grants, and the unresolved operations list.
+| Task | Command |
+| --- | --- |
+| Prove a set restores (a drill: the copy is removed afterwards) | `bash /srv/middleware/current/host/recovery.sh drill <stamp>` |
+| Restore a set to promote it | `bash /srv/middleware/current/host/recovery.sh restore <stamp>` |
+| Point the live server at that copy (step 9) | `bash /srv/middleware/current/host/recovery.sh promote <stamp>` |
+
+`<stamp>` is the set's UTC directory name, from `aws s3 ls s3://<bucket>/backups/` or
+`ls /srv/middleware/data/backups`. A set the host no longer keeps is copied in from S3 with the
+instance role. PostgreSQL must be running; the middleware server need not be. All three hold
+`state/promote.lock`. `drill` and `restore` refuse to start when `mw_restore` or `data/restore` exists or when the
+live `secrets/control_db_url` names `mw_restore`. To remove a copy you no longer need:
+`docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml exec -T postgres psql -U postgres -c 'DROP DATABASE mw_restore'`,
+then the same prefix with `run --rm --no-deps -T --entrypoint rm middleware -rf /var/lib/middleware/restore`.
+
+The command does steps 1 to 4 and then checks the copy against `recovery-manifest.json`: the
+migration version, every app's active release, and a directory for every listed release. Any
+failure removes the copy; `drill` removes it after the checks pass too.
+
+1. Verify the set's digests with `middleware verify-backup`.
+2. Create `mw_restore` closed to other roles, add pgvector as the superuser while it still owns
+   the database (it is not a trusted extension), hand the database to the control role, and run `pg_restore --no-owner --no-comments --exit-on-error` in the
+   postgres container as the control role. `--no-comments` skips `COMMENT ON EXTENSION`, which
+   only the extension's owner may run.
+3. Remove every session and preview, and hold every resource that does paid work: model resources,
+   and vector resources on a managed search connection (Azure AI Search, Bedrock Knowledge Bases,
+   Vertex AI Search), whose queries are priced and reserved on the vector resource itself. Only
+   resources enabled in the backup are held, so step 9 does not turn on one an operator had
+   disabled. The statement that re-enables exactly those is written to
+   `state/restore-<stamp>.reenable.sql`. Everyone signs in again. Those resources stay disabled
+   until `idempotency_window_secs` (24 hours by default) has passed since `snapshot_at`.
+   Idempotency keys used after the snapshot are missing from the dump, so a client retrying one
+   sooner would dispatch paid work a second time. Other vector resources need no hold: a pgvector
+   or store search pays only for its query embedding, which is reserved on the embedding model
+   resource.
+4. Extract the artifacts into `data/restore/artifacts`, on the same filesystem as
+   `data/restore/staging` (releases are moved in by rename).
+
+The rest needs judgement, so it stays by hand:
+
+5. Start a server on the copy: a separate config whose `database_url` names `mw_restore`, with
+   `artifacts_dir = "/var/lib/middleware/restore/artifacts"`,
+   `staging_dir = "/var/lib/middleware/restore/staging"` and non-production hosts. Startup applies
+   any newer migrations, closes uploads that were mid-flight, and marks every paid operation that
+   was `reserved` or `dispatched` as `unresolved`.
+6. Check the restored state in the console: grants and the unresolved operations list (the
+   command already compared the active releases with the manifest).
 7. Reconcile each `unresolved` operation against the provider's own usage records, with a
    reason. Never rerun it: the provider may already have charged for it.
 8. Re-apply revocations (next section).
-9. Only then promote: stop the live server, point the production config at the restored database
-   and artifact directory, and start it. Re-enable exactly the ids step 3 returned once its window
-   has passed.
+9. Only then promote: `recovery.sh promote <stamp>`. It refuses unless `mw_restore` holds that set
+   (`restore` names it in the database's comment once every check passes). It changes the database name in `secrets/control_db_url` to `mw_restore`, sets
+   `artifacts_dir` and `staging_dir` in `config/middleware.toml` to the paths in step 5, keeps the
+   old files as `*.pre-restore`, and runs `systemctl restart middleware`. A later `promote.sh` run
+   with `--config` replaces `config/middleware.toml`, so that config must carry the restore
+   directories too, or the server would read the old artifacts against the restored database. Once the window has
+   passed, re-enable the held resources:
+   `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml exec -T postgres psql -U mw_control -d mw_restore < /srv/middleware/state/restore-<stamp>.reenable.sql`.
 
 ### Restored grants are the backup's grants
 

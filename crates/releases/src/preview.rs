@@ -17,7 +17,7 @@
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, Method, StatusCode, header, request::Parts},
+    http::{HeaderMap, Method, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
 use kernel::{
@@ -118,17 +118,6 @@ pub async fn create(
 
 const PREVIEW_COOKIE: &str = "__Host-mw_preview";
 
-fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == name)
-        .map(|(_, v)| v)
-}
-
 /// Preview access stays valid only while its operator is still an operator and the release is
 /// still validated (retiring a release ends its previews).
 macro_rules! access_join {
@@ -142,7 +131,7 @@ macro_rules! access_join {
 }
 
 async fn access_by_cookie(st: &Shared, headers: &HeaderMap) -> Result<Option<(String, String)>, ApiError> {
-    let Some(value) = cookie_value(headers, st.kernel.config.cookie_name(PREVIEW_COOKIE)) else {
+    let Some(value) = kernel::context::cookie(headers, st.kernel.config.cookie_name(PREVIEW_COOKIE)) else {
         return Ok(None);
     };
     Ok(sqlx::query_as(concat!(

@@ -62,13 +62,7 @@ export function ReleasesPanel({ appId, canPreview, onLive }: { appId: string; ca
                 />
               )}
             </Section>
-            {canPreview && (
-              <PreviewLauncher
-                appId={appId}
-                releases={data.items.filter((r) => r.state === 'validated').flatMap((r) => (r.release ? [r.release] : []))}
-                request={preview}
-              />
-            )}
+            {canPreview && <PreviewLauncher appId={appId} request={preview} />}
           </>
         )}
       </Show>

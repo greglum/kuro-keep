@@ -50,14 +50,6 @@ pub fn count(v: &Value) -> Option<i64> {
         .filter(|n| *n >= 0)
 }
 
-struct OpenAiDialect;
-
-impl Dialect for OpenAiDialect {
-    fn line(&mut self, line: &[u8]) -> Vec<Item> {
-        parse_line(line)
-    }
-}
-
 /// Finish reasons that end a choice normally, including TGI's legacy `eos_token` and
 /// `stop_sequence`. Anything else (an `error` or `abort` some servers send) means the provider
 /// failed after it accepted the request.
@@ -71,57 +63,61 @@ const NORMAL_FINISH: &[&str] = &[
     "stop_sequence",
 ];
 
-/// Events in one line, in order: delta, finish failure or native finish reason, native usage,
-/// usage, done.
-pub fn parse_line(line: &[u8]) -> Vec<Item> {
-    let Ok(text) = std::str::from_utf8(line) else {
-        return vec![Err(ProviderError::ambiguous("provider event is not UTF-8"))];
-    };
-    let Some(data) = text.trim().strip_prefix("data:") else {
-        return Vec::new();
-    };
-    let data = data.trim();
-    if data == "[DONE]" {
-        return vec![Ok(ProviderEvent::Done)];
-    }
-    let Ok(v) = serde_json::from_str::<Value>(data) else {
-        return vec![Err(ProviderError::ambiguous("invalid provider event"))];
-    };
-    if !v["error"].is_null() || v["object"] == "error" {
-        return vec![Err(ProviderError::ambiguous(
-            "provider reported an error mid-stream",
-        ))];
-    }
-    let mut out = Vec::new();
-    let choice = &v["choices"][0];
-    if let Some(text) = choice["delta"]["content"].as_str()
-        && !text.is_empty()
-    {
-        out.push(Ok(ProviderEvent::Delta(text.to_owned())));
-    }
-    if let Some(reason) = choice["finish_reason"].as_str() {
-        if !NORMAL_FINISH.contains(&reason) {
-            out.push(Err(ProviderError::ambiguous("provider finished with an error")));
-            return out;
+struct OpenAiDialect;
+
+impl Dialect for OpenAiDialect {
+    /// Events in one line, in order: delta, finish failure or native finish reason, native
+    /// usage, usage, done.
+    fn line(&mut self, line: &[u8]) -> Vec<Item> {
+        let Ok(text) = std::str::from_utf8(line) else {
+            return vec![Err(ProviderError::ambiguous("provider event is not UTF-8"))];
+        };
+        let Some(data) = text.trim().strip_prefix("data:") else {
+            return Vec::new();
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            return vec![Ok(ProviderEvent::Done)];
         }
-        out.extend(Native::finish(reason).map(|n| Ok(ProviderEvent::Native(n))));
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return vec![Err(ProviderError::ambiguous("invalid provider event"))];
+        };
+        if !v["error"].is_null() || v["object"] == "error" {
+            return vec![Err(ProviderError::ambiguous(
+                "provider reported an error mid-stream",
+            ))];
+        }
+        let mut out = Vec::new();
+        let choice = &v["choices"][0];
+        if let Some(text) = choice["delta"]["content"].as_str()
+            && !text.is_empty()
+        {
+            out.push(Ok(ProviderEvent::Delta(text.to_owned())));
+        }
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            if !NORMAL_FINISH.contains(&reason) {
+                out.push(Err(ProviderError::ambiguous("provider finished with an error")));
+                return out;
+            }
+            out.extend(Native::finish(reason).map(|n| Ok(ProviderEvent::Native(n))));
+        }
+        let usage = &v["usage"];
+        if !usage.is_null() {
+            out.extend(Native::counts(usage, OPENAI_USAGE).map(|n| Ok(ProviderEvent::Native(n))));
+            out.push(
+                match (
+                    usage["prompt_tokens"].as_i64(),
+                    usage["completion_tokens"].as_i64(),
+                ) {
+                    (Some(input), Some(output)) if input >= 0 && output >= 0 => {
+                        Ok(ProviderEvent::Usage { input, output })
+                    }
+                    _ => Err(ProviderError::ambiguous("provider usage without token counts")),
+                },
+            );
+        }
+        out
     }
-    let usage = &v["usage"];
-    if !usage.is_null() {
-        out.extend(Native::counts(usage, OPENAI_USAGE).map(|n| Ok(ProviderEvent::Native(n))));
-        out.push(
-            match (
-                usage["prompt_tokens"].as_i64(),
-                usage["completion_tokens"].as_i64(),
-            ) {
-                (Some(input), Some(output)) if input >= 0 && output >= 0 => {
-                    Ok(ProviderEvent::Usage { input, output })
-                }
-                _ => Err(ProviderError::ambiguous("provider usage without token counts")),
-            },
-        );
-    }
-    out
 }
 
 /// Lines longer than this are refused rather than buffered without bound.
@@ -221,7 +217,8 @@ mod tests {
     use super::*;
 
     fn ok(line: &str) -> Vec<ProviderEvent> {
-        parse_line(line.as_bytes())
+        OpenAiDialect
+            .line(line.as_bytes())
             .into_iter()
             .map(|r| r.expect("ok event"))
             .collect()
@@ -282,7 +279,7 @@ mod tests {
             r#"data: {"choices":[],"usage":{"prompt_tokens":"x"}}"#,
             "data: {not json",
         ] {
-            let out = parse_line(line.as_bytes());
+            let out = OpenAiDialect.line(line.as_bytes());
             let err = out.iter().find_map(|r| r.as_ref().err()).expect("an error");
             assert!(!err.no_charge_proof, "{line}");
         }

@@ -23,10 +23,7 @@ use super::{
     resp::{self, Reply},
     store::{Plan, StoreWire, failed},
 };
-use crate::{
-    connection::{AuthKind, secrets},
-    egress,
-};
+use crate::connection::{AuthKind, secrets};
 
 /// The KNN score alias; refused as a field name on Redis corpora (`config::check_for`).
 pub const SCORE: &str = "__mw_distance";
@@ -195,11 +192,7 @@ pub fn hits(reply: &Reply, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
 
 /// Connect, authenticate when the connection has a credential, search, read the hits.
 pub async fn rank(wire: &StoreWire, p: &Plan<'_>, budget: usize, secrets_dir: &Path) -> ApiResult<Vec<Hit>> {
-    let reach = egress::Reach {
-        allow_private: wire.reach.allow_private,
-        private_only: false,
-    };
-    let mut conn = resp::connect(&wire.base_url, reach, budget)
+    let mut conn = resp::connect(&wire.base_url, wire.reach, budget)
         .await
         .map_err(failed)?;
     if wire.auth.kind == AuthKind::Basic {

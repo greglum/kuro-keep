@@ -38,6 +38,10 @@ x-hardened: &hardened
 services:
   postgres:
     image: pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d
+    # As in compose.yaml: only what the entrypoint needs to own its data directory and drop to
+    # the postgres user.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     environment:
       POSTGRES_USER: postgres
       # Trust authentication on an internal network with no published port: local only.
@@ -78,26 +82,59 @@ services:
         condition: service_healthy
     restart: on-failure:5
 
-  # One-shot: migrate, create the resource schemas and reader roles, register the three
-  # resources and load the handbook corpus (embedded by the model fixture). Idempotent.
-  seed:
+  # One-shot seed in three steps (deploy/local/seed/seed.sh), because the middleware image has no
+  # psql: migrate; create the resource schemas and reader roles and register the three resources
+  # (psql, in the postgres image); load the handbook corpus (embedded by the model fixture).
+  # Idempotent.
+  seed-migrate:
     <<: *hardened
-    entrypoint: ["bash", "/seed/seed.sh"]
+    command: ["migrate", "--config", "/etc/middleware/middleware.toml"]
+    environment: *dev-env
+    volumes:
+      - ./compose.local.toml:/etc/middleware/middleware.toml:ro
+    network_mode: "service:middleware"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  seed-sql:
+    image: pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d
+    entrypoint: ["bash", "/seed/seed.sh", "sql"]
+    user: postgres
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
     environment:
-      <<: *dev-env
-      MIDDLEWARE_CONFIG: /etc/middleware/middleware.toml
       MW_SEED_RESOURCE_URL: postgres://postgres@postgres:5432/mw_resources
       MW_SEED_CONTROL_URL: postgres://mw_control@postgres:5432/mw_control
       MW_READER_PASSWORD: local-dev-reader
       MW_SEED_DEMO_APP: "0"
       HOME: /tmp
     volumes:
+      - ./local/seed:/seed:ro
+    networks: [data]
+    depends_on:
+      seed-migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  seed:
+    <<: *hardened
+    entrypoint: ["bash", "/seed/seed.sh", "corpus"]
+    environment:
+      <<: *dev-env
+      MIDDLEWARE_CONFIG: /etc/middleware/middleware.toml
+      MW_SEED_RESOURCE_URL: postgres://postgres@postgres:5432/mw_resources
+      HOME: /tmp
+    volumes:
       - ./compose.local.toml:/etc/middleware/middleware.toml:ro
       - ./local/seed:/seed:ro
     network_mode: "service:middleware"
     depends_on:
-      postgres:
-        condition: service_healthy
+      seed-sql:
+        condition: service_completed_successfully
       model:
         condition: service_started
     restart: "no"

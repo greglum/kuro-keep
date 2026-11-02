@@ -10,7 +10,6 @@ import { useAction } from '../lib/hooks.ts';
 import type { Preview } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { ActionStatus } from '../components/State.tsx';
-import { SubmitButton } from '../components/Controls.tsx';
 
 function safePreviewUrl(url: string): string | null {
   try {
@@ -26,15 +25,12 @@ const createPreview = (app: string, release: string) =>
 
 export function PreviewLauncher({
   appId,
-  releases,
   request: asked,
 }: {
   appId: string;
-  releases: string[];
-  /** A release a row asked to preview; `n` changes on every ask. */
-  request?: { release: string; n: number } | null;
+  /** The release a row asked to preview; `n` changes on every ask. Nothing shows until one asks. */
+  request: { release: string; n: number } | null;
 }) {
-  const [release, setRelease] = useState(releases[0] ?? '');
   const [blocked, setBlocked] = useState(false);
   const [shown, setShown] = useState<{ url: string; release: string } | null>(null);
   const sectionRef = useRef<HTMLDivElement>(null);
@@ -58,7 +54,6 @@ export function PreviewLauncher({
   });
   useEffect(() => {
     if (!asked) return;
-    setRelease(asked.release);
     setShown(null);
     void runEmbed(asked.release);
     sectionRef.current?.scrollIntoView({
@@ -66,8 +61,8 @@ export function PreviewLauncher({
       behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
     });
   }, [asked, runEmbed]);
-  if (releases.length === 0) return null;
-  const selected = releases.includes(release) ? release : (releases[0] ?? '');
+  if (!asked) return null;
+  const release = asked.release;
 
   const openTab = () => {
     // Open the tab inside the click so it is not blocked, then point it at the one-time URL.
@@ -78,7 +73,7 @@ export function PreviewLauncher({
     }
     setBlocked(false);
     win.opener = null;
-    void runTab(selected, win);
+    void runTab(release, win);
   };
 
   return (
@@ -88,34 +83,14 @@ export function PreviewLauncher({
           Opens on the isolated preview origin, where nothing can sign in, submit forms, call APIs or spend money. Each link works
           once, for 60 seconds.
         </p>
-        <form
-          class="form form-inline"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setShown(null);
-            void runEmbed(selected);
-          }}
-        >
-          <label class="field">
-            <span>Release</span>
-            <select value={selected} onChange={(e) => setRelease(e.currentTarget.value)}>
-              {releases.map((r) => (
-                <option key={r} value={r}>
-                  {r}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div class="form-actions">
-            <SubmitButton busy={embed.status === 'pending'}>Show preview here</SubmitButton>
-            <button type="button" class="button" disabled={tab.status === 'pending'} onClick={openTab}>
-              Open in a new tab
-            </button>
-          </div>
-        </form>
+        <div class="form-actions">
+          <button type="button" class="button" disabled={tab.status === 'pending'} onClick={openTab}>
+            Open <code>{release}</code> in a new tab
+          </button>
+        </div>
         {blocked && (
           <p class="field-error" role="alert">
-            The browser blocked the new tab. Allow pop-ups for this console, or use Show preview here.
+            The browser blocked the new tab. Allow pop-ups for this console, or use the preview below.
           </p>
         )}
         <ActionStatus state={tab} pending="Opening the preview in a new tab" />

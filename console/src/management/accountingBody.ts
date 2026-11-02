@@ -1,0 +1,32 @@
+/**
+ * Request bodies for the two money forms: an app's allowance (Usage) and the reconcile of an
+ * unresolved charge (Unresolved). Dollars typed in a form become micros here; a blank cost means
+ * "no limit" for an allowance and "price at the resource's rates" for a settled charge.
+ */
+import type { Budget } from '../lib/types.ts';
+
+export type Outcome = 'settled' | 'released_no_charge';
+
+const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
+const micros = (dollars: string) => Math.round(Number(dollars) * 1_000_000);
+
+export function budgetBody(f: FormData): Pick<Budget, 'token_limit' | 'cost_limit_micros' | 'max_concurrent'> {
+  const cost = text(f, 'cost');
+  return {
+    token_limit: Number(f.get('token_limit')),
+    cost_limit_micros: cost === '' ? null : micros(cost),
+    max_concurrent: Number(f.get('max_concurrent')),
+  };
+}
+
+/** A release sends no usage: the reserved amount is returned, not charged. */
+export function reconcileBody(outcome: Outcome, f: FormData): Record<string, unknown> {
+  const body: Record<string, unknown> = { to: outcome, reason: text(f, 'reason') };
+  if (outcome === 'settled') {
+    body['input_tokens'] = Number(f.get('input_tokens'));
+    body['output_tokens'] = Number(f.get('output_tokens'));
+    const cost = text(f, 'cost');
+    if (cost !== '') body['cost_micros'] = micros(cost);
+  }
+  return body;
+}

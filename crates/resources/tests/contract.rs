@@ -126,10 +126,6 @@ async fn options_outside_the_matrix_are_refused_with_the_field() {
             "/provider_options/openai_compatible/reasoning_effort",
         ),
         (
-            json!({ "provider_options": { "anthropic": { "thinking": { "type": "adaptive" } } } }),
-            "/provider_options/anthropic",
-        ),
-        (
             json!({ "provider_options": { "cohere": {} } }),
             "/provider_options/cohere",
         ),
@@ -241,35 +237,6 @@ async fn each_refusal_class_says_what_to_fix() {
         ("validation_failed", "", true),
         "a header has no pointer: {v}"
     );
-
-    // Idempotency conflict: the same key with another body.
-    let k = key();
-    let (s, _) = e
-        .call("POST", &path, &[("idempotency-key", &k)], body(json!({})))
-        .await;
-    assert_eq!(s, StatusCode::OK);
-    let (s, v) = e
-        .call(
-            "POST",
-            &path,
-            &[("idempotency-key", &k)],
-            body(json!({ "max_tokens": 8 })),
-        )
-        .await;
-    assert_eq!(
-        (s, err(&v)),
-        (StatusCode::CONFLICT, ("idempotency_conflict", "", true)),
-        "{v}"
-    );
-
-    // Allowance: which limit.
-    e.budget(1, None, 50).await;
-    let (s, v) = e
-        .call("POST", &path, &[("idempotency-key", &key())], body(json!({})))
-        .await;
-    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
-    assert!(v["error"]["fix"].as_str().unwrap().contains("token_limit"), "{v}");
-    e.budget(1_000_000, Some(1_000_000_000), 50).await;
 
     // Forbidden: which grant is missing, without revealing anything to an app with no grant.
     sqlx::query("DELETE FROM user_resource_grants WHERE resource_id = $1 AND operation = 'model.generate'")

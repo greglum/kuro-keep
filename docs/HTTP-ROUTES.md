@@ -3,11 +3,8 @@
 Routes, request bodies and response shapes. Contracts they rely on are in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Each crate exposes `pub async fn init(kernel: Kernel) -> Result<axum::Router<Kernel>, String>`
-(its own state attached with `with_state`; `releases` returns `Result<(Routes, Handle), String>`
-instead: bounded and upload routers, and the egress flush handle), plus
-`pub async fn prune(kernel: &Kernel)` for retention.
-`releases` alone installs the router fallback that serves console files, app releases and previews.
+Each crate's `init` returns its router and `prune` runs its retention; `releases` alone installs
+the fallback that serves console files, app releases and previews.
 JSON bodies only, except release upload. Every route but release upload, the fallback included,
 runs under `request_timeout_secs` (`408` past it) until its response head; upload is refused
 when its body stalls for `request_timeout_secs` or outlives its whole-body deadline. A response
@@ -22,7 +19,11 @@ name of the next-page key differs by crate: `access` (apps, principals, grants, 
 operations, corpus grants) uses `cursor`. Not paged: `GET /admin/resources/{id}/schema` (bounded, see SQL.md), `GET /admin/usage` (one row per app, at most 200 apps),
 and `GET /admin/resources/{id}/corpora` (every corpus). `GET /admin/grants` requires `type`; there is no list of every grant type at once.
 
-Errors share one body: `{"error": {code, message, request_id, field?, fix?}}`. `field` is a JSON
+Errors share one body: `{"error": {code, message, request_id, field?, fix?}}`, except the HTTP
+layer's bare `408` (past `request_timeout_secs`) and `413` (a `Content-Length` over the body
+limit). A body that passes the limit while streaming is a JSON `422` on routes that parse JSON
+bodies, and a plain-text `413` on the call routes that read raw bytes (sql, generate, embed,
+decide, search). `field` is a JSON
 pointer (RFC 6901) to the request body field at fault (`/max_tokens`,
 `/provider_options/anthropic/thinking/budget_tokens`, `/params/day`); it is absent for headers and
 path parts, which `fix` names instead. `fix` is one fixed sentence of what to do: which grant is
@@ -45,7 +46,7 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `GET /me` | any | Principal, `is_operator`, publisher apps, `csrf_token` |
 | `GET, POST /admin/apps`; `PATCH /admin/apps/{app}` | operator | App registry, enablement, header policy |
 | `GET /admin/apps/{app}/releases` | operator or app publisher | `{active_release, release_version, items, next_cursor}`, newest upload first. Items: `{upload_id, release, state, active, reason, file_count, unpacked_bytes, uploaded_by, created_at, validated_at, retired_at, active_since}` (times in Unix seconds; `active_since` is when the active release was last made active, rollbacks included, and null on every other item; `release` is null only for a rejected archive whose manifest named no valid id) |
-| `POST /admin/apps/{app}/releases` (tar or gzip body) | operator or app publisher | Stage and validate. `201 {app, release, state: "validated", file_count, unpacked_bytes, archive_sha256}`; a rejected archive is an error (`422 validation_failed`, or `409 conflict` when the release id is already used) and is recorded as a `rejected` row. `503 overloaded` when another upload is being extracted (one at a time per deployment; retry later) or when the server is already receiving 4 bodies, or 2 for this principal, `503 storage_pressure` when free disk is below `min_free_disk_bytes` plus `upload_compressed_bytes` before the body, or plus `upload_unpacked_bytes` before extraction, plus the same room reserved by each other upload still receiving or extracting. A failed write while the body is staged or while the archive is extracted is `503 storage_pressure` when the disk is full, else `500 internal`, with no `rejected` row; a malformed archive is still `422`. `middleware release-stage` cannot see those reservations, so it requires `min_free_disk_bytes` plus both limits before extracting. A body must arrive within `upload_compressed_bytes` / 1 MiB/s, or `request_timeout_secs` if that is longer |
+| `POST /admin/apps/{app}/releases` (tar or gzip body) | operator or app publisher | Stage and validate. `201 {app, release, state: "validated", file_count, unpacked_bytes, archive_sha256}`; a rejected archive is `422 validation_failed` (or `409 conflict` for a used release id) and a `rejected` row. Disk, concurrency and time limits (`503 overloaded`, `503 storage_pressure`): [RELEASES.md](RELEASES.md) |
 | `POST /admin/apps/{app}/activate` `{release, expected_version}` | operator or publisher | Activate or roll back: `{app, active_release, release_version}`; a stale version is `409 conflict` |
 | `POST /admin/apps/{app}/releases/{release}/retire` | operator or publisher | Retire a validated, non-active release: `{app, release, state: "retired"}` |
 | `GET, POST /admin/resources`; `PATCH /admin/resources/{id}` `{enabled?, display_name?}` | operator | Resource registry. Create `{id, kind, display_name, config, enabled?}` answers `{id, kind, current_revision: 1, config}` (config redacted); an existing id is `409` |
@@ -83,8 +84,9 @@ App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need 
 | `GET /requests/{id}`; `GET /usage` | Caller's own request status and the app's period usage |
 
 Also on app origins: `/_mw/auth/login|callback|logout` (logout answers as on the management
-origin), and `/_mw/operator`, which redirects to the
-management origin. Public apps never need a session to read files.
+origin). Public apps never need a session to read files. Every origin answers `GET /healthz`
+(process up) and `GET /readyz` (database reachable, migrations current, artifact directory
+present), with no auth and no detail.
 
 Preview origin: `GET /_preview/{token}` exchanges a one-time token (60 s, single use, bound to the
 operator principal, app and release) for a preview session, then serves only that release's files.

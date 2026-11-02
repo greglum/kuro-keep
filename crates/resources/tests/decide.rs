@@ -172,12 +172,7 @@ async fn an_answer_outside_the_contract_is_settled_and_refused_without_its_text(
         "{system}"
     );
 
-    // Not JSON at all, and a provider failure after sending (unresolved, not a decision error).
-    let (s, v) = decide(&e, &res, json!({ "input": "plain words" })).await;
-    assert_eq!(
-        (s, v["error"]["code"].as_str()),
-        (StatusCode::UNPROCESSABLE_ENTITY, Some("decision_invalid"))
-    );
+    // A provider failure after sending is unresolved, not a decision error.
     let (s, v) = decide(&e, &res, json!({ "input": "[[status-500]] x" })).await;
     assert_eq!(
         (s, v["error"]["code"].as_str()),
@@ -249,17 +244,12 @@ async fn decisions_need_both_grants_and_a_valid_contract() {
     let conn = openai(&origin, Some("vllm"));
     let (s, v) = e.create_connection(conn.clone()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    for bad in [
-        json!({ "kind": "label", "labels": [] }),
-        json!({ "kind": "label", "labels": ["a", "a"] }),
-        json!({ "kind": "json", "schema": { "type": "string", "format": "email" } }),
-    ] {
-        let mut cfg = decide_model(bad.clone());
-        cfg["connection"] = conn["id"].clone();
-        let body = json!({ "id": unique("bad"), "kind": "model", "display_name": "bad", "config": cfg });
-        let (s, _) = e.call("POST", "/api/v1/admin/resources", &[], body).await;
-        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
-    }
+    // The contract rules are unit-tested (decide/contract.rs); this checks the route applies them.
+    let mut cfg = decide_model(json!({ "kind": "json", "schema": { "type": "string", "format": "email" } }));
+    cfg["connection"] = conn["id"].clone();
+    let body = json!({ "id": unique("bad"), "kind": "model", "display_name": "bad", "config": cfg });
+    let (s, v) = e.call("POST", "/api/v1/admin/resources", &[], body).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
 
     let res = unique("dec");
     let mut cfg = decide_model(json!({ "kind": "score" }));

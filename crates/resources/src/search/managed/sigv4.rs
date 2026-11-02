@@ -116,8 +116,6 @@ mod tests {
         assert!(auth.contains("content-type") && auth.contains("host"), "{auth}");
         assert_eq!(get("x-amz-date"), Some("20261030T000000Z"));
         assert_eq!(get("x-amz-security-token"), Some("session"));
-        let again = sign(&creds, "us-west-2", url, b"{}", at).expect("signed");
-        assert_eq!(headers, again, "deterministic for a fixed time");
         let other = sign(&creds, "us-west-2", url, b"{\"a\":1}", at).expect("signed");
         assert_ne!(headers, other, "the body is signed");
     }

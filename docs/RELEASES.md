@@ -10,24 +10,23 @@ digest or size mismatch, a `release` id already used for the app. `manifest.json
 8 MiB (the portfolio's is about 62 KiB) and list no more files than the file limit; each list is
 capped while it is parsed, so an oversized one is refused before it is built: `routing.redirects`,
 `routing.rewrites` (also 2 000 together) and `stable_paths` at 2 000 entries, `cache` and
-`cross_origin_resource` at 256. A body is received without any lock, after a check that free
-disk covers `min_free_disk_bytes`, `upload_compressed_bytes`, and the room the server has already
-reserved for other uploads in progress: each body still arriving holds `upload_compressed_bytes`
-and an extraction holds `upload_unpacked_bytes`, so concurrent uploads cannot fill the volume
-together. At most 4 bodies are received at once and 2 per principal (else `503 overloaded`).
-The reservations live in the server process. The CLI stages a file already on disk and cannot
-see them, so it requires room for one body more: `min_free_disk_bytes` plus both limits.
-It must arrive within
-`upload_compressed_bytes` / 1 MiB/s (about 17 minutes for 1 GiB, never under the request
-timeout), and no read may stall past the request timeout. Extraction and placement then run one
-at a time per deployment under a lock on the staging directory, shared with the `release-stage`
-CLI, after a check that free disk covers `min_free_disk_bytes`, `upload_unpacked_bytes` and the
-other reservations (else `503 storage_pressure`). A write that fails during staging or
-extraction (a full disk, for example) is a server fault, `503 storage_pressure` or `500`, and records
-no rejected row; only a malformed archive is a `422` rejection. A second upload reaching that step
-meanwhile is refused with `503 overloaded`; the CLI tries 5 times before failing. That step and
-its cleanup finish even if the client disconnects, and a server restart waits for the lock
-before clearing staging and closing `staged` rows. Stored rejection reasons are cut to 512 characters.
+`cross_origin_resource` at 256. Stored rejection reasons are cut to 512 characters.
+
+Disk and concurrency: a body is received without a lock once free disk covers
+`min_free_disk_bytes` plus `upload_compressed_bytes` plus what other uploads in progress hold (a
+body still arriving holds `upload_compressed_bytes`, an extraction `upload_unpacked_bytes`). At
+most 4 bodies arrive at once and 2 per principal (else `503 overloaded`). A body must arrive within
+`upload_compressed_bytes` / 1 MiB/s (about 17 minutes for 1 GiB, never under the request timeout),
+and no read may stall past the request timeout. Extraction and placement run one at a time per
+deployment under a lock on the staging directory, shared with `release-stage`, once free disk
+covers `min_free_disk_bytes` plus `upload_unpacked_bytes` plus the other holds (else
+`503 storage_pressure`); a second upload reaching that step gets `503 overloaded` (the CLI tries 5
+times). The CLI cannot see the server's holds, so it needs `min_free_disk_bytes` plus both limits.
+A write that fails while staging or extracting is `503 storage_pressure` on a full disk, else
+`500`, with no rejected row; only a malformed archive is a `422` rejection. That step and its
+cleanup finish even if the client disconnects. A restart loses an upload still arriving or
+extracting (the client sees its connection close) and waits for the lock before clearing staging
+and rejecting `staged` rows ("upload interrupted by a restart"); upload it again.
 
 ```json
 {

@@ -22,6 +22,7 @@ use std::{pin::Pin, time::Duration};
 use futures::Stream;
 use kernel::ApiError;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::{connection::Auth, egress};
 
@@ -309,6 +310,31 @@ pub(crate) async fn read_capped(resp: reqwest::Response, cap: usize) -> Result<V
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// Read a whole embed answer as JSON, refusing one larger than `cap` bytes.
+pub(crate) async fn read_json(resp: reqwest::Response, cap: usize) -> Result<Value, ProviderError> {
+    let body = read_capped(resp, cap).await?;
+    serde_json::from_slice(&body).map_err(|_| ProviderError::ambiguous("invalid provider embed body"))
+}
+
+/// Exactly `inputs` vectors of `dims` floats; a server that ignored the dimension fails here.
+pub(crate) fn vectors(v: &Value, inputs: usize, dims: usize) -> Result<Vec<Vec<f32>>, ProviderError> {
+    let vectors: Vec<Vec<f32>> = serde_json::from_value(v.clone())
+        .map_err(|_| ProviderError::ambiguous("invalid provider embedding"))?;
+    if vectors.len() != inputs || vectors.iter().any(|x| x.len() != dims) {
+        return Err(ProviderError::ambiguous("provider embed shape mismatch"));
+    }
+    Ok(vectors)
+}
+
+/// Chat messages with the system prompt first as role `system` (OpenAI-compatible and Cohere).
+fn chat_messages(req: &GenerateRequest) -> Vec<Value> {
+    let system = req
+        .system
+        .iter()
+        .map(|s| json!({ "role": "system", "content": s }));
+    system.chain(req.messages.iter().map(|m| json!(m))).collect()
 }
 
 /// Largest embed response accepted: about 32 bytes per JSON number plus room for the envelope,

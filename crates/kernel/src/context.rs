@@ -104,6 +104,18 @@ pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next
     response
 }
 
+/// The value of the first `Cookie` pair named `name`, across every `Cookie` header.
+pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
 fn host_of(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(axum::http::header::HOST)?.to_str().ok()?;
     let host = match raw.rsplit_once(':') {

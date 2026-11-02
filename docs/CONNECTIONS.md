@@ -11,9 +11,8 @@ detail of a connection. Three layers: a connection (protocol, endpoint, region, 
 reference, network policy), a resource that uses it (model name, dimensions, pricing, timeout),
 and the unchanged grants.
 
-Split by topic: this file (routes, protocols, presets, credentials, resources on a connection);
-[ADAPTERS.md](ADAPTERS.md) (what each protocol adapter sends, reads and charges, and local
-fixtures); [EGRESS.md](EGRESS.md) (which addresses connections and SQL databases may reach).
+Adapters (what each protocol sends, reads and charges): [ADAPTERS.md](ADAPTERS.md). Addresses
+connections may reach: [EGRESS.md](EGRESS.md).
 
 ## Operator routes
 
@@ -69,13 +68,11 @@ embed method. An `anthropic` connection, with or without the preset, stores `api
 `2023-06-01` when none is given; the adapter sends the stored value as `anthropic-version`. `vertex_ai` checks that `base_url` names a project and location
 (`/v1/` or `/v1beta1/projects/{project}/locations/{location}`, lowercase ids).
 
-Vertex AI credentials: Vertex takes a Google OAuth access token, which expires (normally after
-an hour), and the middleware has no Google token exchange. The `bearer` secret is read like a
-static key: it is read once per client, so a refreshed token takes effect only after a
-connection edit or a restart. Put a token refreshed by something outside the middleware in the
-connection's `file:` secret and edit the connection after each refresh, or prefer `gemini_api`
-with an API key for unattended use. An expired token fails as a `401`, which is ambiguous like
-any status.
+Vertex AI credentials: Vertex takes a Google OAuth access token, which expires (normally after an
+hour), and the middleware has no Google token exchange; the `bearer` secret is read once per
+client like a static key. Refresh the token outside the middleware into the connection's `file:`
+secret and edit the connection after each refresh, or prefer `gemini_api` with an API key for
+unattended use. An expired token fails as an ambiguous `401`.
 
 Azure OpenAI has two URL shapes, and `azure_openai` checks them: a `base_url` containing
 `/openai/deployments/{deployment}` needs a dated `api_version` (`YYYY-MM-DD` or
@@ -86,12 +83,9 @@ OpenAI chat" for `/openai/v1`, checked 2026-10-29). On `/openai/v1` the `model` 
 deployment name.
 
 Why `max_completion_tokens`: OpenAI's chat completions reference deprecates `max_tokens` in its
-favor and says `max_tokens` is not compatible with o-series (reasoning) models;
-`max_completion_tokens` bounds visible and reasoning tokens together
-(developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create,
-checked 2026-10-29). The Azure v1 chat reference lists the same field and deprecation (checked
-2026-10-29). Not verified: which dated Azure `api-version` values before the v1 API accept
-`max_completion_tokens`; an old dated version may reject it.
+favor (not compatible with reasoning models) and bounds visible and reasoning tokens together;
+the Azure v1 chat reference matches (both checked 2026-10-29). Not verified: which dated Azure
+`api-version` values before the v1 API accept it.
 
 ## Search connections
 
@@ -141,15 +135,10 @@ from `/run/secrets`). Create and patch refuse any other reference, and a file th
 exists must be a regular file of at most 16 KiB with no symlink anywhere on its path below the
 directory.
 
-A file is opened relative to a handle on the canonical directory, one component at a time:
-each subdirectory with `openat(O_NOFOLLOW | O_DIRECTORY)`, the file with
-`openat(O_NOFOLLOW | O_NONBLOCK | O_NOCTTY)`. Each name is checked with a no-follow `fstatat`
-before it is opened, so a device node or FIFO is never opened, and the open handle must be the
-same device and inode that was checked. A subdirectory or file swapped for a symlink between
-check and open is refused, not followed. The read is capped and runs off the async runtime. A
-missing file or directory on the path is "not set yet": it is accepted on save and shows `set:
-false`. Errors name the rule, never the reference. `set` in responses is computed under the same
-rules, so it reveals nothing about references outside the scope.
+A file is opened beneath a handle on the directory without following any symlink, and devices
+and FIFOs are never opened (`connection/secrets.rs` has the mechanics). A missing file or
+directory is "not set yet": accepted on save and shown as `set: false`. Errors name the rule,
+never the reference, and `set` reveals nothing about references outside the scope.
 
 Deployment rule: `connection_secrets_dir` and everything inside it must be owned by root and not
 writable by the middleware user. Hard links inside the directory are the operator's
@@ -157,43 +146,35 @@ responsibility: a hard link is the file it names, so the middleware cannot tell 
 will read it.
 
 Keys are static: a client reads its credential once, so a rotated key takes effect after any
-connection edit or a restart. Every edit drops the cached clients of the model resources on that
-connection, and a client whose build started before the edit is used for that request only and
-never cached.
+connection edit (which drops the cached clients on that connection) or a restart.
 
 ## Resources on a connection
 
 A model resource sets either inline `provider` fields (the original form, still accepted) or
 `connection`. Saving a revision checks that the connection exists and serves every capability
 the resource declares, and that the resource sets `pricing` unless the connection is exempt.
-Pricing counts only when it is above zero for every token the resource can bill: input always,
-and output when it generates or decides. A zero price is treated as no price. Only a connection that actually reaches a private network without a credential is exempt (a
-local Ollama, say): protocol `openai_compatible`, `allow_private_network`, auth kind `none`, and
-a `base_url` host that is a private or loopback IP literal or resolves only to private or
-loopback addresses (the ranges the egress policy allows only with `allow_private_network`). A
-credential or a public address means the provider can charge, so the private flag on a public
-endpoint does not exempt it. The lookup is bounded at 2 seconds and fails closed: a name that
-does not resolve, or resolves to any public address, is not exempt. Bedrock connections refuse
-`allow_private_network`, so they are never exempt. An inline `provider: bedrock` resource always
-needs pricing; create and revise refuse one without it.
+Pricing counts only when it is above zero for every token the resource can bill (input always,
+output when it generates or decides). Only a connection that reaches a private network without a
+credential is exempt (a local Ollama, say): protocol `openai_compatible`, `allow_private_network`,
+auth kind `none`, and a `base_url` host that is a private or loopback IP literal or resolves only
+to such addresses (lookup bounded at 2 seconds, failing closed). A credential or a public address
+means the provider can charge. Bedrock connections refuse `allow_private_network`, and an inline
+`provider: bedrock` resource always needs pricing.
 
-The exemption is checked three times. On save of a revision. On a connection patch that changes
-`base_url`, `auth` or `allow_private_network`: if the result is not exempt, the patch is refused
-while the current revision of any model resource using the connection has no pricing (a rename
-or `enabled` change is not checked, so a connection can always be disabled). And at admission:
-an unpriced call whose connection is not exempt now (its name started resolving to a public
-address, say) is refused with `503 unavailable` and the message "This model resource has no
-pricing and its connection is not a private, keyless one. An operator must set pricing." before
-anything is reserved. An inline Bedrock revision stored before pricing was required still loads
-and lists, and admission refuses its calls the same way. Saving a revision reads the connection
-`FOR SHARE` and a connection patch holds it `FOR UPDATE`, so the two checks cannot race.
+The exemption is checked on save of a revision; on a connection patch that changes `base_url`,
+`auth` or `allow_private_network` (refused while a model resource on it has no pricing; a rename
+or `enabled` change is not checked, so a connection can always be disabled); and at admission,
+where an unpriced call whose connection is no longer exempt is `503 unavailable` ("This model
+resource has no pricing and its connection is not a private, keyless one. An operator must set
+pricing.") before anything is reserved. An inline Bedrock revision stored before pricing was
+required still loads and lists, and admission refuses its calls the same way. Save reads the
+connection `FOR SHARE` and a patch holds it `FOR UPDATE`, so the two cannot race.
 
 Admission reads the connection; a disabled one refuses with `503 unavailable` before anything is
 reserved. A stored endpoint is checked against the egress policy, and a stored Bedrock region
 (inline or on a connection) against the region rule, again at admission; a row written past the
-API that fails either is `503 unavailable`. Any connection edit drops the cached clients of the
-model resources on it, so the next request rebuilds them. A paid operation records its resource
-revision, not the connection's state at the time; connection edits are in the audit log.
+API that fails either is `503 unavailable`. A paid operation records its resource revision, not
+the connection's state; connection edits are in the audit log.
 
 A call admitted under the exemption gets its own client whose resolver refuses any address that
 is not private, so a name that starts answering with a public address between the admission

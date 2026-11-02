@@ -61,12 +61,10 @@ Entries (JSON Schema fragments in `options`; numbers come from the deployment's 
   Gemini). Elsewhere `purpose` is accepted and has no effect on the vectors; vector search sends
   `query` on every embedder.
 - `dimensions` is fixed by the resource. An embed request may send it only as the same number.
-- `temperature`, `stop` and other sampling options are not in any matrix, so they are refused.
-  Several current models refuse sampling options outright: Anthropic API version `2026-10-21`
-  answers 400 to any `temperature`, `top_p` or `top_k`, even at the default, and earlier versions
-  answer 400 to a non-default value on Claude 4.7 and later (platform.claude.com/docs/en/api/migration-2026-10-21,
-  dated 2026-10-21, and /docs/en/about-claude/model-deprecations, checked 2026-10-30); OpenAI
-  reasoning models take only the default.
+- `temperature`, `stop` and other sampling options are in no matrix, so they are refused. Several
+  current models refuse them anyway: Anthropic API `2026-10-21` answers 400 to any sampling option,
+  earlier versions to a non-default one on Claude 4.7 and later (platform.claude.com/docs/en/api/migration-2026-10-21,
+  checked 2026-10-30), and OpenAI reasoning models take only the default.
 
 ## Refusals
 
@@ -95,11 +93,9 @@ refuses an unknown key, an undeclared filter field and an op the field does not 
 
 ## Search resources
 
-Vector resources carry one entry, `search.query`: its options, `tier`, `adapter` and the filter ops
-per field type. `tier` is `vector` (the middleware embeds the query) or `managed` (Azure AI Search,
-Bedrock Knowledge Bases, Vertex AI Search rank the query text); managed entries cap `k` at the lowest of
-100, `limits.vector_max_matches` (20 by default) and the resource's `max_matches`, and, on Bedrock, the query at 20,000 characters. Each corpus lists its own filter fields. Contract:
-[SEARCH.md](SEARCH.md); managed wire details: [SEARCH-MANAGED.md](SEARCH-MANAGED.md).
+Vector resources carry one entry, `search.query`, with its options, `tier` (`vector` or
+`managed`), `adapter` and the filter ops per field type ([SEARCH.md](SEARCH.md), "Capability
+matrix"; managed limits in [SEARCH-MANAGED.md](SEARCH-MANAGED.md)).
 
 ## Provider options on `model.generate`
 
@@ -132,12 +128,10 @@ nobody receives), Anthropic `display` and `output_config`, and anything on Coher
 value the model refuses (an effort the model lacks, an unsupported thinking form) is a provider 400:
 ambiguous and `unresolved`, as for every status.
 
-Vertex AI's thinking page (cloud.google.com/vertex-ai/generative-ai/docs/thinking, updated
-2026-10-13, checked 2026-10-30) calls the budget a soft limit and says thought tokens are billed,
-but does not say they count inside `maxOutputTokens`. Until that is confirmed, a `vertex_ai`
-request whose `thinkingBudget` is -1 (dynamic, up to 8,192 tokens) or at least `max_tokens` is
-`422 validation_failed` at `/provider_options/gemini/thinkingConfig/thinkingBudget`, so the output
-cap the reservation counts also bounds thinking. `thinkingLevel` is not bounded this way.
+Vertex AI's thinking page (cloud.google.com/vertex-ai/generative-ai/docs/thinking, checked
+2026-10-30) does not say thought tokens count inside `maxOutputTokens`. Until it does, a
+`vertex_ai` `thinkingBudget` of -1 or at least `max_tokens` is `422 validation_failed` at its
+pointer, so the output cap the reservation counts also bounds thinking (`thinkingLevel` is not).
 
 Reservation estimates do not change: every option above spends tokens inside the request's output
 cap (`max_completion_tokens`, `max_tokens`, `maxOutputTokens`), and the estimate already counts the

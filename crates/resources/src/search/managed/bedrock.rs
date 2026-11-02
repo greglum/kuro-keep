@@ -164,8 +164,7 @@ pub(super) async fn prepare(c: &Call<'_>) -> Result<reqwest::RequestBuilder, Fai
     let mut req = http
         .post(url)
         .header("content-type", "application/json")
-        .body(bytes)
-        .timeout(c.timeout);
+        .body(bytes);
     for (name, value) in signed {
         let mut value = reqwest::header::HeaderValue::from_str(&value)
             .map_err(|_| Failure::NotSent("bedrock signature header"))?;

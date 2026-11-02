@@ -169,19 +169,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn body_slots_cap_per_principal_and_in_all() {
-        for (total, mine, want) in [
-            (0, 0, true),
-            (1, 1, true),
-            (2, 2, false),
-            (3, 0, true),
-            (4, 0, false),
-        ] {
-            assert_eq!(body_slot_free(total, mine), want, "{total} {mine}");
-        }
-    }
-
     const GIB: u64 = 1 << 30;
 
     fn six_gib(_: &Path) -> io::Result<u64> {

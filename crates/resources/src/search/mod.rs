@@ -40,6 +40,7 @@ use kernel::{
     ApiError, ApiResult, Code, PathArgs,
     authz::Operation,
     context::{AppSession, RequestCtx},
+    sha256_hex,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -373,10 +374,16 @@ async fn search(
             });
         }
         // The idempotency hash covers the request's own terms, not the operator's fixed filter.
-        let filter_key: Vec<(String, &str, Vec<Value>)> = terms
-            .iter()
-            .map(|t| (t.name.clone(), t.op.as_str(), t.values.clone()))
-            .collect();
+        let filter_key: Vec<_> = terms.iter().map(|t| (&t.name, t.op.as_str(), &t.values)).collect();
+        let input_hash = sha256_hex(format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            ask.op.as_str(),
+            ask.resource,
+            b.corpus,
+            b.k,
+            json!(filter_key),
+            b.query
+        ));
         if let Target::Store { corpus, .. } = &target {
             let all_corpus = corpus.visibility == config::Visibility::AllCorpus;
             if !all_corpus && restricted.len() > store::MAX_RESTRICTED {
@@ -403,7 +410,7 @@ async fn search(
                     query: b.query,
                     k: b.k,
                     terms,
-                    filter_key,
+                    input_hash,
                     restricted,
                     wire,
                     corpus,
@@ -418,7 +425,7 @@ async fn search(
                     query: b.query,
                     k: b.k,
                     terms,
-                    filter_key,
+                    input_hash,
                     restricted,
                     target,
                     meta,

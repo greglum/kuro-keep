@@ -25,7 +25,7 @@ export interface PresetSpec {
   apiVersion?: boolean;
   /** Stored by the server when the API version is left empty. */
   defaultApiVersion?: string;
-  /** The base URL's required shape, shown as help and checked before saving. */
+  /** The base URL's required shape, shown as help; the server checks it on save. */
   baseUrlShape?: string;
   /** An example base URL when the preset has no default. */
   urlPlaceholder?: string;
@@ -309,29 +309,6 @@ export function supports(c: Pick<Connection, 'protocol' | 'preset'>, capability:
   if (capability === 'model.generate' || capability === 'model.decide') return p.generate;
   if (capability === 'model.embed') return c.protocol !== 'anthropic' && p.embed;
   return false;
-}
-
-const VERTEX_ID = /^[a-z0-9-]{1,63}$/;
-
-/** The server's Vertex AI base URL check: the path is `/v1` or `/v1beta1`, then
- * `/projects/{project}/locations/{location}` with lowercase ids. The host is not checked. */
-export function baseUrlProblem(spec: PresetSpec, raw: string): string {
-  if (spec.id !== 'vertex_ai') return '';
-  let path = '';
-  try {
-    path = new URL(raw).pathname.replace(/\/+$/, '');
-  } catch {
-    path = '';
-  }
-  const [v, projects, p, locations, l, ...rest] = path.replace(/^\//, '').split('/');
-  const ok =
-    (v === 'v1' || v === 'v1beta1') &&
-    projects === 'projects' &&
-    locations === 'locations' &&
-    VERTEX_ID.test(p ?? '') &&
-    VERTEX_ID.test(l ?? '') &&
-    rest.length === 0;
-  return ok ? '' : `The Vertex AI base URL must name a project and location: ${spec.baseUrlShape ?? ''}, with lowercase IDs.`;
 }
 
 /** Secret references a connection accepts: an `MW_CONN_` variable or a file. The server also

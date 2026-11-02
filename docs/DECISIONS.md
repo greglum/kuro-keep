@@ -57,20 +57,18 @@ enforces it against the full stored schema:
 
 - **OpenAI-compatible** presets `openai`, `azure_openai`, `ollama` and `vllm` send
   `response_format: {"type": "json_schema", "json_schema": {"name": "decision", "schema": <envelope>,
-  "strict": <bool>}}`. `strict` is true only when OpenAI's strict mode accepts the schema: every
-  object has `additionalProperties: false` and lists every property in `required`, and every
-  array declares `items`. Otherwise it is false, the provider treats the schema as guidance, and
-  the middleware's check still decides. OpenAI's page lists `pattern` and `format` as the
-  supported string keywords, so `maxLength` is dropped from the copy. Unconfirmed risk: the
-  subset allows a standalone `{"type": "null"}` node, which OpenAI shows only inside a type
-  union; a strict call with one may be refused (400, `unresolved`). A
-  connection without a preset, `hf_tgi` and `hf_tei` send no `response_format`.
+  "strict": <bool>}}`. `strict` is true only when OpenAI's strict mode accepts the schema (every
+  object has `additionalProperties: false` and lists every property in `required`, every array
+  declares `items`); otherwise the provider treats the schema as guidance and the middleware's
+  check still decides. Unconfirmed risk: a standalone `{"type": "null"}` node, which OpenAI shows
+  only inside a type union, may be refused in strict mode (400, `unresolved`). No preset, `hf_tgi`
+  and `hf_tei` send no `response_format`.
 - **Gemini** (both presets) sends `generationConfig.responseMimeType: "application/json"` and
   `generationConfig.responseJsonSchema`. Its copy also keeps `enum` only on `string`, `number`
-  and `integer` nodes, the types the structured output guide documents it for; the middleware
-  enforces `enum` everywhere. Gemini's guide says `maxLength` is ignored by the server. The Gemini API reference now marks
-  `responseJsonSchema` as superseded by `responseFormat`, while Vertex AI v1 documents
-  `responseJsonSchema` without deprecation, so the adapter uses the field both accept.
+  and `integer` nodes, as the structured output guide documents; the middleware enforces `enum`
+  everywhere. The Gemini API reference marks `responseJsonSchema` as superseded by
+  `responseFormat`, while Vertex AI v1 documents it without deprecation, so the adapter uses the
+  field both accept.
 - **Anthropic, Cohere, Bedrock** and the inline fixture: the prompt alone carries the contract.
 
 A decision takes no provider options (its body is `{input, context?}`; any other key is
@@ -113,14 +111,10 @@ Error bodies carry the request id, and `GET /_mw/api/v1/requests/{id}` gives the
   `json_schema`, strict-mode rules, "Supported schemas": string keywords `pattern` and `format`,
   `maxLength` listed only as unsupported for fine-tuned models), platform.openai.com/docs/guides/structured-outputs
   and /docs/api-reference/chat/create, checked 2026-10-30.
-- Gemini structured output guide, "JSON schema support" (`enum` for strings and for numbers and
+- Gemini structured output guide, "JSON schema support" (`enum` for strings, numbers and
   integers; `minLength` and `maxLength` ignored), ai.google.dev/gemini-api/docs/structured-output
-  (page dated 2026-10-21), checked 2026-10-30.
-- Cohere Embed API v2, `output_dimension` "only available for `embed-v4` and newer models",
-  docs.cohere.com/reference/embed, checked 2026-10-30.
-- Gemini API `GenerationConfig` (`responseMimeType`, `responseJsonSchema` and its supported
-  keywords), ai.google.dev/api/generate-content (page dated 2026-10-26), and the structured output
-  guide, ai.google.dev/gemini-api/docs/structured-output (2026-10-21), checked 2026-10-30.
+  (2026-10-21), and `GenerationConfig` (`responseMimeType`, `responseJsonSchema`),
+  ai.google.dev/api/generate-content (2026-10-26), checked 2026-10-30.
 - Vertex AI v1beta1 `GenerationConfig` (`responseJsonSchema`), docs.cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1beta1/GenerationConfig
   (2025-10-16), and the Vertex AI v1 .NET `GenerationConfig.ResponseJsonSchema` reference
   (2026-08-08), checked 2026-10-30.

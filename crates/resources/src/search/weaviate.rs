@@ -14,7 +14,7 @@ use super::{
     Hit,
     filter::{Checked, Kind, Op},
     hit_check,
-    store::Plan,
+    store::{self, Plan},
 };
 
 /// A leaf. Weaviate refuses a value field that does not match the property's type, so the
@@ -94,17 +94,8 @@ pub fn request(p: &Plan<'_>) -> (Vec<String>, Value) {
 }
 
 pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
-    let results = v["results"].as_array().ok_or("weaviate answer has no results")?;
-    results
-        .iter()
-        .take(p.k as usize)
-        .map(|r| {
-            let score = r["metadata"]["distance"]
-                .as_f64()
-                .ok_or("weaviate result has no distance")?;
-            hit_check::hit(&r["properties"], None, score, p, hit_check::Keys::Literal)
-        })
-        .collect()
+    let at = ("/results", "/metadata/distance", "/properties");
+    store::hits_at(v, at, hit_check::Keys::Literal, p)
 }
 
 #[cfg(test)]

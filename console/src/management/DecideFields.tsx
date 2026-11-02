@@ -4,7 +4,6 @@
  * the model and cap are plain inputs read from the form on submit. Problems show beside the field
  * they belong to; the server checks every save again.
  */
-import { useEffect, useState } from 'preact/hooks';
 import { count } from '../lib/format.ts';
 import {
   DEFAULT_MAX_TOKENS,
@@ -102,8 +101,6 @@ export function DecideFields({
   );
 }
 
-type Focus = { row: number; part: 'input' | 'up' | 'down' } | 'add' | null;
-
 function LabelEditor({
   id,
   rows,
@@ -115,103 +112,30 @@ function LabelEditor({
   submitted: boolean;
   onChange: (rows: LabelRow[]) => void;
 }) {
-  // Set with the change that moves the focused control; a new object each time, so the effect runs.
-  const [focusTo, setFocusTo] = useState<Focus>(null);
-  useEffect(() => {
-    const f = focusTo;
-    if (!f) return;
-    const target = f === 'add' ? `${id}-add` : `${id}-label-${f.row}-${f.part}`;
-    const el = document.getElementById(target) as HTMLButtonElement | HTMLInputElement | null;
-    // A move to the first or last place disables that button: land on the label instead.
-    if (el && !(el as HTMLButtonElement).disabled) el.focus();
-    else if (f !== 'add') document.getElementById(`${id}-label-${f.row}-input`)?.focus();
-  }, [focusTo, id]);
   const { byRow, list } = labelProblems(rows);
-  const move = (i: number, by: -1 | 1) => {
-    const next = [...rows];
-    const [r] = next.splice(i, 1);
-    if (!r) return;
-    next.splice(i + by, 0, r);
-    setFocusTo({ row: r.id, part: by < 0 ? 'up' : 'down' });
-    onChange(next);
-  };
-  const remove = (i: number) => {
-    const after = rows[i + 1] ?? rows[i - 1];
-    setFocusTo(after ? { row: after.id, part: 'input' } : 'add');
-    onChange(rows.filter((_, j) => j !== i));
-  };
-  const add = () => {
-    const r = labelRow();
-    setFocusTo({ row: r.id, part: 'input' });
-    onChange([...rows, r]);
-  };
+  // Shown after a save attempt, not while a label is half typed.
+  const problem = submitted ? list || [...byRow.values()][0] : '';
   return (
-    <fieldset class="field" aria-describedby={`${id}-labels-help`}>
-      <legend>Labels</legend>
-      <p class="small" id={`${id}-labels-help`}>
-        1 to {MAX_LABELS} unique labels of at most {MAX_LABEL_CHARS} characters, in the order you want them listed. Spaces around
-        a label are removed on save.
-      </p>
-      <ol class="label-list">
-        {rows.map((r, i) => {
-          const name = r.text.trim() || `label ${i + 1}`;
-          const problem = byRow.get(r.id);
-          const show = Boolean(problem) && (submitted || r.text !== '');
-          const errId = `${id}-label-${r.id}-error`;
-          return (
-            <li key={r.id}>
-              <div class="label-row">
-                <input
-                  id={`${id}-label-${r.id}-input`}
-                  aria-label={`Label ${i + 1}`}
-                  value={r.text}
-                  autocomplete="off"
-                  spellcheck={false}
-                  aria-invalid={show}
-                  aria-describedby={show ? errId : undefined}
-                  onInput={(e) => onChange(rows.map((x) => (x.id === r.id ? { ...x, text: e.currentTarget.value } : x)))}
-                />
-                <button
-                  id={`${id}-label-${r.id}-up`}
-                  type="button"
-                  class="button button-small"
-                  disabled={i === 0}
-                  onClick={() => move(i, -1)}
-                >
-                  Up<span class="visually-hidden">: move {name} up</span>
-                </button>
-                <button
-                  id={`${id}-label-${r.id}-down`}
-                  type="button"
-                  class="button button-small"
-                  disabled={i === rows.length - 1}
-                  onClick={() => move(i, 1)}
-                >
-                  Down<span class="visually-hidden">: move {name} down</span>
-                </button>
-                <button type="button" class="button button-small" onClick={() => remove(i)}>
-                  Remove<span class="visually-hidden"> {name}</span>
-                </button>
-              </div>
-              {show && (
-                <p id={errId} class="field-error">
-                  {problem}
-                </p>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-      <div class="form-actions">
-        <button id={`${id}-add`} type="button" class="button button-small" onClick={add} disabled={rows.length >= MAX_LABELS}>
-          Add label
-        </button>
-        <span class="small" aria-live="polite">
-          {rows.length} of {MAX_LABELS}
-        </span>
-      </div>
-      {list && <p class="field-error">{list}</p>}
-    </fieldset>
+    <label class="field">
+      <span id={`${id}-labels-label`}>Labels, one per line</span>
+      <textarea
+        aria-labelledby={`${id}-labels-label`}
+        rows={6}
+        spellcheck={false}
+        value={rows.map((r) => r.text).join('\n')}
+        aria-invalid={Boolean(problem)}
+        aria-describedby={`${id}-labels-help${problem ? ` ${id}-labels-error` : ''}`}
+        onInput={(e) => onChange(e.currentTarget.value.split('\n').map((t) => labelRow(t)))}
+      />
+      <small id={`${id}-labels-help`}>
+        1 to {MAX_LABELS} unique labels of at most {MAX_LABEL_CHARS} characters, in order.
+      </small>
+      {problem && (
+        <p id={`${id}-labels-error`} class="field-error">
+          {problem}
+        </p>
+      )}
+    </label>
   );
 }
 

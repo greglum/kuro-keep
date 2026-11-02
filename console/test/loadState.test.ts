@@ -27,14 +27,11 @@ test('settle reports an answer or an error, and nothing once aborted', async () 
   await settle(Promise.reject(new TypeError('bad json')), new AbortController().signal, set);
   const last = seen[1];
   assert.ok(last?.status === 'error');
-  assert.deepEqual([last.error.kind, last.error.status], ['unavailable', 0]);
+  // An unreadable answer is the service's fault: an alert with Try again, under its own code.
+  assert.deepEqual([last.error.kind, last.error.code, last.error.status], ['unavailable', 'unavailable', 0]);
 });
 
-test('asApiError keeps an ApiError and wraps anything else', () => {
+test('asApiError keeps an ApiError as it is', () => {
   const e = new ApiError(403, 'denied', 'No.', 'r1');
   assert.equal(asApiError(e), e);
-  const wrapped = asApiError('boom');
-  assert.ok(wrapped instanceof ApiError);
-  // An unreadable answer is the service's fault: an alert with Try again, under its own code.
-  assert.deepEqual([wrapped.kind, wrapped.code, wrapped.status], ['unavailable', 'unavailable', 0]);
 });

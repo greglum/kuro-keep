@@ -2,6 +2,11 @@
 # Seed synthetic demo data for the SQL, vector and model resources. Local development only;
 # every value is invented. Needs psql and a built `middleware` binary.
 #
+#   seed.sh [migrate|sql|corpus]   one step, or all three in order when none is named
+#
+# deploy/compose.local.yaml runs the steps as three one-shot services, because no single image has
+# both: `seed-migrate` and `seed` (corpus) in the middleware image, `seed-sql` in the postgres one.
+#
 #   MW_SEED_RESOURCE_URL  superuser URL of the resource database (gets schemas facts and vec)
 #   MW_SEED_CONTROL_URL   URL of the control database (migrated here with `middleware migrate`)
 #   MW_READER_PASSWORD    password to set for the mw_sql_reader and mw_vector_reader roles
@@ -12,38 +17,41 @@
 #
 # The server then needs MW_FACTS_READER_URL and MW_VECTOR_READER_URL set to reader-role URLs
 # (the resource configs reference them as env:MW_FACTS_READER_URL and env:MW_VECTOR_READER_URL).
-# deploy/compose.local.yaml runs this as the one-shot `seed` service.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 : "${MW_SEED_RESOURCE_URL:?set MW_SEED_RESOURCE_URL}"
-: "${MW_SEED_CONTROL_URL:?set MW_SEED_CONTROL_URL}"
-: "${MW_READER_PASSWORD:?set MW_READER_PASSWORD}"
-: "${MIDDLEWARE_CONFIG:?set MIDDLEWARE_CONFIG}"
+step=${1:-all}
 bin=${MIDDLEWARE_BIN:-middleware}
 fixture=${MW_FIXTURE_ENDPOINT:-http://127.0.0.1:9091}
 
 # The control schema must exist before 03 inserts resources; migrate is idempotent and safe to
 # run beside a starting server (both take the migration lock).
-"$bin" migrate --config "$MIDDLEWARE_CONFIG"
+if [[ $step == all || $step == migrate ]]; then
+  "$bin" migrate --config "${MIDDLEWARE_CONFIG:?set MIDDLEWARE_CONFIG}"
+fi
 
-psql "$MW_SEED_RESOURCE_URL" -v ON_ERROR_STOP=1 -q -f "$here/01_facts.sql" -f "$here/02_vector_store.sql"
-psql "$MW_SEED_RESOURCE_URL" -v ON_ERROR_STOP=1 -q -v pw="$MW_READER_PASSWORD" <<'SQL'
+if [[ $step == all || $step == sql ]]; then
+  : "${MW_SEED_CONTROL_URL:?set MW_SEED_CONTROL_URL}" "${MW_READER_PASSWORD:?set MW_READER_PASSWORD}"
+  psql "$MW_SEED_RESOURCE_URL" -v ON_ERROR_STOP=1 -q -f "$here/01_facts.sql" -f "$here/02_vector_store.sql"
+  psql "$MW_SEED_RESOURCE_URL" -v ON_ERROR_STOP=1 -q -v pw="$MW_READER_PASSWORD" <<'SQL'
 ALTER ROLE mw_sql_reader PASSWORD :'pw';
 ALTER ROLE mw_vector_reader PASSWORD :'pw';
 SQL
 
-psql "$MW_SEED_CONTROL_URL" -v ON_ERROR_STOP=1 -q \
-  -v fixture_endpoint="$fixture" \
-  -v facts_ref="env:MW_FACTS_READER_URL" \
-  -v vector_ref="env:MW_VECTOR_READER_URL" \
-  -f "$here/03_resources.sql"
-if [[ ${MW_SEED_DEMO_APP:-1} == 1 ]]; then
   psql "$MW_SEED_CONTROL_URL" -v ON_ERROR_STOP=1 -q \
-    -v op_issuer="${MW_OPERATOR_ISSUER:-http://127.0.0.1:19090}" \
-    -v op_subject="${MW_OPERATOR_SUBJECT:-operator-1}" \
-    -f "$here/04_workbench_demo.sql"
+    -v fixture_endpoint="$fixture" \
+    -v facts_ref="env:MW_FACTS_READER_URL" \
+    -v vector_ref="env:MW_VECTOR_READER_URL" \
+    -f "$here/03_resources.sql"
+  if [[ ${MW_SEED_DEMO_APP:-1} == 1 ]]; then
+    psql "$MW_SEED_CONTROL_URL" -v ON_ERROR_STOP=1 -q \
+      -v op_issuer="${MW_OPERATOR_ISSUER:-http://127.0.0.1:19090}" \
+      -v op_subject="${MW_OPERATOR_SUBJECT:-operator-1}" \
+      -f "$here/04_workbench_demo.sql"
+  fi
 fi
+[[ $step == all || $step == corpus ]] || exit 0
 
 # The loader embeds through the deterministic fixture (no spend). Wait for it: in Compose it
 # starts beside this script. Bash's /dev/tcp avoids needing curl in the image.

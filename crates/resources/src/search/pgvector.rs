@@ -13,6 +13,7 @@ use super::{
 };
 use crate::state::db_kind;
 
+#[derive(sqlx::FromRow)]
 pub struct CorpusMeta {
     pub embedding_resource: String,
     pub embedding_model: String,
@@ -56,19 +57,11 @@ pub async fn corpus_meta(pool: &PgPool, schema: &str, corpus: &str) -> ApiResult
     let sql = format!(
         "SELECT embedding_resource, embedding_model, model_version, dimension FROM {schema}.corpora WHERE id = $1"
     );
-    let row: Option<(String, String, String, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(corpus)
         .fetch_optional(pool)
         .await
-        .map_err(|e| ApiError::internal(format!("vector store read failed: {}", db_kind(&e))))?;
-    Ok(row.map(
-        |(embedding_resource, embedding_model, model_version, dimension)| CorpusMeta {
-            embedding_resource,
-            embedding_model,
-            model_version,
-            dimension,
-        },
-    ))
+        .map_err(|e| ApiError::internal(format!("vector store read failed: {}", db_kind(&e))))
 }
 
 /// What one ranking reads: the corpus, the user's restricted-document grants, the narrowing

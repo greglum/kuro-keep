@@ -27,8 +27,8 @@ describes.
 ## Origins and app context
 
 Every request resolves an origin from the `Host` header against `[[origins]]` in config. The
-TLS proxy routes only configured hosts, so `Host` is trusted; `X-Forwarded-For` and
-`X-Forwarded-Proto` are honored only from `trusted_proxies` CIDRs. Unknown hosts get
+TLS proxy routes only configured hosts, so `Host` is trusted; `X-Forwarded-For` is honored
+only from `trusted_proxies` CIDRs. The scheme comes from each origin's `public_url`. Unknown hosts get
 `421 unknown_origin`. Request bodies, query strings and path IDs never create app context; a
 path app ID must equal the resolved app or the request is `403 app_context_mismatch`.
 
@@ -97,43 +97,30 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 
 ## Operations
 
-- `GET /healthz` (process up) and `GET /readyz` (DB reachable, migrations current, artifact dir
-  exists) on every origin, no auth, no detail.
+- `GET /healthz` and `GET /readyz`: [HTTP-ROUTES.md](HTTP-ROUTES.md).
 - Shutdown: stop accepting, wait `shutdown_grace_secs` for in-flight requests, flush the egress
   counters (also bounded by `shutdown_grace_secs`), wait up to `shutdown_grace_secs` plus 5 seconds
   for paid owners to drain, then mark still-open paid operations `unresolved` before exit. The
   worst case is 3 × `shutdown_grace_secs` + 5 (65 seconds at the default 20), so Compose and
   Kubernetes allow 70 seconds before they kill the process. A kill before the last step is still
-  safe: startup marks operations left `dispatched`, and request rows left `started`, as
-  `process_restart`.
+  safe: startup marks operations left `reserved` or `dispatched` `unresolved` with reason
+  `process_restart`, and closes request rows left `started` as `process_restart`.
 - Control database: a pool of 16 connections, a 5-second acquire wait, and a 120-second session
   `statement_timeout` on every connection (`kernel::Kernel::connect`).
-- Migrations run before every command except `pack`, `verify-backup` and `check-config`, which
-  never touch the database. They run on one connection with a 30-second `lock_timeout` (the
-  migration lock or a table lock). Under `serve` they also have a 75-second bound per statement
-  and for the whole run: the port opens only after them, and the compose healthcheck
-  (`start_period` 30 s, then 5 failed probes 15 s apart) marks the container unhealthy at about
-  105 s, before the 180-second wait of `deploy/host/apply-release.sh`. A run that hits a bound
-  exits with an error and the deploy rolls back. `middleware migrate` and the other CLI commands
-  have no run or statement bound. A migration that needs longer (a large backfill) runs in a
-  maintenance window: take a recovery set, stop the running middleware (the old image refuses
-  to start on a newer schema, as RECOVERY.md describes), run `middleware migrate` from the new
-  image, then promote it. Going back after that is a restore, not a rollback.
-- Logs are JSON lines with request id, origin, route template, status, latency, app, release,
-  principal id, resource id, operation id. Never bodies, prompts, model text, SQL rows, documents,
-  cookies, tokens or credentials.
-- Retention: hourly. Row deletes run in batches of `retention_batch`, repeated until the backlog
-  is gone or the statement has run 2 minutes; release directories go at most `retention_batch`
-  per run. Request metadata and audit events older than
-  `retention_days` are deleted (audit events by `access::prune`), except unresolved operations
-  and idempotency records still inside their window. Expired sessions and login flows go too.
-  Rejected upload rows go after `retention_days`. They leave no files: a placement that fails
-  before the rename removes its staging directory, and server start removes the placed files of
-  every `staged` row before it rejects that row. The files of a release
-  retired more than `retention_days` ago are removed from `artifacts/<app>/` (a retired release
-  never serves or activates again), and its stored manifest is cleared; the row stays for the
-  release list and keeps the release id claimed. Active, validated and staged releases keep
-  their files and manifests.
+- Migrations run before every command except `pack`, `verify-backup` and `check-config`, on one
+  connection with a 30-second `lock_timeout`. Under `serve` a 75-second bound per statement and
+  per run keeps them inside the deploy's health wait (`server/src/main.rs`); a run that hits it
+  exits and the deploy rolls back. `middleware migrate` has no bound: a long migration runs in a
+  maintenance window (recovery set, stop the server, `middleware migrate` from the new image,
+  promote). Going back after that is a restore, not a rollback.
+- Logs: errors, refusals and a few lifecycle lines (listening, retention pruning, retired releases removed, shutdown drain), never bodies, prompts, model text, SQL rows, documents,
+  cookies, tokens or credentials. There is no per-request log line.
+- Retention: hourly, in batches of `retention_batch` (row deletes repeat until the backlog is gone
+  or 2 minutes pass). Request metadata, audit events (`access::prune`) and rejected upload rows
+  older than `retention_days` are deleted, except unresolved operations and idempotency records
+  still inside their window; expired sessions and login flows go too. A release retired more than
+  `retention_days` ago loses its files and stored manifest, but its row stays and keeps the
+  release id claimed. Active, validated and staged releases keep their files.
 - Manifest cache: parsed manifests of servable releases stay in memory up to an estimated
   32 MiB, least recently used evicted first (a manifest near the upload limits is about 10 MiB).
   Concurrent misses for one release share one load, and at most two loads run at once.
@@ -141,29 +128,21 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
   (`login`, default on for the management origin, off for app origins; preview never), else
   404. At most 10,000 unexpired login flows per host, so a flood on one host cannot refuse sign-in
   on the console.
-- Instance credentials: no container can reach the instance metadata service (hop limit 1 and a
-  host forward-drop rule); host scripts use the instance role. A model resource that calls
-  Bedrock needs a deliberate host-side credential path first.
-- Admission refuses new paid work when free disk is below `min_free_disk_bytes`, and an upload
-  unless free disk covers that plus `upload_compressed_bytes` (before receiving) or
-  `upload_unpacked_bytes` (before extracting), plus what other uploads in progress have reserved.
+- Admission refuses new paid work when free disk is below `min_free_disk_bytes`; uploads reserve
+  more ([RELEASES.md](RELEASES.md)).
 - Operator CLI: `middleware <command>` inside the host's middleware container. `app-ensure <app>
   <display_name> <public|protected> [--header-policy file.json]` creates or updates an app,
   `release-stage <app> <archive>` stages a local archive, `release-status <app>` reads the active
   release and `release_version`, and `release-activate <app> <release> --expected-version N`
-  activates. Each calls the same function as the matching admin route (same validation,
-  transaction and rejection rows), with no session and no authorization check. Trust boundary:
-  only root on the host can exec into the container, and the remote paths to root both go through
-  SSM and IAM: Run Command through the `middleware-deployer` role, which is limited to this
-  instance and the stock shell document and assumable only by the named admin principals, and a
-  Session Manager shell (the instance role grants its channels; which principals may call
-  `ssm:StartSession` is set by IAM outside this environment). Every action is audited with
+  activates. Each calls the same function as the matching admin route, with no session and no
+  authorization check. Trust boundary: only root on the host can exec into the container, and the
+  remote paths to root go through SSM and IAM (Run Command through the `middleware-deployer` role,
+  limited to this instance and assumable only by the named admin principals, or a Session Manager
+  shell whose callers IAM sets outside this environment). Every action is audited with
   `actor_principal` NULL and `"source": "cli"` in the detail, and staged releases record
   `uploaded_by` NULL. `deploy/publish-frontend.sh` is the non-interactive release path that uses
   it (docs/OPERATIONS.md).
-- Backup: `middleware backup` writes a consistent `pg_dump` of the control database and a tar of
-  artifacts referenced by it, with a manifest of digests. Restore is a separate procedure in
-  `docs/RECOVERY.md`; restored `dispatched` rows become `unresolved`.
+- Backup and restore: [OPERATIONS.md](OPERATIONS.md) and [RECOVERY.md](RECOVERY.md).
 
 ## HTTP routes
 

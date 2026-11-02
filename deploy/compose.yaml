@@ -102,6 +102,12 @@ services:
   postgres:
     <<: *hardening
     image: pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d
+    # The entrypoint starts as root, then fixes the data directory's owner and mode (CHOWN,
+    # FOWNER, DAC_OVERRIDE to walk it once it is postgres-owned 0700; not DAC_READ_SEARCH,
+    # which with the default seccomp profile allows open_by_handle_at) and drops to the
+    # postgres user (SETUID, SETGID). Tested on an empty data directory and on a restart.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password

@@ -12,7 +12,7 @@ use super::{
     Hit,
     filter::{Checked, Op},
     hit_check,
-    store::Plan,
+    store::{self, Plan},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,16 +73,12 @@ pub fn request(p: &Plan<'_>, dialect: Dialect) -> (Vec<String>, Value) {
 }
 
 pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
-    let hits = v["hits"]["hits"]
-        .as_array()
-        .ok_or("search answer has no hits.hits")?;
-    hits.iter()
-        .take(p.k as usize)
-        .map(|h| {
-            let score = h["_score"].as_f64().ok_or("search hit has no _score")?;
-            hit_check::hit(&h["_source"], None, score, p, hit_check::Keys::Either)
-        })
-        .collect()
+    store::hits_at(
+        v,
+        ("/hits/hits", "/_score", "/_source"),
+        hit_check::Keys::Either,
+        p,
+    )
 }
 
 #[cfg(test)]

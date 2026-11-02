@@ -348,7 +348,7 @@ async fn stage(
     let lim = archive::Limits {
         max_files: limits.upload_max_files,
         max_unpacked: limits.upload_unpacked_bytes,
-        max_path_len: limits.upload_max_path_len,
+        max_path_len: kernel::config::UPLOAD_MAX_PATH_LEN,
     };
     let (digest, extracted, named) = tokio::task::spawn_blocking(move || {
         let digest = digest_file(&src).map(|f| f.sha256);

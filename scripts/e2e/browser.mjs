@@ -201,7 +201,8 @@ async function preview(t) {
     const page = await context.newPage();
     const log = await record(page, context, t.apiOrigins);
     await page.goto(`${t.console}/#/apps/${t.app}`);
-    await page.getByRole("button", { name: "Show preview here" }).click();
+    // The release row's Preview button embeds that release.
+    await page.getByRole("button", { name: `Preview ${t.release}`, exact: true }).click();
     const iframe = page.locator("iframe[sandbox]");
     await iframe.waitFor({ timeout: 15000 });
     out.iframeSandbox = await iframe.getAttribute("sandbox");

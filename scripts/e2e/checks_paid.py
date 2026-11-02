@@ -7,17 +7,25 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import shutil
+import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from checks_access import generate, idem
 from checks_releases import op
 from stack import (
+    COMPOSE,
     CONSOLE,
     FIXTURE,
     MODEL,
+    STACK,
+    WORK,
     WORKBENCH,
+    Fail,
     Session,
     State,
     compose,
@@ -31,7 +39,10 @@ from stack import (
 
 RESTORE_CONSOLE = "http://console-restore.localhost:8082"
 RESTORE_PORTFOLIO = "http://portfolio-restore.localhost:8082"
-BACKUP = "/var/lib/middleware/backups/e2e"
+# recovery.sh names sets by UTC stamp; a fixed one keeps reruns idempotent.
+STAMP = "20000101T000000Z"
+BACKUP = f"/var/lib/middleware/backups/{STAMP}"
+BASH = shutil.which("bash") or "bash"
 
 
 def _total() -> int:
@@ -194,41 +205,41 @@ def _exec(*cmd: str, timeout: int = 600) -> str:
     return compose("exec", "-T", "middleware", *cmd, timeout=timeout)
 
 
+def _recovery(*args: str) -> str:
+    """deploy/host/recovery.sh against the local stack, as the host runs it (bash 4 or later)."""
+    root = WORK / "recovery-root"
+    (root / "state").mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "MW_ROOT": str(root), "MW_COMPOSE": " ".join(COMPOSE), "MW_LOCK_HELD": "1"}
+    cmd = [BASH, str(STACK / "deploy/host/recovery.sh"), *args]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env, check=False)  # noqa: S603 - fixed script
+    if p.returncode != 0:
+        raise Fail(f"recovery.sh {args[0]} exited {p.returncode}: {(p.stderr or p.stdout).strip()[-600:]}")
+    return p.stdout
+
+
 def ac11(st: State) -> dict[str, Any]:
     ev = st["_ev"]
-    _exec("sh", "-c", f"rm -rf {BACKUP} && mkdir -p /var/lib/middleware/backups")
-    ev["backup"] = _exec("middleware", "backup", BACKUP).strip().splitlines()[-1].replace(BACKUP, "<set>")
-    ev["verify"] = "verified" if "verified" in _exec("middleware", "verify-backup", BACKUP) else "FAILED"
+    # recovery.sh refuses to overwrite a set or an isolated copy, so clear the previous run's.
+    compose("--profile", "e2e", "rm", "-sf", "middleware-restore", check=False)
+    _exec("rm", "-rf", BACKUP, "/var/lib/middleware/restore")
+    psql("postgres", "DROP DATABASE IF EXISTS mw_restore")
+    out = _recovery("set", BACKUP).splitlines()
+    ev["backup"] = next((ln for ln in out if ln.startswith("recovery set /")), "FAILED").replace(BACKUP, "<set>")
+    ev["verify"] = "verified" if any(ln.startswith("recovery set verified") for ln in out) else "FAILED"
     expect(ev["verify"] == "verified", "verify-backup did not verify")
     manifest = json.loads(_exec("cat", f"{BACKUP}/recovery-manifest.json"))
     ev["manifest"] = {k: manifest.get(k) for k in ("snapshot_at", "migration_version")}
-    ev["manifest"]["active"] = manifest.get("active") or manifest.get("active_releases")
+    ev["manifest"]["active"] = manifest.get("active")
 
-    # Restore into an isolated database and artifacts directory, per RECOVERY.md.
-    compose("--profile", "e2e", "rm", "-sf", "middleware-restore", check=False)
-    psql("postgres", "DROP DATABASE IF EXISTS mw_restore")
-    psql("postgres", "CREATE DATABASE mw_restore OWNER mw_control")
-    psql("mw_restore", "CREATE EXTENSION IF NOT EXISTS vector")  # untrusted: the superuser creates it, as initdb does
-    # RECOVERY.md step 2, verbatim: the superuser added pgvector above; restore as mw_control.
-    _exec(
-        "pg_restore",
-        "--no-owner",
-        "--no-comments",
-        "--exit-on-error",
-        "--dbname=postgres://mw_control@postgres:5432/mw_restore",
-        f"{BACKUP}/control.dump",
-    )
-    psql(
-        "mw_restore",
-        "DELETE FROM sessions; DELETE FROM login_flows; DELETE FROM preview_tokens; "
-        "DELETE FROM preview_access; UPDATE resources SET enabled = false WHERE kind = 'model';",
-    )
-    _exec(
-        "sh",
-        "-c",
-        "rm -rf /var/lib/middleware/restore && mkdir -p /var/lib/middleware/restore/artifacts "
-        f"/var/lib/middleware/restore/staging && tar -xf {BACKUP}/artifacts.tar -C /var/lib/middleware/restore/artifacts",
-    )
+    # docs/RECOVERY.md: one command restores into mw_restore and data/restore, holds paid
+    # resources, and checks the copy against the manifest.
+    out = _recovery("restore", STAMP).splitlines()
+    state = dict(ln.removeprefix("state ").split("=", 1) for ln in out if ln.startswith("state "))
+    expect(state.get("database") == "mw_restore", f"restore reported {state}")
+    ev["restore"] = {
+        "checked": next((ln.split("checked: ", 1)[1] for ln in out if "checked: " in ln), None),
+        "reenable": Path(state["reenable"]).read_text().strip(),
+    }
     before = _total()
     compose("up", "-d", "--no-deps", "middleware-restore", profile=True)
     wait_http(f"{RESTORE_CONSOLE}/readyz", seconds=90)

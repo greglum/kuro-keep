@@ -116,31 +116,12 @@ pub async fn connect(kernel: &Kernel, cfg: &SqlConfig, max: u32) -> Result<Pool,
         tracing::error!("SQL Server resource refused: experimental_sqlserver is off");
         ApiError::with_message(Code::Unavailable, why)
     })?;
-    let l = &kernel.config.limits;
-    let secret = database_ref::resolve(&cfg.database_url, kernel)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = e, "resource credential unavailable");
-            ApiError::new(Code::Unavailable)
-        })?;
-    let acquire = Duration::from_secs(l.resource_pool_acquire_secs);
-    let invalid = || ApiError::internal("resource database URL is invalid");
+    let acquire = Duration::from_secs(kernel.config.limits.resource_pool_acquire_secs);
     Ok(match cfg.engine {
-        Engine::Postgres => {
-            let opts: PgConnectOptions = secret.expose().parse().map_err(|_| invalid())?;
-            if opts.get_socket().is_none() {
-                host::check_host(opts.get_host(), opts.get_port()).await?;
-            }
-            Pool::Postgres(
-                PgPoolOptions::new()
-                    .max_connections(max)
-                    .acquire_timeout(acquire)
-                    .idle_timeout(Duration::from_secs(300))
-                    .connect_lazy_with(opts.disable_statement_logging()),
-            )
-        }
+        Engine::Postgres => Pool::Postgres(pg_pool(kernel, &cfg.database_url, max).await?),
         Engine::Mysql => {
-            let opts: MySqlConnectOptions = secret.expose().parse().map_err(|_| invalid())?;
+            let secret = credential(kernel, &cfg.database_url).await?;
+            let opts: MySqlConnectOptions = secret.expose().parse().map_err(|_| invalid_url())?;
             if opts.get_socket().is_none() {
                 host::check_host(opts.get_host(), opts.get_port()).await?;
             }
@@ -153,10 +134,43 @@ pub async fn connect(kernel: &Kernel, cfg: &SqlConfig, max: u32) -> Result<Pool,
             )
         }
         Engine::Sqlserver => {
+            let secret = credential(kernel, &cfg.database_url).await?;
             let config = mssql_pool::parse(secret.expose())?;
             Pool::Sqlserver(mssql_pool::Pool::new(config, max, acquire))
         }
     })
+}
+
+/// A lazy PostgreSQL pool for a SQL resource or a pgvector store, after the same host check.
+/// A Unix socket is not a network address and is allowed.
+pub async fn pg_pool(kernel: &Kernel, url: &kernel::secret::SecretRef, max: u32) -> Result<PgPool, ApiError> {
+    let secret = credential(kernel, url).await?;
+    let opts: PgConnectOptions = secret.expose().parse().map_err(|_| invalid_url())?;
+    if opts.get_socket().is_none() {
+        host::check_host(opts.get_host(), opts.get_port()).await?;
+    }
+    Ok(PgPoolOptions::new()
+        .max_connections(max)
+        .acquire_timeout(Duration::from_secs(
+            kernel.config.limits.resource_pool_acquire_secs,
+        ))
+        .idle_timeout(Duration::from_secs(300))
+        .connect_lazy_with(opts.disable_statement_logging()))
+}
+
+async fn credential(
+    kernel: &Kernel,
+    url: &kernel::secret::SecretRef,
+) -> Result<kernel::secret::Secret, ApiError> {
+    database_ref::resolve(url, kernel).await.map_err(|e| {
+        tracing::error!(error = e, "resource credential unavailable");
+        ApiError::new(Code::Unavailable)
+    })
+}
+
+/// The parse error can echo the URL, so the answer is a fixed message.
+fn invalid_url() -> ApiError {
+    ApiError::internal("resource database URL is invalid")
 }
 
 /// Run one named operation on its engine.

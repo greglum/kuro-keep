@@ -8,10 +8,7 @@ use std::{
 };
 
 use kernel::{ApiError, Kernel};
-use sqlx::{
-    PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::PgPool;
 use tokio::sync::Semaphore;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -157,7 +154,7 @@ impl Shared {
             slots: Arc::new(Semaphore::new(slots)),
             tracker: TaskTracker::new(),
             shutdown: CancellationToken::new(),
-            stall: Duration::from_secs(2),
+            stall: l.stream_stall,
             kernel,
         })
     }
@@ -197,7 +194,10 @@ impl Shared {
                 crate::sql::connect(&self.kernel, c, self.kernel.config.limits.resource_pool_max).await?,
             ),
             ResourceConfig::Vector(c) => match c.pgvector() {
-                Some((url, _)) => Client::Pool(pool(&self.kernel, url).await?),
+                Some((url, _)) => Client::Pool(
+                    crate::sql::pg_pool(&self.kernel, url, self.kernel.config.limits.resource_pool_max)
+                        .await?,
+                ),
                 None => return Err(ApiError::internal("a store vector resource has no pool")),
             },
             ResourceConfig::Model(_) => {
@@ -243,21 +243,21 @@ impl Shared {
 
     /// Cache a client built outside the lock and return the one to use. When a racing build
     /// already cached one for the same wire (always, for a pool), the first stays and the new
-    /// one is dropped (a pool is closed); a model client built for a different wire replaces it.
-    /// A client built under an older `generation` is returned without being cached. Superseded
-    /// revisions and pools past the cap are closed once their connections return.
+    /// one is dropped; a model client built for a different wire replaces it. A client built
+    /// under an older `generation` is returned without being cached. Superseded revisions and
+    /// pools past the cap are dropped (see [`Self::retire`]) and close once their connections return.
     fn store(&self, key: (String, i32), generation: u64, client: Client, wire: Option<Wire>) -> Client {
         let (kept, dropped) = self.lock().put(key, generation, client, wire);
-        for c in dropped {
-            self.close(c);
-        }
+        drop(dropped);
         kept
     }
 
     /// Drop cached clients for a resource after disable, revision or an edit of its
     /// connection, and bump its generation so a build already under way is not cached. In-flight
     /// work keeps its own handle and finishes within its deadline; a pool's connections close when its
-    /// last handle drops.
+    /// last handle drops. The cache drops its handles rather than calling a pool's `close()`, which
+    /// refuses every later acquire at once and would fail a request that took the pool before
+    /// eviction and acquires after it (a vector search acquires after its paid embedding).
     pub fn retire(&self, resource: &str) {
         let retired: Vec<Client> = {
             let mut cache = self.lock();
@@ -269,48 +269,12 @@ impl Shared {
                 .map(|(c, _, _)| c)
                 .collect()
         };
-        for client in retired {
-            self.close(client);
-        }
-    }
-
-    /// Let go of the cache's handle. A pool's `close()` refuses every later acquire at once, which
-    /// would fail a request that took the pool before eviction and acquires after it (a vector
-    /// search acquires after its paid embedding). Dropping the handle instead lets in-flight work
-    /// finish; the pool's connections close when its last handle drops.
-    fn close(&self, client: Client) {
-        drop(client);
+        drop(retired);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.clients.lock().unwrap_or_else(|p| p.into_inner())
     }
-}
-
-/// A vector (pgvector) pool. Its host gets the same check as a SQL PostgreSQL pool: a network
-/// host is resolved and refused if any address is link-local, reserved and so on; a Unix socket
-/// is not a network address and is allowed. The URL and any parse error stay out of logs.
-async fn pool(kernel: &Kernel, url: &kernel::secret::SecretRef) -> Result<PgPool, ApiError> {
-    let l = &kernel.config.limits;
-    let secret = crate::sql::database_ref::resolve(url, kernel)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = e, "resource credential unavailable");
-            ApiError::new(kernel::Code::Unavailable)
-        })?;
-    // The parse error can echo the URL, so answer with a fixed message instead.
-    let opts: PgConnectOptions = secret
-        .expose()
-        .parse()
-        .map_err(|_| ApiError::internal("resource database URL is invalid"))?;
-    if opts.get_socket().is_none() {
-        crate::sql::host::check_host(opts.get_host(), opts.get_port()).await?;
-    }
-    Ok(PgPoolOptions::new()
-        .max_connections(l.resource_pool_max)
-        .acquire_timeout(Duration::from_secs(l.resource_pool_acquire_secs))
-        .idle_timeout(Duration::from_secs(300))
-        .connect_lazy_with(opts))
 }
 
 /// A loggable description of a database error: the SQLSTATE or the error kind, never the
@@ -335,7 +299,7 @@ mod tests {
 
     fn pool() -> Client {
         Client::Pool(
-            PgPoolOptions::new()
+            sqlx::postgres::PgPoolOptions::new()
                 .connect_lazy("postgres://unused@127.0.0.1:1/x")
                 .expect("lazy pool"),
         )

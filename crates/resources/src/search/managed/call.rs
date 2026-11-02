@@ -58,9 +58,8 @@ async fn with_header(c: &Call<'_>, url: &url::Url, body: &Value) -> Result<reqwe
     let (http, header) = auth::connect(&c.wire.auth, c.wire.reach, c.timeout, c.secrets_dir)
         .await
         .map_err(|_| Failure::NotSent("search credential unavailable"))?;
-    Ok(auth::post(&http, url.as_str(), header.as_ref(), body)
-        .map_err(|_| Failure::NotSent("search request not built"))?
-        .timeout(c.timeout))
+    auth::post(&http, url.as_str(), header.as_ref(), body)
+        .map_err(|_| Failure::NotSent("search request not built"))
 }
 
 /// Send, refuse a non-success status (its body is never read: it can echo the query), and read

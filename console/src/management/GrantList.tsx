@@ -25,11 +25,8 @@ interface CorpusRow {
   granted_at?: string;
 }
 
-type Kind = GrantType | 'corpus';
-
 interface Row {
   key: string;
-  kind: Kind;
   who: string;
   whoIsApp: boolean;
   can: string;
@@ -37,15 +34,6 @@ interface Row {
   path: string;
   body: Record<string, unknown>;
 }
-
-const KINDS: { id: Kind | 'all'; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'user_app', label: 'App access' },
-  { id: 'app_resource', label: 'App resources' },
-  { id: 'user_resource', label: 'Person resources' },
-  { id: 'corpus', label: 'Corpora' },
-  { id: 'publisher', label: 'Publishers' },
-];
 
 const TYPES: GrantType[] = ['user_app', 'app_resource', 'user_resource', 'publisher'];
 
@@ -72,8 +60,6 @@ export function GrantList({ options, version }: { options: Options; version: num
   useEffect(() => {
     if (version > 0) reload();
   }, [version, reload]);
-  const [filter, setFilter] = useState<Kind | 'all'>('all');
-  const [query, setQuery] = useState('');
   const [confirm, setConfirm] = useState<Row | null>(null);
   const [remove, runRemove, resetRemove] = useAction(
     (row: Row) => request<unknown>(row.path, { method: 'DELETE', body: row.body }),
@@ -105,7 +91,6 @@ export function GrantList({ options, version }: { options: Options; version: num
       const isApp = g.type === 'app_resource';
       return {
         key: `g${i}`,
-        kind: g.type,
         who: isApp ? appName(g.app_id) : person(g.principal_id),
         whoIsApp: isApp,
         can,
@@ -123,7 +108,6 @@ export function GrantList({ options, version }: { options: Options; version: num
         c.type === 'document' ? `see document ${c.document} in ${c.corpus}` : `search ${c.corpus} in ${resName(c.resource)}`;
       return {
         key: `c${i}`,
-        kind: 'corpus',
         who: c.app ? appName(c.app) : person(c.principal),
         whoIsApp: c.type === 'app',
         can,
@@ -139,55 +123,22 @@ export function GrantList({ options, version }: { options: Options; version: num
       <Show load={list} label="Loading grants" retry={reload}>
         {(data) => {
           const all = rows(data);
-          const q = query.trim().toLowerCase();
-          const shown = all.filter(
-            (r) => (filter === 'all' || r.kind === filter) && (!q || `${r.who} ${r.can}`.toLowerCase().includes(q)),
-          );
           return (
             <>
-              <div class="toolbar">
-                <div class="chips" role="group" aria-label="Show grants of one kind">
-                  {KINDS.map((k) => {
-                    const n = k.id === 'all' ? all.length : all.filter((r) => r.kind === k.id).length;
-                    return (
-                      <button
-                        key={k.id}
-                        type="button"
-                        class="chip"
-                        aria-pressed={filter === k.id}
-                        onClick={() => setFilter(k.id)}
-                      >
-                        {k.label} <span class="chip-count">{n}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-                <label class="search">
-                  <span class="visually-hidden">Find a grant</span>
-                  <input
-                    type="search"
-                    placeholder="Find a person, app or resource"
-                    value={query}
-                    onInput={(e) => setQuery(e.currentTarget.value)}
-                  />
-                </label>
-              </div>
               {data.partial && (
-                <p class="notice notice-warn">
-                  Not every grant is shown: the console reads at most 10,000 grants of each kind.
-                </p>
+                <p class="notice notice-warn">Not every grant is shown: the console reads at most 10,000 grants of each kind.</p>
               )}
               {remove.status === 'ok' && (
                 <ActionStatus state={remove} success={() => <p>Removed. The next request that needs it is refused.</p>} />
               )}
-              {shown.length === 0 ? (
+              {all.length === 0 ? (
                 <Empty>
-                  <p>{all.length === 0 ? 'No grants yet. Use the form above to add the first one.' : 'No grants match.'}</p>
+                  <p>No grants yet. Use the form above to add the first one.</p>
                 </Empty>
               ) : (
                 <DataTable
                   label="Grants table"
-                  rows={shown}
+                  rows={all}
                   rowKey={(r) => r.key}
                   columns={[
                     {

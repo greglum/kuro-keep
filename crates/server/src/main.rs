@@ -39,8 +39,9 @@ async fn main() {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let config_path = take_flag(&mut args, "--config")
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (config_flag, args) = cli::split_flag(&args, "--config").unwrap_or_else(|e| fail(e));
+    let config_path = config_flag
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("MIDDLEWARE_CONFIG").map(PathBuf::from));
     let Some(command) = args.first().cloned() else {
@@ -79,13 +80,6 @@ async fn run(kernel: Kernel, migrator: &Migrator, command: &str, args: &[String]
     }
 }
 
-fn take_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
-    let i = args.iter().position(|a| a == flag)?;
-    let value = args.get(i + 1).cloned();
-    args.drain(i..(i + 2).min(args.len()));
-    value
-}
-
 fn fail(e: impl std::fmt::Display) -> ! {
     tracing::error!(error = %e, "command failed");
     eprintln!("error: {e}");
@@ -122,7 +116,9 @@ pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle), String> {
             access::session_layer,
         ))
         .layer(middleware::from_fn_with_state(
-            std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_concurrent_requests)),
+            std::sync::Arc::new(tokio::sync::Semaphore::new(
+                kernel::config::MAX_CONCURRENT_REQUESTS,
+            )),
             admission::limit,
         ))
         .layer(middleware::from_fn_with_state(
@@ -245,7 +241,7 @@ async fn migrate(db: &PgPool, migrator: &Migrator, bound: Option<Duration>) -> R
         None => run.await.map_err(|e| e.to_string()),
         Some(bound) => tokio::time::timeout(bound, run)
             .await
-            .map_err(|_| format!("migrations did not finish within {} seconds", bound.as_secs()))?
+            .map_err(|_| format!("migrations did not finish within {bound:?}"))?
             .map_err(|e| e.to_string()),
     };
     sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout; RESET client_connection_check_interval")
@@ -343,10 +339,10 @@ mod tests {
         drop_tables(&url).await;
         let db = PgPool::connect(&url).await.unwrap();
 
-        let slow = migrator("_mw_test_bound_slow", &["SELECT pg_sleep(0.5)"; 4]);
+        let slow = migrator("_mw_test_bound_slow", &["SELECT pg_sleep(0.1)"; 4]);
         let started = std::time::Instant::now();
-        let result = migrate(&db, &slow, Some(Duration::from_secs(1))).await;
-        assert_eq!(result, Err("migrations did not finish within 1 seconds".into()));
+        let result = migrate(&db, &slow, Some(Duration::from_millis(200))).await;
+        assert_eq!(result, Err("migrations did not finish within 200ms".into()));
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "{:?}",

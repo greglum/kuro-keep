@@ -124,19 +124,11 @@ pub async fn app_info(
     // connection those revisions name, in one read.
     let mut listed = Vec::new();
     for mut row in granted_resources(&mut conn, &app.app_id, principal.id).await? {
-        let config = if CONFIGURED
-            .iter()
-            .any(|op| row.operations.iter().any(|o| o == op.as_str()))
-        {
-            // A stored revision that fails a save rule (logged) leaves this resource out of the
-            // listing; calls to it still fail closed. Database errors answer.
-            let Some(config) = decode_revision(&mut conn, &mut row).await? else {
-                tracing::warn!(resource = %row.id, revision = row.revision, "resource left out of the app listing");
-                continue;
-            };
-            Some(config)
-        } else {
-            None
+        // A stored revision that fails a save rule (logged) leaves this resource out of the
+        // listing; calls to it still fail closed. Database errors answer.
+        let Some(config) = decode_revision(&mut conn, &mut row).await? else {
+            tracing::warn!(resource = %row.id, revision = row.revision, "resource left out of the app listing");
+            continue;
         };
         listed.push((row, config));
     }
@@ -163,10 +155,8 @@ pub async fn app_info(
         .into_iter()
         .filter(|op| granted(*op))
         .collect();
-        if (granted(Operation::SqlQuery) || !model_ops.is_empty())
-            && let Some(config) = &config
-        {
-            match config {
+        if granted(Operation::SqlQuery) || !model_ops.is_empty() {
+            match &config {
                 ResourceConfig::Sql(cfg) if granted(Operation::SqlQuery) => {
                     entry["sql_operations"] = cfg.operations.iter().map(sql_operation_view).collect();
                 }
@@ -196,26 +186,23 @@ pub async fn app_info(
             }
         }
         if granted(Operation::VectorSearch) || granted(Operation::SearchQuery) {
-            let Some(config) = &config else {
-                continue;
-            };
-            if let ResourceConfig::Vector(v) = config
+            if let ResourceConfig::Vector(v) = &config
                 && granted(Operation::SearchQuery)
             {
                 // The adapter is the connection's protocol; a missing row leaves the resource out.
-                let adapter = match &v.connection {
+                let protocol = match &v.connection {
                     Some(c) => match connections.get(c) {
-                        Some(row) => crate::search::view::adapter(row.protocol),
+                        Some(row) => Some(row.protocol),
                         None => {
                             tracing::warn!(resource = %id, revision, "resource left out of the app listing");
                             continue;
                         }
                     },
-                    None => "pgvector",
+                    None => None,
                 };
-                entry["capabilities"] = crate::search::view::matrix(v, adapter, &state.kernel.config.limits);
+                entry["capabilities"] = crate::search::view::matrix(v, protocol, &state.kernel.config.limits);
             }
-            entry["corpora"] = crate::search::view::corpora(&state, &id, revision, config, &corpora)
+            entry["corpora"] = crate::search::view::corpora(&state, &id, revision, &config, &corpora)
                 .await
                 .into();
         }
@@ -235,17 +222,8 @@ pub async fn app_info(
     ))
 }
 
-/// Operations whose listing entry reads the resource's stored revision.
-const CONFIGURED: [Operation; 6] = [
-    Operation::SqlQuery,
-    Operation::ModelGenerate,
-    Operation::ModelEmbed,
-    Operation::ModelDecide,
-    Operation::VectorSearch,
-    Operation::SearchQuery,
-];
-
-/// A resource this user may call through this app: its granted operations, the stored config of
+/// A resource this user may call through this app: its granted operations (never empty: the
+/// grants are inner-joined), the stored config of
 /// its current revision (`None` when that row is missing), and the corpora granted to both.
 #[derive(sqlx::FromRow)]
 struct GrantedResource {
@@ -304,13 +282,13 @@ async fn decode_revision(
 /// Every connection the listed model and vector configs name, by id, in one read.
 async fn load_connections(
     conn: &mut sqlx::PgConnection,
-    listed: &[(GrantedResource, Option<ResourceConfig>)],
+    listed: &[(GrantedResource, ResourceConfig)],
 ) -> ApiResult<HashMap<String, crate::connection::Row>> {
     let ids: Vec<&str> = listed
         .iter()
         .filter_map(|(_, config)| match config {
-            Some(ResourceConfig::Model(m)) => m.connection.as_deref(),
-            Some(ResourceConfig::Vector(v)) => v.connection.as_deref(),
+            ResourceConfig::Model(m) => m.connection.as_deref(),
+            ResourceConfig::Vector(v) => v.connection.as_deref(),
             _ => None,
         })
         .collect();

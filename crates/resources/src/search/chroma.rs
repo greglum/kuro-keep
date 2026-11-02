@@ -9,50 +9,10 @@
 
 use serde_json::{Value, json};
 
-use super::{
-    Hit,
-    filter::{Checked, Op},
-    hit_check,
-    store::Plan,
-};
+use super::{Hit, hit_check, pinecone::filter, store::Plan};
 
 const DEFAULT_TENANT: &str = "default_tenant";
 const DEFAULT_DATABASE: &str = "default_database";
-
-fn condition(t: &Checked) -> Value {
-    let op = match t.op {
-        Op::Eq => "$eq",
-        Op::In => "$in",
-        Op::Gt => "$gt",
-        Op::Gte => "$gte",
-        Op::Lt => "$lt",
-        Op::Lte => "$lte",
-    };
-    let value = if t.op == Op::In {
-        json!(t.values)
-    } else {
-        t.value().clone()
-    };
-    json!({ (t.key.clone()): { op: value } })
-}
-
-fn where_of(p: &Plan<'_>) -> Option<Value> {
-    let mut all: Vec<Value> = p.terms.iter().map(condition).collect();
-    if let Some((field, public, ids)) = p.visibility() {
-        let open = json!({ field: { "$eq": public } });
-        all.push(if ids.is_empty() {
-            open
-        } else {
-            let doc = &p.corpus.fields.document;
-            json!({ "$or": [open, { doc: { "$in": ids } }] })
-        });
-    }
-    match all.len() {
-        0 => None,
-        1 => all.pop(),
-        _ => Some(json!({ "$and": all })),
-    }
-}
 
 pub fn request(p: &Plan<'_>) -> (Vec<String>, Value) {
     let c = p.corpus;
@@ -61,7 +21,7 @@ pub fn request(p: &Plan<'_>) -> (Vec<String>, Value) {
         "n_results": p.k,
         "include": ["documents", "metadatas", "distances"],
     });
-    if let Some(w) = where_of(p) {
+    if let Some(w) = filter(p) {
         body["where"] = w;
     }
     let path = [

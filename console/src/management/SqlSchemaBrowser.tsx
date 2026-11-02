@@ -1,8 +1,7 @@
 /**
  * Tables and views the resource login can see: `GET /admin/resources/{id}/schema` (docs/SQL.md).
  * Each load runs a bounded query on the database, so it starts only when the panel opens. SQL
- * Server lists the write permissions the login holds as warnings, shown before the tables. With
- * `onInsert`, a column name is a button that types it into the statement last edited.
+ * Server lists the write permissions the login holds as warnings, shown before the tables.
  */
 import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
@@ -30,27 +29,12 @@ interface SchemaAnswer {
   warnings: string[];
 }
 
-export interface InsertTarget {
-  /** The operation whose statement receives the name, for the button's accessible name. */
-  label: string;
-  insert: (text: string) => void;
-}
-
-export function SqlSchemaBrowser({
-  resourceId,
-  revision,
-  target,
-}: {
-  resourceId: string;
-  revision: number;
-  /** Where a picked column name goes; absent until a statement has been edited. */
-  target?: InsertTarget | null;
-}) {
+export function SqlSchemaBrowser({ resourceId, revision }: { resourceId: string; revision: number }) {
   const [opened, setOpened] = useState(false);
   return (
     <details class="corpora" onToggle={(e) => e.currentTarget.open && setOpened(true)}>
       <summary>Schema (revision {revision})</summary>
-      {opened && <SchemaLoaded key={`${resourceId}-${revision}`} resourceId={resourceId} target={target ?? null} />}
+      {opened && <SchemaLoaded key={`${resourceId}-${revision}`} resourceId={resourceId} />}
     </details>
   );
 }
@@ -58,7 +42,7 @@ export function SqlSchemaBrowser({
 const matches = (t: SchemaTable, q: string) =>
   t.name.toLowerCase().includes(q) || t.columns.some((c) => c.name.toLowerCase().includes(q));
 
-function SchemaLoaded({ resourceId, target }: { resourceId: string; target: InsertTarget | null }) {
+function SchemaLoaded({ resourceId }: { resourceId: string }) {
   const [load, reload] = useLoad(`schema-${resourceId}`, (signal) =>
     request<SchemaAnswer>(`/admin/resources/${encodeURIComponent(resourceId)}/schema`, { signal }),
   );
@@ -113,9 +97,6 @@ function SchemaLoaded({ resourceId, target }: { resourceId: string; target: Inse
                     : `${shown.length} of ${s.tables.length} shown`}
                 </p>
               </div>
-              {target === null && s.tables.length > 0 && (
-                <p class="small">Click in a statement, then pick a column here to insert its name.</p>
-              )}
               {s.tables.length === 0 ? (
                 <Empty>
                   <p>
@@ -145,19 +126,7 @@ function SchemaLoaded({ resourceId, target }: { resourceId: string; target: Inse
                             {
                               label: 'Column',
                               head: true,
-                              cell: (c) =>
-                                target ? (
-                                  <button
-                                    type="button"
-                                    class="button button-small button-quiet"
-                                    onClick={() => target.insert(c.name)}
-                                  >
-                                    <code>{c.name}</code>
-                                    <span class="visually-hidden"> (insert into the statement of {target.label})</span>
-                                  </button>
-                                ) : (
-                                  <code>{c.name}</code>
-                                ),
+                              cell: (c) => <code>{c.name}</code>,
                             },
                             { label: 'Type', cell: (c) => <code>{c.type}</code> },
                             { label: 'Null', cell: (c) => (c.nullable ? 'Nullable' : 'Not null') },

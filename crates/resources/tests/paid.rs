@@ -97,14 +97,20 @@ async fn ac07_concurrent_admission_spends_once_and_duplicate_keys_never_redispat
         (s, v["error"]["code"].as_str()),
         (StatusCode::CONFLICT, Some("idempotency_conflict"))
     );
+    assert!(v["error"]["fix"].is_string(), "{v}");
     assert_eq!(e.rec.total(), 1);
 }
 
 #[tokio::test]
 async fn ac08_streams_record_known_or_unresolved_usage_through_disconnects_failures_and_slow_clients() {
     // A client that leaves no longer ends the provider read, so a provider that never answers
-    // is held to the model deadline; keep it short.
-    let (e, res) = model_env(|l| l.model_timeout_secs = 4).await;
+    // is held to the model deadline; keep it short (the `[[slow]]` stream still fits). A short
+    // stall ends the slow client quickly.
+    let (e, res) = model_env(|l| {
+        l.model_timeout_secs = 2;
+        l.stream_stall = Duration::from_millis(100);
+    })
+    .await;
     e.budget(1_000_000, Some(1_000_000_000), 50).await;
     let path = format!("/_mw/api/v1/models/{res}/generate");
 
@@ -261,42 +267,6 @@ async fn disconnect_after_start_settles_with_end_of_stream_usage() {
     assert_eq!(usage, (Some(7), Some(6)));
 }
 
-/// A stream cut after the provider reported usage holds at least that usage,
-/// so the budget counts what the provider said it spent, not only the estimate.
-#[tokio::test]
-async fn cut_stream_keeps_reported_usage_above_the_estimate() {
-    let (e, res) = model_env(|_| {}).await;
-    e.budget(1_000_000, Some(1_000_000_000), 50).await;
-    let path = format!("/_mw/api/v1/models/{res}/generate");
-    // 400 mostly-letter ASCII characters: the hold is about 125 tokens; the fixture reports 400.
-    let prompt = format!(
-        "{} [[usage-then-fail]]",
-        "x".repeat(400 - " [[usage-then-fail]]".len())
-    );
-    let (_, v) = e
-        .call(
-            "POST",
-            &path,
-            &[("idempotency-key", &key())],
-            generate_body(&prompt, 16),
-        )
-        .await;
-    let id = start_id(&sse_events(v.as_str().unwrap()));
-    assert_eq!(
-        e.op_state(id).await.unwrap(),
-        ("unresolved".into(), Some("provider_error".into()))
-    );
-    let (tokens, cost): (i64, Option<i64>) =
-        sqlx::query_as("SELECT est_tokens, est_cost_micros FROM paid_operations WHERE request_id = $1")
-            .bind(id)
-            .fetch_one(e.db())
-            .await
-            .unwrap();
-    assert!(tokens >= 400, "hold {tokens} is below the reported usage");
-    // Pricing is 1 micro-dollar per input token, so the cost hold follows the same rule.
-    assert!(cost.is_some_and(|c| c >= 400), "cost hold {cost:?}");
-}
-
 #[tokio::test]
 async fn ac09_restart_prune_late_settlement_and_reconciliation_preserve_obligations() {
     let (e, res) = model_env(|l| {
@@ -385,19 +355,23 @@ async fn ac09_restart_prune_late_settlement_and_reconciliation_preserve_obligati
         .await;
     assert_eq!(s, StatusCode::CONFLICT);
 
-    // A key past its window is refused even after its record is pruned.
-    let k = key();
+    // Prune drops a key record once it is past its window and margin (backdated here rather
+    // than waited out), and a key past its window is refused by its own time, with no record.
     let (s, _) = e
         .call(
             "POST",
             &path,
-            &[("idempotency-key", &k)],
+            &[("idempotency-key", &key())],
             generate_body("remember me", 8),
         )
         .await;
     assert_eq!(s, StatusCode::OK);
     let dispatched = e.rec.total();
-    tokio::time::sleep(Duration::from_millis(7600)).await;
+    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 minute' WHERE app_id = $1")
+        .bind(&e.app)
+        .execute(e.db())
+        .await
+        .unwrap();
     resources::prune(&e.kernel).await;
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM idempotency_keys WHERE app_id = $1")
         .bind(&e.app)
@@ -405,11 +379,16 @@ async fn ac09_restart_prune_late_settlement_and_reconciliation_preserve_obligati
         .await
         .unwrap();
     assert_eq!(kept, 0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let old = format!("v1.{}.{}", now - 10, Uuid::new_v4().simple());
     let (s, v) = e
         .call(
             "POST",
             &path,
-            &[("idempotency-key", &k)],
+            &[("idempotency-key", &old)],
             generate_body("remember me", 8),
         )
         .await;

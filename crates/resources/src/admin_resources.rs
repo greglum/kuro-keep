@@ -19,23 +19,25 @@ use crate::{
     state::{Client, State},
 };
 
+/// A page of resources or connections.
 #[derive(Deserialize)]
 pub struct ListQuery {
-    limit: Option<i64>,
-    cursor: Option<String>,
+    pub(crate) limit: Option<i64>,
+    pub(crate) cursor: Option<String>,
 }
 
-/// Audit a refused mutation outside the rolled-back transaction.
-async fn refused(
+/// Audit a refused admin mutation (resource, connection or corpus grant) outside the
+/// rolled-back transaction, with only its error code.
+pub(crate) async fn refused(
     db: &PgPool,
     actor: Uuid,
     action: &str,
-    target: &str,
+    target: (&str, &str),
     ctx: &RequestCtx,
     e: ApiError,
 ) -> ApiError {
     let detail = json!({ "code": e.code.as_str() });
-    audit::refused(db, actor, ctx.id, action, ("resource", target), detail).await;
+    audit::refused(db, actor, ctx.id, action, target, detail).await;
     e
 }
 
@@ -114,7 +116,7 @@ pub struct CreateBody {
     enabled: bool,
 }
 
-fn yes() -> bool {
+pub(crate) fn yes() -> bool {
     true
 }
 
@@ -166,7 +168,7 @@ pub async fn create(
     .await;
     match result {
         Ok(v) => Ok(Json(v)),
-        Err(e) => Err(refused(db, actor, "resource.create", &b.id, &ctx, e).await),
+        Err(e) => Err(refused(db, actor, "resource.create", ("resource", &b.id), &ctx, e).await),
     }
 }
 
@@ -219,7 +221,7 @@ pub async fn patch(
             state.retire(&id);
             Ok(Json(v))
         }
-        Err(e) => Err(refused(db, actor, "resource.update", &id, &ctx, e).await),
+        Err(e) => Err(refused(db, actor, "resource.update", ("resource", &id), &ctx, e).await),
     }
 }
 
@@ -280,7 +282,7 @@ pub async fn revise(
             state.retire(&id);
             Ok(Json(v))
         }
-        Err(e) => Err(refused(db, actor, "resource.revise", &id, &ctx, e).await),
+        Err(e) => Err(refused(db, actor, "resource.revise", ("resource", &id), &ctx, e).await),
     }
 }
 

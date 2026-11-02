@@ -12,30 +12,23 @@ use super::{
     Hit,
     filter::{Checked, Op},
     hit_check,
-    store::Plan,
+    store::{self, Plan},
 };
 
 /// The API version every request pins (latest stable on 2026-10-30, docs/SEARCH-STORES.md).
 pub const API_VERSION: &str = "2026-07";
 
 fn condition(t: &Checked) -> Value {
-    let op = match t.op {
-        Op::Eq => "$eq",
-        Op::In => "$in",
-        Op::Gt => "$gt",
-        Op::Gte => "$gte",
-        Op::Lt => "$lt",
-        Op::Lte => "$lte",
-    };
     let value = if t.op == Op::In {
         json!(t.values)
     } else {
         t.value().clone()
     };
-    json!({ (t.key.clone()): { op: value } })
+    json!({ (t.key.clone()): { format!("${}", t.op.as_str()): value } })
 }
 
-fn filter(p: &Plan<'_>) -> Option<Value> {
+/// The `$op` filter Pinecone and Chroma share (Chroma calls it `where`).
+pub(super) fn filter(p: &Plan<'_>) -> Option<Value> {
     let mut all: Vec<Value> = p.terms.iter().map(condition).collect();
     if let Some((field, public, ids)) = p.visibility() {
         let open = json!({ field: { "$eq": public } });
@@ -68,15 +61,12 @@ pub fn request(p: &Plan<'_>) -> (Vec<String>, Value) {
 }
 
 pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
-    let matches = v["matches"].as_array().ok_or("pinecone answer has no matches")?;
-    matches
-        .iter()
-        .take(p.k as usize)
-        .map(|m| {
-            let score = m["score"].as_f64().ok_or("pinecone match has no score")?;
-            hit_check::hit(&m["metadata"], None, score, p, hit_check::Keys::Literal)
-        })
-        .collect()
+    store::hits_at(
+        v,
+        ("/matches", "/score", "/metadata"),
+        hit_check::Keys::Literal,
+        p,
+    )
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use super::{
     Hit,
     filter::{Checked, Op},
     hit_check,
-    store::Plan,
+    store::{self, Plan},
 };
 
 fn condition(t: &Checked) -> Value {
@@ -51,17 +51,12 @@ pub fn request(p: &Plan<'_>) -> (Vec<String>, Value) {
 }
 
 pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
-    let points = v["result"]["points"]
-        .as_array()
-        .ok_or("qdrant answer has no result.points")?;
-    points
-        .iter()
-        .take(p.k as usize)
-        .map(|pt| {
-            let score = pt["score"].as_f64().ok_or("qdrant point has no score")?;
-            hit_check::hit(&pt["payload"], None, score, p, hit_check::Keys::Path)
-        })
-        .collect()
+    store::hits_at(
+        v,
+        ("/result/points", "/score", "/payload"),
+        hit_check::Keys::Path,
+        p,
+    )
 }
 
 #[cfg(test)]

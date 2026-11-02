@@ -1,30 +1,20 @@
 /**
  * Create a SQL resource or a new revision of one, as a form over the config in docs/SQL.md:
- * engine, connection reference, schema, limits and named operations. A JSON view edits the same
- * config as text. On a saved resource the schema browser sits beside the statements, and the dry
- * run tries the settings in the form before they are saved. The connection is a reference the
+ * engine, connection reference, schema, limits and named operations. On a saved resource the schema
+ * browser sits beside the statements, and the dry run tries the settings in the form before they
+ * are saved. The connection is a reference the
  * server resolves; the console never sees the secret, and a blank field keeps the current one.
  */
-import { useEffect, useState } from 'preact/hooks';
+import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Resource } from '../lib/types.ts';
 import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps } from '../components/State.tsx';
 import type { ParamField } from '../app/SqlPanel.tsx';
-import {
-  ENGINES,
-  ENGINE_IDS,
-  configOf,
-  draftFromConfig,
-  draftOf,
-  parseSettings,
-  sqlSettings,
-  type Engine,
-  type SqlDraft,
-} from './sqlConfig.ts';
-import { SqlOperationsEditor, sqlFieldId, type SqlCursor } from './SqlOperationsEditor.tsx';
+import { ENGINES, ENGINE_IDS, draftOf, sqlSettings, type Engine, type SqlDraft } from './sqlConfig.ts';
+import { SqlOperationsEditor } from './SqlOperationsEditor.tsx';
 import { SqlSchemaBrowser } from './SqlSchemaBrowser.tsx';
-import { SqlDryRun, savedOperations, type TryOperation } from './SqlDryRun.tsx';
+import { SqlDryRun, type TryOperation } from './SqlDryRun.tsx';
 import { SubmitButton } from '../components/Controls.tsx';
 
 function tryOperations(d: SqlDraft): TryOperation[] {
@@ -54,11 +44,8 @@ export function SqlResourceForm({
   const formId = existing ? `rev-${existing.id}` : 'new-sql';
   const current = existing ? credentialsOf(existing).find(([k]) => k === 'database_url')?.[1] : undefined;
   const [draft, setDraft] = useState<SqlDraft>(() => draftOf(existing));
-  const [json, setJson] = useState<string | null>(null);
   const [dbRef, setDbRef] = useState('');
   const [problem, setProblem] = useState('');
-  const [cursor, setCursor] = useState<SqlCursor | null>(null);
-  const [caret, setCaret] = useState<{ key: string; at: number } | null>(null);
   const [tryKey, setTryKey] = useState<string | undefined>(undefined);
   const [state, run] = useAction(
     (body: Record<string, unknown>) => {
@@ -67,51 +54,12 @@ export function SqlResourceForm({
     },
     (r) => onDone(r.current_revision),
   );
-  useEffect(() => {
-    if (!caret) return;
-    const el = document.getElementById(sqlFieldId(formId, caret.key));
-    if (el instanceof HTMLTextAreaElement) {
-      el.focus();
-      el.setSelectionRange(caret.at, caret.at);
-    }
-  }, [caret, formId]);
 
   const set = (patch: Partial<SqlDraft>) => setDraft((d) => ({ ...d, ...patch }));
   const info = ENGINES[draft.engine];
 
   /** The config to save or try, with the connection reference, or why it cannot be sent. */
-  const build = () => sqlSettings(draft, json, dbRef, current?.ref);
-
-  const toggleJson = () => {
-    if (json === null) {
-      setJson(JSON.stringify(configOf(draft), null, 2));
-      setProblem('');
-      return;
-    }
-    const p = parseSettings(json);
-    if ('problem' in p) return setProblem(p.problem);
-    setDraft(draftFromConfig(p.config));
-    setJson(null);
-    setProblem('');
-  };
-
-  const insert = (text: string) => {
-    const c = cursor;
-    if (!c) return;
-    setDraft((d) => ({
-      ...d,
-      operations: d.operations.map((o) =>
-        o.key === c.key ? { ...o, sql: o.sql.slice(0, c.start) + text + o.sql.slice(c.end) } : o,
-      ),
-    }));
-    const at = c.start + text.length;
-    setCursor({ key: c.key, start: at, end: at });
-    setCaret({ key: c.key, at });
-  };
-  const cursorOp = cursor ? draft.operations.find((o) => o.key === cursor.key) : undefined;
-
-  const jsonOps = json === null ? null : parseSettings(json);
-  const operations = jsonOps === null ? tryOperations(draft) : 'config' in jsonOps ? savedOperations(jsonOps.config) : [];
+  const build = () => sqlSettings(draft, dbRef, current?.ref);
 
   return (
     <>
@@ -151,33 +99,31 @@ export function SqlResourceForm({
             </label>
           </div>
         )}
-        {json === null && (
-          <div class="form-grid-2">
-            <label class="field">
-              <span>Engine</span>
-              <select value={draft.engine} onChange={(e) => set({ engine: e.currentTarget.value as Engine })}>
-                {ENGINE_IDS.map((id) => (
-                  <option key={id} value={id}>
-                    {ENGINES[id].label}
-                  </option>
-                ))}
-              </select>
-              <small>Placeholders: {info.placeholder}</small>
-            </label>
-            <label class="field">
-              <span>Schema</span>
-              <input
-                value={draft.schema}
-                required
-                pattern="[a-z_][a-z0-9_]{0,62}"
-                autocomplete="off"
-                spellcheck={false}
-                onInput={(e) => set({ schema: e.currentTarget.value })}
-              />
-              <small>{info.schema} A lowercase identifier.</small>
-            </label>
-          </div>
-        )}
+        <div class="form-grid-2">
+          <label class="field">
+            <span>Engine</span>
+            <select value={draft.engine} onChange={(e) => set({ engine: e.currentTarget.value as Engine })}>
+              {ENGINE_IDS.map((id) => (
+                <option key={id} value={id}>
+                  {ENGINES[id].label}
+                </option>
+              ))}
+            </select>
+            <small>Placeholders: {info.placeholder}</small>
+          </label>
+          <label class="field">
+            <span>Schema</span>
+            <input
+              value={draft.schema}
+              required
+              pattern="[a-z_][a-z0-9_]{0,62}"
+              autocomplete="off"
+              spellcheck={false}
+              onInput={(e) => set({ schema: e.currentTarget.value })}
+            />
+            <small>{info.schema} A lowercase identifier.</small>
+          </label>
+        </div>
         <label class="field">
           <span>Database connection{existing ? ' (optional)' : ''}</span>
           <input
@@ -199,90 +145,57 @@ export function SqlResourceForm({
             )}
           </small>
         </label>
-        {json === null && (
-          <fieldset class="field">
-            <legend>Limits (optional)</legend>
-            <div class="form-grid">
-              <label class="field">
-                <span>Rows</span>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={draft.max_rows}
-                  onInput={(e) => set({ max_rows: e.currentTarget.value })}
-                />
-              </label>
-              <label class="field">
-                <span>Bytes</span>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={draft.max_bytes}
-                  onInput={(e) => set({ max_bytes: e.currentTarget.value })}
-                />
-              </label>
-              <label class="field">
-                <span>Time (ms)</span>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={draft.timeout_ms}
-                  onInput={(e) => set({ timeout_ms: e.currentTarget.value })}
-                />
-              </label>
-            </div>
-            <small>Blank uses the deployment limit; a value above it is capped.</small>
-          </fieldset>
-        )}
-        <div class="form-actions">
-          <button type="button" class="button button-small button-quiet" onClick={toggleJson}>
-            {json === null ? 'Edit as JSON' : 'Back to the form'}
-          </button>
-        </div>
-        {json === null ? (
-          <>
-            {existing && (
-              <SqlSchemaBrowser
-                resourceId={existing.id}
-                revision={existing.current_revision}
-                target={cursor ? { label: cursorOp?.name || 'the statement last edited', insert } : null}
+        <fieldset class="field">
+          <legend>Limits (optional)</legend>
+          <div class="form-grid">
+            <label class="field">
+              <span>Rows</span>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                value={draft.max_rows}
+                onInput={(e) => set({ max_rows: e.currentTarget.value })}
               />
-            )}
-            <SqlOperationsEditor
-              idBase={formId}
-              engine={draft.engine}
-              operations={draft.operations}
-              onChange={(ops) => set({ operations: ops })}
-              onCursor={setCursor}
-              {...(existing
-                ? {
-                    onTry: (key: string) => {
-                      setTryKey(key);
-                      requestAnimationFrame(() => document.getElementById(`${formId}-try-op`)?.focus());
-                    },
-                  }
-                : {})}
-            />
-          </>
-        ) : (
-          <label class="field">
-            <span>Settings (JSON)</span>
-            <textarea
-              class="code-input"
-              rows={14}
-              spellcheck={false}
-              value={json}
-              onInput={(e) => setJson(e.currentTarget.value)}
-            />
-            <small>
-              The whole config except the connection, which stays in its own field. Fields the form does not know are dropped when
-              you go back to it.
-            </small>
-          </label>
-        )}
+            </label>
+            <label class="field">
+              <span>Bytes</span>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                value={draft.max_bytes}
+                onInput={(e) => set({ max_bytes: e.currentTarget.value })}
+              />
+            </label>
+            <label class="field">
+              <span>Time (ms)</span>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                value={draft.timeout_ms}
+                onInput={(e) => set({ timeout_ms: e.currentTarget.value })}
+              />
+            </label>
+          </div>
+          <small>Blank uses the deployment limit; a value above it is capped.</small>
+        </fieldset>
+        {existing && <SqlSchemaBrowser resourceId={existing.id} revision={existing.current_revision} />}
+        <SqlOperationsEditor
+          idBase={formId}
+          engine={draft.engine}
+          operations={draft.operations}
+          onChange={(ops) => set({ operations: ops })}
+          {...(existing
+            ? {
+                onTry: (key: string) => {
+                  setTryKey(key);
+                  requestAnimationFrame(() => document.getElementById(`${formId}-try-op`)?.focus());
+                },
+              }
+            : {})}
+        />
         {problem && (
           <p id={`${formId}-problem`} class="field-error" role="alert">
             {problem}
@@ -309,7 +222,7 @@ export function SqlResourceForm({
           <SqlDryRun
             resourceId={existing.id}
             idBase={`${formId}-try`}
-            operations={operations}
+            operations={tryOperations(draft)}
             {...(tryKey ? { selected: tryKey } : {})}
             onSelect={setTryKey}
             proposed={build}

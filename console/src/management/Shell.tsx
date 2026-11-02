@@ -23,7 +23,6 @@ import { OverviewView } from './Overview.tsx';
 import { AppsView } from './AppsView.tsx';
 import { ResourcesView } from './ResourcesView.tsx';
 import { AccessView } from './AccessView.tsx';
-import { WorkbenchView } from './WorkbenchView.tsx';
 import { OperationsView } from './OperationsView.tsx';
 
 const PRODUCT = 'Middleware console';
@@ -36,7 +35,6 @@ const VIEWS = [
   { id: 'access', label: 'Access', operatorOnly: true },
   { id: 'resources', label: 'Resources', operatorOnly: true },
   { id: 'operations', label: 'Operations', operatorOnly: true },
-  { id: 'workbench', label: 'Workbench', operatorOnly: true },
 ] as const;
 
 /** Read once per page load: whether a 401 means a session ended here (see takeEndedSession). */
@@ -89,6 +87,8 @@ export function ManagementShell() {
   const viewId = allowed.some((v) => v.id === route[0]) ? (route[0] as string) : fallback;
   const rest = route.slice(1);
   const name = session.principal.display_name || session.principal.subject || 'Signed in';
+  // The Workbench is an ordinary app on its own origin; operators get a way there.
+  const workbench = session.is_operator ? runtime().workbench : null;
 
   return (
     <>
@@ -103,6 +103,11 @@ export function ManagementShell() {
             {name}
           </span>
           <span class="who-role">{session.is_operator ? 'Operator' : 'Publisher'}</span>
+          {workbench && (
+            <a class="button button-quiet button-small" href={workbench.url} target="_blank" rel="noopener noreferrer">
+              Workbench<span class="visually-hidden"> (opens in a new tab)</span>
+            </a>
+          )}
           <button type="button" class="button button-quiet button-small" onClick={() => void signOut()}>
             Sign out
           </button>
@@ -113,7 +118,6 @@ export function ManagementShell() {
         {viewId === 'apps' && <AppsView me={session} route={rest} />}
         {viewId === 'resources' && <ResourcesView route={rest} />}
         {viewId === 'access' && <AccessView route={rest} />}
-        {viewId === 'workbench' && <WorkbenchView />}
         {viewId === 'operations' && <OperationsView route={rest} />}
       </main>
     </>

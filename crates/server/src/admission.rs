@@ -1,4 +1,4 @@
-//! Global in-flight cap (`limits.max_concurrent_requests`). Past it, new requests are refused with
+//! Global in-flight cap (`kernel::config::MAX_CONCURRENT_REQUESTS`). Past it, new requests are refused with
 //! `503 overloaded` instead of queueing without bound. The permit covers producing the response
 //! head; streamed bodies are bounded by their own owners and by the connection's write stall
 //! limit (`write_stall`).

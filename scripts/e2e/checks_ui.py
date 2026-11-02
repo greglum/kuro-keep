@@ -126,6 +126,7 @@ def ac14(st: State) -> dict[str, Any]:
             "cookies": cookies_for(o),
             "directUrl": direct,
             "app": PORTFOLIO_APP,
+            "release": PORTFOLIO_RELEASE,
             "apiOrigins": API_ORIGINS,
         }
     )
@@ -194,7 +195,7 @@ def ac12(st: State) -> dict[str, Any]:
         ("app-detail", f"#/apps/{PORTFOLIO_APP}"),
         ("resources", "#/resources"),
         ("access", "#/access"),
-        ("workbench-view", "#/workbench"),
+        ("overview", "#/overview"),
         ("audit", "#/operations/audit"),
         ("unresolved-empty", "#/operations/unresolved"),
     ]

@@ -15,7 +15,7 @@ use common::{
 use serde_json::{Value, json};
 
 /// `model_timeout_secs` below: the provider read timeout and the request deadline.
-const MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn budget_env_tune(l: &mut kernel::config::Limits) {
     l.model_timeout_secs = MODEL_TIMEOUT.as_secs();

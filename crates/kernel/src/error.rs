@@ -150,11 +150,8 @@ impl ApiError {
 
     pub fn with_message(code: Code, message: impl Into<String>) -> Self {
         Self {
-            code,
             message: Some(message.into()),
-            request_id: None,
-            field: None,
-            fix: None,
+            ..Self::new(code)
         }
     }
 

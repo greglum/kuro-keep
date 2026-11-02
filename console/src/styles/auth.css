@@ -79,9 +79,6 @@
 .page-intro p {
   margin: 0;
 }
-.page-cta {
-  margin-bottom: var(--stack-y);
-}
 .back {
   display: inline-flex;
   align-items: center;

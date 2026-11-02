@@ -35,7 +35,7 @@ pub fn session_cookie(config: &Config, token: &str) -> HeaderValue {
         config,
         config.cookie_name(SESSION_COOKIE),
         token,
-        config.limits.session_ttl_secs,
+        kernel::config::SESSION_TTL_SECS,
     )
 }
 
@@ -44,16 +44,11 @@ pub fn clear_session_cookie(config: &Config) -> HeaderValue {
     host_cookie(config, config.cookie_name(SESSION_COOKIE), "", 0)
 }
 
+/// A cookie's value; an empty value counts as absent.
 pub(crate) fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(k, _)| *k == name)
-        .map(|(_, v)| v.to_owned())
+    kernel::context::cookie(headers, name)
         .filter(|v| !v.is_empty())
+        .map(str::to_owned)
 }
 
 /// Create a session row and return `(cookie_token, csrf_token)`. Only the token's SHA-256 is
@@ -67,12 +62,11 @@ pub async fn create_session(
     host: &str,
 ) -> Result<(String, String), ApiError> {
     let mut conn = kernel.db.acquire().await?;
-    insert_session(&mut conn, &kernel.config, principal_id, kind, app_id, host).await
+    insert_session(&mut conn, principal_id, kind, app_id, host).await
 }
 
 pub(crate) async fn insert_session(
     conn: &mut sqlx::PgConnection,
-    config: &Config,
     principal_id: Uuid,
     kind: SessionKind,
     app_id: Option<&str>,
@@ -80,7 +74,7 @@ pub(crate) async fn insert_session(
 ) -> Result<(String, String), ApiError> {
     let token = random_token();
     let csrf = random_token();
-    let ttl = i64::try_from(config.limits.session_ttl_secs).unwrap_or(i64::MAX);
+    let ttl = kernel::config::SESSION_TTL_SECS as i64;
     sqlx::query(
         "INSERT INTO sessions (id, token_hash, principal_id, kind, app_id, host, csrf_token, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))",

@@ -16,7 +16,7 @@ use crate::search::{
     Hit,
     filter::{Checked, Op},
     hit_check,
-    store::Plan,
+    store::{self, Plan},
 };
 
 /// The API version a new connection stores (the latest stable on 2026-10-30).
@@ -122,14 +122,7 @@ pub(super) fn request(c: &Call<'_>) -> Result<(url::Url, Value), &'static str> {
 }
 
 pub fn hits(v: &Value, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
-    let docs = v["value"].as_array().ok_or("azure answer has no value")?;
-    docs.iter()
-        .take(p.k as usize)
-        .map(|d| {
-            let score = d["@search.score"].as_f64().ok_or("azure result has no score")?;
-            hit_check::hit(d, None, score, p, hit_check::Keys::Literal)
-        })
-        .collect()
+    store::hits_at(v, ("/value", "/@search.score", ""), hit_check::Keys::Literal, p)
 }
 
 #[cfg(test)]

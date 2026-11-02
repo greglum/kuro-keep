@@ -152,14 +152,15 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
     let chars: usize = parsed.inputs.iter().map(|s| s.chars().count()).sum();
     let limits = &state.kernel.config.limits;
     if parsed.inputs.is_empty()
-        || parsed.inputs.len() > limits.model_max_items
+        || parsed.inputs.len() > kernel::config::MODEL_MAX_ITEMS
         || chars > limits.model_max_input_chars
     {
         return Err(ApiError::validation("too many inputs or too much input")
             .field("/inputs")
             .fix(format!(
                 "Send 1 to {} inputs within {} characters in all.",
-                limits.model_max_items, limits.model_max_input_chars
+                kernel::config::MODEL_MAX_ITEMS,
+                limits.model_max_input_chars
             )));
     }
     let spec = Spec {

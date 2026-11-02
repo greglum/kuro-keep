@@ -27,9 +27,8 @@ use call::{PREPARE_MAX, parse, prepare, read, url_with, with_service_source};
 use std::time::Duration;
 
 use axum::response::Response;
-use kernel::{ApiError, ApiResult, Code, sha256_hex};
+use kernel::{ApiError, ApiResult, Code};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -145,7 +144,8 @@ pub(super) struct Ready {
     pub k: u32,
     /// The operator's fixed filter first, then the app's terms.
     pub terms: Vec<Checked>,
-    pub filter_key: Vec<(String, &'static str, Vec<Value>)>,
+    /// The request's idempotency input hash.
+    pub input_hash: String,
     pub restricted: Vec<String>,
     pub wire: StoreWire,
     pub corpus: Box<StoreCorpus>,
@@ -229,15 +229,6 @@ pub(super) async fn run(
             .field("/query")
             .fix(format!("Send a query of 1-{max} characters.")));
     }
-    let input_hash = sha256_hex(format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        ask.op.as_str(),
-        ask.resource,
-        r.corpus.id,
-        r.k,
-        json!(r.filter_key),
-        r.query
-    ));
     let mut tx = db.begin().await?;
     let reservation = Reserve {
         request_id: ask.ctx.id,
@@ -247,7 +238,7 @@ pub(super) async fn run(
         revision: r.revision,
         operation: ask.op.as_str(),
         key: &r.key,
-        request_hash: request_hash(&r.key, ask.op.as_str(), &input_hash, ask.resource, r.revision),
+        request_hash: request_hash(&r.key, ask.op.as_str(), &r.input_hash, ask.resource, r.revision),
         est_tokens: 0,
         pricing: None,
         est_output: 0,

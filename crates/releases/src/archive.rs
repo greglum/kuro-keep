@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// Tar bytes allowed per entry beyond its file data: the header block plus a long name or PAX
-/// record within `upload_max_path_len`.
+/// record within `UPLOAD_MAX_PATH_LEN`.
 const HEADER_ALLOWANCE: u64 = 1536;
 /// End-of-archive blocks and record padding.
 const TRAILER_ALLOWANCE: u64 = 64 * 1024;
@@ -393,12 +393,6 @@ mod tests {
         let got = extract(&archive, &dest, "app", &limits);
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(got, Err(ExtractError::Write(_))));
-        // A full disk during extraction is `storage_pressure`, as for the staging file.
-        let full = ExtractError::Write(std::io::Error::from(std::io::ErrorKind::StorageFull));
-        assert!(matches!(
-            full.into_failure(None, "d"),
-            crate::upload::Failure::Internal(e) if e.code == kernel::Code::StoragePressure
-        ));
     }
 
     #[test]

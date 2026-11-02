@@ -2,7 +2,7 @@
 //! every boundary the engine itself sees, whitespace or not, so `[a]DELETE` and `'x'EXEC` each
 //! yield the keyword as its own `Word`; where engines may disagree (`1DELETE`, `0xKILL`, a
 //! control or non-ASCII character) it refuses instead. The save-time rules (`statement.rs`,
-//! `refused.rs`) run on these tokens, and the console mirrors them in `sqlLexer.ts`.
+//! `refused.rs`) run on these tokens.
 //!
 //! Engine rules (docs/SQL-STATEMENTS.md):
 //! - Comments (`--`, `/*`, and `#` on MySQL) are refused anywhere outside quotes, and an unclosed

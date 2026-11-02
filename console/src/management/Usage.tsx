@@ -12,8 +12,9 @@ import { Section } from '../components/Page.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { SubmitButton } from '../components/Controls.tsx';
+import { budgetBody } from './accountingBody.ts';
 
-export const tokensUsed = (r: UsageRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
+const tokensUsed = (r: UsageRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
 
 /** The larger of the token and cost shares of the allowance, or null with no limit. */
 export function share(r: UsageRow): number | null {
@@ -140,13 +141,7 @@ function BudgetForm({ row, onDone, onCancel }: { row: UsageRow; onDone: () => vo
       class="form form-grid-2"
       onSubmit={(e) => {
         e.preventDefault();
-        const f = new FormData(e.currentTarget);
-        const cost = String(f.get('cost') ?? '').trim();
-        void run({
-          token_limit: Number(f.get('token_limit')),
-          cost_limit_micros: cost === '' ? null : Math.round(Number(cost) * 1_000_000),
-          max_concurrent: Number(f.get('max_concurrent')),
-        });
+        void run(budgetBody(new FormData(e.currentTarget)));
       }}
     >
       <label class="field">

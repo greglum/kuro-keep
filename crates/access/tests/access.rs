@@ -196,17 +196,11 @@ async fn non_operators_are_refused_until_promoted() {
     let user = e.login(&e.mgmt, "user-1").await;
     let me = e.get(&e.mgmt, "/api/v1/me", &user.cookie).await;
     assert_eq!(me.body["is_operator"], false);
-    for path in [
-        "/api/v1/admin/apps",
-        "/api/v1/admin/principals",
-        "/api/v1/admin/audit",
-        "/api/v1/admin/grants?type=user_app",
-    ] {
-        let r = e.get(&e.mgmt, path, &user.cookie).await;
-        assert_eq!((r.status, r.code()), (403, "forbidden"), "{path}");
-        // Extractor refusals carry the request id from the request's scope.
-        assert!(r.body["error"]["request_id"].is_string(), "{path}");
-    }
+    // Every admin route's refusal is checked in server/tests/admin_operator_wiring.rs.
+    let r = e.get(&e.mgmt, "/api/v1/admin/apps", &user.cookie).await;
+    assert_eq!((r.status, r.code()), (403, "forbidden"));
+    // Extractor refusals carry the request id from the request's scope.
+    assert!(r.body["error"]["request_id"].is_string());
     // Operator status is read per request, so promotion applies to the existing session.
     let id = me.body["principal"]["id"].as_str().expect("id").to_owned();
     let r = e

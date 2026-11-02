@@ -14,11 +14,11 @@ use tokio::sync::mpsc;
 
 type Chunk = Result<Bytes, std::io::Error>;
 
-/// One idle second; the whole-body deadline is three (the compressed limit at 1 MiB/s).
+/// One idle second; the whole-body deadline is two (the compressed limit at 1 MiB/s).
 async fn small_limits(app: &str) -> Env {
     env_with(&[(app, "public")], |l| {
         l.request_timeout_secs = 1;
-        l.upload_compressed_bytes = 3 << 20;
+        l.upload_compressed_bytes = 2 << 20;
     })
     .await
 }
@@ -96,7 +96,7 @@ async fn a_body_still_trickling_at_the_deadline_is_rejected() {
         }
     };
     let (reply, ()) = ended(async { tokio::join!(upload, feed) }).await;
-    rejected_then_reuploads(&e, &app, &reply, "the upload took longer than 3 seconds").await;
+    rejected_then_reuploads(&e, &app, &reply, "the upload took longer than 2 seconds").await;
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! Scaffolding the HTTP doubles share: a request recorder, serving a router in the background,
-//! and reading a listen address from the command line. The doubles reach it as `super::serve`,
-//! so a crate that includes a double with `#[path]` (the resources tests) includes this file
-//! beside it. It uses only axum and tokio.
+//! a streamed response, and reading a listen address from the command line. The doubles reach
+//! it as `super::serve`, so a crate that includes a double with `#[path]` (the resources tests)
+//! includes this file beside it. It uses only axum, tokio and futures.
 
 // Each double uses part of this file; the tests read what the binary does not.
 #![allow(dead_code)]
@@ -11,7 +11,13 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-use axum::Router;
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use tokio::sync::mpsc;
 
 /// Every request a double received, in arrival order.
 pub struct Recorder<T> {
@@ -55,6 +61,19 @@ pub async fn serve(addr: SocketAddr, app: Router) -> Result<SocketAddr, String> 
         let _ = axum::serve(listener, app).await;
     });
     Ok(bound)
+}
+
+/// A streamed `200` of `content_type` carrying what `rx` receives until its sender drops.
+pub fn stream(content_type: &'static str, rx: mpsc::Receiver<Bytes>) -> Response {
+    let body = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|b| (Ok::<_, std::convert::Infallible>(b), rx))
+    });
+    Response::builder()
+        .header("content-type", content_type)
+        .body(Body::from_stream(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// The address after `flag` in `args` (such as `--listen 127.0.0.1:9092`), else `default`.

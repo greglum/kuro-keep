@@ -1,10 +1,8 @@
 /**
- * The SQL resource config as the operator edits it (docs/SQL.md), and the save-time rules the
- * server applies in `crates/resources/src/sql/statement.rs`, mirrored so a mistake shows while
- * typing. The server stays the authority: its denied words and statement shapes are left to it.
+ * The SQL resource config as the operator edits it (docs/SQL.md). The server checks each statement
+ * on save (`crates/resources/src/sql/statement.rs`) and its refusal shows as is.
  */
 import type { Resource } from '../lib/types.ts';
-import { lex } from './sqlLexer.ts';
 import { withDatabaseRef } from './resourceConfig.ts';
 
 export type Engine = 'postgres' | 'mysql' | 'sqlserver';
@@ -118,8 +116,8 @@ const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const num = (v: unknown) => (typeof v === 'number' ? String(v) : '');
 const TYPES = new Set<unknown>(['text', 'int', 'bool', 'date']);
 
-/** A draft from a stored (or hand-written) config. Unknown fields are dropped. */
-export function draftFromConfig(raw: unknown): SqlDraft {
+/** A draft from a stored config. Unknown fields are dropped. */
+function draftFromConfig(raw: unknown): SqlDraft {
   const c = rec(raw);
   const e = c['engine'];
   const ops = Array.isArray(c['operations']) ? c['operations'] : [];
@@ -169,7 +167,7 @@ function putNum(out: Record<string, unknown>, key: string, text: string) {
 }
 
 /** The config the server takes, without `database_url` (the form adds the reference). */
-export function configOf(d: SqlDraft): Record<string, unknown> {
+function configOf(d: SqlDraft): Record<string, unknown> {
   const out: Record<string, unknown> = { engine: d.engine, schema: d.schema.trim() };
   putNum(out, 'max_rows', d.max_rows);
   putNum(out, 'max_bytes', d.max_bytes);
@@ -193,99 +191,11 @@ export function configOf(d: SqlDraft): Record<string, unknown> {
   return out;
 }
 
-/* Placeholder counting and the start rule on the server's tokens (sqlLexer.ts). */
-
-/** Parameters a statement uses: the highest $n or @Pn, or the count of MySQL ? (0 when refused). */
-export function placeholdersUsed(engine: Engine, sql: string): number {
-  const lexed = lex(engine, sql);
-  if ('problem' in lexed) return 0;
-  const ns = lexed.tokens.flatMap((t) => (t.kind === 'placeholder' ? [t.n] : []));
-  return engine === 'mysql' ? ns.length : Math.max(0, ...ns);
-}
-
-/** The server's limit on one statement, in UTF-8 bytes (MAX_STATEMENT_BYTES in
- *  crates/resources/src/sql/statement.rs; a test there compares the two). */
-export const MAX_STATEMENT_BYTES = 10000;
-const utf8 = new TextEncoder();
-
-/** Data-changing words the server refuses anywhere in a PostgreSQL or MySQL statement. */
-const WRITES = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
-
-const IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
-export const isIdent = (s: string) => IDENT.test(s);
-
-/** Problems with one operation's statement, in the server's order. */
-export function statementProblem(engine: Engine, op: OperationDraft): string | null {
-  const sql = op.sql;
-  if (sql.trim() === '' || utf8.encode(sql).length > MAX_STATEMENT_BYTES || sql.includes(';'))
-    return 'Write one statement, without ;, up to 10,000 bytes.';
-  const lexed = lex(engine, sql);
-  if ('problem' in lexed) return lexed.problem;
-  const used = placeholdersUsed(engine, sql);
-  if (used !== op.params.length)
-    return `Uses ${used} ${ENGINES[engine].placeholder.split(',')[0]} placeholder${used === 1 ? '' : 's'} but declares ${op.params.length} parameter${op.params.length === 1 ? '' : 's'}.`;
-  const starts = engine === 'postgres' ? ['SELECT', 'WITH', 'TABLE', 'VALUES'] : ['SELECT', 'WITH'];
-  const first = lexed.tokens.find((t) => !(t.kind === 'punct' && t.text === '('));
-  if (first?.kind !== 'word' || !starts.includes(first.text))
-    return `A ${ENGINES[engine].label} statement must start with ${starts.join(', ')}.`;
-  // SQL Server refuses these as reserved keywords on the server.
-  const write = engine === 'sqlserver' ? undefined : lexed.tokens.find((t) => t.kind === 'word' && WRITES.has(t.text));
-  if (write && 'text' in write)
-    return `${write.text} is not allowed in a ${ENGINES[engine].label} operation; quote a column of that name.`;
-  return null;
-}
-
-/** The first problem the server would refuse the draft for, or null. */
-export function draftProblem(d: SqlDraft): string | null {
-  if (!isIdent(d.schema.trim())) return 'Schema must be a lowercase identifier (a-z, 0-9, _).';
-  if (d.operations.length === 0) return 'Add at least one operation.';
-  const names = new Set<string>();
-  for (const [i, o] of d.operations.entries()) {
-    const name = o.name.trim();
-    const label = name || `Operation ${i + 1}`;
-    if (!isIdent(name) || names.has(name)) return `${label}: the name must be a lowercase identifier, used once.`;
-    names.add(name);
-    const s = statementProblem(d.engine, o);
-    if (s) return `${label}: ${s}`;
-    const pnames = new Set<string>();
-    for (const p of o.params) {
-      const pn = p.name.trim();
-      if (!isIdent(pn) || pnames.has(pn)) return `${label}: parameter names must be lowercase identifiers, each used once.`;
-      pnames.add(pn);
-      const len = Number(p.max_len);
-      if (p.type === 'text' && !(Number.isInteger(len) && len >= 1 && len <= 10_000))
-        return `${label}: text parameter ${pn} needs a maximum length from 1 to 10,000.`;
-    }
-  }
-  return null;
-}
-
 export type Settings = { config: Record<string, unknown> } | { problem: string };
 
-/** Settings typed in the JSON view, when they are an object. */
-export function parseSettings(text: string): Settings {
-  try {
-    const v: unknown = JSON.parse(text);
-    if (v && typeof v === 'object' && !Array.isArray(v)) return { config: v as Record<string, unknown> };
-  } catch {
-    // Reported below.
-  }
-  return { problem: 'Settings must be a valid JSON object.' };
-}
-
-/** The config to save or try: from the form, or from the JSON view when `json` is set, with the
- * database reference typed or kept. */
-export function sqlSettings(d: SqlDraft, json: string | null, dbRef: string, currentRef: string | undefined): Settings {
-  let config: Record<string, unknown>;
-  if (json === null) {
-    const p = draftProblem(d);
-    if (p) return { problem: p };
-    config = configOf(d);
-  } else {
-    const p = parseSettings(json);
-    if ('problem' in p) return p;
-    config = { ...p.config };
-  }
+/** The config to save or try, with the database reference typed or kept. */
+export function sqlSettings(d: SqlDraft, dbRef: string, currentRef: string | undefined): Settings {
+  const config = configOf(d);
   const problem = withDatabaseRef(config, dbRef, currentRef);
   return problem ? { problem } : { config };
 }

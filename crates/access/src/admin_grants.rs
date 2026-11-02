@@ -12,25 +12,9 @@ use kernel::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::AccessState;
-
-/// Whether the principal publishes releases for the app.
-pub async fn is_publisher(
-    conn: &mut PgConnection,
-    principal_id: Uuid,
-    app_id: &str,
-) -> Result<bool, ApiError> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM app_publishers WHERE principal_id = $1 AND app_id = $2)",
-    )
-    .bind(principal_id)
-    .bind(app_id)
-    .fetch_one(&mut *conn)
-    .await?)
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,18 +163,15 @@ async fn change(
     insert: bool,
 ) -> ApiResult<bool> {
     let action = if insert { "grant.create" } else { "grant.delete" };
+    // Audited outside the transaction, which a refusal drops.
+    let refused = async |kind: &str, reason: &str| {
+        let detail = json!({ "reason": reason });
+        audit::refused(&st.kernel.db, actor, ctx.id, action, ("grant", kind), detail).await;
+    };
     let grant = match Grant::parse(spec) {
         Ok(g) => g,
         Err(m) => {
-            audit::refused(
-                &st.kernel.db,
-                actor,
-                ctx.id,
-                action,
-                ("grant", &spec.kind),
-                json!({ "reason": "validation_failed" }),
-            )
-            .await;
+            refused(&spec.kind, "validation_failed").await;
             return Err(ApiError::validation(m));
         }
     };
@@ -210,15 +191,7 @@ async fn change(
         };
         if let Some(err) = refusal {
             drop(tx);
-            audit::refused(
-                &st.kernel.db,
-                actor,
-                ctx.id,
-                action,
-                ("grant", grant.type_name()),
-                json!({ "reason": err.code.as_str() }),
-            )
-            .await;
+            refused(grant.type_name(), err.code.as_str()).await;
             return Err(err);
         }
     }
@@ -230,15 +203,7 @@ async fn change(
                 .is_some_and(|d| d.is_foreign_key_violation()) =>
         {
             drop(tx);
-            audit::refused(
-                &st.kernel.db,
-                actor,
-                ctx.id,
-                action,
-                ("grant", grant.type_name()),
-                json!({ "reason": "not_found" }),
-            )
-            .await;
+            refused(grant.type_name(), "not_found").await;
             return Err(ApiError::with_message(
                 Code::NotFound,
                 "Principal, app or resource not found.",

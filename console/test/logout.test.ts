@@ -91,85 +91,88 @@ const cases = [
   },
 ];
 
-// These fixtures import the real client. No request leaves this process.
-for (const mode of ['management', 'app']) {
-  for (const scenario of cases) {
-    test(`${mode}: ${scenario.name}`, async (t) => {
-      const apiBase = mode === 'app' ? '/_mw/api/v1' : '/api/v1';
-      const logout = mode === 'app' ? '/_mw/auth/logout' : '/auth/logout';
-      const session = `${apiBase}${mode === 'app' ? '/app' : '/me'}`;
-      const calls = [];
-      let reloads = 0;
-      const assigned = [];
-      let cleared = 0;
-      t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
-        calls.push({ url, options });
-        assert.equal(options.credentials, 'same-origin');
-        if (url === session) {
-          assert.equal(options.method ?? 'GET', 'GET');
-          return scenario.refresh();
-        }
-        assert.equal(url, logout);
-        assert.equal(options.method, 'POST');
-        assert.equal(
-          new Headers(options.headers).get('x-csrf-token'),
-          calls.length === 1 ? 'stale' : 'fresh',
-        );
-        return calls.length === 1 ? scenario.first() : scenario.retry();
-      });
-      const oldLocation = Object.getOwnPropertyDescriptor(
-        globalThis,
-        'location',
+// These fixtures import the real client. No request leaves this process. App mode changes only
+// the logout and session URLs, and the stale-token recovery reaches both.
+const runs = [
+  ...cases.map((scenario) => ['management', scenario]),
+  ['app', cases[0]],
+];
+for (const [mode, scenario] of runs) {
+  test(`${mode}: ${scenario.name}`, async (t) => {
+    const apiBase = mode === 'app' ? '/_mw/api/v1' : '/api/v1';
+    const logout = mode === 'app' ? '/_mw/auth/logout' : '/auth/logout';
+    const session = `${apiBase}${mode === 'app' ? '/app' : '/me'}`;
+    const calls = [];
+    let reloads = 0;
+    const assigned = [];
+    let cleared = 0;
+    t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+      calls.push({ url, options });
+      assert.equal(options.credentials, 'same-origin');
+      if (url === session) {
+        assert.equal(options.method ?? 'GET', 'GET');
+        return scenario.refresh();
+      }
+      assert.equal(url, logout);
+      assert.equal(options.method, 'POST');
+      assert.equal(
+        new Headers(options.headers).get('x-csrf-token'),
+        calls.length === 1 ? 'stale' : 'fresh',
       );
-      const oldStorage = Object.getOwnPropertyDescriptor(
-        globalThis,
-        'localStorage',
-      );
-      Object.defineProperty(globalThis, 'location', {
-        configurable: true,
-        value: {
-          reload() {
-            reloads++;
-          },
-          assign(url) {
-            assigned.push(url);
-          },
-        },
-      });
-      Object.defineProperty(globalThis, 'localStorage', {
-        configurable: true,
-        value: {
-          removeItem(key) {
-            assert.equal(key, 'mw-had-session');
-            cleared++;
-          },
-        },
-      });
-      t.after(() => {
-        if (oldLocation)
-          Object.defineProperty(globalThis, 'location', oldLocation);
-        else delete globalThis.location;
-        if (oldStorage)
-          Object.defineProperty(globalThis, 'localStorage', oldStorage);
-        else delete globalThis.localStorage;
-      });
-      configure({
-        mode,
-        apiBase,
-        basePath: '/',
-        managementOrigin: '',
-        managementBasePath: '/',
-        workbench: null,
-      });
-      setCsrfToken('stale');
-      if (scenario.rejects) await assert.rejects(signOut(), TypeError);
-      else await signOut();
-      // Exactly one navigation: to the logout URL on success, a reload otherwise.
-      assert.deepEqual(assigned, scenario.assigned ? [scenario.assigned] : []);
-      assert.equal(reloads, scenario.assigned ? 0 : 1);
-      assert.equal(cleared, 1);
-      assert.equal(calls.length, scenario.calls);
-      if (scenario.calls > 1) assert.equal(calls[1].url, session);
+      return calls.length === 1 ? scenario.first() : scenario.retry();
     });
-  }
+    const oldLocation = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'location',
+    );
+    const oldStorage = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'localStorage',
+    );
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: {
+        reload() {
+          reloads++;
+        },
+        assign(url) {
+          assigned.push(url);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        removeItem(key) {
+          assert.equal(key, 'mw-had-session');
+          cleared++;
+        },
+      },
+    });
+    t.after(() => {
+      if (oldLocation)
+        Object.defineProperty(globalThis, 'location', oldLocation);
+      else delete globalThis.location;
+      if (oldStorage)
+        Object.defineProperty(globalThis, 'localStorage', oldStorage);
+      else delete globalThis.localStorage;
+    });
+    configure({
+      mode,
+      apiBase,
+      basePath: '/',
+      managementOrigin: '',
+      managementBasePath: '/',
+      workbench: null,
+    });
+    setCsrfToken('stale');
+    if (scenario.rejects) await assert.rejects(signOut(), TypeError);
+    else await signOut();
+    // Exactly one navigation: to the logout URL on success, a reload otherwise.
+    assert.deepEqual(assigned, scenario.assigned ? [scenario.assigned] : []);
+    assert.equal(reloads, scenario.assigned ? 0 : 1);
+    assert.equal(cleared, 1);
+    assert.equal(calls.length, scenario.calls);
+    if (scenario.calls > 1) assert.equal(calls[1].url, session);
+  });
 }

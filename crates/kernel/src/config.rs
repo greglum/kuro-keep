@@ -1,7 +1,7 @@
 //! Deployment configuration. Loaded once from TOML; every bound is finite and validated before
 //! the server listens. Secrets appear only as references (see `secret.rs`).
 
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -102,18 +102,13 @@ pub struct PrincipalId {
 pub struct Limits {
     pub request_body_bytes: u64,
     pub request_timeout_secs: u64,
-    pub max_concurrent_requests: usize,
-    pub session_ttl_secs: u64,
-    pub login_flow_ttl_secs: u64,
     /// Sign-in starts per client (IPv4 address or IPv6 /64) at once, then one per
-    /// `login_start_refill_secs`. Each start holds a login flow row until it expires, so this keeps
+    /// [`LOGIN_START_REFILL_SECS`]. Each start holds a login flow row until it expires, so this keeps
     /// one client from filling the per-host flow ceiling and locking operators out.
     pub login_starts_burst: u32,
-    pub login_start_refill_secs: u64,
     pub upload_compressed_bytes: u64,
     pub upload_unpacked_bytes: u64,
     pub upload_max_files: usize,
-    pub upload_max_path_len: usize,
     pub sql_max_rows: u32,
     pub sql_max_bytes: u64,
     pub sql_timeout_ms: u64,
@@ -123,8 +118,6 @@ pub struct Limits {
     pub model_timeout_secs: u64,
     pub model_max_concurrency: usize,
     pub model_queue_depth: usize,
-    /// Most messages in one generate request or inputs in one embed request.
-    pub model_max_items: usize,
     /// Connections per SQL or vector resource pool.
     pub resource_pool_max: u32,
     /// SQL and vector pools kept at once across every resource; the least recently used closes
@@ -142,22 +135,31 @@ pub struct Limits {
     /// settled cost plus open and unresolved cost holds, checked at reservation with the app's
     /// own allowance. `None` leaves only the per-app allowances.
     pub model_monthly_cost_micros: Option<u64>,
+    /// How long one model stream event may wait on a full client buffer before the stream is
+    /// cancelled. Not configurable (`skip` keeps it out of the TOML); tests shorten it.
+    #[serde(skip)]
+    pub stream_stall: Duration,
 }
+
+/// Limits no deployment tunes, fixed rather than read from `[limits]`. In-flight requests past
+/// this get `503 overloaded`.
+pub const MAX_CONCURRENT_REQUESTS: usize = 256;
+pub const SESSION_TTL_SECS: u64 = 8 * 3600;
+pub const LOGIN_FLOW_TTL_SECS: u64 = 600;
+pub const LOGIN_START_REFILL_SECS: u64 = 120;
+pub const UPLOAD_MAX_PATH_LEN: usize = 512;
+/// Most messages in one generate request or inputs in one embed request.
+pub const MODEL_MAX_ITEMS: usize = 64;
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             request_body_bytes: 1 << 20,
             request_timeout_secs: 30,
-            max_concurrent_requests: 256,
-            session_ttl_secs: 8 * 3600,
-            login_flow_ttl_secs: 600,
             login_starts_burst: 5,
-            login_start_refill_secs: 120,
             upload_compressed_bytes: 1 << 30,
             upload_unpacked_bytes: 3 << 30,
             upload_max_files: 25_000,
-            upload_max_path_len: 512,
             sql_max_rows: 500,
             sql_max_bytes: 1 << 20,
             sql_timeout_ms: 2_000,
@@ -169,7 +171,6 @@ impl Default for Limits {
             model_timeout_secs: 25,
             model_max_concurrency: 4,
             model_queue_depth: 16,
-            model_max_items: 64,
             resource_pool_max: 4,
             resource_pools_max: 8,
             resource_pool_acquire_secs: 5,
@@ -181,6 +182,7 @@ impl Default for Limits {
             shutdown_grace_secs: 20,
             public_egress_budget_bytes: 300 << 30,
             model_monthly_cost_micros: None,
+            stream_stall: Duration::from_secs(2),
         }
     }
 }
@@ -278,15 +280,10 @@ impl Config {
         let positive = [
             l.request_body_bytes,
             l.request_timeout_secs,
-            l.max_concurrent_requests as u64,
-            l.session_ttl_secs,
-            l.login_flow_ttl_secs,
             u64::from(l.login_starts_burst),
-            l.login_start_refill_secs,
             l.upload_compressed_bytes,
             l.upload_unpacked_bytes,
             l.upload_max_files as u64,
-            l.upload_max_path_len as u64,
             u64::from(l.sql_max_rows),
             l.sql_max_bytes,
             l.sql_timeout_ms,
@@ -296,7 +293,6 @@ impl Config {
             l.model_timeout_secs,
             l.model_max_concurrency as u64,
             l.model_queue_depth as u64,
-            l.model_max_items as u64,
             u64::from(l.resource_pool_max),
             l.resource_pools_max as u64,
             l.resource_pool_acquire_secs,

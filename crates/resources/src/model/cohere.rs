@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 
 use super::{
     AuthHeader, EmbedPurpose, EmbedRequest, EmbedResult, EventStream, GenerateRequest, HttpWire, Native,
-    ProviderError, ProviderEvent, Role, auth, embed_cap, read_capped,
+    ProviderError, ProviderEvent, auth, chat_messages, embed_cap, read_json,
     sse::{self, Dialect, Item},
+    vectors,
 };
 
 /// Finish reasons that end a message normally; `ERROR`, `TIMEOUT` and unknown ones are failures.
@@ -62,9 +63,7 @@ impl Cohere {
         }
         let url = format!("{}/v2/embed", self.base);
         let resp = auth::send(auth::post(&self.http, &url, self.auth.as_ref(), &body)?).await?;
-        let body = read_capped(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
-        let v: Value = serde_json::from_slice(&body)
-            .map_err(|_| ProviderError::ambiguous("invalid provider embed body"))?;
+        let v = read_json(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
         embed_result(&v, req.inputs.len(), req.dimensions as usize)
     }
 }
@@ -80,20 +79,9 @@ fn takes_output_dimension(model: &str) -> bool {
 }
 
 fn chat_body(req: &GenerateRequest) -> Value {
-    let mut messages = Vec::with_capacity(req.messages.len() + 1);
-    if let Some(system) = &req.system {
-        messages.push(json!({ "role": "system", "content": system }));
-    }
-    for m in &req.messages {
-        let role = match m.role {
-            Role::User => "user",
-            Role::Assistant => "assistant",
-        };
-        messages.push(json!({ "role": role, "content": m.content }));
-    }
     json!({
         "model": req.model,
-        "messages": messages,
+        "messages": chat_messages(req),
         "max_tokens": req.max_tokens,
         "stream": true,
     })
@@ -101,11 +89,7 @@ fn chat_body(req: &GenerateRequest) -> Value {
 
 /// `embeddings.float` in input order, each of `dims` floats, with `meta.billed_units.input_tokens`.
 fn embed_result(v: &Value, inputs: usize, dims: usize) -> Result<EmbedResult, ProviderError> {
-    let vectors: Vec<Vec<f32>> = serde_json::from_value(v["embeddings"]["float"].clone())
-        .map_err(|_| ProviderError::ambiguous("invalid provider embedding"))?;
-    if vectors.len() != inputs || vectors.iter().any(|x| x.len() != dims) {
-        return Err(ProviderError::ambiguous("provider embed shape mismatch"));
-    }
+    let vectors = vectors(&v["embeddings"]["float"], inputs, dims)?;
     let input_tokens = sse::count(&v["meta"]["billed_units"]["input_tokens"])
         .ok_or_else(|| ProviderError::ambiguous("provider embed without usage"))?;
     Ok(EmbedResult {

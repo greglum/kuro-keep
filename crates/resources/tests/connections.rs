@@ -42,24 +42,13 @@ async fn connections_validate_redact_and_audit() {
         format!("A connection with ID {id} already exists.")
     );
 
+    // The URL, auth and preset rules are unit-tested (egress.rs, connection/settings/tests.rs);
+    // these rows check the admin route applies them.
     let refused = [
-        // https unless private networks are allowed
-        json!({ "protocol": "openai_compatible", "base_url": "http://llm.example.com/v1" }),
-        // metadata service, even with the flag
-        json!({ "protocol": "openai_compatible", "base_url": "http://169.254.169.254/v1", "allow_private_network": true }),
+        // a private address needs the flag
         json!({ "protocol": "openai_compatible", "base_url": "https://10.0.0.5/v1" }),
-        // a credential needs https, even on a private network (loopback IP literals excepted)
-        json!({ "protocol": "openai_compatible", "base_url": "http://10.0.0.5/v1", "allow_private_network": true,
-                "auth": { "kind": "bearer", "secret": secret } }),
-        // bearer without a secret
-        json!({ "protocol": "openai_compatible", "base_url": "https://llm.example.com/v1", "auth": { "kind": "bearer" } }),
-        // openai preset needs bearer
-        json!({ "protocol": "openai_compatible", "preset": "openai" }),
-        // presets belong to openai_compatible; bedrock takes a region only
-        json!({ "protocol": "bedrock", "preset": "vllm", "region": "us-west-2" }),
+        // bedrock takes a region only
         json!({ "protocol": "bedrock", "region": "us-west-2", "base_url": "https://x.example.com" }),
-        json!({ "protocol": "openai_compatible", "base_url": "https://llm.example.com/v1", "auth": { "kind": "api_key_header", "secret": secret, "header": "host" } }),
-        json!({ "protocol": "smtp", "base_url": "https://llm.example.com/v1" }),
         // the fixture is an inline test provider, never a connection
         json!({ "protocol": "http_fixture", "base_url": "http://127.0.0.1:9/", "allow_private_network": true }),
     ];
