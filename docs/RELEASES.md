@@ -56,7 +56,12 @@ active release is `apps.active_release`, and it stays `validated` (the release l
 into a staging directory, verified, made read-only, then renamed into
 `artifacts/<app>/<release>/`. A placement that fails before the rename marks the row `rejected`
 ("the release could not be stored"; `503 storage_pressure` on a full disk, else `500`). If the
-`validated` write fails after the rename, the directory is removed so the id can be uploaded again. Activation is `UPDATE apps SET active_release = $new, release_version = release_version + 1
+`validated` write fails after the rename, the server reads the row again. Already `validated`
+(the reply was lost after the commit): the upload succeeds. Still `staged`: the files are
+removed, but the row keeps the release id claimed, so a new upload with that id answers
+`409 conflict` until the next server start rejects the row; after that start the id can be
+uploaded again. Unreadable: files and row both stay, and the next start removes the files and
+rejects the row. Activation is `UPDATE apps SET active_release = $new, release_version = release_version + 1
 WHERE id = $app AND release_version = $expected`; a stale `expected` returns `409 conflict`.
 The same transaction stamps the release: `activated_at` keeps its first activation (what lets
 `/_r/<release>/` serve), and `last_activated_at` moves on every activation, rollbacks included.

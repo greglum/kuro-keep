@@ -101,7 +101,8 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
   for paid owners to drain, then mark still-open paid operations `unresolved` before exit. The
   worst case is 3 × `shutdown_grace_secs` + 5 (65 seconds at the default 20), so Compose and
   Kubernetes allow 70 seconds before they kill the process. A kill before the last step is still
-  safe: startup marks operations left `dispatched` as `process_restart`.
+  safe: startup marks operations left `dispatched`, and request rows left `started`, as
+  `process_restart`.
 - Control database: a pool of 16 connections, a 5-second acquire wait, and a 120-second session
   `statement_timeout` on every connection (`kernel::Kernel::connect`).
 - Migrations run before every command on one connection with a 30-second `lock_timeout` (the
@@ -122,14 +123,16 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
   per run. Request metadata and audit events older than
   `retention_days` are deleted (audit events by `access::prune`), except unresolved operations
   and idempotency records still inside their window. Expired sessions and login flows go too.
-  Rejected upload rows go after `retention_days`. They normally leave no files; a placement that
-  failed after the rename leaves `artifacts/<app>/<release>/` for an operator to remove. The files of a release
+  Rejected upload rows go after `retention_days`. They leave no files: a placement that fails
+  before the rename removes its staging directory, and server start removes the placed files of
+  every `staged` row before it rejects that row. The files of a release
   retired more than `retention_days` ago are removed from `artifacts/<app>/` (a retired release
   never serves or activates again), and its stored manifest is cleared; the row stays for the
   release list and keeps the release id claimed. Active, validated and staged releases keep
   their files and manifests.
 - Manifest cache: parsed manifests of servable releases stay in memory up to an estimated
   32 MiB, least recently used evicted first (a manifest near the upload limits is about 10 MiB).
+  Concurrent misses for one release share one load, and at most two loads run at once.
 - Sign-in cost: an origin serves `/auth/*` or `/_mw/auth/*` only when login is enabled
   (`login`, default on for the management origin, off for app origins; preview never), else
   404. At most 10,000 unexpired login flows per host, so a flood on one host cannot refuse sign-in

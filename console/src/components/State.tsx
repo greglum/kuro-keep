@@ -6,7 +6,7 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef } from 'preact/hooks';
 import { fieldName, saveReturnHash, signInHref, type ApiError } from '../lib/api.ts';
 import type { ActionState, Load } from '../lib/hooks.ts';
-import { errorStep, isFieldConflict } from './errorStep.ts';
+import { errorStep, isFieldConflict, STEP_TEXT } from './errorStep.ts';
 
 export function RequestId({ id }: { id: string | null | undefined }) {
   if (!id) return null;
@@ -85,44 +85,43 @@ const titles: Record<ApiError['kind'], string> = {
   unavailable: 'The service is unavailable',
 };
 
+/**
+ * Reloading unmounts the button that asked for it, so focus moves first to the heading of the
+ * section being reloaded (the view's h1 outside a section). The next Tab enters the new content,
+ * and a second failure's alert announces itself.
+ */
+function reloadFrom(e: Event, retry: () => void) {
+  const button = e.currentTarget as HTMLElement;
+  const heading =
+    button.closest('section')?.querySelector<HTMLElement>('h2[tabindex]') ?? document.querySelector<HTMLElement>('main h1');
+  heading?.focus({ preventScroll: true });
+  retry();
+}
+
 function nextStep(error: ApiError, retry?: () => void) {
-  switch (errorStep(error)) {
+  const step = errorStep(error);
+  switch (step) {
+    case null:
+      return null;
     case 'sign-in':
-      return (
-        <>
-          <p>Sign in again to come back to this page.</p>
-          <SignInLink label="Sign in again" />
-        </>
-      );
     case 'fresh-session':
       return (
         <>
-          <p>The session check failed twice, so the change was not made. Signing in again starts a fresh session.</p>
+          <p>{STEP_TEXT[step]}</p>
           <SignInLink label="Sign in again" />
         </>
       );
-    case 'ask-for-grant':
-      return <p>Access is granted by an operator. Ask one for the grant this needs.</p>;
     case 'reload':
-      return retry ? (
-        <button type="button" class="button button-small" onClick={retry}>
-          Reload
-        </button>
-      ) : (
-        <p>Reload to see the current state, then try again.</p>
-      );
-    case 'wait-for-allowance':
-      return <p>New paid work is refused until the period resets or an operator raises the allowance.</p>;
     case 'retry':
       return retry ? (
-        <button type="button" class="button button-small" onClick={retry}>
-          Try again
+        <button type="button" class="button button-small" onClick={(e) => reloadFrom(e, retry)}>
+          {step === 'reload' ? 'Reload' : 'Try again'}
         </button>
       ) : (
-        <p>Try again in a moment.</p>
+        <p>{STEP_TEXT[step]}</p>
       );
     default:
-      return null;
+      return <p>{STEP_TEXT[step]}</p>;
   }
 }
 

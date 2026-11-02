@@ -47,7 +47,8 @@ is `middleware`). Browser checks use chrome-headless-shell
 (public baseline) needs the parent repository's capture tool and is SKIPPED in a clean export.
 
 The script records PASS, FAIL or SKIPPED per check (a failed check skips the checks that depend
-on it) in `docs/specs/middleware-evidence/e2e-local-<date>.json`, with no cookies, tokens, keys
+on it) in `docs/specs/middleware-evidence/e2e-local-<date>.json` when run inside the parent
+repository (`.local/e2e/e2e-local-<date>.json` in a clean export), with no cookies, tokens, keys
 or preview URLs, and screenshots in `.local/e2e-shots/`. It exits non-zero unless every check
 passes. The profile `e2e` services `middleware-subpath` (console at `/platform/`, port 8081) and
 `middleware-restore` (a restored copy, port 8082) start only during their checks. Iterate with `--only`

@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use common::{
     Env,
     connections::{redis_server, store_server},
-    env, key, unique,
+    env, key, unique, until,
 };
 use serde_json::{Value, json};
 
@@ -298,5 +298,35 @@ async fn a_store_that_ignores_the_filter_or_fails_is_upstream_failed() {
             "{collection}"
         );
         assert!(!v.to_string().contains("Confidential"), "{collection}");
+    }
+}
+
+/// A search dropped (the client gone, or the request timeout) while the store ranks, or while
+/// the query embedding is still at the provider, closes its request row as `client_disconnect`
+/// instead of leaving it `started`.
+#[tokio::test]
+async fn a_dropped_search_closes_its_request_row() {
+    let e = env(|_| {}).await;
+    e.budget(1_000_000, None, 10).await;
+    let (origin, rec) = store_server().await;
+    for (query, store) in [("salary", "hang"), ("[[hang]] salary", "embed")] {
+        let (res, corpus) = setup(&e, &STORES[0], &origin, store).await;
+        let req = e.request(
+            "POST",
+            &format!("/_mw/api/v1/search/{res}/query"),
+            false,
+            &[("idempotency-key", &key())],
+            json!({ "corpus": corpus, "query": query, "k": 3 }),
+        );
+        let (ranked, embeds) = (rec.all().len(), e.rec.total());
+        let began = until(|| async {
+            if store == "hang" {
+                rec.all().len() > ranked
+            } else {
+                e.rec.total() > embeds
+            }
+        });
+        let outcome = e.outcome_after_drop(req, &res, began).await;
+        assert_eq!(outcome, "client_disconnect", "{query}");
     }
 }

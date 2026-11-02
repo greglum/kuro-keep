@@ -33,6 +33,11 @@ export function countOf(value: number, truncated: boolean): string {
   return truncated ? `${count(value)} or more` : count(value);
 }
 
+/** An estimate summed over a list read whole: a truncated list makes the sum a lower bound. */
+export function heldCost(micros: number, truncated: boolean): string {
+  return `${truncated ? 'at least' : 'about'} ${dollars(micros)}`;
+}
+
 /** Money is stored in millionths of a US dollar. A charge under $0.0001 reads as such, never as $0.0000. */
 export function dollars(micros: number | null | undefined): string {
   if (micros == null) return '';

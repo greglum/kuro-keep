@@ -99,53 +99,73 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
         Err(duplicate) => return Ok(Err(*duplicate)),
     };
     let id = ticket.request_id;
-    let embedded = embed::run(state, ticket, vec![r.query.clone()], EmbedPurpose::Query, false).await?;
-    let qvec = embedded
-        .result
-        .vectors
-        .first()
-        .ok_or_else(|| ApiError::new(Code::UpstreamFailed))?;
-    let (hits, adapter, score_order, all_corpus) = match &r.target {
-        Target::Pgvector { pool, schema } => {
-            let documents = pgvector::allowed_documents(&r.terms);
-            let rank = pgvector::Rank {
-                schema,
-                corpus: &r.corpus,
-                restricted: &r.restricted,
-                documents: documents.as_deref(),
-                qvec,
-                dimension: r.meta.dimension,
-                k: r.k,
-                timeout_ms: limits.sql_timeout_ms,
-            };
-            (
-                pgvector::rank(pool, rank).await?,
-                "pgvector",
-                "higher_is_better",
-                false,
-            )
+    // From here the request row is open. If this future is dropped (the client gone, or the
+    // request timeout) during the embedding or the ranking, nothing else would close it; an
+    // error return is closed by the embed owner or the caller.
+    let mut row = requests::OpenRow::new(state, id);
+    let embedded = match embed::run(state, ticket, vec![r.query.clone()], EmbedPurpose::Query, false).await {
+        Ok(v) => v,
+        Err(e) => {
+            row.open = false;
+            return Err(e);
         }
-        Target::Store { wire, corpus } => {
-            let plan = store::Plan {
-                corpus,
-                vector: qvec,
-                k: r.k,
-                terms: &r.terms,
-                restricted: &r.restricted,
-            };
-            let timeout = std::time::Duration::from_millis(limits.sql_timeout_ms);
-            let secrets = &state.kernel.config.connection_secrets_dir;
-            let hits = store::rank(wire, &plan, timeout, secrets).await?;
-            let all = corpus.visibility == config::Visibility::AllCorpus;
-            (
-                hits,
-                view::adapter(wire.protocol),
-                plan.score_order(wire.protocol),
-                all,
-            )
+    };
+    let Some(qvec) = embedded.result.vectors.first() else {
+        row.open = false;
+        return Err(ApiError::new(Code::UpstreamFailed));
+    };
+    let ranked: ApiResult<Ranked> = async {
+        Ok(match &r.target {
+            Target::Pgvector { pool, schema } => {
+                let documents = pgvector::allowed_documents(&r.terms);
+                let rank = pgvector::Rank {
+                    schema,
+                    corpus: &r.corpus,
+                    restricted: &r.restricted,
+                    documents: documents.as_deref(),
+                    qvec,
+                    dimension: r.meta.dimension,
+                    k: r.k,
+                    timeout_ms: limits.sql_timeout_ms,
+                };
+                (
+                    pgvector::rank(pool, rank).await?,
+                    "pgvector",
+                    "higher_is_better",
+                    false,
+                )
+            }
+            Target::Store { wire, corpus } => {
+                let plan = store::Plan {
+                    corpus,
+                    vector: qvec,
+                    k: r.k,
+                    terms: &r.terms,
+                    restricted: &r.restricted,
+                };
+                let timeout = std::time::Duration::from_millis(limits.sql_timeout_ms);
+                let secrets = &state.kernel.config.connection_secrets_dir;
+                let hits = store::rank(wire, &plan, timeout, secrets).await?;
+                let all = corpus.visibility == config::Visibility::AllCorpus;
+                (
+                    hits,
+                    view::adapter(wire.protocol),
+                    plan.score_order(wire.protocol),
+                    all,
+                )
+            }
+        })
+    }
+    .await;
+    let (hits, adapter, score_order, all_corpus) = match ranked {
+        Ok(v) => v,
+        Err(e) => {
+            row.open = false;
+            return Err(e);
         }
     };
     requests::finish(db, id, "ok").await;
+    row.open = false;
     Ok(Ok(Found {
         request_id: id,
         corpus: r.corpus,
@@ -158,3 +178,5 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
         usage: embedded.terminal.usage(),
     }))
 }
+
+type Ranked = (Vec<super::Hit>, &'static str, &'static str, bool);

@@ -28,3 +28,14 @@ export function errorStep(error: Pick<ApiError, 'kind' | 'code' | 'field'>): Err
       return null;
   }
 }
+
+/** The sentence each step leads with; State.tsx adds the link or button. A repeated CSRF refusal
+ *  must read as a session problem, never as a missing grant. */
+export const STEP_TEXT: Record<NonNullable<ErrorStep>, string> = {
+  'sign-in': 'Sign in again to come back to this page.',
+  'fresh-session': 'The session check failed twice, so the change was not made. Signing in again starts a fresh session.',
+  'ask-for-grant': 'Access is granted by an operator. Ask one for the grant this needs.',
+  reload: 'Reload to see the current state, then try again.',
+  'wait-for-allowance': 'New paid work is refused until the period resets or an operator raises the allowance.',
+  retry: 'Try again in a moment.',
+};

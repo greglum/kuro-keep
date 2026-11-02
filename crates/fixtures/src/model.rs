@@ -33,6 +33,8 @@ use axum::{
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::serve;
+
 #[derive(Default)]
 pub struct Recorder {
     by_hash: Mutex<HashMap<String, u64>>,
@@ -75,30 +77,16 @@ pub fn router(rec: Arc<Recorder>) -> Router {
 
 /// Serve on `addr` (port 0 for ephemeral). Returns the bound address and the recorder.
 pub async fn spawn(addr: SocketAddr) -> Result<(SocketAddr, Arc<Recorder>), String> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| e.to_string())?;
-    let bound = listener.local_addr().map_err(|e| e.to_string())?;
     let rec = Arc::new(Recorder::default());
-    let app = router(rec.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let bound = serve::serve(addr, router(rec.clone())).await?;
     Ok((bound, rec))
 }
 
 /// `fixtures model --listen 127.0.0.1:9091`
 pub async fn run(args: &[String]) -> Result<(), String> {
-    let listen = args
-        .windows(2)
-        .find(|w| w[0] == "--listen")
-        .map(|w| w[1].clone())
-        .unwrap_or_else(|| "127.0.0.1:9091".into());
-    let addr: SocketAddr = listen.parse().map_err(|e| format!("invalid --listen: {e}"))?;
-    let (bound, _) = spawn(addr).await?;
+    let (bound, _) = spawn(serve::addr(args, "--listen", "127.0.0.1:9091")?).await?;
     eprintln!("model fixture listening on http://{bound}");
-    std::future::pending::<()>().await;
-    Ok(())
+    serve::forever().await
 }
 
 fn tokens(chars: usize) -> u64 {

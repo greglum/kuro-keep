@@ -6,7 +6,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use common::{env, key, unique};
+use common::{env, key, unique, until};
 use serde_json::{Value, json};
 
 fn sql_config(reader: &str, max_bytes: u64, timeout_ms: u64) -> Value {
@@ -180,6 +180,38 @@ async fn ac04_sql_params_are_bound_writes_refused_results_capped_and_timeout_can
     let (_, v) = e.call("POST", &path("all_metrics"), &[], json!({})).await;
     let rows = v["rows"].as_array().map(Vec::len).unwrap_or(99);
     assert!(rows < 4 && v["truncated"] == json!(true), "{v}");
+}
+
+/// A query dropped mid-run (the client gone) closes its request row and cancels the statement.
+#[tokio::test]
+async fn a_dropped_sql_call_closes_its_row_and_cancels_the_statement() {
+    let e = env(|_| {}).await;
+    let res = unique("sqldrop");
+    let reader = e.secret("sql-reader", Some("mw_sql_reader"));
+    e.create_resource(&res, "sql", sql_config(&reader, 1 << 20, 5_000))
+        .await;
+    e.grant(&res, "sql.query").await;
+    let sleeping = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity WHERE usename = 'mw_sql_reader' AND state = 'active' AND query LIKE '%pg_sleep%'",
+        )
+        .fetch_one(e.db())
+        .await
+        .unwrap()
+    };
+    let req = e.request(
+        "POST",
+        &format!("/_mw/api/v1/sql/{res}/sleepy"),
+        false,
+        &[],
+        json!({}),
+    );
+    let outcome = e
+        .outcome_after_drop(req, &res, until(|| async { sleeping().await > 0 }))
+        .await;
+    assert_eq!(outcome, "client_disconnect");
+    // `until` gives up after 3 s, before the 5 s sleep ends on its own: only the cancel passes.
+    until(|| async { sleeping().await == 0 }).await;
 }
 
 /// A session advisory lock taken through SQL text (`query_to_xml`) survives the rollback; the run

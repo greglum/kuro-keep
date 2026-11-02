@@ -86,8 +86,11 @@ const REFUSED = new Set([
   'key_expired',
   'idempotency_conflict',
 ]);
+// The client left or stopped reading: recorded, but not a middleware failure.
+const CLIENT_SIDE = new Set(['client_disconnect', 'slow_client']);
+const neutral = (o: string) => o === 'started' || REFUSED.has(o) || CLIENT_SIDE.has(o);
 const outcomeOf = (o: string) => (
-  <span class={`badge ${o === 'ok' ? 'badge-ok' : o === 'started' || REFUSED.has(o) ? 'badge-off' : 'badge-bad'}`}>
+  <span class={`badge ${o === 'ok' ? 'badge-ok' : neutral(o) ? 'badge-off' : 'badge-bad'}`}>
     {o === 'ok' ? 'OK' : o.replace(/_/g, ' ')}
   </span>
 );

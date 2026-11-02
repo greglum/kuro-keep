@@ -14,11 +14,7 @@
 //! This file is also compiled into the resources crate's tests (`#[path]`), so it uses only
 //! dependencies both crates have: axum, tokio, futures, serde_json.
 
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -31,6 +27,8 @@ use axum::{
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::serve;
+
 /// One request as it arrived. Read by the resources crate's tests, not the binary.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -42,22 +40,7 @@ pub struct Seen {
     pub body: Value,
 }
 
-#[derive(Default)]
-pub struct Recorder {
-    seen: Mutex<Vec<Seen>>,
-}
-
-// Read by the resources crate's tests, not the binary.
-#[allow(dead_code)]
-impl Recorder {
-    pub fn all(&self) -> Vec<Seen> {
-        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
-    pub fn total(&self) -> usize {
-        self.seen.lock().unwrap_or_else(|p| p.into_inner()).len()
-    }
-}
+pub type Recorder = serve::Recorder<Seen>;
 
 type Shared = Arc<Recorder>;
 
@@ -72,30 +55,16 @@ pub fn router(rec: Shared) -> Router {
 
 /// Serve on `addr` (port 0 for ephemeral). Returns the bound address and the recorder.
 pub async fn spawn(addr: SocketAddr) -> Result<(SocketAddr, Shared), String> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| e.to_string())?;
-    let bound = listener.local_addr().map_err(|e| e.to_string())?;
     let rec = Arc::new(Recorder::default());
-    let app = router(rec.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let bound = serve::serve(addr, router(rec.clone())).await?;
     Ok((bound, rec))
 }
 
 /// `fixtures openai --listen 127.0.0.1:9092`
 pub async fn run(args: &[String]) -> Result<(), String> {
-    let listen = args
-        .windows(2)
-        .find(|w| w[0] == "--listen")
-        .map(|w| w[1].clone())
-        .unwrap_or_else(|| "127.0.0.1:9092".into());
-    let addr: SocketAddr = listen.parse().map_err(|e| format!("invalid --listen: {e}"))?;
-    let (bound, _) = spawn(addr).await?;
+    let (bound, _) = spawn(serve::addr(args, "--listen", "127.0.0.1:9092")?).await?;
     eprintln!("openai-compatible fixture listening on http://{bound}/v1");
-    std::future::pending::<()>().await;
-    Ok(())
+    serve::forever().await
 }
 
 fn record(rec: &Recorder, uri: &Uri, headers: &HeaderMap, q: &HashMap<String, String>, body: &Value) {
@@ -107,7 +76,7 @@ fn record(rec: &Recorder, uri: &Uri, headers: &HeaderMap, q: &HashMap<String, St
         api_version: q.get("api-version").cloned(),
         body: body.clone(),
     };
-    rec.seen.lock().unwrap_or_else(|p| p.into_inner()).push(seen);
+    rec.push(seen);
 }
 
 fn tokens(chars: usize) -> u64 {

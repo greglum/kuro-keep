@@ -102,10 +102,15 @@ Known limits, by design for now:
 When a generate client disconnects or stops reading, the owner stops sending but keeps reading
 the provider until it ends or the model deadline passes, and settles with the provider's
 end-of-stream usage; the request outcome still records `client_disconnect` or `slow_client`.
+A vector search or SQL query whose handler is dropped before it answers also records
+`client_disconnect`, during the query embedding as well as the ranking. That drop is usually the
+client leaving; the request timeout cuts the same way, though the model and SQL timeouts sit below
+it. The embedding's ledger entry still settles on its own. Startup closes any row a hard stop left
+`started` as `process_restart`.
 The `Idempotency-Key` header is
 `v1.<unix_seconds>.<random>`; the record holds a hash of the key, scoped to app and principal, and a
 request hash over key, operation, input hash, resource and resource revision. Keys older than
-`idempotency_window_secs` or more than 60 s in the future
+`idempotency_window_secs` or more than `idempotency_future_skew_secs` (default 60 s) in the future
 are `key_expired`. A duplicate returns `200 {"duplicate": true, "request_id", "billing_state"}`
 for the original (`409 idempotency_conflict` if the hash differs), never dispatches and never
 replays output. Idempotency records are pruned only after their window plus the future skew and a

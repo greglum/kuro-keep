@@ -89,7 +89,10 @@ export function Section({
   return (
     <section class={panel ? 'panel' : 'group'} aria-labelledby={hid}>
       <div class="section-head">
-        <h2 id={hid}>{title}</h2>
+        {/* A focus target when this section reloads (State.tsx). */}
+        <h2 id={hid} tabIndex={-1}>
+          {title}
+        </h2>
         {aside && <div class="section-aside">{aside}</div>}
       </div>
       {children}

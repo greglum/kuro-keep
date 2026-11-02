@@ -68,6 +68,11 @@ pub fn app_host(app: &str) -> String {
 
 /// A kernel and router with `apps` registered as `(id, asset_visibility)`.
 pub async fn env(apps: &[(&str, &str)]) -> Env {
+    env_with(apps, |_| {}).await
+}
+
+/// As `env`, with `tune` applied to the test limits.
+pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> Env {
     prepare_database();
     let dir = tempfile::tempdir().unwrap();
     let mut origins = vec![
@@ -77,12 +82,13 @@ pub async fn env(apps: &[(&str, &str)]) -> Env {
     for (app, _) in apps {
         origins.push(origin(&app_host(app), OriginKind::App, Some(app)));
     }
-    let limits = Limits {
+    let mut limits = Limits {
         upload_unpacked_bytes: 128 * 1024,
         upload_max_files: 50,
         min_free_disk_bytes: 1,
         ..Limits::default()
     };
+    tune(&mut limits);
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         database_url: "env:MW_TEST_DATABASE_URL".to_owned().try_into().unwrap(),

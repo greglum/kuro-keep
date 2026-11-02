@@ -6,10 +6,11 @@ mod health;
 mod management_headers;
 mod openapi;
 mod origin_paths;
+mod write_stall;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-use axum::{Router, middleware};
+use axum::{Router, middleware, serve::ListenerExt};
 use kernel::{Config, Kernel, context::resolve_origin};
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 
@@ -56,10 +57,7 @@ async fn main() {
         return;
     }
     let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
-    // Only `serve` bounds its migrations: it runs inside a deploy's health window. `migrate`, the
-    // operator's path for a long backfill, and the other commands run them unbounded.
-    let bound = (command == "serve").then_some(SERVE_MIGRATION_TIMEOUT);
-    migrate(&kernel, bound)
+    migrate(&kernel, migration_bound(&command))
         .await
         .unwrap_or_else(|e| fail(format!("migration failed: {e}")));
     let result = match command.as_str() {
@@ -136,6 +134,9 @@ async fn serve(kernel: Kernel) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| e.to_string())?;
+    // `tap_io` only supplies the `SocketAddr` connect info, which axum implements for
+    // `TcpListener` and `TapIo` listeners.
+    let listener = write_stall::StallListener::new(listener, CLIENT_WRITE_STALL).tap_io(|_| {});
     tracing::info!(%addr, "listening");
     let server = axum::serve(
         listener,
@@ -196,6 +197,29 @@ async fn shutdown_signal() {
 /// maintenance window, with the old image stopped (docs/ARCHITECTURE.md, Operations).
 const SERVE_MIGRATION_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// Only `serve` bounds its migrations: it runs inside a deploy's health window. `migrate`, the
+/// operator's path for a long backfill, and the other commands run them unbounded.
+fn migration_bound(command: &str) -> Option<Duration> {
+    (command == "serve").then_some(SERVE_MIGRATION_TIMEOUT)
+}
+
+/// The session limits `migrate` sets: `bound` per statement (0 turns the statement timeout
+/// off), 30 s for lock waits, and a 1 s check for a client that went away, so a statement still
+/// running when a timed-out `serve` exits is cancelled by the server within a second instead of
+/// running on with the migration lock (PostgreSQL 14 or later).
+fn migration_limits(bound: Option<Duration>) -> String {
+    let statement = bound.map_or(0, |b| b.as_millis());
+    format!(
+        "SET statement_timeout = {statement}; SET lock_timeout = '30s'; \
+         SET client_connection_check_interval = '1s'"
+    )
+}
+
+/// How long a response write may make no progress before the connection is closed
+/// (`write_stall`). The clock runs only while the socket is full; a client reading below roughly
+/// 30 KB/s behind Caddy can still be cut. The value matches nginx's default `send_timeout`.
+const CLIENT_WRITE_STALL: Duration = Duration::from_secs(60);
+
 /// Run migrations on one control connection in place of the pool's request `statement_timeout`
 /// (see kernel): bounded by `bound` (the whole run and each statement) when given, else
 /// unbounded. Lock waits stop after 30 s either way: the migration advisory lock another
@@ -204,10 +228,7 @@ const SERVE_MIGRATION_TIMEOUT: Duration = Duration::from_secs(75);
 /// connection is mid-statement, so it is not reused: the error ends the process.
 async fn migrate(kernel: &Kernel, bound: Option<Duration>) -> Result<(), String> {
     let mut conn = kernel.db.acquire().await.map_err(|e| e.to_string())?;
-    // Milliseconds; 0 turns the statement timeout off.
-    let statement = bound.map_or(0, |b| b.as_millis());
-    let limits = format!("SET statement_timeout = {statement}; SET lock_timeout = '30s'");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(limits))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(migration_limits(bound)))
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
@@ -219,9 +240,43 @@ async fn migrate(kernel: &Kernel, bound: Option<Duration>) -> Result<(), String>
             .map_err(|_| format!("migrations did not finish within {} seconds", bound.as_secs()))?
             .map_err(|e| e.to_string()),
     };
-    sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout")
+    sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout; RESET client_connection_check_interval")
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{migration_bound, migration_limits};
+
+    /// `serve` runs migrations inside the deploy health window, so only it is bounded; the
+    /// operator's `migrate` and the other commands must not be cut at 75 s.
+    #[test]
+    fn only_serve_bounds_its_migrations() {
+        assert_eq!(migration_bound("serve"), Some(Duration::from_secs(75)));
+        for command in [
+            "migrate",
+            "bootstrap-operator",
+            "backup",
+            "load-corpus",
+            "release-stage",
+        ] {
+            assert_eq!(migration_bound(command), None, "{command}");
+        }
+        let bounded = migration_limits(migration_bound("serve"));
+        assert!(bounded.contains("statement_timeout = 75000;"), "{bounded}");
+        let unbounded = migration_limits(None);
+        assert!(unbounded.contains("statement_timeout = 0;"), "{unbounded}");
+        for limits in [bounded, unbounded] {
+            assert!(limits.contains("lock_timeout = '30s'"), "{limits}");
+            assert!(
+                limits.contains("client_connection_check_interval = '1s'"),
+                "{limits}"
+            );
+        }
+    }
 }

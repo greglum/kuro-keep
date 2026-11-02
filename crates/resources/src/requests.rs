@@ -95,7 +95,8 @@ pub async fn refused(db: &PgPool, ask: &Ask<'_>, e: ApiError) -> ApiError {
     e
 }
 
-/// Close a request row once. `outcome` is `ok` or a stable error code.
+/// Close a request row once. `outcome` is `ok`, a stable error code, or a client-side reason
+/// (`client_disconnect`, `slow_client`).
 pub async fn finish(db: &PgPool, id: Uuid, outcome: &str) {
     finish_native(db, id, outcome, None).await;
 }
@@ -116,5 +117,41 @@ pub async fn finish_native(db: &PgPool, id: Uuid, outcome: &str, native_finish: 
     .await;
     if let Err(e) = r {
         tracing::warn!(kind = %crate::state::db_kind(&e), request_id = %id, "could not finish request row");
+    }
+}
+
+/// The outcome a request row gets when its handler is dropped before it answered. Inner
+/// deadlines (the model and SQL timeouts) are set below the request timeout, so a drop almost
+/// always means the client left; a request-timeout cut records the same.
+pub const CLIENT_GONE: &str = "client_disconnect";
+
+/// Closes an admitted request row as `client_disconnect` if the handler holding it is dropped
+/// while `open`. Clear `open` once the row is closed (or an error return will close it).
+/// The close runs as a tracked task: graceful shutdown drains those tasks, and a row a hard
+/// stop leaves `started` is closed as `process_restart` at the next start (`crate::init`).
+pub struct OpenRow {
+    pub state: crate::state::State,
+    pub id: Uuid,
+    pub open: bool,
+}
+
+impl OpenRow {
+    pub fn new(state: &crate::state::State, id: Uuid) -> Self {
+        Self {
+            state: state.clone(),
+            id,
+            open: true,
+        }
+    }
+}
+
+impl Drop for OpenRow {
+    fn drop(&mut self) {
+        if self.open {
+            let (db, id) = (self.state.kernel.db.clone(), self.id);
+            self.state
+                .tracker
+                .spawn(async move { finish(&db, id, CLIENT_GONE).await });
+        }
     }
 }

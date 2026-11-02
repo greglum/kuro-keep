@@ -87,6 +87,7 @@ a:hover {
   outline-offset: 3px;
 }
 h1:focus,
+h2[tabindex='-1']:focus,
 main:focus {
   outline: none;
 }

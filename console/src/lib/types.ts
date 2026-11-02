@@ -56,14 +56,6 @@ export interface Release {
 
 export type ResourceKind = 'sql' | 'vector' | 'model';
 export type Operation = 'sql.query' | 'vector.search' | 'search.query' | 'model.generate' | 'model.embed' | 'model.decide';
-export const OPERATIONS: Operation[] = [
-  'sql.query',
-  'search.query',
-  'vector.search',
-  'model.generate',
-  'model.embed',
-  'model.decide',
-];
 
 /** A decision resource's output contract (`decide.output` in a model resource's config). */
 export type DecideOutput = { kind: 'label'; labels: string[] } | { kind: 'score' } | { kind: 'json'; schema: unknown };
@@ -109,19 +101,6 @@ export type StoreProtocol =
   | 'azure_ai_search'
   | 'bedrock_kb'
   | 'vertex_ai_search';
-export const STORE_PROTOCOLS: StoreProtocol[] = [
-  'qdrant',
-  'opensearch',
-  'elasticsearch',
-  'chroma',
-  'weaviate',
-  'milvus',
-  'pinecone',
-  'redis',
-  'azure_ai_search',
-  'bedrock_kb',
-  'vertex_ai_search',
-];
 export type ConnectionProtocol = 'openai_compatible' | 'bedrock' | 'anthropic' | 'gemini' | 'cohere' | StoreProtocol;
 export type ConnectionPreset =
   | 'openai'

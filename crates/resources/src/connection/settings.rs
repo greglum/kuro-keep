@@ -247,7 +247,7 @@ impl Settings {
                 };
                 check(raw, self.allow_private_network, credential).map_err(|e| bad(e.0))?;
                 if self.region.is_some() {
-                    return Err(bad("region applies to bedrock only"));
+                    return Err(bad("region applies to bedrock and bedrock_kb only"));
                 }
             }
         }

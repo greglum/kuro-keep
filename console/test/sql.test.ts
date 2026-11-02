@@ -24,6 +24,14 @@ test('statementProblem applies the server rules in order', () => {
   assert.equal(statementProblem('postgres', op('SELECT "update", \'delete\' FROM t')), null);
 });
 
+test('statementProblem counts UTF-8 bytes, as the server does', () => {
+  const quoted = (filler: string) => op(`SELECT '${filler}'`);
+  assert.equal(statementProblem('postgres', quoted('a'.repeat(9991))), null, '10,000 bytes is allowed');
+  assert.match(statementProblem('postgres', quoted('a'.repeat(9992))) ?? '', /up to 10,000 bytes/);
+  // 5,005 characters, 10,001 bytes: under the limit by characters, over it by bytes.
+  assert.match(statementProblem('postgres', quoted('é'.repeat(4996))) ?? '', /up to 10,000 bytes/);
+});
+
 test('draftProblem names the operation and the first refusal', () => {
   const draft = (patch: Partial<SqlDraft>): SqlDraft => ({
     engine: 'postgres',

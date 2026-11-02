@@ -8,6 +8,10 @@ use std::collections::HashSet;
 use super::lexer::{Token, lex};
 use crate::config::{Engine, ParamType, SqlConfig, is_ident};
 
+/// The longest operation statement, in bytes. The console copies it (sqlConfig.ts); a test below
+/// compares the two.
+pub const MAX_STATEMENT_BYTES: usize = 10_000;
+
 pub fn check(c: &SqlConfig) -> Result<(), String> {
     // Zero is not "no limit" here: `SET LOCAL statement_timeout = 0` and MySQL's 0 both turn the
     // server-side timeout off. Leave a field out to take the deployment limit.
@@ -26,7 +30,7 @@ pub fn check(c: &SqlConfig) -> Result<(), String> {
         if !is_ident(&op.name) || !names.insert(op.name.as_str()) {
             return Err(format!("operation name {:?} is invalid or repeated", op.name));
         }
-        if op.sql.trim().is_empty() || op.sql.len() > 10_000 || op.sql.contains(';') {
+        if op.sql.trim().is_empty() || op.sql.len() > MAX_STATEMENT_BYTES || op.sql.contains(';') {
             return Err(format!("operation {} must be one statement without ';'", op.name));
         }
         let toks = lex(&op.sql, c.engine).map_err(|why| format!("operation {}: {why}", op.name))?;
@@ -72,6 +76,16 @@ pub fn placeholders(engine: Engine, toks: &[Token]) -> (usize, &'static str) {
 mod tests {
     use super::*;
     use crate::config::SqlOperation;
+
+    #[test]
+    fn console_statement_limit_matches_the_server() {
+        let console = include_str!("../../../../console/src/management/sqlConfig.ts");
+        let line = format!("export const MAX_STATEMENT_BYTES = {MAX_STATEMENT_BYTES};");
+        assert!(
+            console.lines().any(|l| l == line),
+            "console sqlConfig.ts must declare `{line}`"
+        );
+    }
 
     #[test]
     fn zero_limits_are_refused() {

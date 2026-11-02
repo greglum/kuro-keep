@@ -78,13 +78,13 @@ a temporary `MW_ROOT` with stub `docker` and `curl`. Production never sets `MW_R
 15 minutes and assumes them again while it waits, so a long promotion does not outlive them.
 
 Two servers never run at once. The Compose file runs one `middleware` service with no rolling
-update, so `docker compose up` stops the old container (SIGTERM, then SIGKILL after the 30 s
+update, so `docker compose up` stops the old container (SIGTERM, then SIGKILL after the 70 s
 `stop_grace_period`) before it starts the new one; the Kubernetes manifest uses `Recreate` for
 the same reason. Server startup relies on this: it clears the staging directory and closes every
 `staged` row, which would break an upload still running in another server on the same data
 directory. So never start a second `serve` against the same `data/`. A console upload still
 arriving when a promotion restarts the server is lost: a 1 GiB body can take up to about
-17 minutes and the stop allows 30 seconds. It has no release row yet, so the client sees only
+17 minutes and the stop allows 70 seconds. It has no release row yet, so the client sees only
 its connection close and the new server deletes its staging file. An upload the restart caught
 while extracting has no row yet either. One caught after extraction, while its files were moved
 into place, is listed as rejected with "upload interrupted by a restart". Upload either
@@ -96,8 +96,12 @@ again afterwards. `release-stage` is not affected, since
 `deploy/promote.sh rollback` returns to `state/previous` and records the image it left in
 `state/rejected`. `previous` does not move, so a second rollback is refused instead of
 redeploying the bad image; to go anywhere else, promote an explicit digest from
-`deploy/releases.lock`. Rollback across a schema change is refused: restore instead
-(RECOVERY.md). Grants, releases and unresolved paid operations are untouched. Frontend and
+the release lock (`MW_RELEASES_LOCK`; this repository keeps it at
+`infra/terraform/envs/middleware/releases.lock`, and a standalone export defaults to
+`deploy/releases.lock`). Rollback across a schema change is refused: restore instead
+(RECOVERY.md). A promotion from a registry other than the running image's is refused; moving
+registries is a deliberate host change (edit `state/current`). Grants, releases and unresolved
+paid operations are untouched. Frontend and
 configuration rollback: RECOVERY.md and the `*.prev` files above.
 
 ### Keeping rollback images pullable

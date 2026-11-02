@@ -9,8 +9,10 @@ instead: bounded and upload routers, and the egress flush handle), plus
 `pub async fn prune(kernel: &Kernel)` for retention.
 `releases` alone installs the router fallback that serves console files, app releases and previews.
 JSON bodies only, except release upload. Every route but release upload, the fallback included,
-runs under `request_timeout_secs` (`408` past it); upload has no total deadline but is refused
-when its body stalls for `request_timeout_secs`. The body limit (`request_body_bytes`, 1 MiB by
+runs under `request_timeout_secs` (`408` past it) until its response head; upload is refused
+when its body stalls for `request_timeout_secs` or outlives its whole-body deadline. A response
+whose writes make no progress for 60 s (a client that stopped reading) loses its connection,
+which ends a streamed file or event body. The body limit (`request_body_bytes`, 1 MiB by
 default) also covers the fallback, so a request to an unmatched app-origin path whose
 `Content-Length` is over it gets `413`. Paged lists take `limit` (default 50, clamped to 1-200)
 and an opaque `cursor`, and answer `{items, <next>}` where `<next>` is null on the last page. The
@@ -27,9 +29,9 @@ missing (app or user, and the operation; a caller with no access to the app, or 
 the app holds no grant on, gets plain `forbidden`), which allowance limit was reached
 (`token_limit`, `cost_limit_micros`, `max_concurrent`, or no allowance), how to form or renew an
 `Idempotency-Key`, an egress budget or endpoint refusal, or a `decision_invalid` retry. Neither
-ever carries secrets, SQL values, provider bodies or model text. Codes are stable; round 4 adds
-`422 unsupported_option` (an option outside the resource's capability matrix,
-[CAPABILITIES.md](CAPABILITIES.md)). The paid app routes (`/models/{resource}/generate`, `embed`
+ever carries secrets, SQL values, provider bodies or model text. Codes are stable.
+`422 unsupported_option` refuses an option outside the resource's capability matrix
+([CAPABILITIES.md](CAPABILITIES.md)). The paid app routes (`/models/{resource}/generate`, `embed`
 and `decide`, and both vector searches, which embed the query) answer `409 conflict` when an
 operator changes the model resource's revision, or disables or edits its connection, while the
 call is being admitted; nothing is reserved, and a retry runs on the new configuration. Generated OpenAPI documents: `GET /api/v1/admin/openapi.json`
@@ -61,7 +63,7 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `GET /admin/budgets/{app}`; `PUT` `{token_limit, cost_limit_micros?, max_concurrent}` | operator | Allowances (`max_concurrent` at least 1). PUT answers `{app_id, budget: {token_limit, cost_limit_micros, max_concurrent}}` |
 | `GET /admin/operations?state=` (default `unresolved`) | operator | Paid operations in that state, newest first |
 | `POST /admin/operations/{id}/reconcile` `{to, reason, input_tokens?, output_tokens?, cost_micros?}` | operator | `to` is `settled` (with both token counts) or `released_no_charge` (with none); `reason` is 1-500 characters. Answers `{request_id, state}`; a row that is not `unresolved` is `409` |
-| `GET /admin/audit?action=&target_kind=&target_id=&actor=&outcome=` | operator | Items `{id, at, actor, action, target_kind, target_id, outcome, request_id, detail}`, newest first; `outcome` is `success` or `refused` |
+| `GET /admin/audit?action=&target_kind=&target_id=&actor=&outcome=` | operator | Items `{id, at, actor, action, target_kind, target_id, outcome, request_id, detail}`, newest first; `outcome` is `success` or `refused`. `target_id` needs `target_kind` (`422 validation_failed` without it) |
 | `POST /admin/previews` `{app, release}` | operator | `{url, expires_in}`: a one-time URL on the preview origin, valid for `expires_in` seconds |
 | `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` (no `/api/v1` prefix) | any | OIDC. Logout (CSRF) revokes the session, clears the cookie and answers `{redirect}`: the issuer's sign-out URL, or `/` when it has none. The client navigates the browser there, because only a top-level visit carries the issuer's cookies and ends its session |
 

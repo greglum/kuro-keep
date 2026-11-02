@@ -6,7 +6,7 @@
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { request, requestAll, type AllItems, type Page as ListPage } from '../lib/api.ts';
-import { count, countOf, dollars, manyIssuers, personLabel } from '../lib/format.ts';
+import { count, countOf, dollars, heldCost, manyIssuers, personLabel } from '../lib/format.ts';
 import { useLoad, type Load } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import {
@@ -171,7 +171,7 @@ function NeedsYou({
           <strong>
             {countOf(n, unresolved.data.truncated)} unresolved {n === 1 ? 'charge' : 'charges'}
           </strong>{' '}
-          with {unresolved.data.truncated ? 'at least' : 'about'} {dollars(held)} of estimated cost and no known outcome.
+          with {heldCost(held, unresolved.data.truncated)} of estimated cost and no known outcome.
         </span>
         <a class="button button-small button-primary" href={href('operations', 'unresolved')}>
           Reconcile

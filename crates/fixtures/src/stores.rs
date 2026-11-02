@@ -27,10 +27,7 @@
 //! Also compiled into the resources crate's tests (`#[path]`), so it uses only dependencies both
 //! crates have: axum, tokio, serde_json.
 
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-};
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -43,6 +40,8 @@ use serde_json::{Value, json};
 
 #[path = "stores_resp.rs"]
 mod resp;
+
+use super::serve;
 pub use resp::spawn_redis;
 
 /// One request as it arrived. Read by the resources crate's tests, not the binary.
@@ -69,60 +68,27 @@ impl Seen {
     }
 }
 
-#[derive(Default)]
-pub struct Recorder {
-    seen: Mutex<Vec<Seen>>,
-}
-
-// Read by the resources crate's tests, not the binary.
-#[allow(dead_code)]
-impl Recorder {
-    pub fn all(&self) -> Vec<Seen> {
-        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
-    fn push(&self, s: Seen) {
-        self.seen.lock().unwrap_or_else(|p| p.into_inner()).push(s);
-    }
-}
+pub type Recorder = serve::Recorder<Seen>;
 
 type Shared = Arc<Recorder>;
 
 /// Serve on `addr` (port 0 for ephemeral). Returns the bound address and the recorder.
 pub async fn spawn(addr: SocketAddr) -> Result<(SocketAddr, Shared), String> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| e.to_string())?;
-    let bound = listener.local_addr().map_err(|e| e.to_string())?;
     let rec = Arc::new(Recorder::default());
     let app = Router::new()
         .route("/{*path}", post(dispatch))
         .with_state(rec.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    Ok((bound, rec))
+    Ok((serve::serve(addr, app).await?, rec))
 }
 
 /// `fixtures stores --listen 127.0.0.1:9094 --redis-listen 127.0.0.1:9095`
 pub async fn run(args: &[String]) -> Result<(), String> {
-    let listen = args
-        .windows(2)
-        .find(|w| w[0] == "--listen")
-        .map(|w| w[1].clone())
-        .unwrap_or_else(|| "127.0.0.1:9094".into());
-    let addr: SocketAddr = listen.parse().map_err(|e| format!("invalid --listen: {e}"))?;
-    let redis: SocketAddr = args
-        .windows(2)
-        .find(|w| w[0] == "--redis-listen")
-        .map_or("127.0.0.1:9095", |w| w[1].as_str())
-        .parse()
-        .map_err(|e| format!("invalid --redis-listen: {e}"))?;
+    let addr = serve::addr(args, "--listen", "127.0.0.1:9094")?;
+    let redis = serve::addr(args, "--redis-listen", "127.0.0.1:9095")?;
     let (bound, rec) = spawn(addr).await?;
     let redis = spawn_redis(redis, rec).await?;
     eprintln!("vector store fixture listening on http://{bound} and redis://{redis}");
-    std::future::pending::<()>().await;
-    Ok(())
+    serve::forever().await
 }
 
 /// The documents a store returns for a request: `salary-bands` only when `filter` names it (or

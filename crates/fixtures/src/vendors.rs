@@ -18,10 +18,7 @@
 //! Also compiled into the resources crate's tests (`#[path]`), so it uses only dependencies both
 //! crates have: axum, tokio, futures, serde_json.
 
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-};
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -32,6 +29,8 @@ use axum::{
     routing::post,
 };
 use serde_json::{Value, json};
+
+use super::serve;
 
 /// One request as it arrived. Read by the resources crate's tests, not the binary.
 #[allow(dead_code)]
@@ -55,53 +54,24 @@ impl Seen {
     }
 }
 
-#[derive(Default)]
-pub struct Recorder {
-    seen: Mutex<Vec<Seen>>,
-}
-
-// Read by the resources crate's tests, not the binary.
-#[allow(dead_code)]
-impl Recorder {
-    pub fn all(&self) -> Vec<Seen> {
-        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
-    pub fn total(&self) -> usize {
-        self.seen.lock().unwrap_or_else(|p| p.into_inner()).len()
-    }
-}
+pub type Recorder = serve::Recorder<Seen>;
 
 type Shared = Arc<Recorder>;
 
 /// Serve on `addr` (port 0 for ephemeral). Returns the bound address and the recorder.
 pub async fn spawn(addr: SocketAddr) -> Result<(SocketAddr, Shared), String> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| e.to_string())?;
-    let bound = listener.local_addr().map_err(|e| e.to_string())?;
     let rec = Arc::new(Recorder::default());
     let app = Router::new()
         .route("/{*path}", post(dispatch))
         .with_state(rec.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    Ok((bound, rec))
+    Ok((serve::serve(addr, app).await?, rec))
 }
 
 /// `fixtures vendors --listen 127.0.0.1:9093`
 pub async fn run(args: &[String]) -> Result<(), String> {
-    let listen = args
-        .windows(2)
-        .find(|w| w[0] == "--listen")
-        .map(|w| w[1].clone())
-        .unwrap_or_else(|| "127.0.0.1:9093".into());
-    let addr: SocketAddr = listen.parse().map_err(|e| format!("invalid --listen: {e}"))?;
-    let (bound, _) = spawn(addr).await?;
+    let (bound, _) = spawn(serve::addr(args, "--listen", "127.0.0.1:9093")?).await?;
     eprintln!("anthropic, gemini and cohere fixture listening on http://{bound}");
-    std::future::pending::<()>().await;
-    Ok(())
+    serve::forever().await
 }
 
 async fn dispatch(
@@ -125,7 +95,7 @@ async fn dispatch(
             .collect(),
         body: body.clone(),
     };
-    rec.seen.lock().unwrap_or_else(|p| p.into_inner()).push(seen);
+    rec.push(seen);
     let path = uri.path();
     if path.ends_with(":batchEmbedContents") || path.ends_with(":predict") || path.ends_with("/v2/embed") {
         return embed(path, &body);

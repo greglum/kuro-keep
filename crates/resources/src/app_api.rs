@@ -57,9 +57,12 @@ pub async fn sql(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
+    // Closes the row if the client leaves (or the request timeout cuts) mid-query.
+    let mut row = requests::OpenRow::new(&state, ctx.id);
     let result = run_sql(&state, &admitted, &operation, &parsed.params).await;
     let outcome = result.as_ref().map_or_else(|e| e.code.as_str(), |_| "ok");
     requests::finish(&state.kernel.db, ctx.id, outcome).await;
+    row.open = false;
     match result {
         Ok(out) => Json(json!({
             "request_id": ctx.id,

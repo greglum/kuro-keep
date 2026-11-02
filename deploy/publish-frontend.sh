@@ -76,14 +76,24 @@ sha_b64=$(openssl dgst -sha256 -binary "$archive" | base64)
 key=artifacts/$app/$release.tar.gz
 echo "publish-frontend: $app@$release ($size bytes, sha256 $sha_hex)"
 
-# Short-lived credentials for each role, used through wrappers so they never mix.
+# Short-lived credentials for each role, used through wrappers so they never mix. They last
+# 15 minutes and the host step can be polled for 32, so refresh() takes new ones for both roles
+# once they are 10 minutes old (as promote.sh does). Call it in this shell, not in $(...).
 assume() {
   aws sts assume-role --role-arn "$1" --role-session-name "publish-frontend-$(date -u +%Y%m%dT%H%M%SZ)" \
     --duration-seconds 900 --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text
 }
-read -r p_ak p_sk p_st < <(assume "$MW_PUBLISHER_ROLE") || die "could not assume the publisher role"
-read -r d_ak d_sk d_st < <(assume "$MW_DEPLOYER_ROLE") || die "could not assume the deployer role"
-[[ -n ${d_st:-} && -n ${p_st:-} ]] || die "could not assume the publisher and deployer roles"
+assumed_at=0
+refresh() {
+  [[ -n ${d_st:-} ]] && (( $(date +%s) - assumed_at < 600 )) && return 0
+  d_st="" p_st=""
+  read -r p_ak p_sk p_st < <(assume "$MW_PUBLISHER_ROLE") || true
+  read -r d_ak d_sk d_st < <(assume "$MW_DEPLOYER_ROLE") || true
+  [[ -n $d_st && -n $p_st ]] || die "could not assume the publisher and deployer roles${cmd_id:+; SSM command $cmd_id may still be running on the host}"
+  assumed_at=$(date +%s)
+}
+cmd_id=""
+refresh
 # export is a builtin, so the temporary keys never appear in any process argv (ps).
 # shellcheck disable=SC2030,SC2031 # the subshell keeps the keys out of the parent on purpose
 as_publisher() { ( unset AWS_PROFILE; export AWS_ACCESS_KEY_ID="$p_ak" AWS_SECRET_ACCESS_KEY="$p_sk" AWS_SESSION_TOKEN="$p_st" AWS_REGION="$MW_REGION"; exec "$@" ); }
@@ -106,6 +116,7 @@ args="'$app' '$release' '$MW_ARTIFACT_BUCKET' '$MW_REGION' '$sha_hex' '$activate
 command="set -euo pipefail; echo '$(base64 < deploy/host/stage-frontend.sh | tr -d '\n')' | base64 -d > /run/mw-stage-frontend.sh; bash /run/mw-stage-frontend.sh $args"
 (( ${#command} < 48000 )) || die "command too large for SSM (${#command} bytes)"
 params=$(python3 -I -c 'import json,sys; print(json.dumps({"commands":[sys.argv[1]],"executionTimeout":["1800"]}))' "$command")
+refresh
 cmd_id=$(as_deployer aws ssm send-command --instance-ids "$MW_INSTANCE_ID" --document-name AWS-RunShellScript \
   --comment "middleware frontend $app@$release" --timeout-seconds 120 --parameters "$params" \
   --query 'Command.CommandId' --output text)
@@ -113,10 +124,12 @@ echo "publish-frontend: SSM command $cmd_id sent to $MW_INSTANCE_ID"
 
 status=Pending
 for _ in $(seq 1 240); do
+  refresh
   status=$(as_deployer aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$MW_INSTANCE_ID" \
     --query Status --output text 2>/dev/null || echo Pending)
   case $status in Pending|InProgress|Delayed) sleep 8 ;; *) break ;; esac
 done
+refresh
 out=$(as_deployer aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$MW_INSTANCE_ID" \
   --query '[StandardOutputContent,StandardErrorContent]' --output text)
 printf '%s\n' "$out"

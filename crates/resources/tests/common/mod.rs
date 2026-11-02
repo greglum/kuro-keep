@@ -11,6 +11,8 @@ pub mod connections;
 pub mod model_fixture;
 #[path = "../../../fixtures/src/openai.rs"]
 pub mod openai_fixture;
+#[path = "../../../fixtures/src/serve.rs"]
+mod serve;
 #[path = "../../../fixtures/src/stores.rs"]
 pub mod store_fixture;
 #[path = "../../../fixtures/src/vendors.rs"]
@@ -402,4 +404,45 @@ impl Env {
         }
         panic!("operation {id} did not reach a terminal state");
     }
+
+    /// Send `req`, drop the call (the client gone) once `began` returns, and return the request
+    /// row's outcome for `resource` after it leaves `started`.
+    pub async fn outcome_after_drop(
+        &self,
+        req: Request,
+        resource: &str,
+        began: impl Future<Output = ()>,
+    ) -> String {
+        let mut call = Box::pin(self.send(req));
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("the call answered before it was dropped"),
+            () = began => {}
+        }
+        drop(call);
+        for _ in 0..200 {
+            let outcome: String =
+                sqlx::query_scalar("SELECT outcome FROM resource_requests WHERE resource_id = $1")
+                    .bind(resource)
+                    .fetch_one(self.db())
+                    .await
+                    .expect("request row");
+            if outcome != "started" {
+                return outcome;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the request row stayed started");
+    }
+}
+
+/// Poll `cond` every 20 ms until it holds; panic after 3 s (a regression fails instead of hanging).
+pub async fn until<F: Future<Output = bool>>(mut cond: impl FnMut() -> F) {
+    for _ in 0..150 {
+        if cond().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("condition did not hold within 3 s");
 }

@@ -1,0 +1,72 @@
+//! Scaffolding the HTTP doubles share: a request recorder, serving a router in the background,
+//! and reading a listen address from the command line. The doubles reach it as `super::serve`,
+//! so a crate that includes a double with `#[path]` (the resources tests) includes this file
+//! beside it. It uses only axum and tokio.
+
+// Each double uses part of this file; the tests read what the binary does not.
+#![allow(dead_code)]
+
+use std::{
+    net::SocketAddr,
+    sync::{Mutex, MutexGuard},
+};
+
+use axum::Router;
+
+/// Every request a double received, in arrival order.
+pub struct Recorder<T> {
+    seen: Mutex<Vec<T>>,
+}
+
+impl<T> Default for Recorder<T> {
+    fn default() -> Self {
+        Self {
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<T: Clone> Recorder<T> {
+    pub fn all(&self) -> Vec<T> {
+        self.lock().clone()
+    }
+
+    pub fn total(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn push(&self, seen: T) {
+        self.lock().push(seen);
+    }
+
+    /// A test that panicked while holding the lock leaves the list readable.
+    fn lock(&self) -> MutexGuard<'_, Vec<T>> {
+        self.seen.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Serve `app` on `addr` (port 0 for ephemeral) in a background task. Returns the bound address.
+pub async fn serve(addr: SocketAddr, app: Router) -> Result<SocketAddr, String> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(bound)
+}
+
+/// The address after `flag` in `args` (such as `--listen 127.0.0.1:9092`), else `default`.
+pub fn addr(args: &[String], flag: &str, default: &str) -> Result<SocketAddr, String> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map_or(default, |w| w[1].as_str())
+        .parse()
+        .map_err(|e| format!("invalid {flag}: {e}"))
+}
+
+/// Keep a `run` command serving until the process is stopped.
+pub async fn forever() -> Result<(), String> {
+    std::future::pending().await
+}

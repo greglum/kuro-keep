@@ -58,10 +58,9 @@ on any mismatch. Copy the whole directory off the host; a set is only useful com
 
 A restart during an upload clears the staging directory. An upload still arriving or extracting
 has no row yet, so nothing is listed. One that had finished extracting has a row, which the
-restart closes as `rejected` ("upload interrupted by a restart"). If the restart came after the
-release directory was moved into place, `artifacts/<app>/<release>/` still exists and a new upload with that id fails with "the
-release could not be stored". Remove that directory (its files are read-only; the directories
-are writable), then upload again.
+restart closes as `rejected` ("upload interrupted by a restart"). If its files had already been
+moved into `artifacts/<app>/<release>/`, startup removes them before closing the row. Either way,
+upload the same release id again; nothing needs removing by hand.
 
 ## Database and artifact restore
 

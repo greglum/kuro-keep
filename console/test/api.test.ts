@@ -60,6 +60,9 @@ for (const scenario of [
     const calls: { url: string; token: string | null }[] = [];
     t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit = {}) => {
       calls.push({ url, token: new Headers(options.headers).get('x-csrf-token') });
+      // Every answer resolves at once, so an unbounded retry would spin on microtasks where no
+      // test timeout can fire. Fail it fast instead.
+      if (calls.length > 6) throw new Error('request() kept retrying');
       if (url === '/api/v1/me') return (scenario.refresh ?? (() => Response.json({ csrf_token: 'fresh' })))();
       return calls.length === 1 ? csrfFailure() : scenario.retry!();
     });

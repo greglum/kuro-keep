@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ago, billing, bytes, countOf, dollars, isoOf, manyIssuers, personLabel, short, when } from '../src/lib/format.ts';
+import { ago, billing, bytes, countOf, dollars, heldCost, isoOf, manyIssuers, personLabel, short, when } from '../src/lib/format.ts';
 import { archiveType, uploadError } from '../src/lib/upload.ts';
 
 test('dollars shows four places only for small non-zero amounts', () => {
@@ -73,4 +73,9 @@ test('upload sends the archive type and reads a refusal envelope', () => {
 test('countOf says "or more" only when the list stopped at its page cap', () => {
   assert.equal(countOf(200, false), '200');
   assert.equal(countOf(10000, true), '10,000 or more');
+});
+
+test('heldCost is a lower bound only when the unresolved list was truncated', () => {
+  assert.equal(heldCost(1_500_000, false), 'about $1.50');
+  assert.equal(heldCost(1_500_000, true), 'at least $1.50');
 });

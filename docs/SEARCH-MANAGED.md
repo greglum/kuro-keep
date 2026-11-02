@@ -1,12 +1,12 @@
 # Managed search connections
 
-Round 5c adds Azure AI Search, Amazon Bedrock Knowledge Bases and Vertex AI Search to
+Round 5c (#883) added Azure AI Search, Amazon Bedrock Knowledge Bases and Vertex AI Search to
 `search.query`. The service receives the query text and ranks its own index. The middleware
 checks app, user, corpus and document grants, builds filters, and checks returned visibility.
 It does not call a separate embedding resource. These adapters retrieve text, not generated answers.
 
-This branch has fixture-server and local database coverage. No paid service query, hosted
-acceptance or deployment has been performed for these adapters. Fixtures verify our wire contract;
+These adapters have fixture-server and local database coverage only. No paid service query or hosted
+acceptance has been run against a real provider. Fixtures verify our wire contract;
 they do not establish provider account setup, indexed field behavior or retrieval quality.
 
 ## Connection and corpus setup
@@ -142,8 +142,8 @@ References checked 2026-10-30:
 - [Vertex search results](https://docs.cloud.google.com/generative-ai-app-builder/docs/preview-search-results)
   and [chunk result fields](https://docs.cloud.google.com/generative-ai-app-builder/docs/reference/rest/v1/SearchResult).
 
-The draft integrates the global-budget follow-up: managed fixed-price reservations use the same
-deployment ceiling as token-priced calls. Before release, run final security and correctness
-reviews on that integrated head. Before enabling a provider,
+Managed fixed-price reservations use the same deployment ceiling as token-priced calls. The
+adapters were merged in #883 with its review fixes (hit decoy refusals, Bedrock endpoint rules,
+reconciliation at the managed price). Before enabling a provider,
 verify real filter/index behavior, credentials, token renewal where needed, pricing and approved
 budget with an explicitly authorized service query. Paid acceptance remains NOT RUN.

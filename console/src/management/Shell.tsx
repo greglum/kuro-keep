@@ -99,10 +99,10 @@ export function ManagementShell() {
         </a>
         {allowed.length > 1 && <MainNav views={allowed} current={viewId} operator={session.is_operator} />}
         <div class="who">
-          <span class="who-name" title={session.principal.id}>
+          <span class="who-name" title={name}>
             {name}
-            <span class="who-role">{session.is_operator ? 'Operator' : 'Publisher'}</span>
           </span>
+          <span class="who-role">{session.is_operator ? 'Operator' : 'Publisher'}</span>
           <button type="button" class="button button-quiet button-small" onClick={() => void signOut()}>
             Sign out
           </button>

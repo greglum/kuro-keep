@@ -198,6 +198,11 @@ export function placeholdersUsed(engine: Engine, sql: string): number {
   return engine === 'mysql' ? ns.length : Math.max(0, ...ns);
 }
 
+/** The server's limit on one statement, in UTF-8 bytes (MAX_STATEMENT_BYTES in
+ *  crates/resources/src/sql/statement.rs; a test there compares the two). */
+export const MAX_STATEMENT_BYTES = 10000;
+const utf8 = new TextEncoder();
+
 /** Data-changing words the server refuses anywhere in a PostgreSQL or MySQL statement. */
 const WRITES = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
 
@@ -207,8 +212,8 @@ export const isIdent = (s: string) => IDENT.test(s);
 /** Problems with one operation's statement, in the server's order. */
 export function statementProblem(engine: Engine, op: OperationDraft): string | null {
   const sql = op.sql;
-  if (sql.trim() === '' || sql.length > 10_000 || sql.includes(';'))
-    return 'Write one statement, without ;, up to 10,000 characters.';
+  if (sql.trim() === '' || utf8.encode(sql).length > MAX_STATEMENT_BYTES || sql.includes(';'))
+    return 'Write one statement, without ;, up to 10,000 bytes.';
   const lexed = lex(engine, sql);
   if ('problem' in lexed) return lexed.problem;
   const used = placeholdersUsed(engine, sql);

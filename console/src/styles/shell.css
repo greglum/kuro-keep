@@ -1,7 +1,8 @@
 /* The stage bar and the sheet. Loads after base.css. */
 
-/* The stage bar: brand, views, and who is signed in. On a phone the views get their own rows and
-   wrap, so every view is on screen and one tap away. */
+/* The stage bar: brand, views, and who is signed in. Under 64rem the views get their own row,
+   and they wrap at every width, so a view never paints over the signed-in name and every view
+   stays on screen and one tap away. */
 .topbar {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -32,6 +33,7 @@ a.brand:hover {
 }
 .mainnav ul {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.125rem;
   margin: 0;
   padding: 0;
@@ -64,6 +66,7 @@ a.brand:hover {
 }
 .who {
   grid-area: who;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 0.25rem;
@@ -72,13 +75,18 @@ a.brand:hover {
   justify-self: end;
 }
 .who-name {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 0.5rem;
+  /* A long display name is cut short rather than pushing the views aside. */
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--foreground);
   white-space: nowrap;
 }
 .who-role {
+  /* A sibling of the name, so only the name is cut short. */
+  flex-shrink: 0;
+  margin-inline-start: 0.25rem;
+  white-space: nowrap;
   color: var(--muted-foreground);
   font-size: 0.8125rem;
 }
@@ -100,7 +108,7 @@ a.brand:hover {
   color: var(--background);
 }
 
-@media (max-width: 47.99rem) {
+@media (max-width: 63.99rem) {
   .topbar {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:
@@ -111,9 +119,8 @@ a.brand:hover {
   .mainnav {
     margin-inline: -0.75rem;
   }
-  .mainnav ul {
-    flex-wrap: wrap;
-  }
+}
+@media (max-width: 47.99rem) {
   .who-name {
     display: none;
   }

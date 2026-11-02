@@ -351,10 +351,18 @@ async fn a_managed_search_whose_client_leaves_after_dispatch_still_ends_its_hold
             .await
             .unwrap();
     assert!(finished, "the hold records when it ended");
-    let outcome: String = sqlx::query_scalar("SELECT outcome FROM resource_requests WHERE id = $1")
-        .bind(id)
-        .fetch_one(e.db())
-        .await
-        .unwrap();
+    // The owner closes the request row in its own statement just after it ends the hold.
+    let mut outcome = String::new();
+    for _ in 0..100 {
+        outcome = sqlx::query_scalar("SELECT outcome FROM resource_requests WHERE id = $1")
+            .bind(id)
+            .fetch_one(e.db())
+            .await
+            .unwrap();
+        if outcome != "started" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert_eq!(outcome, "upstream_failed", "the request row is closed");
 }

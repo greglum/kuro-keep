@@ -1,7 +1,7 @@
 //! Operator audit reads, newest first, with keyset paging and simple filters.
 
 use axum::{Json, extract::State};
-use kernel::{ApiResult, Params, context::Operator, page_limit};
+use kernel::{ApiError, ApiResult, Params, context::Operator, page_limit};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -37,6 +37,11 @@ pub(crate) async fn list(
     _op: Operator,
     Params(q): Params<AuditQuery>,
 ) -> ApiResult<Json<Value>> {
+    // The only index on target_id leads with target_kind (`audit_events_target`); alone it would
+    // read every event in the retention window.
+    if q.target_id.is_some() && q.target_kind.is_none() {
+        return Err(ApiError::validation("target_id needs target_kind"));
+    }
     let limit = page_limit(q.limit);
     let sql = format!(
         "SELECT id, jsonb_build_object('id', id, 'at', at, 'actor', actor_principal, 'action', action,

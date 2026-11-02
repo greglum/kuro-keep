@@ -2365,6 +2365,7 @@ version = "1.0.0"
 dependencies = [
  "access",
  "axum",
+ "futures",
  "kernel",
  "releases",
  "resources",

@@ -6,6 +6,7 @@
 mod model;
 mod oidc;
 mod openai;
+mod serve;
 mod stores;
 mod vendors;
 

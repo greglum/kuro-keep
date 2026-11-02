@@ -4,6 +4,7 @@
  */
 import type { ComponentChildren } from 'preact';
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { regionTabIndex } from './tableFocus.ts';
 
 /**
  * A named region around a table. It is a Tab stop only while the table is wider than the region,
@@ -12,11 +13,11 @@ import { useLayoutEffect, useRef, useState } from 'preact/hooks';
  */
 export function TableRegion({ label, class: cls, children }: { label: string; class?: string; children: ComponentChildren }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [scrolls, setScrolls] = useState(false);
+  const [tabIndex, setTabIndex] = useState<0 | undefined>(undefined);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const check = () => setScrolls(el.scrollWidth > el.clientWidth);
+    const check = () => setTabIndex(regionTabIndex(el.scrollWidth, el.clientWidth));
     check();
     const watch = new ResizeObserver(check);
     watch.observe(el);
@@ -24,13 +25,7 @@ export function TableRegion({ label, class: cls, children }: { label: string; cl
     return () => watch.disconnect();
   }, []);
   return (
-    <div
-      ref={ref}
-      class={cls ? `table-wrap ${cls}` : 'table-wrap'}
-      role="region"
-      aria-label={label}
-      tabIndex={scrolls ? 0 : undefined}
-    >
+    <div ref={ref} class={cls ? `table-wrap ${cls}` : 'table-wrap'} role="region" aria-label={label} tabIndex={tabIndex}>
       {children}
     </div>
   );

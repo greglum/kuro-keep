@@ -35,9 +35,9 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 
 /// The session `statement_timeout` for every control-database connection, so a stuck statement
 /// cannot hold a pool connection or its locks forever. Request-path queries must finish inside
-/// the 30-second default request timeout and retention prunes in small batches; migrations (DDL
-/// on small tables, and sqlx's wait for its migration lock) run on this pool too, hence the
-/// margin. A `SET LOCAL statement_timeout` (vector search) still overrides it per transaction.
+/// the 30-second default request timeout and retention prunes in small batches. Migrations set
+/// their own limits on the connection they run on (`migrate` in the server binary). A
+/// `SET LOCAL statement_timeout` (vector search) still overrides it per transaction.
 /// The backup's snapshot transaction is idle, not one long statement, and `pg_dump` uses its own
 /// connection, so neither is bounded by this.
 const CONTROL_STATEMENT_TIMEOUT: &str = "120s";

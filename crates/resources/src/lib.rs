@@ -47,7 +47,9 @@ static LIVE: Mutex<Option<state::State>> = Mutex::new(None);
 
 /// Startup recovery, then the router. Every paid operation still `reserved` or `dispatched`
 /// belongs to a process that no longer exists, so it becomes `unresolved` (`process_restart`)
-/// before anything is served. Nothing is redispatched.
+/// before anything is served. Nothing is redispatched. A request row still `started` is closed
+/// as `process_restart` too: a hard stop (or a runtime torn down before an `OpenRow` close ran)
+/// leaves it behind.
 pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
     let recovered = ledger::mark_open_unresolved(&kernel.db, "process_restart")
         .await
@@ -57,6 +59,18 @@ pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
             count = recovered,
             "open paid operations marked unresolved after restart"
         );
+    }
+    // Like the paid-operation step above, this assumes one middleware per control database
+    // (Compose runs one service; Kubernetes runs one replica with the Recreate strategy).
+    if let Err(e) = sqlx::query(
+        "UPDATE resource_requests SET outcome = 'process_restart', finished_at = now(),
+                duration_ms = (extract(epoch FROM now() - started_at) * 1000)::bigint
+          WHERE outcome = 'started'",
+    )
+    .execute(&kernel.db)
+    .await
+    {
+        tracing::warn!(kind = %state::db_kind(&e), "could not close request rows left open by a restart");
     }
     let state = state::Shared::new(kernel);
     *LIVE.lock().unwrap_or_else(|p| p.into_inner()) = Some(state.clone());

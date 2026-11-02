@@ -330,12 +330,18 @@ async fn revoked_grant_denies_the_next_authorize() {
         .find(|i| i["detail"]["resource_id"] == resource)
         .expect("the revocation")
         .clone();
+    // target_id is refused without target_kind (it has no index of its own).
+    let alone = format!("/api/v1/admin/audit?target_id={resource}");
+    let r = e.get(&e.mgmt, &alone, &op.cookie).await;
+    assert_eq!((r.status, r.code()), (422, "validation_failed"));
     for field in ["action", "target_kind", "target_id", "actor", "outcome"] {
         let value = event[field].as_str().expect(field);
-        let query: String = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair(field, value)
-            .append_pair("limit", "200")
-            .finish();
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair(field, value).append_pair("limit", "200");
+        if field == "target_id" {
+            query.append_pair("target_kind", event["target_kind"].as_str().expect("target_kind"));
+        }
+        let query = query.finish();
         let r = e
             .get(&e.mgmt, &format!("/api/v1/admin/audit?{query}"), &op.cookie)
             .await;
