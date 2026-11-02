@@ -8,7 +8,7 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import type { AuthKind, Connection } from '../lib/types.ts';
-import { ActionStatus } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldProps } from '../components/State.tsx';
 import {
   AUTH_LABELS,
   PRESETS,
@@ -19,6 +19,7 @@ import {
   type PresetId,
   type PresetSpec,
 } from './connectionPresets.ts';
+import { SubmitButton } from '../components/Controls.tsx';
 
 type Body = Record<string, unknown>;
 
@@ -156,8 +157,18 @@ export function ConnectionForm({
           </label>
           <label class="field">
             <span>Connection ID</span>
-            <input name="id" required pattern="[a-z][a-z0-9\-]{1,39}" autocomplete="off" spellcheck={false} />
-            <small>Lowercase letters, digits and hyphens. Resources name the connection by this ID.</small>
+            <input
+              name="id"
+              required
+              pattern="[a-z][a-z0-9\-]{1,39}"
+              autocomplete="off"
+              spellcheck={false}
+              {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`, `${formId}-id-help`)}
+            />
+            <small id={`${formId}-id-help`}>
+              Lowercase letters, digits and hyphens. Resources name the connection by this ID.
+            </small>
+            <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} />
           </label>
         </>
       )}
@@ -251,11 +262,9 @@ export function ConnectionForm({
           {problem}
         </p>
       )}
-      <ActionStatus state={state} pending="Saving" />
+      <ActionStatus state={state} inline={existing ? [] : ['id']} pending="Saving" />
       <div class="form-actions">
-        <button type="submit" class="button button-primary" disabled={state.status === 'pending'}>
-          {existing ? 'Save changes' : 'Add connection'}
-        </button>
+        <SubmitButton busy={state.status === 'pending'}>{existing ? 'Save changes' : 'Add connection'}</SubmitButton>
         {onCancel && (
           <button type="button" class="button" onClick={onCancel}>
             Cancel

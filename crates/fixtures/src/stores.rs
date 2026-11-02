@@ -20,8 +20,8 @@
 //! request's filter (or its bound parameters) names it, the way a store applies a filter on the
 //! granted ids; so a request without the grant never sees it. A collection, index or namespace
 //! named `broken` answers an error, and one named `leaky` returns `salary-bands` whatever the
-//! filter (a store that ignored it). Payloads
-//! use the field names `doc_id`, `body`, `title`, `url`, `visibility`, `year` and `secret`.
+//! filter (a store that ignored it). One named `hang` records the request and never answers.
+//! Payloads use the field names `doc_id`, `body`, `title`, `url`, `visibility`, `year` and `secret`.
 //! Every request is recorded.
 //!
 //! Also compiled into the resources crate's tests (`#[path]`), so it uses only dependencies both
@@ -179,6 +179,9 @@ async fn dispatch(
     });
     let path = uri.path();
     let name = format!("{path} {} {}", body["collectionName"], body["namespace"]);
+    if name.contains("hang") {
+        std::future::pending::<()>().await;
+    }
     if name.contains("broken") {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,

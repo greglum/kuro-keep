@@ -10,8 +10,9 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Connection, type Resource, type ResourceKind } from '../lib/types.ts';
-import { ActionStatus } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldProps } from '../components/State.tsx';
 import { supports } from './connectionPresets.ts';
+import { SubmitButton } from '../components/Controls.tsx';
 
 /** A secret reference: `env:NAME` or `file:/path`, never the value. */
 export const REF = /^(env:[A-Za-z_][A-Za-z0-9_]*|file:\/\S+)$/;
@@ -188,7 +189,15 @@ export function ResourceForm({
         <div class="form-row">
           <label class="field">
             <span>Resource ID</span>
-            <input name="id" required pattern="[a-z][a-z0-9\-]{1,39}" autocomplete="off" spellcheck={false} />
+            <input
+              name="id"
+              required
+              pattern="[a-z][a-z0-9\-]{1,39}"
+              autocomplete="off"
+              spellcheck={false}
+              {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`)}
+            />
+            <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} />
           </label>
           <label class="field">
             <span>Name</span>
@@ -311,11 +320,14 @@ export function ResourceForm({
           {problem}
         </p>
       )}
-      <ActionStatus state={state} pending="Saving" success={(r) => <p>Saved revision {r.current_revision}.</p>} />
+      <ActionStatus
+        state={state}
+        inline={existing ? [] : ['id']}
+        pending="Saving"
+        success={(r) => <p>Saved revision {r.current_revision}.</p>}
+      />
       <div class="form-actions">
-        <button type="submit" class="button button-primary" disabled={state.status === 'pending'}>
-          {existing ? 'Save revision' : 'Add resource'}
-        </button>
+        <SubmitButton busy={state.status === 'pending'}>{existing ? 'Save revision' : 'Add resource'}</SubmitButton>
         {onCancel && (
           <button type="button" class="button" onClick={onCancel}>
             Cancel

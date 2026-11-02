@@ -8,7 +8,7 @@ import { useAction } from '../lib/hooks.ts';
 import { billing, count, dollars } from '../lib/format.ts';
 import type { AppDecideOutput, AppResource, DecideResult } from '../lib/types.ts';
 import { ActionStatus, Empty, RequestId } from '../components/State.tsx';
-import { submitOnModEnter } from '../components/Controls.tsx';
+import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
 import { ModelSelect } from './GeneratePanel.tsx';
 import { runDecide } from './calls.ts';
 
@@ -130,9 +130,7 @@ export function DecidePanel({ resources }: { resources: AppResource[] }) {
           <ModelSelect models={models} value={selected} onChange={setModel} />
         </div>
         <div class="form-actions">
-          <button class="button button-primary" type="submit" disabled={state.status === 'pending'}>
-            {state.status === 'pending' ? 'Deciding…' : 'Decide'}
-          </button>
+          <SubmitButton busy={state.status === 'pending'}>{state.status === 'pending' ? 'Deciding…' : 'Decide'}</SubmitButton>
         </div>
       </form>
       <div aria-live="polite">

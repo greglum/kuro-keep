@@ -1,10 +1,13 @@
 /**
- * Connection presets as the console offers them. Each mirrors the server's preset rules
- * (crates/resources/src/connection/settings.rs): the protocol, the default endpoint, the auth
- * kinds it accepts and which model capabilities it serves. A preset only fills defaults and
- * narrows choices; the server validates every save.
+ * Connection presets as the console offers them. A preset only fills defaults and narrows
+ * choices; the server validates every save. What the server also knows about each preset (the
+ * protocol, default endpoint and API version, auth kinds, default header, and which model
+ * capabilities it serves) lives in connectionPresets.json, which a Rust test checks against the
+ * server's preset rules (crates/resources/src/connection/settings/presets.rs). This file adds
+ * the labels, help and form defaults.
  */
 import type { AuthKind, Connection, ConnectionPreset, ConnectionProtocol } from '../lib/types.ts';
+import shared from './connectionPresets.json' with { type: 'json' };
 
 export type PresetId = ConnectionPreset | 'generic' | 'bedrock';
 
@@ -43,76 +46,74 @@ export interface PresetSpec {
 
 const ANY: AuthKind[] = ['none', 'bearer', 'api_key_header'];
 
+/** One entry of connectionPresets.json. `auth` is in the order the form lists it. */
+interface ServerPreset {
+  preset: ConnectionPreset;
+  protocol: ConnectionProtocol;
+  default_base_url?: string;
+  default_api_version?: string;
+  auth: AuthKind[];
+  default_header?: string;
+  generate: boolean;
+  embed: boolean;
+}
+
+const SERVER = shared as ServerPreset[];
+
+/** The shared part of a preset's spec, from connectionPresets.json. */
+function server(id: ConnectionPreset) {
+  const s = SERVER.find((p) => p.preset === id);
+  if (!s) throw new Error(`connectionPresets.json has no ${id}`);
+  return {
+    id,
+    preset: id,
+    protocol: s.protocol,
+    auth: s.auth,
+    generate: s.generate,
+    embed: s.embed,
+    ...(s.default_base_url ? { defaultBaseUrl: s.default_base_url } : {}),
+    ...(s.default_api_version ? { defaultApiVersion: s.default_api_version } : {}),
+    ...(s.default_header ? { defaultHeader: s.default_header } : {}),
+  };
+}
+
 export const PRESETS: PresetSpec[] = [
   {
-    id: 'openai',
+    ...server('openai'),
     label: 'OpenAI',
-    protocol: 'openai_compatible',
-    preset: 'openai',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    auth: ['bearer'],
     defaultAuth: 'bearer',
-    generate: true,
-    embed: true,
     hint: 'The OpenAI API with an API key.',
   },
   {
-    id: 'azure_openai',
+    ...server('azure_openai'),
     label: 'Azure OpenAI',
-    protocol: 'openai_compatible',
-    preset: 'azure_openai',
     apiVersion: true,
-    auth: ['api_key_header', 'bearer'],
     defaultAuth: 'api_key_header',
-    defaultHeader: 'api-key',
-    generate: true,
-    embed: true,
     hint: 'An Azure OpenAI resource. The key goes in the api-key header by default.',
   },
   {
-    id: 'ollama',
+    ...server('ollama'),
     label: 'Ollama',
-    protocol: 'openai_compatible',
-    preset: 'ollama',
-    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
-    auth: ANY,
     defaultAuth: 'none',
     allowPrivateNetwork: true,
-    generate: true,
-    embed: true,
     hint: 'A self-hosted Ollama server. Its default address is on this machine, so private network access starts on.',
   },
   {
-    id: 'vllm',
+    ...server('vllm'),
     label: 'vLLM',
-    protocol: 'openai_compatible',
-    preset: 'vllm',
-    auth: ANY,
     defaultAuth: 'none',
-    generate: true,
-    embed: true,
     hint: 'A self-hosted vLLM server.',
   },
   {
-    id: 'hf_tgi',
+    ...server('hf_tgi'),
     label: 'Hugging Face TGI',
-    protocol: 'openai_compatible',
-    preset: 'hf_tgi',
-    auth: ANY,
     defaultAuth: 'none',
-    generate: true,
-    embed: false,
     hint: 'Text Generation Inference. Language models only.',
   },
   {
-    id: 'hf_tei',
+    ...server('hf_tei'),
     label: 'Hugging Face TEI',
-    protocol: 'openai_compatible',
-    preset: 'hf_tei',
-    auth: ANY,
     defaultAuth: 'none',
-    generate: false,
-    embed: true,
     hint: 'Text Embeddings Inference. Embedding models only.',
   },
   {
@@ -127,162 +128,93 @@ export const PRESETS: PresetSpec[] = [
     hint: 'Any server that speaks the OpenAI chat completions and embeddings API.',
   },
   {
-    id: 'anthropic',
+    ...server('anthropic'),
     label: 'Anthropic',
-    protocol: 'anthropic',
-    preset: 'anthropic',
-    defaultBaseUrl: 'https://api.anthropic.com',
     apiVersion: true,
-    defaultApiVersion: '2023-06-01',
-    auth: ['api_key_header'],
     defaultAuth: 'api_key_header',
-    defaultHeader: 'x-api-key',
-    generate: true,
-    embed: false,
     hint: 'The Anthropic Messages API with an API key. Language models only: Anthropic has no embeddings API.',
   },
   {
-    id: 'gemini_api',
+    ...server('gemini_api'),
     label: 'Gemini API',
-    protocol: 'gemini',
-    preset: 'gemini_api',
-    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    auth: ['api_key_header'],
     defaultAuth: 'api_key_header',
-    defaultHeader: 'x-goog-api-key',
-    generate: true,
-    embed: true,
     hint: 'Google’s Gemini API with an API key.',
   },
   {
-    id: 'vertex_ai',
+    ...server('vertex_ai'),
     label: 'Vertex AI',
-    protocol: 'gemini',
-    preset: 'vertex_ai',
     baseUrlShape: 'https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}',
-    auth: ['bearer'],
     defaultAuth: 'bearer',
     keyNote:
       'Vertex AI takes a Google OAuth access token, which expires, normally after an hour. The server reads it once, so a refreshed token takes effect only after an edit to this connection or a server restart. For unattended use, prefer the Gemini API with an API key.',
-    generate: true,
-    embed: true,
     hint: 'Gemini models on Google Cloud Vertex AI, for one project and location, with a short-lived access token.',
   },
   {
-    id: 'cohere',
+    ...server('cohere'),
     label: 'Cohere',
-    protocol: 'cohere',
-    preset: 'cohere',
-    defaultBaseUrl: 'https://api.cohere.com',
-    auth: ['bearer'],
     defaultAuth: 'bearer',
-    generate: true,
-    embed: true,
     hint: 'The Cohere API with an API key.',
   },
   {
-    id: 'qdrant',
+    ...server('qdrant'),
     label: 'Qdrant',
-    protocol: 'qdrant',
-    preset: 'qdrant',
-    auth: ['none', 'api_key_header', 'bearer'],
     defaultAuth: 'api_key_header',
-    defaultHeader: 'api-key',
-    generate: false,
-    embed: false,
     search: true,
     hint: 'A Qdrant server or cluster. Search resources map corpora onto its collections; the middleware embeds queries.',
   },
   {
-    id: 'opensearch',
+    ...server('opensearch'),
     label: 'OpenSearch',
-    protocol: 'opensearch',
-    preset: 'opensearch',
-    auth: ['none', 'basic', 'bearer'],
     defaultAuth: 'basic',
-    generate: false,
-    embed: false,
     search: true,
     keyNote:
       'Basic sends the referenced user:password. Index filters need the faiss or lucene k-NN engine. AWS SigV4 is not supported.',
     hint: 'An OpenSearch cluster with k-NN indexes.',
   },
   {
-    id: 'elasticsearch',
+    ...server('elasticsearch'),
     label: 'Elasticsearch',
-    protocol: 'elasticsearch',
-    preset: 'elasticsearch',
-    auth: ['api_key', 'basic', 'bearer', 'none'],
     defaultAuth: 'api_key',
-    generate: false,
-    embed: false,
     search: true,
     keyNote: 'An API key is sent as Authorization: ApiKey with the encoded key the reference holds.',
     hint: 'An Elasticsearch cluster with dense_vector indexes.',
   },
   {
-    id: 'chroma',
+    ...server('chroma'),
     label: 'Chroma',
-    protocol: 'chroma',
-    preset: 'chroma',
-    auth: ['none', 'api_key_header', 'bearer'],
     defaultAuth: 'api_key_header',
-    defaultHeader: 'x-chroma-token',
-    generate: false,
-    embed: false,
     search: true,
     hint: 'A Chroma server (HTTP API v2). Corpora name collections by id.',
   },
   {
-    id: 'weaviate',
+    ...server('weaviate'),
     label: 'Weaviate',
-    protocol: 'weaviate',
-    preset: 'weaviate',
-    auth: ['bearer', 'none'],
     defaultAuth: 'bearer',
-    generate: false,
-    embed: false,
     search: true,
     keyNote: 'The API key is sent as a bearer token.',
     hint: 'A Weaviate server, 1.39.8 or later, through its REST search API (a Weaviate preview). Corpora name collections.',
   },
   {
-    id: 'milvus',
+    ...server('milvus'),
     label: 'Milvus',
-    protocol: 'milvus',
-    preset: 'milvus',
-    auth: ['bearer', 'none'],
     defaultAuth: 'bearer',
-    generate: false,
-    embed: false,
     search: true,
     urlPlaceholder: 'https://milvus.example.com:19530',
     keyNote: 'The reference holds user:password or an API key, sent as a bearer token.',
     hint: 'A Milvus 3.0 or later server through its REST API v2 (filters use exprParams). Corpora name collections.',
   },
   {
-    id: 'pinecone',
+    ...server('pinecone'),
     label: 'Pinecone',
-    protocol: 'pinecone',
-    preset: 'pinecone',
-    auth: ['api_key_header'],
     defaultAuth: 'api_key_header',
-    defaultHeader: 'api-key',
-    generate: false,
-    embed: false,
     search: true,
     urlPlaceholder: 'https://my-index-abc123.svc.us-east-1-aws.pinecone.io',
     hint: 'One Pinecone index: the base URL is its host. Corpora name namespaces (__default__ for the default).',
   },
   {
-    id: 'redis',
+    ...server('redis'),
     label: 'Redis',
-    protocol: 'redis',
-    preset: 'redis',
-    auth: ['basic', 'none'],
     defaultAuth: 'basic',
-    generate: false,
-    embed: false,
     search: true,
     urlPlaceholder: 'rediss://cache.example.com:6380',
     schemeNote: 'Use rediss:// (TLS); redis:// needs private network access, and with a password only a loopback IP.',
@@ -290,43 +222,26 @@ export const PRESETS: PresetSpec[] = [
     hint: 'Redis 8 or Redis Stack with a vector index (FT.SEARCH). Corpora name indexes.',
   },
   {
-    id: 'azure_ai_search',
+    ...server('azure_ai_search'),
     label: 'Azure AI Search',
-    protocol: 'azure_ai_search',
-    preset: 'azure_ai_search',
     apiVersion: true,
-    defaultApiVersion: '2026-04-01',
-    auth: ['api_key_header', 'bearer'],
     defaultAuth: 'api_key_header',
-    defaultHeader: 'api-key',
-    generate: false,
-    embed: false,
     search: true,
     urlPlaceholder: 'https://my-service.search.windows.net',
     hint: 'Searches an existing Azure AI Search index. The service ranks the query; an index vectorizer is optional.',
   },
   {
-    id: 'bedrock_kb',
+    ...server('bedrock_kb'),
     label: 'Amazon Bedrock Knowledge Bases',
-    protocol: 'bedrock_kb',
-    preset: 'bedrock_kb',
     regionOnly: true,
-    auth: ['none'],
     defaultAuth: 'none',
-    generate: false,
-    embed: false,
     search: true,
     hint: 'Retrieves chunks from an existing knowledge base. Requests use the server host role and the selected region.',
   },
   {
-    id: 'vertex_ai_search',
+    ...server('vertex_ai_search'),
     label: 'Vertex AI Search',
-    protocol: 'vertex_ai_search',
-    preset: 'vertex_ai_search',
-    auth: ['bearer'],
     defaultAuth: 'bearer',
-    generate: false,
-    embed: false,
     search: true,
     urlPlaceholder:
       'https://discoveryengine.googleapis.com/v1/projects/my-project/locations/global/collections/default_collection/engines/my-engine',

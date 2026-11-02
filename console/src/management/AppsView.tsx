@@ -4,9 +4,9 @@ import { useAction, useLoad } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { App, Me } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
-import { InlineConfirm } from '../components/Controls.tsx';
+import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ActionStatus, Empty, ErrorNotice, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, ErrorNotice, FieldError, fieldError, fieldProps, Show } from '../components/State.tsx';
 import { ReleasesPanel } from './Releases.tsx';
 
 export function AppsView({ me, route }: { me: Me; route: string[] }) {
@@ -110,8 +110,18 @@ function RegisterApp({ onDone }: { onDone: () => void }) {
       >
         <label class="field">
           <span>App ID</span>
-          <input name="id" required pattern="[a-z][a-z0-9\-]{1,39}" autocomplete="off" spellcheck={false} />
-          <small>Lowercase letters, digits and hyphens. Must match an app origin in the server config.</small>
+          <input
+            name="id"
+            required
+            pattern="[a-z][a-z0-9\-]{1,39}"
+            autocomplete="off"
+            spellcheck={false}
+            {...fieldProps(fieldError(state, 'id'), 'app-new-id-error', 'app-new-id-help')}
+          />
+          <small id="app-new-id-help">
+            Lowercase letters, digits and hyphens. Must match an app origin in the server config.
+          </small>
+          <FieldError id="app-new-id-error" message={fieldError(state, 'id')} />
         </label>
         <label class="field">
           <span>Name</span>
@@ -125,11 +135,9 @@ function RegisterApp({ onDone }: { onDone: () => void }) {
           </select>
         </label>
         <div class="form-actions">
-          <button class="button button-primary" type="submit" disabled={state.status === 'pending'}>
-            Register app
-          </button>
+          <SubmitButton busy={state.status === 'pending'}>Register app</SubmitButton>
         </div>
-        <ActionStatus state={state} pending="Registering" success={(a) => <p>Registered {a.id}.</p>} />
+        <ActionStatus state={state} inline={['id']} pending="Registering" success={(a) => <p>Registered {a.id}.</p>} />
       </form>
     </details>
   );

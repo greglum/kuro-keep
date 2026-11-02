@@ -57,7 +57,10 @@ be saved, so the operator must make this decision.
 A managed query requires an `Idempotency-Key`. The ledger reserves the whole bound before dispatch,
 settles that bound for a successful or billable malformed response, and retains an unresolved hold
 when dispatch may have occurred but its outcome is unknown. It does not invent token usage or
-release an uncertain charge. A proven pre-dispatch failure releases the reservation. Inspect and
+release an uncertain charge. A proven pre-dispatch failure releases the reservation. After the
+reservation, a tracked owner task dispatches and settles the query, so a client that disconnects or
+times out cannot leave the hold open: before dispatch the hold is released, after dispatch the
+query still settles or ends unresolved. Inspect and
 resolve uncertain holds through the existing accounting process. An operator who reconciles one to
 `settled` without stating a cost settles it at the resource's `micros_per_query` (or, failing
 that, the reservation's estimate), never at no cost.

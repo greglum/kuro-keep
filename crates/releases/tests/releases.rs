@@ -223,6 +223,13 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         let r = e.upload(&app, archive).await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {:?}", r.body);
         assert_eq!(r.json()["error"]["code"], "validation_failed", "{name}");
+        if name == "traversal" {
+            // The extra file would also fail the manifest check; the path guard must answer first.
+            assert_eq!(
+                r.json()["error"]["message"],
+                "archive contains a parent-directory path"
+            );
+        }
         assert_eq!(
             e.get(&app_host(&app), "/").await.body,
             "<html>good</html>",
@@ -279,6 +286,32 @@ async fn protected_app_files_need_a_session() {
     assert_eq!(
         doc.header("location"),
         "/_mw/auth/login?return_to=%2Fwork%3Fx%3D1"
+    );
+
+    // A user with access gets the pinned file, which no shared cache may keep.
+    sqlx::query("INSERT INTO user_app_access (principal_id, app_id) VALUES ($1, $2)")
+        .bind(e.operator)
+        .bind(&app)
+        .execute(&e.kernel.db)
+        .await
+        .unwrap();
+    let session = format!("app:{}:{app}", e.operator);
+    let asset = e
+        .send(
+            "GET",
+            &host,
+            "/_r/v1/app.js",
+            &[("x-test-session", &session)],
+            vec![],
+        )
+        .await;
+    assert_eq!(
+        (asset.status, asset.body.as_ref()),
+        (StatusCode::OK, b"v1-js".as_ref())
+    );
+    assert_eq!(
+        asset.header("cache-control"),
+        "private, max-age=31536000, immutable"
     );
 }
 

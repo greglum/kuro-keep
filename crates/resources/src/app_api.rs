@@ -1,6 +1,8 @@
 //! App-origin routes under `/_mw/api/v1`: discovery, named SQL reads, the caller's own
 //! request status and the app's period usage. Model and vector routes live in their modules.
 
+use std::collections::HashMap;
+
 use axum::{
     Json,
     body::Bytes,
@@ -116,20 +118,38 @@ pub async fn app_info(
             .bind(&app.app_id)
             .fetch_one(&mut *conn)
             .await?;
-    let rows: Vec<(String, String, String, i32, Vec<String>)> = sqlx::query_as(
-        "SELECT r.id, r.kind, r.display_name, r.current_revision, array_agg(ag.operation ORDER BY ag.operation)
-           FROM resources r
-           JOIN app_resource_grants ag ON ag.resource_id = r.id AND ag.app_id = $1
-           JOIN user_resource_grants ug ON ug.resource_id = r.id AND ug.principal_id = $2 AND ug.operation = ag.operation
-          WHERE r.enabled
-          GROUP BY r.id, r.kind, r.display_name, r.current_revision ORDER BY r.id",
-    )
-    .bind(&app.app_id)
-    .bind(principal.id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut resources = Vec::with_capacity(rows.len());
-    for (id, kind, display_name, revision, operations) in rows {
+    // Every granted resource with its stored revision and corpora, decoded once each; then every
+    // connection those revisions name, in one read.
+    let mut listed = Vec::new();
+    for mut row in granted_resources(&mut conn, &app.app_id, principal.id).await? {
+        let config = if CONFIGURED
+            .iter()
+            .any(|op| row.operations.iter().any(|o| o == op.as_str()))
+        {
+            // A stored revision that fails a save rule (logged) leaves this resource out of the
+            // listing; calls to it still fail closed. Database errors answer.
+            let Some(config) = decode_revision(&mut conn, &mut row).await? else {
+                tracing::warn!(resource = %row.id, revision = row.revision, "resource left out of the app listing");
+                continue;
+            };
+            Some(config)
+        } else {
+            None
+        };
+        listed.push((row, config));
+    }
+    let connections = load_connections(&mut conn, &listed).await?;
+    let mut resources = Vec::with_capacity(listed.len());
+    for (row, config) in listed {
+        let GrantedResource {
+            id,
+            kind,
+            display_name,
+            revision,
+            operations,
+            corpora,
+            ..
+        } = row;
         let mut entry =
             json!({ "id": id, "kind": kind, "display_name": display_name, "operations": operations });
         let granted = |op: Operation| operations.iter().any(|o| o == op.as_str());
@@ -141,13 +161,9 @@ pub async fn app_info(
         .into_iter()
         .filter(|op| granted(*op))
         .collect();
-        if granted(Operation::SqlQuery) || !model_ops.is_empty() {
-            // A stored revision that fails a save rule (logged by `try_load_revision`) leaves this
-            // resource out of the listing; calls to it still fail closed. Database errors answer.
-            let Some((_, config, _)) = try_load_revision(&mut conn, &id, revision).await? else {
-                tracing::warn!(resource = %id, revision, "resource left out of the app listing");
-                continue;
-            };
+        if (granted(Operation::SqlQuery) || !model_ops.is_empty())
+            && let Some(config) = &config
+        {
             match config {
                 ResourceConfig::Sql(cfg) if granted(Operation::SqlQuery) => {
                     entry["sql_operations"] = cfg.operations.iter().map(sql_operation_view).collect();
@@ -156,10 +172,9 @@ pub async fn app_info(
                 // The capability matrix of the granted operations, and a decision's output kind
                 // (and labels), so a client can build requests and render results by kind.
                 ResourceConfig::Model(m) => {
-                    // A missing connection row leaves this resource out, like a bad revision;
-                    // database errors answer.
+                    // A missing connection row leaves this resource out, like a bad revision.
                     let row = match &m.connection {
-                        Some(c) => match crate::connection::load(&mut conn, c).await? {
+                        Some(c) => match connections.get(c) {
                             Some(row) => Some(row),
                             None => {
                                 tracing::warn!(resource = %id, revision, "resource left out of the app listing");
@@ -168,10 +183,10 @@ pub async fn app_info(
                         },
                         None => None,
                     };
-                    let shape = crate::capabilities::Shape::of(&m, row.as_ref());
+                    let shape = crate::capabilities::Shape::of(m, row);
                     let limits = &state.kernel.config.limits;
-                    entry["capabilities"] = crate::capabilities::matrix(&m, shape, limits, &model_ops);
-                    if let Some(d) = m.decide.filter(|_| granted(Operation::ModelDecide)) {
+                    entry["capabilities"] = crate::capabilities::matrix(m, shape, limits, &model_ops);
+                    if let Some(d) = m.decide.as_ref().filter(|_| granted(Operation::ModelDecide)) {
                         entry["decide_output"] = d.app_view();
                     }
                 }
@@ -179,27 +194,15 @@ pub async fn app_info(
             }
         }
         if granted(Operation::VectorSearch) || granted(Operation::SearchQuery) {
-            let corpora: Vec<String> = sqlx::query_scalar(
-                "SELECT ac.corpus FROM app_corpus_grants ac
-                   JOIN user_corpus_grants uc
-                     ON uc.resource_id = ac.resource_id AND uc.corpus = ac.corpus AND uc.principal_id = $3
-                  WHERE ac.app_id = $1 AND ac.resource_id = $2 ORDER BY ac.corpus",
-            )
-            .bind(&app.app_id)
-            .bind(&id)
-            .bind(principal.id)
-            .fetch_all(&mut *conn)
-            .await?;
-            let Some((_, config, _)) = try_load_revision(&mut conn, &id, revision).await? else {
-                tracing::warn!(resource = %id, revision, "resource left out of the app listing");
+            let Some(config) = &config else {
                 continue;
             };
-            if let ResourceConfig::Vector(v) = &config
+            if let ResourceConfig::Vector(v) = config
                 && granted(Operation::SearchQuery)
             {
                 // The adapter is the connection's protocol; a missing row leaves the resource out.
                 let adapter = match &v.connection {
-                    Some(c) => match crate::connection::load(&mut conn, c).await? {
+                    Some(c) => match connections.get(c) {
                         Some(row) => crate::search::view::adapter(row.protocol),
                         None => {
                             tracing::warn!(resource = %id, revision, "resource left out of the app listing");
@@ -210,7 +213,7 @@ pub async fn app_info(
                 };
                 entry["capabilities"] = crate::search::view::matrix(v, adapter, &state.kernel.config.limits);
             }
-            entry["corpora"] = crate::search::view::corpora(&state, &id, revision, &config, &corpora)
+            entry["corpora"] = crate::search::view::corpora(&state, &id, revision, config, &corpora)
                 .await
                 .into();
         }
@@ -228,6 +231,99 @@ pub async fn app_info(
             "resources": resources,
         })),
     ))
+}
+
+/// Operations whose listing entry reads the resource's stored revision.
+const CONFIGURED: [Operation; 6] = [
+    Operation::SqlQuery,
+    Operation::ModelGenerate,
+    Operation::ModelEmbed,
+    Operation::ModelDecide,
+    Operation::VectorSearch,
+    Operation::SearchQuery,
+];
+
+/// A resource this user may call through this app: its granted operations, the stored config of
+/// its current revision (`None` when that row is missing), and the corpora granted to both.
+#[derive(sqlx::FromRow)]
+struct GrantedResource {
+    id: String,
+    kind: String,
+    display_name: String,
+    revision: i32,
+    operations: Vec<String>,
+    config: Option<Value>,
+    corpora: Vec<String>,
+}
+
+async fn granted_resources(
+    conn: &mut sqlx::PgConnection,
+    app: &str,
+    principal: Uuid,
+) -> ApiResult<Vec<GrantedResource>> {
+    Ok(sqlx::query_as(
+        "SELECT g.id, g.kind, g.display_name, g.revision, g.operations, v.config,
+                ARRAY(SELECT ac.corpus FROM app_corpus_grants ac
+                        JOIN user_corpus_grants uc
+                          ON uc.resource_id = ac.resource_id AND uc.corpus = ac.corpus AND uc.principal_id = $2
+                       WHERE ac.app_id = $1 AND ac.resource_id = g.id ORDER BY ac.corpus) AS corpora
+           FROM (SELECT r.id, r.kind, r.display_name, r.current_revision AS revision,
+                        array_agg(ag.operation ORDER BY ag.operation) AS operations
+                   FROM resources r
+                   JOIN app_resource_grants ag ON ag.resource_id = r.id AND ag.app_id = $1
+                   JOIN user_resource_grants ug ON ug.resource_id = r.id AND ug.principal_id = $2 AND ug.operation = ag.operation
+                  WHERE r.enabled
+                  GROUP BY r.id, r.kind, r.display_name, r.current_revision) g
+           LEFT JOIN resource_revisions v ON v.resource_id = g.id AND v.revision = g.revision
+          ORDER BY g.id",
+    )
+    .bind(app)
+    .bind(principal)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// The row's stored config, decoded and checked once. A missing revision row is a database
+/// error, as in `try_load_revision`. A config that fails is read again through
+/// `try_load_revision`, which logs the failed rule without the value and answers `None`.
+async fn decode_revision(
+    conn: &mut sqlx::PgConnection,
+    row: &mut GrantedResource,
+) -> ApiResult<Option<ResourceConfig>> {
+    let raw = row.config.take().ok_or(sqlx::Error::RowNotFound)?;
+    match ResourceConfig::parse(&row.kind, raw) {
+        Ok(config) => Ok(Some(config)),
+        Err(_) => Ok(try_load_revision(conn, &row.id, row.revision)
+            .await?
+            .map(|(_, config, _)| config)),
+    }
+}
+
+/// Every connection the listed model and vector configs name, by id, in one read.
+async fn load_connections(
+    conn: &mut sqlx::PgConnection,
+    listed: &[(GrantedResource, Option<ResourceConfig>)],
+) -> ApiResult<HashMap<String, crate::connection::Row>> {
+    let ids: Vec<&str> = listed
+        .iter()
+        .filter_map(|(_, config)| match config {
+            Some(ResourceConfig::Model(m)) => m.connection.as_deref(),
+            Some(ResourceConfig::Vector(v)) => v.connection.as_deref(),
+            _ => None,
+        })
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = format!(
+        "SELECT {} FROM connections WHERE id = ANY($1)",
+        crate::connection::COLUMNS
+    );
+    let rows: Vec<crate::connection::Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(conn)
+        .await?;
+    Ok(rows.into_iter().map(|r| (r.id.clone(), r)).collect())
 }
 
 fn sql_operation_view(op: &crate::config::SqlOperation) -> Value {
@@ -295,10 +391,20 @@ pub async fn usage(
 
 /// Period usage for one app: limits, settled usage and open or unresolved holds.
 pub async fn usage_summary(db: &PgPool, app: &str) -> ApiResult<Value> {
+    usage_summaries(db, &[app.to_owned()])
+        .await?
+        .pop()
+        .ok_or_else(|| ApiError::internal("usage summary returned no row"))
+}
+
+/// Period usage for each app, in the order given, in one query. Only this period's settled rows
+/// (`paid_operations_period`) and the open states from any period (`paid_operations_open`) are
+/// read; they are the only rows the sums count, and the two sets never overlap.
+pub async fn usage_summaries(db: &PgPool, apps: &[String]) -> ApiResult<Vec<Value>> {
     let period = period_of(time::OffsetDateTime::now_utc());
-    let v: Value = sqlx::query_scalar(
+    let v: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object(
-                  'app_id', $1::text, 'period', $2::date,
+                  'app_id', a.app_id, 'period', $2::date,
                   'token_limit', b.token_limit, 'cost_limit_micros', b.cost_limit_micros,
                   'max_concurrent', b.max_concurrent,
                   'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0))
@@ -307,14 +413,21 @@ pub async fn usage_summary(db: &PgPool, app: &str) -> ApiResult<Value> {
                   'open_tokens', COALESCE(SUM(p.est_tokens) FILTER (WHERE p.state IN ('reserved', 'dispatched')), 0),
                   'unresolved_tokens', COALESCE(SUM(p.est_tokens) FILTER (WHERE p.state = 'unresolved'), 0),
                   'unresolved_count', COUNT(p.request_id) FILTER (WHERE p.state = 'unresolved'))
-           FROM (SELECT $1::text AS app_id) a
+           FROM unnest($1::text[]) WITH ORDINALITY AS a(app_id, ord)
            LEFT JOIN app_budgets b ON b.app_id = a.app_id
-           LEFT JOIN paid_operations p ON p.app_id = a.app_id
-          GROUP BY b.token_limit, b.cost_limit_micros, b.max_concurrent",
+           LEFT JOIN LATERAL (
+                 SELECT request_id, state, period, est_tokens, input_tokens, output_tokens, cost_micros
+                   FROM paid_operations WHERE app_id = a.app_id AND period = $2 AND state = 'settled'
+                 UNION ALL
+                 SELECT request_id, state, period, est_tokens, input_tokens, output_tokens, cost_micros
+                   FROM paid_operations WHERE app_id = a.app_id AND state IN ('reserved', 'dispatched', 'unresolved')
+           ) p ON true
+          GROUP BY a.ord, a.app_id, b.token_limit, b.cost_limit_micros, b.max_concurrent
+          ORDER BY a.ord",
     )
-    .bind(app)
+    .bind(apps)
     .bind(period)
-    .fetch_one(db)
+    .fetch_all(db)
     .await?;
     Ok(v)
 }

@@ -3,7 +3,8 @@ import { useEffect, useRef } from 'preact/hooks';
 
 /**
  * A modal on the native <dialog>: the browser traps focus, Escape closes it, and focus returns to
- * the control that opened it.
+ * the control that opened it. A dialog is for a change that cannot be undone, so mark its Cancel
+ * button `data-autofocus`: first focus then lands on Cancel, and Enter pressed twice never confirms.
  */
 export function Dialog({
   open,
@@ -24,6 +25,7 @@ export function Dialog({
     if (open && !d.open) {
       openerRef.current = document.activeElement;
       d.showModal();
+      d.querySelector<HTMLElement>('[data-autofocus]')?.focus();
     } else if (!open && d.open) {
       d.close();
     }

@@ -18,7 +18,7 @@ describes.
 | `crates/releases` | Artifact staging, validation, activation, rollback, release-pinned serving, public egress guard |
 | `crates/resources` | SQL, vector and model resources, admission/accounting, SSE, reconciliation, app resource API |
 | `crates/server` | Binary: router assembly, startup checks, bounded shutdown, health/readiness, CLI |
-| `crates/fixtures` | Binary: protocol-faithful local OIDC issuer, deterministic model provider, and OpenAI-compatible provider (dev/test only) |
+| `crates/fixtures` | Binary: protocol-faithful local OIDC issuer, deterministic model provider, OpenAI-compatible provider, other model vendor doubles (`vendors`) and vector store doubles (`stores`) (dev/test only) |
 | `console/` | Portable operator console (Vite + Preact), also the Workbench app release |
 | `migrations/` | SQLx migrations. `0001` kernel, `1xxx` access/releases, `2xxx` resources |
 | `deploy/` | Dockerfiles, Compose, Caddy, Kubernetes manifests |
@@ -95,9 +95,9 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 ## Operations
 
 - `GET /healthz` (process up) and `GET /readyz` (DB reachable, migrations current, artifact dir
-  writable, free disk above `min_free_disk_bytes`) on every origin, no auth, no detail.
-- Shutdown: stop accepting, wait `shutdown_grace` for in-flight requests, then mark still-open paid
-  operations `unresolved` before exit.
+  exists) on every origin, no auth, no detail.
+- Shutdown: stop accepting, wait `shutdown_grace_secs` for in-flight requests, then mark
+  still-open paid operations `unresolved` before exit.
 - Logs are JSON lines with request id, origin, route template, status, latency, app, release,
   principal id, resource id, operation id. Never bodies, prompts, model text, SQL rows, documents,
   cookies, tokens or credentials.
@@ -111,7 +111,7 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
   staged releases keep their files.
 - Sign-in cost: an origin serves `/auth/*` or `/_mw/auth/*` only when login is enabled
   (`login`, default on for the management origin, off for app origins; preview never), else
-  404. At most 200 unexpired login flows per host, so a flood on one host cannot refuse sign-in
+  404. At most 10,000 unexpired login flows per host, so a flood on one host cannot refuse sign-in
   on the console.
 - Instance credentials: no container can reach the instance metadata service (hop limit 1 and a
   host forward-drop rule); host scripts use the instance role. A model resource that calls

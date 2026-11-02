@@ -1,0 +1,147 @@
+/* The stage bar and the sheet. Loads after base.css. */
+
+/* The stage bar: brand, views, and who is signed in. On a phone the views get their own row
+   that scrolls sideways inside itself, so every view stays one tap away. */
+.topbar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: 'brand nav who';
+  align-items: center;
+  gap: 0 1rem;
+  min-height: var(--header-h);
+  padding: 0.25rem var(--gutter);
+}
+.brand {
+  grid-area: brand;
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--foreground);
+  text-decoration: none;
+}
+a.brand:hover {
+  color: var(--foreground);
+}
+.mainnav {
+  grid-area: nav;
+  min-width: 0;
+  /* Contains the visually hidden labels, which would otherwise escape the scroller. */
+  position: relative;
+}
+.mainnav ul {
+  display: flex;
+  gap: 0.125rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mainnav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-height: 2.75rem;
+  padding: 0 0.75rem;
+  border-radius: 980px;
+  color: var(--muted-foreground);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.mainnav a:hover,
+.mainnav a[aria-current='page'] {
+  color: var(--foreground);
+}
+.mainnav a[aria-current='page'] {
+  background: var(--muted);
+}
+.mainnav a:focus-visible {
+  outline-offset: -2px;
+}
+.release-tag {
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+}
+.who {
+  grid-area: who;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.875rem;
+  color: var(--muted-foreground);
+  justify-self: end;
+}
+.who-name {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+.who-role {
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+}
+.count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.25rem;
+  height: 1.25rem;
+  padding: 0 0.375rem;
+  border-radius: 980px;
+  background: var(--muted);
+  color: var(--foreground);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.count-alert {
+  background: var(--destructive);
+  color: var(--background);
+}
+
+@media (max-width: 47.99rem) {
+  .topbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'brand who'
+      'nav nav';
+    padding-bottom: 0.375rem;
+  }
+  .mainnav {
+    margin-inline: -0.75rem;
+    overflow-x: auto;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+  }
+  .mainnav::-webkit-scrollbar {
+    display: none;
+  }
+  .who-name {
+    display: none;
+  }
+}
+
+/* The light sheet rising over the stage. */
+.sheet,
+.solo {
+  min-height: calc(100vh - var(--header-h));
+  background: var(--background);
+  color: var(--foreground);
+  border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
+  padding: clamp(1.25rem, 0.75rem + 2vw, 2.75rem) var(--gutter) 4rem;
+}
+.sheet > * {
+  max-width: 72rem;
+  margin-inline: auto;
+}
+.solo {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  border-radius: 0;
+}
+.boot-status {
+  padding: 2rem var(--gutter);
+  margin: 0;
+}

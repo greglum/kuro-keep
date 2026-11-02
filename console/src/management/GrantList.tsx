@@ -9,7 +9,7 @@ import { manyIssuers, personLabel } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { Grant, GrantType } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
-import { Time } from '../components/Controls.tsx';
+import { SubmitButton, Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show } from '../components/State.tsx';
 import { Dialog } from '../components/Dialog.tsx';
@@ -249,10 +249,10 @@ export function GrantList({ options, version }: { options: Options; version: num
             </p>
             <ActionStatus state={remove} pending="Removing" />
             <div class="form-actions">
-              <button type="submit" class="button button-danger" disabled={remove.status === 'pending'}>
+              <SubmitButton busy={remove.status === 'pending'} class="button button-danger">
                 Remove grant
-              </button>
-              <button type="button" class="button" onClick={() => setConfirm(null)}>
+              </SubmitButton>
+              <button type="button" class="button" data-autofocus onClick={() => setConfirm(null)}>
                 Cancel
               </button>
             </div>

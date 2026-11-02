@@ -1,0 +1,57 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { draftProblem, emptyOperation, emptyParam, statementProblem, type SqlDraft } from '../src/management/sqlConfig.ts';
+import { coerce } from '../src/app/calls.ts';
+
+const op = (sql: string, params = 0) => ({
+  ...emptyOperation(),
+  name: 'by_region',
+  sql,
+  params: Array.from({ length: params }, (_, i) => ({ ...emptyParam(), name: `p${i}` })),
+});
+
+test('statementProblem applies the server rules in order', () => {
+  assert.equal(statementProblem('postgres', op('SELECT $1, $1', 1)), null);
+  assert.equal(statementProblem('postgres', op('(VALUES (1))')), null);
+  assert.match(statementProblem('postgres', op('SELECT 1; SELECT 2')) ?? '', /one statement/);
+  assert.match(statementProblem('postgres', op('SELECT $2', 1)) ?? '', /Uses 2 \$1 placeholders but declares 1 parameter\./);
+  assert.match(statementProblem('mysql', op('SELECT ?, ?', 1)) ?? '', /Uses 2 \? placeholders/);
+  assert.equal(statementProblem('mysql', op("SELECT '?', ?", 1)), null);
+  assert.match(statementProblem('postgres', op('DELETE FROM t')) ?? '', /must start with SELECT, WITH, TABLE, VALUES/);
+  assert.match(statementProblem('mysql', op('TABLE t')) ?? '', /must start with SELECT, WITH\./);
+});
+
+test('draftProblem names the operation and the first refusal', () => {
+  const draft = (patch: Partial<SqlDraft>): SqlDraft => ({
+    engine: 'postgres',
+    schema: 'facts',
+    max_rows: '',
+    max_bytes: '',
+    timeout_ms: '',
+    operations: [op('SELECT $1', 1)],
+    ...patch,
+  });
+  assert.equal(draftProblem(draft({})), null);
+  assert.match(draftProblem(draft({ schema: 'Facts' })) ?? '', /^Schema/);
+  assert.equal(draftProblem(draft({ operations: [] })), 'Add at least one operation.');
+  const twice = op('SELECT 1');
+  assert.match(draftProblem(draft({ operations: [twice, { ...twice, key: 'other' }] })) ?? '', /^by_region: the name/);
+  assert.match(draftProblem(draft({ operations: [{ ...op('SELECT 1'), name: '' }] })) ?? '', /^Operation 1: the name/);
+  const longText = op('SELECT $1', 1);
+  longText.params[0] = { ...emptyParam(), name: 'q', max_len: '0' };
+  assert.match(draftProblem(draft({ operations: [longText] })) ?? '', /text parameter q needs a maximum length/);
+});
+
+test('coerce turns form text into the declared parameter type', () => {
+  const param = (type: 'text' | 'int' | 'bool' | 'date', required = true) => ({ name: 'n', type, required });
+  assert.deepEqual(coerce(param('bool'), 'on'), { value: true });
+  assert.deepEqual(coerce(param('bool'), null), { value: false });
+  assert.deepEqual(coerce(param('text'), '  '), { error: 'n is required.' });
+  assert.deepEqual(coerce(param('text', false), ''), { value: null });
+  assert.deepEqual(coerce(param('int'), ' -42 '), { value: -42 });
+  assert.deepEqual(coerce(param('int'), '4.2'), { error: 'n must be a whole number.' });
+  assert.deepEqual(coerce(param('int'), '9007199254740993'), { error: 'n is too large.' });
+  assert.deepEqual(coerce(param('date'), '2026-11-01'), { value: '2026-11-01' });
+  assert.deepEqual(coerce(param('date'), '11/01/2026'), { error: 'n must be a date.' });
+  assert.deepEqual(coerce(param('text'), ' west '), { value: 'west' });
+});

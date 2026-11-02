@@ -97,8 +97,9 @@ Time limits and cancellation:
   bound is the login's own limits and Resource Governor (a workload group with
   `REQUEST_MAX_CPU_TIME_SEC`). `LOCK_TIMEOUT` bounds lock waits (error 1222 answers like a
   timeout).
-- Every engine: the client-side deadline (`timeout_ms` + 250 ms) bounds the whole run. A connection
-  that did not finish cleanly is never reused.
+- Every engine: the client-side deadline (`timeout_ms` + 250 ms) bounds reading the rows. On SQL
+  Server it bounds the whole run, and on MySQL the setup too. PostgreSQL's setup and rollback and
+  MySQL's `ROLLBACK` run outside it. A connection that did not finish cleanly is never reused.
 
 Pools: one per (resource, revision), built on first use and retired when the resource is revised or
 disabled. PostgreSQL and MySQL use sqlx pools; SQL Server uses a small pool in `mssql_pool.rs`

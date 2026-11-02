@@ -10,6 +10,7 @@ import { useAction } from '../lib/hooks.ts';
 import type { Preview } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { ActionStatus } from '../components/State.tsx';
+import { SubmitButton } from '../components/Controls.tsx';
 
 function safePreviewUrl(url: string): string | null {
   try {
@@ -106,9 +107,7 @@ export function PreviewLauncher({
             </select>
           </label>
           <div class="form-actions">
-            <button type="submit" class="button button-primary" disabled={embed.status === 'pending'}>
-              Show preview here
-            </button>
+            <SubmitButton busy={embed.status === 'pending'}>Show preview here</SubmitButton>
             <button type="button" class="button" disabled={tab.status === 'pending'} onClick={openTab}>
               Open in a new tab
             </button>

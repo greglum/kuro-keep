@@ -122,7 +122,7 @@ pub async fn create(
     let db = &state.kernel.db;
     let result = async {
         if !is_connection_id(&b.id) {
-            return Err(ApiError::validation("id must match ^[a-z][a-z0-9-]{1,39}$"));
+            return Err(kernel::id::invalid_id());
         }
         check_name(&b.display_name)?;
         let mut s = Settings {
@@ -158,7 +158,7 @@ pub async fn create(
             .bind(actor)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or_else(|| ApiError::new(Code::Conflict))?;
+            .ok_or_else(|| kernel::id::id_taken("A connection", &b.id))?;
         let detail = json!({ "protocol": s.protocol, "preset": s.preset, "enabled": b.enabled });
         let ev = Event::success(actor, ctx.id, "connection.create", ("connection", &b.id), detail);
         audit::record(&mut *tx, ev).await?;

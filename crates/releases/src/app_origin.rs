@@ -23,7 +23,9 @@ use crate::{
 pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 /// Open one manifest file of a release. The disk path comes from the manifest key, never from
-/// the request, so a path outside the release cannot be named.
+/// the request, so a path outside the release cannot be named. A `protected` app's files are
+/// only for signed-in users with access, so a shared cache may never store them, whatever the
+/// manifest says.
 pub async fn serve_key(
     st: &Shared,
     method: &Method,
@@ -31,6 +33,7 @@ pub async fn serve_key(
     m: &Manifest,
     key: &str,
     cache_control: Option<&str>,
+    protected: bool,
 ) -> Option<Planned> {
     let entry = m.files.get(key)?;
     let f = FileRef {
@@ -44,7 +47,25 @@ pub async fn serve_key(
         None if files::is_html(&f.content_type) => "no-cache",
         None => m.cache_for(key).unwrap_or("no-cache"),
     };
-    Some(files::respond(method, req, &f, cache).await)
+    let cache = if protected {
+        private_cache(cache)
+    } else {
+        cache.to_owned()
+    };
+    Some(files::respond(method, req, &f, &cache).await)
+}
+
+/// `cache` with any `public` or `private` directive replaced by one leading `private`; other
+/// directives (`max-age`, `immutable`, `no-cache`) stay.
+fn private_cache(cache: &str) -> String {
+    let rest = cache
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("public") && !d.eq_ignore_ascii_case("private"));
+    std::iter::once("private")
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn is_document(method: &Method, req: &HeaderMap) -> bool {
@@ -115,8 +136,7 @@ pub async fn serve(st: &Shared, ctx: &RequestCtx, session: Option<Session>, part
     {
         denied
     } else {
-        // Every public-app byte counts toward the egress budget, signed in or not.
-        route(st, ctx, parts, app, &row, decoded.as_deref(), !row.protected).await
+        route(st, ctx, parts, app, &row, decoded.as_deref()).await
     };
     headers::apply_policy(response.headers_mut(), &row.header_policy);
     response
@@ -129,7 +149,6 @@ async fn route(
     app: &str,
     row: &db::AppRow,
     path: Option<&str>,
-    metered: bool,
 ) -> Response {
     if parts.method != Method::GET && parts.method != Method::HEAD {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.");
@@ -149,7 +168,7 @@ async fn route(
             Ok(None) => return ctx.err(Code::NotFound).into_response(),
             Err(e) => return e.into_response(),
         };
-        return finish(st, ctx, parts, &manifest, key, Some(IMMUTABLE), metered).await;
+        return finish(st, ctx, parts, &manifest, key, Some(IMMUTABLE), row.protected).await;
     }
     let Some(active) = row.active_release.as_deref() else {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "No release is active.");
@@ -161,7 +180,7 @@ async fn route(
     };
     match routing::resolve(&manifest, path, parts.uri.query()) {
         Route::Redirect { location, status } => redirect(&location, status),
-        Route::File(key) => finish(st, ctx, parts, &manifest, &key, None, metered).await,
+        Route::File(key) => finish(st, ctx, parts, &manifest, &key, None, row.protected).await,
         Route::Missing => plain(StatusCode::NOT_FOUND, "Not found."),
     }
 }
@@ -181,12 +200,13 @@ async fn finish(
     m: &Manifest,
     key: &str,
     cache: Option<&str>,
-    metered: bool,
+    protected: bool,
 ) -> Response {
-    let Some(planned) = serve_key(st, &parts.method, &parts.headers, m, key, cache).await else {
+    let Some(planned) = serve_key(st, &parts.method, &parts.headers, m, key, cache, protected).await else {
         return ctx.err(Code::NotFound).into_response();
     };
-    if metered && !st.egress.try_consume(&m.app, planned.body_bytes).await {
+    // Every public-app byte counts toward the egress budget, signed in or not.
+    if !protected && !st.egress.try_consume(&m.app, planned.body_bytes).await {
         return ctx.err(Code::EgressBudgetExhausted)
             .fix("This site reached its monthly transfer budget; try again next month or ask an operator to raise it.")
             .into_response();
@@ -197,4 +217,15 @@ async fn finish(
     }
     headers::release_tag(&mut response, &m.app, &m.release);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::private_cache;
+
+    #[test]
+    fn private_cache_replaces_a_manifest_public_directive() {
+        assert_eq!(private_cache("Public,max-age=600"), "private, max-age=600");
+        assert_eq!(private_cache("no-cache"), "private, no-cache");
+    }
 }

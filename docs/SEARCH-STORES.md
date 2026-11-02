@@ -16,7 +16,7 @@ Each request carries the corpus's fixed filter, the app's typed filter and the v
 inside the store's own search, as JSON data, or, for the two stores whose filter is query text
 (Milvus and Redis), as bound parameters beside text that holds only operator-checked field names;
 each answer is read for the mapped fields only. Every store failure (connect, status, error code, oversized or unreadable answer, a hit outside the visibility filter) is `502
-upstream_failed` with a fixed logged cause; store error bodies and error replies are never read. Answers are capped at
+upstream_failed` with a fixed logged cause; an unreadable store credential is `503 unavailable`; store error bodies and error replies are never read. Answers are capped at
 64 KiB plus 256 KiB per requested hit (16 MiB at most). The deployment's `sql_timeout_ms` bounds
 the read and the whole request (a total deadline, so a store that trickles its answer cannot hold
 a search); connects take at most 5 seconds. A hit outside the visibility filter, the fixed filter

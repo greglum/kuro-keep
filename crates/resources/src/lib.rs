@@ -184,11 +184,14 @@ pub async fn prune(kernel: &Kernel) {
                  LIMIT (SELECT batch FROM p))",
         ),
     ];
+    // Batches repeat until one comes back short, so the backlog drains however fast rows arrive;
+    // each table stops after this long so one hourly run has a finite cost.
+    const PRUNE_BUDGET: Duration = Duration::from_secs(120);
     for (table, sql) in statements {
         let sql = format!("{params}{sql}");
         let mut total = 0u64;
-        // At most 100 batches per table per call keeps one prune run bounded.
-        for _ in 0..100 {
+        let deadline = Instant::now() + PRUNE_BUDGET;
+        loop {
             let q = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
                 .bind(batch)
                 .bind(days)
@@ -199,6 +202,13 @@ pub async fn prune(kernel: &Kernel) {
                 Ok(done) => {
                     total += done.rows_affected();
                     if done.rows_affected() < batch as u64 {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        tracing::warn!(
+                            table,
+                            "retention prune hit its time budget; the rest waits for the next run"
+                        );
                         break;
                     }
                 }

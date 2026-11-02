@@ -47,7 +47,8 @@ export type ActionState<T> =
   | { status: 'error'; error: ApiError }
   | { status: 'ok'; data: T; requestId: string };
 
-/** A user-started mutation: pending, then the result or the error, never both. */
+/** A user-started mutation: pending, then the result or the error, never both. A run started
+ *  while one is pending is ignored, so a busy submit button can stay focusable (SubmitButton). */
 export function useAction<A extends unknown[], T>(
   fn: (...args: A) => Promise<{ data: T; requestId: string }>,
   onSuccess?: (data: T) => void,
@@ -55,11 +56,14 @@ export function useAction<A extends unknown[], T>(
   const [state, setState] = useState<ActionState<T>>({ status: 'idle' });
   const fnRef = useRef(fn);
   const doneRef = useRef(onSuccess);
+  const busyRef = useRef(false);
   useLayoutEffect(() => {
     fnRef.current = fn;
     doneRef.current = onSuccess;
   });
   const run = useCallback(async (...args: A) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setState({ status: 'pending' });
     try {
       const r = await fnRef.current(...args);
@@ -67,6 +71,8 @@ export function useAction<A extends unknown[], T>(
       doneRef.current?.(r.data);
     } catch (err) {
       setState({ status: 'error', error: asApiError(err) });
+    } finally {
+      busyRef.current = false;
     }
   }, []);
   const reset = useCallback(() => setState({ status: 'idle' }), []);

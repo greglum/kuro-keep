@@ -16,8 +16,8 @@ base64.workspace = true
 rand.workspace = true
 sha2.workspace = true
 url.workspace = true
-jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto"] }
-rsa = { version = "0.9.10", features = ["getrandom"] }
+jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_lc_rs"] }
+aws-lc-rs = "1.19.0"
 # Deterministic model provider (src/model.rs)
 futures.workspace = true
 

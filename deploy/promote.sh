@@ -50,14 +50,24 @@ if [[ $mode == promote ]]; then
   grep -qF "\"image\":\"$image\"" "$lock" 2>/dev/null || die "$image is not in $lock; publish it first"
 fi
 
-# Short-lived credentials for each role, used through wrappers so they never mix.
+# Short-lived credentials for each role, used through wrappers so they never mix. They last
+# 15 minutes and a promotion can take 30 (a backup before a schema change), so refresh() takes new
+# ones for both roles once they are 10 minutes old. Call it in this shell, not in $(...).
 assume() {
   aws sts assume-role --role-arn "$1" --role-session-name "promote-$(date -u +%Y%m%dT%H%M%SZ)" \
     --duration-seconds 900 --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text
 }
-read -r d_ak d_sk d_st < <(assume "$MW_DEPLOYER_ROLE")
-read -r p_ak p_sk p_st < <(assume "$MW_PUBLISHER_ROLE")
-[[ -n ${d_st:-} && -n ${p_st:-} ]] || die "could not assume the deployer and publisher roles"
+assumed_at=0
+refresh() {
+  [[ -n ${d_st:-} ]] && (( $(date +%s) - assumed_at < 600 )) && return 0
+  d_st="" p_st=""
+  read -r d_ak d_sk d_st < <(assume "$MW_DEPLOYER_ROLE") || true
+  read -r p_ak p_sk p_st < <(assume "$MW_PUBLISHER_ROLE") || true
+  [[ -n $d_st && -n $p_st ]] || die "could not assume the deployer and publisher roles${cmd_id:+; SSM command $cmd_id may still be running on the host}"
+  assumed_at=$(date +%s)
+}
+cmd_id=""
+refresh
 as_deployer() { env -u AWS_PROFILE AWS_ACCESS_KEY_ID="$d_ak" AWS_SECRET_ACCESS_KEY="$d_sk" AWS_SESSION_TOKEN="$d_st" AWS_REGION="$MW_REGION" "$@"; }
 as_publisher() { env -u AWS_PROFILE AWS_ACCESS_KEY_ID="$p_ak" AWS_SECRET_ACCESS_KEY="$p_sk" AWS_SESSION_TOKEN="$p_st" AWS_REGION="$MW_REGION" "$@"; }
 
@@ -78,14 +88,16 @@ echo "promote: SSM command $cmd_id sent to $MW_INSTANCE_ID"
 
 status=Pending
 for _ in $(seq 1 240); do
+  refresh
   status=$(as_deployer aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$MW_INSTANCE_ID" \
     --query Status --output text 2>/dev/null || echo Pending)
   case $status in Pending|InProgress|Delayed) sleep 8 ;; *) break ;; esac
 done
+refresh
 out=$(as_deployer aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$MW_INSTANCE_ID" \
   --query '[StandardOutputContent,StandardErrorContent]' --output text)
 printf '%s\n' "$out"
-[[ $status == Success ]] || die "host reported $status (the host restored the previous release if it had one)"
+[[ $status == Success ]] || die "host reported $status (the host restored the previous release if it had one, or stopped the stack after a schema change: see its output above)"
 
 state() { sed -n "s/^state $1=//p" <<<"$out" | tail -n1; }
 current=$(state current); previous=$(state previous); host_release=$(state release)

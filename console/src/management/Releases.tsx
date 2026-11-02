@@ -10,7 +10,7 @@ import { useAction, useLoad } from '../lib/hooks.ts';
 import type { Release, StagedRelease } from '../lib/types.ts';
 import { uploadRelease } from '../lib/upload.ts';
 import { Section } from '../components/Page.tsx';
-import { Time } from '../components/Controls.tsx';
+import { SubmitButton, Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Announce, Empty, ErrorNotice, RequestId, Show } from '../components/State.tsx';
 import { Dialog } from '../components/Dialog.tsx';
@@ -86,10 +86,10 @@ export function ReleasesPanel({ appId, canPreview, onLive }: { appId: string; ca
             </p>
             <ActionStatus state={retireState} pending="Retiring" />
             <div class="form-actions">
-              <button type="submit" class="button button-danger" disabled={retireState.status === 'pending'}>
+              <SubmitButton busy={retireState.status === 'pending'} class="button button-danger">
                 Retire release
-              </button>
-              <button type="button" class="button" onClick={() => setRetiring(null)}>
+              </SubmitButton>
+              <button type="button" class="button" data-autofocus onClick={() => setRetiring(null)}>
                 Cancel
               </button>
             </div>

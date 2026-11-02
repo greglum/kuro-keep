@@ -34,6 +34,23 @@ while (($#)); do
   shift
 done
 
+# Fail fast on tool drift, before any stack work. Expected versions are the ones this proof was
+# last run with; update them together with a passing run.
+: "${PLAYWRIGHT_CORE:?set PLAYWRIGHT_CORE to a playwright-core package directory (see the header)}"
+: "${AXE_CORE:?set AXE_CORE to an axe-core package directory (see the header)}"
+: "${CHROME_PATH:?set CHROME_PATH to chrome-headless-shell (see the header)}"
+pkg_version() { sed -n 's/^  "version": "\(.*\)",$/\1/p' "$1/package.json" 2>/dev/null | head -1; }
+drift=0
+check_tool() { # name expected found
+  echo "e2e tool: $1 $3 (expected $2)"
+  [[ $3 == "$2" ]] || { echo "e2e tool: $1 version mismatch" >&2; drift=1; }
+}
+check_tool playwright-core 1.64.1 "$(pkg_version "$PLAYWRIGHT_CORE")"
+check_tool axe-core 4.14.0 "$(pkg_version "$AXE_CORE")"
+check_tool chrome-headless-shell 156.0.8078.4 "$("$CHROME_PATH" --version 2>/dev/null | awk '{print $NF}')"
+check_tool python3 3.14 "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)"
+((drift == 0)) || exit 2
+
 work=$mw/.local/e2e
 mkdir -p "$work" "$mw/.local/e2e-shots"
 for f in portfolio.tar.gz policy.json; do
@@ -67,8 +84,6 @@ for _ in $(seq 1 120); do
 done
 
 export E2E_STACK_DIR=$stack E2E_WORK=$work E2E_SHOTS=$mw/.local/e2e-shots
-: "${PLAYWRIGHT_CORE:?set PLAYWRIGHT_CORE to a playwright-core package directory (see the header)}"
-: "${AXE_CORE:?set AXE_CORE to an axe-core package directory (see the header)}"
 export PATH=$HOME/.local/share/fnm/node-versions/v26.12.1/installation/bin:$PATH
 unset NODE_USE_SYSTEM_CA
 args=(--out "$out")

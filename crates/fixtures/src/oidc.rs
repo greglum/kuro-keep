@@ -14,6 +14,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use aws_lc_rs::{
+    encoding::AsDer,
+    rsa::{KeyPair, KeySize, PublicKeyComponents},
+    signature::KeyPair as _,
+};
 use axum::{
     Form, Json, Router,
     extract::{Query, State},
@@ -22,7 +27,6 @@ use axum::{
     routing::{get, post},
 };
 use base64::Engine;
-use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -68,21 +72,60 @@ fn now() -> u64 {
 }
 
 /// A fresh 2048-bit RSA signing key.
-pub fn generate_key() -> Result<RsaPrivateKey, String> {
-    RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).map_err(|e| format!("cannot generate key: {e}"))
+pub fn generate_key() -> Result<KeyPair, String> {
+    KeyPair::generate(KeySize::Rsa2048).map_err(|e| format!("cannot generate key: {e}"))
 }
 
-pub fn router(cfg: IssuerConfig, key: &RsaPrivateKey) -> Result<Router, String> {
-    let der = key
-        .to_pkcs1_der()
-        .map_err(|e| format!("cannot encode key: {e}"))?;
+/// One DER element: its tag, its contents and what follows it. Definite lengths only.
+fn der_element(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = b.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let len = rest
+            .get(..n)?
+            .iter()
+            .fold(0usize, |a, &x| (a << 8) | usize::from(x));
+        (len, rest.get(n..)?)
+    };
+    Some((tag, rest.get(..len)?, rest.get(len..)?))
+}
+
+/// The PKCS#1 `RSAPrivateKey` inside a PKCS#8 `PrivateKeyInfo` (RFC 5208: a SEQUENCE of the
+/// version INTEGER, the algorithm SEQUENCE and the key OCTET STRING). jsonwebtoken signs with
+/// PKCS#1; aws-lc-rs exports PKCS#8.
+fn pkcs1_from_pkcs8(pkcs8: &[u8]) -> Option<&[u8]> {
+    let (0x30, info, _) = der_element(pkcs8)? else {
+        return None;
+    };
+    let (0x02, _, rest) = der_element(info)? else {
+        return None;
+    };
+    let (0x30, _, rest) = der_element(rest)? else {
+        return None;
+    };
+    let (0x04, key, _) = der_element(rest)? else {
+        return None;
+    };
+    Some(key)
+}
+
+pub fn router(cfg: IssuerConfig, key: &KeyPair) -> Result<Router, String> {
+    let pkcs8 = key.as_der().map_err(|e| format!("cannot encode key: {e}"))?;
+    let der = pkcs1_from_pkcs8(pkcs8.as_ref()).ok_or("cannot encode key: unexpected PKCS#8 layout")?;
+    let public = PublicKeyComponents::<Vec<u8>>::from(key.public_key());
     let jwk = json!({
         "kty": "RSA", "use": "sig", "alg": "RS256", "kid": KID,
-        "n": b64(&key.n().to_bytes_be()), "e": b64(&key.e().to_bytes_be()),
+        "n": b64(&public.n), "e": b64(&public.e),
     });
     let state = Arc::new(Issuer {
         cfg,
-        key: jsonwebtoken::EncodingKey::from_rsa_der(der.as_bytes()),
+        key: jsonwebtoken::EncodingKey::from_rsa_der(der),
         jwk,
         codes: Mutex::new(HashMap::new()),
     });

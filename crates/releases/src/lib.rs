@@ -16,6 +16,7 @@ mod manifest;
 pub mod openapi;
 pub mod pack;
 mod preview;
+mod receive;
 mod reserve;
 mod retention;
 mod routing;

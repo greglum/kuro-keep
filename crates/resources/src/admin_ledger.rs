@@ -14,10 +14,18 @@ use uuid::Uuid;
 
 use crate::{
     accounting::cost_micros,
-    app_api::usage_summary,
+    app_api::usage_summaries,
     config::{ResourceConfig, load_revision},
+    ledger::{self, Reconcile},
     state::State,
 };
+
+/// One optional filter as its own statement text: `present` when the caller sent it, otherwise a
+/// clause that only types the unused parameter. A shared `$n IS NULL OR ...` form lets a cached
+/// generic plan ignore the filter's index (a scan of every request for one app's page).
+fn optional(sent: bool, present: &'static str, absent: &'static str) -> &'static str {
+    if sent { present } else { absent }
+}
 
 #[derive(Deserialize)]
 pub struct RequestsQuery {
@@ -33,7 +41,7 @@ pub async fn requests(
     Params(q): Params<RequestsQuery>,
 ) -> ApiResult<Json<Value>> {
     let limit = page_limit(q.limit);
-    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+    let sql = format!(
         "SELECT q.id, jsonb_build_object(
                   'id', q.id, 'app_id', q.app_id, 'release', q.release, 'principal_id', q.principal_id,
                   'resource_id', q.resource_id, 'resource_revision', q.resource_revision,
@@ -41,14 +49,17 @@ pub async fn requests(
                   'duration_ms', q.duration_ms, 'billing_state', p.state,
                   'native_finish_reason', q.native_finish_reason)
            FROM resource_requests q LEFT JOIN paid_operations p ON p.request_id = q.id
-          WHERE ($1::text IS NULL OR q.app_id = $1) AND ($2::uuid IS NULL OR q.id < $2)
+          WHERE {} AND {}
           ORDER BY q.id DESC LIMIT $3",
-    )
-    .bind(q.app)
-    .bind(q.cursor)
-    .bind(limit)
-    .fetch_all(&state.kernel.db)
-    .await?;
+        optional(q.app.is_some(), "q.app_id = $1", "$1::text IS NULL"),
+        optional(q.cursor.is_some(), "q.id < $2", "$2::uuid IS NULL"),
+    );
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(q.app)
+        .bind(q.cursor)
+        .bind(limit)
+        .fetch_all(&state.kernel.db)
+        .await?;
     let next = (rows.len() as i64 == limit)
         .then(|| rows.last().map(|r| r.0))
         .flatten();
@@ -76,10 +87,7 @@ pub async fn usage(
                 .await?
         }
     };
-    let mut items = Vec::with_capacity(apps.len());
-    for app in apps {
-        items.push(usage_summary(&state.kernel.db, &app).await?);
-    }
+    let items = usage_summaries(&state.kernel.db, &apps).await?;
     Ok(Json(json!({ "items": items })))
 }
 
@@ -172,16 +180,18 @@ pub async fn operations(
 ) -> ApiResult<Json<Value>> {
     let limit = page_limit(q.limit);
     let filter = q.state.as_deref().unwrap_or("unresolved");
-    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+    let sql = format!(
         "SELECT request_id, to_jsonb(p) - 'reconciled_by' FROM paid_operations p
-          WHERE state = $1 AND ($2::uuid IS NULL OR request_id < $2)
+          WHERE state = $1 AND {}
           ORDER BY request_id DESC LIMIT $3",
-    )
-    .bind(filter)
-    .bind(q.cursor)
-    .bind(limit)
-    .fetch_all(&state.kernel.db)
-    .await?;
+        optional(q.cursor.is_some(), "request_id < $2", "$2::uuid IS NULL"),
+    );
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(filter)
+        .bind(q.cursor)
+        .bind(limit)
+        .fetch_all(&state.kernel.db)
+        .await?;
     let next = (rows.len() as i64 == limit)
         .then(|| rows.last().map(|r| r.0))
         .flatten();
@@ -259,24 +269,12 @@ pub async fn reconcile(
             };
         }
     }
-    let changed = sqlx::query(
-        "UPDATE paid_operations
-            SET state = $2, input_tokens = COALESCE($3, input_tokens), output_tokens = COALESCE($4, output_tokens),
-                cost_micros = COALESCE($5, cost_micros), reconciled_by = $6, reconcile_reason = $7,
-                reconciled_at = now(), finished_at = COALESCE(finished_at, now())
-          WHERE request_id = $1 AND state = 'unresolved'",
-    )
-    .bind(id)
-    .bind(&b.to)
-    .bind(b.input_tokens)
-    .bind(b.output_tokens)
-    .bind(cost)
-    .bind(actor)
-    .bind(reason)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if changed == 0 {
+    // Validation above: `settled` carries both token counts, `released_no_charge` none.
+    let to = match (b.to.as_str(), b.input_tokens, b.output_tokens) {
+        ("settled", Some(input), Some(output)) => Reconcile::Settled { input, output, cost },
+        _ => Reconcile::NoCharge,
+    };
+    if !ledger::reconcile(&mut *tx, id, to, actor, reason).await? {
         drop(tx);
         audit::refused(db, actor, ctx.id, action, target, json!({ "code": "conflict" })).await;
         return Err(ApiError::with_message(

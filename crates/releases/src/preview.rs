@@ -304,7 +304,8 @@ async fn file(
     let Some(m) = st.manifests.get(&st.kernel, app, release).await? else {
         return Err(ctx.err(Code::NotFound));
     };
-    let Some(planned) = serve_key(st, &parts.method, &parts.headers, &m, key, cache).await else {
+    // `preview_policy` replaces cache-control with `no-store` on every preview response.
+    let Some(planned) = serve_key(st, &parts.method, &parts.headers, &m, key, cache, false).await else {
         return Err(ctx.err(Code::NotFound));
     };
     if metered && !st.egress.try_consume(app, planned.body_bytes).await {

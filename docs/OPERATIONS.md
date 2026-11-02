@@ -11,7 +11,7 @@ three kinds of rollback are in [RECOVERY.md](RECOVERY.md); the contract is
 | Publish it | `deploy/publish.sh push` | the script header |
 | Deploy a digest | `deploy/promote.sh promote <repo@sha256:...> [--config f] [--site-env f]` | `deploy/promote.sh`, `deploy/host/apply-release.sh` |
 | Roll back the image | `deploy/promote.sh rollback` | below |
-| Publish a frontend release (and activate it) | `deploy/publish-frontend.sh <app> <archive.tar.gz> [--activate] --host <app-host>` | the script header, "Frontend releases" below |
+| Publish a frontend release (and activate it) | `deploy/publish-frontend.sh <app> <archive.tar.gz> [--activate] [--host <app-host>]` | the script header, "Frontend releases" below |
 | Create or update an app without the console | on the host: `docker compose ... exec -T middleware middleware app-ensure <app> <name> <public\|protected>` | ARCHITECTURE.md, "Operations" |
 | Take a recovery set now | on the host: `bash /srv/middleware/current/host/backup.sh` | `deploy/host/backup.sh` |
 | Restore | RECOVERY.md, "Database and artifact restore" | |
@@ -55,12 +55,17 @@ fails at once; nothing clears the lock by hand). Before anything live changes it
 checks `linux/arm64`, stages new config and site.env as `*.next` and runs the new image's
 `check-config` on them. If the image's `io.middleware.schema` label differs from the running
 image's, it takes a recovery set with the running image first and stops if that fails.
-Then it swaps config, site.env, `.env` and `current` (keeping `*.prev` of each), waits for
+Then it swaps config, site.env, `.env` and `current` (keeping `*.prev` of the three files and
+the old `current` target for the run), waits for
 health, recreates Caddy when the Caddyfile it serves differs from the new release's (the file is
 bind-mounted through `current`, so a running Caddy keeps the old one), and checks `/readyz` and
 `x-mw-release` through Caddy. An image change must not change
 the active frontend release; if the header changes, or anything fails, it restores the previous
-files and release and exits non-zero. `promote.sh` repeats both checks through public DNS.
+files and release and exits non-zero. After a schema change it does not: the new image may already
+have migrated the database, which the previous image refuses, so it stops the server and Caddy
+(PostgreSQL stays up for the restore), leaves the new release's files in place, prints the
+recovery set it took, and exits non-zero; restore per RECOVERY.md. `promote.sh` repeats both checks through public DNS. It assumes its roles for
+15 minutes and assumes them again while it waits, so a long promotion does not outlive them.
 
 Two servers never run at once. The Compose file runs one `middleware` service with no rolling
 update, so `docker compose up` stops the old container (SIGTERM, then SIGKILL after the 30 s
@@ -71,7 +76,8 @@ directory. So never start a second `serve` against the same `data/`. A console u
 arriving when a promotion restarts the server is lost: a 1 GiB body can take up to about
 17 minutes and the stop allows 30 seconds. It has no release row yet, so the client sees only
 its connection close and the new server deletes its staging file. An upload the restart caught
-while extracting is listed as rejected with "upload interrupted by a restart". Upload either
+while extracting has no row yet either. One caught after extraction, while its files were moved
+into place, is listed as rejected with "upload interrupted by a restart". Upload either
 again afterwards. `release-stage` is not affected, since
 `stage-frontend.sh` holds `state/promote.lock` too and startup waits for its staging lock.
 
@@ -101,7 +107,8 @@ reads the release id from the archive's `manifest.json`, uploads to
 `s3://<bucket>/artifacts/<app>/<release>.tar.gz` with the publisher role (create-only, SHA-256
 checked by S3), then runs `deploy/host/stage-frontend.sh` through SSM with the deployer role. The
 host script holds `state/promote.lock` (so it never overlaps a promotion or backup), downloads the
-archive into `data/incoming/`, checks its SHA-256, and runs `middleware release-stage` in the
+archive into `data/incoming/` (entered by its physical path and made root-owned, so a symlink the
+container plants there cannot redirect root's writes), checks its SHA-256, and runs `middleware release-stage` in the
 container. With `--activate` it reads `release_version`, activates with it (compare-and-set), and
 checks `x-mw-release: <app>@<release>` on `https://<host>/` through Caddy; the local script repeats
 that check through public DNS. A protected app redirects anonymous requests to sign-in without the
@@ -179,9 +186,9 @@ release; do not copy the set off by hand as root.
   ACME, backups, model providers) and SSM are not counted or blocked. Raising the quota is a cost
   decision; record the reason before `nft reset quota inet mw_egress web_out`.
 - App origins answer `503 egress_budget_exhausted` past `public_egress_budget_bytes`.
-- Model spend is bounded by each app's allowance (`PUT /admin/budgets/{app}`) and, when set, by
-  `limits.model_monthly_cost_micros`, a monthly ceiling across every app checked at reservation
-  (`429 allowance_exhausted`). It is off by default; set it on any deployment with priced models.
+- Model spend is bounded by each app's allowance (`PUT /api/v1/admin/budgets/{app}`) and, when
+  set, by `limits.model_monthly_cost_micros`, a monthly ceiling across every app checked at
+  reservation (`429 allowance_exhausted`). It is off by default; set it on any deployment with priced models.
 - Only the middleware container can reach the instance metadata service; Caddy's requests to it
   are dropped on the host.
 

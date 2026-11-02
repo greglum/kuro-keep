@@ -322,6 +322,59 @@ mod tests {
         }
     }
 
+    /// The console reads its preset defaults from this file; they must be the server's.
+    #[test]
+    fn console_presets_match_server_rules() {
+        #[derive(serde::Deserialize)]
+        struct Shared {
+            preset: Preset,
+            protocol: Protocol,
+            default_base_url: Option<String>,
+            default_api_version: Option<String>,
+            auth: Vec<AuthKind>,
+            default_header: Option<String>,
+            generate: bool,
+            embed: bool,
+        }
+        let json = include_str!("../../../../../console/src/management/connectionPresets.json");
+        let shared: Vec<Shared> = serde_json::from_str(json).expect("console presets parse");
+        // Exhaustive, so a new preset does not compile until it is counted here and in the file.
+        let _ = |p: Preset| match p {
+            Preset::Openai | Preset::AzureOpenai | Preset::Ollama | Preset::Vllm | Preset::HfTgi => (),
+            Preset::HfTei | Preset::Anthropic | Preset::GeminiApi | Preset::VertexAi => (),
+            Preset::Cohere | Preset::Qdrant | Preset::Opensearch | Preset::Elasticsearch => (),
+            Preset::Chroma | Preset::Weaviate | Preset::Milvus | Preset::Pinecone | Preset::Redis => (),
+            Preset::AzureAiSearch | Preset::BedrockKb | Preset::VertexAiSearch => (),
+        };
+        assert_eq!(shared.len(), 21, "one entry per preset");
+        for (i, s) in shared.iter().enumerate() {
+            let p = s.preset;
+            assert!(shared[..i].iter().all(|t| t.preset != p), "{p:?} listed twice");
+            let r = rules(p);
+            let version = match r.protocol {
+                Protocol::Anthropic => Some(crate::model::anthropic::DEFAULT_VERSION),
+                Protocol::AzureAiSearch => Some(crate::search::managed::azure::API_VERSION),
+                _ => None,
+            };
+            assert_eq!(s.protocol, r.protocol, "{p:?} protocol");
+            assert_eq!(
+                s.default_base_url.as_deref(),
+                r.default_base_url,
+                "{p:?} base URL"
+            );
+            assert_eq!(s.default_api_version.as_deref(), version, "{p:?} API version");
+            assert_eq!(s.default_header.as_deref(), r.default_header, "{p:?} header");
+            let same_auth = s.auth.len() == r.auth.len() && s.auth.iter().all(|k| r.auth.contains(k));
+            assert!(same_auth, "{p:?} auth kinds");
+            let serves = |c| supports(r.protocol, Some(p), c);
+            assert_eq!(
+                (s.generate, s.embed),
+                (serves("model.generate"), serves("model.embed")),
+                "{p:?}"
+            );
+        }
+    }
+
     #[test]
     fn vertex_base_urls_name_project_and_location() {
         for ok in [

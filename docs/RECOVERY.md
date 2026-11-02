@@ -12,8 +12,19 @@ problem.
 ## Image rollback
 
 Deploy the previous image by its recorded digest. Migrations only move forward, so the older
-image must understand the current schema; check the release notes before rolling back across a
-migration. Grants, releases, sessions and accounting stay as they are.
+image cannot run on a newer schema: `promote.sh rollback` refuses a rollback across a schema
+change, and the way back is a restore (below). Grants, releases, sessions and accounting stay as they are. A promotion that changes
+the schema and then fails leaves the server and Caddy stopped instead of starting the previous
+image; its output names the recovery set it took first. It also renames `.env` to `.env.failed`,
+so neither a reboot nor another promotion starts the failed image. To recover:
+
+1. Put the previous files back: copy `config/middleware.toml.prev`, `site.env.prev` and
+   `.env.prev` over the live files (`.env.prev` holds the old site.env and the old
+   `MIDDLEWARE_IMAGE`), and point `current` at `releases/<hex digest>` of the image in
+   `state/current` (the directory name has no `sha256:` prefix).
+2. Start only PostgreSQL if it is not running (after a reboot it is not):
+   `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml up -d postgres`.
+3. Restore from the recovery set (below), then `systemctl start middleware`.
 
 ## Frontend rollback
 
@@ -45,9 +56,10 @@ on any mismatch. Copy the whole directory off the host; a set is only useful com
 
 ## Interrupted uploads
 
-A restart during an upload closes its row as `rejected` ("upload interrupted by a restart") and
-clears the staging directory. If the restart came after the release directory was moved into
-place, `artifacts/<app>/<release>/` still exists and a new upload with that id fails with "the
+A restart during an upload clears the staging directory. An upload still arriving or extracting
+has no row yet, so nothing is listed. One that had finished extracting has a row, which the
+restart closes as `rejected` ("upload interrupted by a restart"). If the restart came after the
+release directory was moved into place, `artifacts/<app>/<release>/` still exists and a new upload with that id fails with "the
 release could not be stored". Remove that directory (its files are read-only; the directories
 are writable), then upload again.
 
@@ -73,7 +85,7 @@ isolated artifact directory first, never over the live ones.
    DELETE FROM preview_tokens; DELETE FROM preview_access;
    UPDATE resources SET enabled = false WHERE kind = 'model';
    ```
-   Everyone signs in again. Model resources stay disabled until `idempotency_window` (24 hours by
+   Everyone signs in again. Model resources stay disabled until `idempotency_window_secs` (24 hours by
    default) has passed since `snapshot_at`. Idempotency keys used after the snapshot are missing
    from the dump, so a client retrying one sooner would dispatch paid work a second time.
 4. Extract the artifacts into an empty directory on the same filesystem as the staging directory
@@ -82,7 +94,7 @@ isolated artifact directory first, never over the live ones.
 5. Write a separate config whose `database_url`, `artifacts_dir` and `staging_dir` point at the
    restored copies, with non-production hosts. Start the server with it. Startup applies any newer
    migrations, closes uploads that were mid-flight, and marks every paid operation that was
-   `dispatched` as `unresolved`.
+   `reserved` or `dispatched` as `unresolved`.
 6. Check the restored state in the console: active release per app (compare with
    `recovery-manifest.json`), grants, and the unresolved operations list.
 7. Reconcile each `unresolved` operation against the provider's own usage records, with a

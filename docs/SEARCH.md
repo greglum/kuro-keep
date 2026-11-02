@@ -3,9 +3,11 @@
 One operation searches every store, so "answer with sources" works the same on any of them.
 Round 5 ships the vector tier: the middleware embeds the query (an accounted `model.embed`) and the
 store ranks. Stores: pgvector (the middleware's own), Qdrant, OpenSearch k-NN, Elasticsearch kNN and
-Chroma (5a), and Weaviate, Milvus, Pinecone and Redis (5b). Code: `crates/resources/src/search/`
-(`mod.rs` routes and flow, `filter.rs`, `config.rs` corpus mapping, `store.rs`, one file per
-store, `resp.rs` the Redis connection, `pgvector.rs`, `view.rs`). Wire details, sources and live
+Chroma (5a), and Weaviate, Milvus, Pinecone and Redis (5b). Routes: `crates/resources/src/lib.rs`.
+Code: `crates/resources/src/search/` (`mod.rs` handlers and admission, `vector_tier.rs` the
+embedded query, `managed/` the managed tier, `hit_check.rs` the check on every hit, `filter.rs`,
+`config.rs` corpus mapping, `store.rs`, one file per store, `resp.rs` the Redis connection,
+`pgvector.rs`, `view.rs`). Wire details, sources and live
 checks per store: [SEARCH-STORES.md](SEARCH-STORES.md).
 
 ## Route and body
@@ -69,10 +71,12 @@ Answer:
 Grants: `search.query` app and user grants on the vector resource, app and user corpus grants, and
 `model.embed` grants on the corpus's embedding resource. Restricted documents need a user document
 grant. Admission order and refusals match the other paid routes: an unknown top-level key is
-`422 unsupported_option` at its pointer, a bad `corpus`, `query` or `k` is `422 validation_failed`,
-and an embedding resource whose model, version or dimension differ from the corpus's is
-`422 unsupported_capability` before anything is reserved. A store that fails after the embedding
-was charged is `502 upstream_failed`; the embedding stays settled.
+`422 unsupported_option` at its pointer, an empty or over-long `corpus`, or a bad `query` or
+`k`, is `422 validation_failed`, a corpus without app and user corpus grants is `403 forbidden`,
+an unknown one is `404 not_found`, and an embedding resource whose model, version or dimension
+differ from the corpus's is `422 unsupported_capability` before anything is reserved. A store that fails after the embedding
+was charged is `502 upstream_failed`; the embedding stays settled. A store credential that cannot
+be read is `503 unavailable`.
 
 ### The original route
 

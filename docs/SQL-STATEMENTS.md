@@ -10,7 +10,7 @@ stored revision that fails a rule is logged with its resource id, revision and t
 message (never values or SQL); calls to it fail closed with `500`, and `GET /_mw/api/v1/app`
 leaves it out of the listing.
 
-Every operation is one statement of at most 10,000 characters, with no `;` anywhere and no
+Every operation is one statement of at most 10,000 bytes, with no `;` anywhere and no
 comments (`--`, `/* */`, and `#` on MySQL), and placeholders in the engine's own form that match
 the declared parameters:
 
@@ -146,8 +146,8 @@ SESSION_USER SOME SYSTEM_USER TABLESAMPLE THEN TOP TRY_CONVERT UNION UNPIVOT USE
 WHERE WITH WITHIN`
 
 None of these starts a statement except `SELECT` and `WITH`, which the one-query rule follows,
-and `FETCH`, which is allowed only as paging (`ROWS FETCH NEXT|FIRST` then a number, `@Pn` or
-`(`), never as a cursor fetch (`FETCH NEXT FROM c`). `CURRENT` and `OF` serve window frames
+and `FETCH`, which is allowed only as paging (`ROWS` or `ROW`, then `FETCH NEXT|FIRST`, then a
+number, `@Pn` or `(`), never as a cursor fetch (`FETCH NEXT FROM c`). `CURRENT` and `OF` serve window frames
 (`CURRENT ROW`) and temporal tables (`FOR SYSTEM_TIME AS OF`); `WHERE CURRENT OF` needs
 `UPDATE` or `DELETE`. `OPTION` takes query hints (`USE PLAN` needs the refused `USE`). Refused
 on purpose although a query could use them: `HOLDLOCK`, `INDEX` (table hints),

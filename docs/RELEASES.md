@@ -72,7 +72,9 @@ are app configuration set by the operator, not manifest content. Every app-origi
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and CSP
 `frame-ancestors 'none'` (left out when the operator sets a CSP or `X-Frame-Options`). Nothing
 frames an app origin; the console frames only the preview origin. Apps with `asset_visibility =
-"protected"` require an app session with user-app access for every file, including `/_r/`.
+"protected"` require an app session with user-app access for every file, including `/_r/`; their
+`Cache-Control` is always `private` (a manifest `public` is replaced; `max-age` and `immutable`
+stay), so no shared cache keeps them.
 
 Public egress guard: anonymous static bytes served per calendar month are counted and persisted;
 past `public_egress_budget_bytes` the app origin answers `503 egress_budget_exhausted`, so a flood

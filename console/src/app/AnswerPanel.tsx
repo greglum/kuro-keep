@@ -9,7 +9,7 @@ import { useRef, useState } from 'preact/hooks';
 import { ApiError } from '../lib/api.ts';
 import type { AppResource, SqlResult, VectorResult } from '../lib/types.ts';
 import { Empty, ErrorNotice, RequestId } from '../components/State.tsx';
-import { submitOnModEnter } from '../components/Controls.tsx';
+import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
 import { runSearch, runSql } from './calls.ts';
 import { readParams, sqlChoices, SqlChoiceFields, SqlTable, type SqlChoice } from './SqlPanel.tsx';
 import { corpusChoices, CorpusSelect, Matches, type CorpusChoice } from './SearchPanel.tsx';
@@ -189,9 +189,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
           </p>
         )}
         <div class="form-actions">
-          <button class="button button-primary" type="submit" disabled={running}>
-            {running ? 'Answering…' : 'Answer'}
-          </button>
+          <SubmitButton busy={running}>{running ? 'Answering…' : 'Answer'}</SubmitButton>
           {running && (
             <button class="button" type="button" onClick={stop}>
               Stop

@@ -146,11 +146,47 @@ export function Time({ value }: { value: string | number | null | undefined }) {
   );
 }
 
-/** Ctrl+Enter or Cmd+Enter in a textarea submits its form, as in most chat and query tools. */
+/**
+ * A form's submit button. While `busy` it is aria-disabled, not disabled: a disabled button that
+ * has focus drops it to the page body. Clicks and Enter in a field are ignored while busy.
+ * `disabled` is for a form that is not ready to send at all.
+ */
+export function SubmitButton({
+  busy,
+  disabled,
+  class: cls = 'button button-primary',
+  describedBy,
+  children,
+}: {
+  busy: boolean;
+  disabled?: boolean;
+  class?: string;
+  describedBy?: string;
+  children: ComponentChildren;
+}) {
+  return (
+    <button
+      type="submit"
+      class={cls}
+      disabled={disabled}
+      aria-disabled={busy || undefined}
+      aria-describedby={describedBy}
+      onClick={(e) => {
+        if (busy) e.preventDefault();
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** Ctrl+Enter or Cmd+Enter in a textarea submits its form, as in most chat and query tools, unless
+ *  the form is busy (SubmitButton). */
 export function submitOnModEnter(e: KeyboardEvent): void {
   if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey)) return;
   const form = (e.currentTarget as HTMLElement | null)?.closest('form');
   if (!form) return;
   e.preventDefault();
+  if (form.querySelector('[type="submit"][aria-disabled="true"]')) return;
   form.requestSubmit();
 }

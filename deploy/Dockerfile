@@ -27,8 +27,16 @@ RUN cargo build --release --locked -p server -p fixtures \
 # --- PostgreSQL apt signing key, checked against its published fingerprint ---
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS pgdg-key
 ARG PGDG_KEY_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+# Debian bookworm versions are pinned like the PGDG ones below: when a point release replaces
+# one, the build fails on purpose and the pin is updated in a reviewed change.
+ARG CA_CERTIFICATES_VERSION=20250419~deb12u2
+ARG CURL_VERSION=7.88.1-10+deb12u15
+ARG GNUPG_VERSION=2.2.40-1.1+deb12u2
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
+ && apt-get install -y --no-install-recommends \
+      "ca-certificates=${CA_CERTIFICATES_VERSION}" \
+      "curl=${CURL_VERSION}" \
+      "gnupg=${GNUPG_VERSION}" \
  && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /tmp/pgdg.asc \
  && gpg --show-keys --with-colons /tmp/pgdg.asc | awk -F: '$1=="fpr"{print $10; exit}' > /tmp/fpr \
  && test "$(cat /tmp/fpr)" = "$PGDG_KEY_FINGERPRINT" \
@@ -49,9 +57,10 @@ FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde
 ARG PG_CLIENT_VERSION=17.11-1.pgdg12+2
 ARG LIBPQ_VERSION=18.6-1.pgdg12+2
 ARG PG_COMMON_VERSION=293.pgdg12+1
+ARG CA_CERTIFICATES_VERSION=20250419~deb12u2
 COPY --from=pgdg-key /pgdg.gpg /usr/share/keyrings/pgdg.gpg
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends "ca-certificates=${CA_CERTIFICATES_VERSION}" \
  && echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
       > /etc/apt/sources.list.d/pgdg.list \
  && apt-get update \

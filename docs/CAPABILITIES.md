@@ -118,7 +118,7 @@ only when:
 | --- | --- | --- | --- | --- |
 | `openai_compatible` | `reasoning_effort` | `openai`, `azure_openai` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` | top-level `reasoning_effort` |
 | `anthropic` | `thinking` | any Anthropic connection | `{type: enabled, budget_tokens}` (at least 1024, below `max_tokens`), `{type: adaptive}`, `{type: disabled}`; no other keys | top-level `thinking` |
-| `gemini` | `thinkingConfig` | `gemini_api`, `vertex_ai` | `{thinkingBudget}` (-1 dynamic, 0 off, up to 32768; on `vertex_ai` 0 to `max_tokens - 1`) or `{thinkingLevel}` (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`), not both | `generationConfig.thinkingConfig` |
+| `gemini` | `thinkingConfig` | any Gemini connection | `{thinkingBudget}` (-1 dynamic, 0 off, up to 32768; on `vertex_ai` 0 to `max_tokens - 1`) or `{thinkingLevel}` (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`), not both | `generationConfig.thinkingConfig` |
 
 `{type: enabled}` needs `max_tokens` above 1024, so it needs `model_max_output_tokens` above the
 default 1024 in the deployment config; `adaptive` has no such floor.

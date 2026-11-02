@@ -47,6 +47,11 @@ fn postgres_statements_are_one_query() {
         Engine::Postgres,
         &[
             "DROP TABLE x",
+            // Writes fail the start rule. A writable CTE (`WITH d AS (DELETE ...) SELECT ...`)
+            // passes it: the READ ONLY transaction refuses that (tests/sql_vector.rs).
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
             // Statements that are not queries fail the start rule.
             "PREPARE p AS SELECT 1",
             "DEALLOCATE ALL",

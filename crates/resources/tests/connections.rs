@@ -28,13 +28,19 @@ async fn connections_validate_redact_and_audit() {
     assert_eq!(v["auth"]["secret"], json!({ "ref": secret, "set": true }));
     assert!(!v.to_string().contains("sk-test-not-a-real-key"));
 
-    let (s, _) = e
+    let (s, v) = e
         .create_connection(json!({
             "id": id, "display_name": "again", "protocol": "openai_compatible", "preset": "openai",
             "auth": { "kind": "bearer", "secret": secret },
         }))
         .await;
     assert_eq!(s, StatusCode::CONFLICT);
+    // The console shows a taken id inline on the ID field, not as "reload and try again".
+    assert_eq!(v["error"]["field"], "/id", "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        format!("A connection with ID {id} already exists.")
+    );
 
     let refused = [
         // https unless private networks are allowed

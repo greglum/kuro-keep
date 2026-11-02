@@ -9,7 +9,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Resource } from '../lib/types.ts';
-import { ActionStatus } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldProps } from '../components/State.tsx';
 import type { ParamField } from '../app/SqlPanel.tsx';
 import { REF } from './ResourceForm.tsx';
 import {
@@ -25,6 +25,7 @@ import {
 import { SqlOperationsEditor, sqlFieldId, type SqlCursor } from './SqlOperationsEditor.tsx';
 import { SqlSchemaBrowser } from './SqlSchemaBrowser.tsx';
 import { SqlDryRun, savedOperations, type TryOperation } from './SqlDryRun.tsx';
+import { SubmitButton } from '../components/Controls.tsx';
 
 type Parsed = { config: Record<string, unknown> } | { problem: string };
 
@@ -164,7 +165,15 @@ export function SqlResourceForm({
           <div class="form-row">
             <label class="field">
               <span>Resource ID</span>
-              <input name="id" required pattern="[a-z][a-z0-9\-]{1,39}" autocomplete="off" spellcheck={false} />
+              <input
+                name="id"
+                required
+                pattern="[a-z][a-z0-9\-]{1,39}"
+                autocomplete="off"
+                spellcheck={false}
+                {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`)}
+              />
+              <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} />
             </label>
             <label class="field">
               <span>Name</span>
@@ -309,11 +318,14 @@ export function SqlResourceForm({
             {problem}
           </p>
         )}
-        <ActionStatus state={state} pending="Saving" success={(r) => <p>Saved revision {r.current_revision}.</p>} />
+        <ActionStatus
+          state={state}
+          inline={existing ? [] : ['id']}
+          pending="Saving"
+          success={(r) => <p>Saved revision {r.current_revision}.</p>}
+        />
         <div class="form-actions">
-          <button type="submit" class="button button-primary" disabled={state.status === 'pending'}>
-            {existing ? 'Save revision' : 'Add resource'}
-          </button>
+          <SubmitButton busy={state.status === 'pending'}>{existing ? 'Save revision' : 'Add resource'}</SubmitButton>
           {onCancel && (
             <button type="button" class="button" onClick={onCancel}>
               Cancel

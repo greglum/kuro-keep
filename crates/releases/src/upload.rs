@@ -17,14 +17,12 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use futures::StreamExt;
 use kernel::{
     ApiError, ApiResult, Code, Kernel, PathArgs,
     audit::{self, Actor},
     context::{ManagementSession, RequestCtx},
 };
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::{
@@ -32,12 +30,13 @@ use crate::{
     archive::{self, Extracted},
     db,
     hash::digest_file,
+    receive::{check_file, receive, staging_failed, upload_deadline},
     reserve::{Claim, DiskReservations, Refused, Reservation},
 };
 
 const ACTION: &str = "release.upload";
 
-enum Failure {
+pub(crate) enum Failure {
     Rejected {
         code: Code,
         reason: String,
@@ -47,7 +46,7 @@ enum Failure {
     Internal(ApiError),
 }
 
-fn reject(reason: impl Into<String>, digest: Option<&str>) -> Failure {
+pub(crate) fn reject(reason: impl Into<String>, digest: Option<&str>) -> Failure {
     Failure::Rejected {
         code: Code::ValidationFailed,
         reason: reason.into(),
@@ -116,9 +115,6 @@ pub async fn upload(
     Ok((StatusCode::CREATED, Json(body)).into_response())
 }
 
-/// Archive bytes per second an upload must average, so a trickle cannot hold its staging file and
-/// admission permit for days: the 1 GiB default limit gets about 17 minutes.
-const MIN_UPLOAD_RATE: u64 = 1 << 20;
 /// Longest stored rejection reason, in characters. Reasons can quote names from the archive.
 const MAX_REASON_CHARS: usize = 512;
 
@@ -210,12 +206,6 @@ pub(crate) async fn stage_release(
     tokio::spawn(async move { finish(&k, &reservations, actor, &app, upload_id, archive, received).await })
         .await
         .map_err(ApiError::internal)?
-}
-
-/// The whole-body deadline: the compressed limit at `MIN_UPLOAD_RATE`, never below the request
-/// timeout.
-fn upload_deadline(limit: u64, request_timeout_secs: u64) -> Duration {
-    Duration::from_secs((limit / MIN_UPLOAD_RATE).max(request_timeout_secs))
 }
 
 async fn refused(k: &Kernel, actor: Actor, app: &str, reason: &str) {
@@ -344,23 +334,6 @@ pub(crate) fn lock_staging(dir: &FsPath, wait: bool) -> std::io::Result<Option<s
     }
 }
 
-/// The same size rules `receive` applies to a streamed body, for a file already on disk.
-async fn check_file(path: &FsPath, limit: u64) -> Result<(), Failure> {
-    let meta = tokio::fs::metadata(path)
-        .await
-        .map_err(|_| reject("the archive file could not be read", None))?;
-    if !meta.is_file() {
-        return Err(reject("the archive is not a regular file", None));
-    }
-    if meta.len() > limit {
-        return Err(reject("archive exceeds the compressed size limit", None));
-    }
-    if meta.len() == 0 {
-        return Err(reject("the upload is empty", None));
-    }
-    Ok(())
-}
-
 async fn stage(
     k: &Kernel,
     app: &str,
@@ -450,49 +423,4 @@ async fn stage(
         .execute(&k.db)
         .await?;
     Ok((release, digest, extracted))
-}
-
-fn staging_failed(e: std::io::Error) -> Failure {
-    tracing::error!(error = %e, "staging write failed");
-    reject("the upload could not be staged", None)
-}
-
-/// Stream the request body to `file`, refusing more than `limit` bytes, a read that stalls for
-/// longer than `idle`, or a body still arriving after `max_duration`. Upload is outside the request
-/// timeout, so these limits are what free its admission permit when a client stops or trickles.
-async fn receive(
-    body: axum::body::Body,
-    mut file: tokio::fs::File,
-    limit: u64,
-    idle: Duration,
-    max_duration: Duration,
-) -> Result<(), Failure> {
-    let deadline = tokio::time::Instant::now() + max_duration;
-    let mut stream = body.into_data_stream();
-    let mut total = 0u64;
-    loop {
-        let wake = deadline.min(tokio::time::Instant::now() + idle);
-        let next = tokio::time::timeout_at(wake, stream.next()).await.map_err(|_| {
-            if wake == deadline {
-                reject(
-                    format!("the upload took longer than {} seconds", max_duration.as_secs()),
-                    None,
-                )
-            } else {
-                reject("the upload stalled", None)
-            }
-        })?;
-        let Some(chunk) = next else { break };
-        let chunk = chunk.map_err(|_| reject("the upload was interrupted", None))?;
-        total += chunk.len() as u64;
-        if total > limit {
-            return Err(reject("archive exceeds the compressed size limit", None));
-        }
-        file.write_all(&chunk).await.map_err(staging_failed)?;
-    }
-    file.flush().await.map_err(staging_failed)?;
-    if total == 0 {
-        return Err(reject("the upload is empty", None));
-    }
-    Ok(())
 }

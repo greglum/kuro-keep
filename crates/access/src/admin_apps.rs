@@ -6,6 +6,7 @@ use kernel::{
     ApiError, ApiResult, Body, Code, Kernel, Params, PathArgs,
     audit::{self, Actor},
     context::{Operator, RequestCtx},
+    id::{ID_RULE, id_taken, is_valid_id},
     page_limit,
 };
 use serde::Deserialize;
@@ -24,15 +25,8 @@ const ALLOWED_HEADERS: [&str; 8] = [
     "cross-origin-opener-policy",
     "cross-origin-resource-policy",
 ];
-const MAX_HEADER_VALUE: usize = 4096;
-
-pub(crate) fn valid_id(id: &str) -> bool {
-    let b = id.as_bytes();
-    (2..=40).contains(&b.len())
-        && b[0].is_ascii_lowercase()
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-}
+/// Longest value an app's `header_policy` may set (release manifests bound theirs separately).
+const MAX_POLICY_HEADER_VALUE: usize = 4096;
 
 fn valid_display_name(name: &str) -> bool {
     let n = name.trim();
@@ -55,9 +49,10 @@ fn check_header_policy(policy: &Map<String, Value>) -> Result<(), String> {
         let Some(v) = value.as_str() else {
             return Err(format!("header {name} must be a string"));
         };
-        if v.is_empty() || v.len() > MAX_HEADER_VALUE || !v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        if v.is_empty() || v.len() > MAX_POLICY_HEADER_VALUE || !v.bytes().all(|b| (0x20..0x7f).contains(&b))
+        {
             return Err(format!(
-                "header {name} must be 1 to {MAX_HEADER_VALUE} printable ASCII characters"
+                "header {name} must be 1 to {MAX_POLICY_HEADER_VALUE} printable ASCII characters"
             ));
         }
     }
@@ -132,10 +127,10 @@ pub(crate) async fn create(
 
 /// Validate and insert one app, audited as `app.create`. The caller has authorized `actor`.
 async fn create_app(k: &Kernel, actor: Actor, app: &NewApp) -> ApiResult<()> {
-    let checked = (if valid_id(&app.id) {
+    let checked = (if is_valid_id(&app.id) {
         Ok(())
     } else {
-        Err("id must match ^[a-z][a-z0-9-]{1,39}$".to_owned())
+        Err(ID_RULE.to_owned())
     })
     .and_then(|_| {
         if valid_display_name(&app.display_name) {
@@ -167,10 +162,7 @@ async fn create_app(k: &Kernel, actor: Actor, app: &NewApp) -> ApiResult<()> {
         drop(tx);
         let detail = json!({ "reason": "exists" });
         audit::refused_by(&k.db, actor, "app.create", ("app", &app.id), detail).await;
-        return Err(ApiError::with_message(
-            Code::Conflict,
-            "An app with that id exists.",
-        ));
+        return Err(id_taken("An app", &app.id));
     }
     let detail = json!({ "enabled": app.enabled, "asset_visibility": app.asset_visibility });
     audit::record(&mut *tx, actor.success("app.create", ("app", &app.id), detail)).await?;

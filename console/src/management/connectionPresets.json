@@ -1,0 +1,163 @@
+[
+  {
+    "preset": "openai",
+    "protocol": "openai_compatible",
+    "default_base_url": "https://api.openai.com/v1",
+    "auth": ["bearer"],
+    "generate": true,
+    "embed": true
+  },
+  {
+    "preset": "azure_openai",
+    "protocol": "openai_compatible",
+    "auth": ["api_key_header", "bearer"],
+    "default_header": "api-key",
+    "generate": true,
+    "embed": true
+  },
+  {
+    "preset": "ollama",
+    "protocol": "openai_compatible",
+    "default_base_url": "http://127.0.0.1:11434/v1",
+    "auth": ["none", "bearer", "api_key_header"],
+    "generate": true,
+    "embed": true
+  },
+  {
+    "preset": "vllm",
+    "protocol": "openai_compatible",
+    "auth": ["none", "bearer", "api_key_header"],
+    "generate": true,
+    "embed": true
+  },
+  {
+    "preset": "hf_tgi",
+    "protocol": "openai_compatible",
+    "auth": ["none", "bearer", "api_key_header"],
+    "generate": true,
+    "embed": false
+  },
+  {
+    "preset": "hf_tei",
+    "protocol": "openai_compatible",
+    "auth": ["none", "bearer", "api_key_header"],
+    "generate": false,
+    "embed": true
+  },
+  {
+    "preset": "anthropic",
+    "protocol": "anthropic",
+    "default_base_url": "https://api.anthropic.com",
+    "default_api_version": "2023-06-01",
+    "auth": ["api_key_header"],
+    "default_header": "x-api-key",
+    "generate": true,
+    "embed": false
+  },
+  {
+    "preset": "gemini_api",
+    "protocol": "gemini",
+    "default_base_url": "https://generativelanguage.googleapis.com/v1beta",
+    "auth": ["api_key_header"],
+    "default_header": "x-goog-api-key",
+    "generate": true,
+    "embed": true
+  },
+  {
+    "preset": "vertex_ai",
+    "protocol": "gemini",
+    "auth": ["bearer"],
+    "generate": true,
+    "embed": true
+  },
+  {
+    "preset": "cohere",
+    "protocol": "cohere",
+    "default_base_url": "https://api.cohere.com",
+    "auth": ["bearer"],
+    "generate": true,
+    "embed": true
+  },
+  {
+    "preset": "qdrant",
+    "protocol": "qdrant",
+    "auth": ["none", "api_key_header", "bearer"],
+    "default_header": "api-key",
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "opensearch",
+    "protocol": "opensearch",
+    "auth": ["none", "basic", "bearer"],
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "elasticsearch",
+    "protocol": "elasticsearch",
+    "auth": ["api_key", "basic", "bearer", "none"],
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "chroma",
+    "protocol": "chroma",
+    "auth": ["none", "api_key_header", "bearer"],
+    "default_header": "x-chroma-token",
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "weaviate",
+    "protocol": "weaviate",
+    "auth": ["bearer", "none"],
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "milvus",
+    "protocol": "milvus",
+    "auth": ["bearer", "none"],
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "pinecone",
+    "protocol": "pinecone",
+    "auth": ["api_key_header"],
+    "default_header": "api-key",
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "redis",
+    "protocol": "redis",
+    "auth": ["basic", "none"],
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "azure_ai_search",
+    "protocol": "azure_ai_search",
+    "default_api_version": "2026-04-01",
+    "auth": ["api_key_header", "bearer"],
+    "default_header": "api-key",
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "bedrock_kb",
+    "protocol": "bedrock_kb",
+    "auth": ["none"],
+    "generate": false,
+    "embed": false
+  },
+  {
+    "preset": "vertex_ai_search",
+    "protocol": "vertex_ai_search",
+    "auth": ["bearer"],
+    "generate": false,
+    "embed": false
+  }
+]

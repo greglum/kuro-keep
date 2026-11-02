@@ -309,13 +309,8 @@ pub fn is_region(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// Connection and resource ids share one form: `^[a-z][a-z0-9-]{1,39}$`.
-pub fn is_connection_id(s: &str) -> bool {
-    let mut chars = s.chars();
-    matches!(chars.next(), Some('a'..='z'))
-        && (2..=40).contains(&s.len())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
+/// Connection and resource ids share one form with apps: `kernel::id`.
+pub use kernel::id::is_valid_id as is_connection_id;
 
 fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
     if c.generate.is_none() && c.embed.is_none() && c.decide.is_none() {

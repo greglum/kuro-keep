@@ -102,13 +102,23 @@ pub async fn prune(kernel: &Kernel) {
                WHERE at < now() - make_interval(days => $2) LIMIT $1)",
         ),
     ];
+    // Batches repeat until one comes back short, so the backlog drains however fast rows arrive;
+    // each statement stops after this long so one hourly run has a finite cost.
+    const PRUNE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
     for (table, sql) in statements {
-        // At most 100 batches per statement per run, so one prune call has a finite cost.
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + PRUNE_BUDGET;
+        loop {
             let q = sqlx::query(sql).bind(batch);
             let q = if table == "audit_events" { q.bind(days) } else { q };
             match q.execute(&kernel.db).await {
                 Ok(r) if (r.rows_affected() as i64) < batch => break,
+                Ok(_) if std::time::Instant::now() >= deadline => {
+                    tracing::warn!(
+                        table,
+                        "access prune hit its time budget; the rest waits for the next run"
+                    );
+                    break;
+                }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, table, "access prune failed");

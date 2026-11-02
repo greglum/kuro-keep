@@ -266,20 +266,17 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
     };
 
     let period = period_of(OffsetDateTime::now_utc());
-    // Settled usage counts in its own period; open and unresolved holds count until resolved.
-    let (used_tokens, used_cost, open): (i64, i64, i64) = sqlx::query_as(
+    let (used_tokens, used_cost, open): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT COALESCE(SUM(CASE WHEN state = 'settled'
                                   THEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
                                   ELSE est_tokens END), 0)::bigint,
-                COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(cost_micros, 0)
-                                  ELSE COALESCE(est_cost_micros, 0) END), 0)::bigint,
+                {USED_COST},
                 COUNT(*) FILTER (WHERE state IN ('reserved', 'dispatched'))
            FROM paid_operations
-          WHERE app_id = $1
-            AND ((period = $2 AND state = 'settled') OR state IN ('reserved', 'dispatched', 'unresolved'))",
-    )
-    .bind(r.app)
+          WHERE app_id = $2 AND {COUNTS_IN_PERIOD}"
+    )))
     .bind(period)
+    .bind(r.app)
     .fetch_one(&mut *conn)
     .await?;
     if open >= i64::from(max_concurrent) {
@@ -330,12 +327,9 @@ async fn deployment_ceiling(conn: &mut PgConnection, period: Date, cost: i64, ce
         .bind(CEILING_LOCK)
         .execute(&mut *conn)
         .await?;
-    let used: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(cost_micros, 0)
-                                  ELSE COALESCE(est_cost_micros, 0) END), 0)::bigint
-           FROM paid_operations
-          WHERE (period = $1 AND state = 'settled') OR state IN ('reserved', 'dispatched', 'unresolved')",
-    )
+    let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {USED_COST} FROM paid_operations WHERE {COUNTS_IN_PERIOD}"
+    )))
     .bind(period)
     .fetch_one(&mut *conn)
     .await?;
@@ -349,6 +343,16 @@ async fn deployment_ceiling(conn: &mut PgConnection, period: Date, cost: i64, ce
     }
     Ok(())
 }
+
+/// What counts against a budget for the period in `$1`: settled usage in its own period, and
+/// every open or unresolved hold until it is resolved, whatever its period. `reserve` (one app)
+/// and `deployment_ceiling` (every app) share it.
+const COUNTS_IN_PERIOD: &str =
+    "((period = $1 AND state = 'settled') OR state IN ('reserved', 'dispatched', 'unresolved'))";
+
+/// The cost those rows count: settled cost, or the hold's estimate.
+const USED_COST: &str = "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(cost_micros, 0)
+                                  ELSE COALESCE(est_cost_micros, 0) END), 0)::bigint";
 
 /// Advisory lock key for `deployment_ceiling`.
 const CEILING_LOCK: i64 = 0x6d77_6365_696c; // "mwceil"

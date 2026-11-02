@@ -2,7 +2,8 @@
 //! `reserved -> dispatched -> settled | released_no_charge | unresolved`.
 //! The owner task that dispatched an operation may still settle it once with provider-reported
 //! usage after it was marked `unresolved` (for example by shutdown). Without usage, only an
-//! operator reconciliation (with a reason, audited) resolves `unresolved`.
+//! operator reconciliation (`reconcile`, with a reason, audited by the caller) resolves
+//! `unresolved`.
 
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
@@ -117,6 +118,51 @@ pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Resul
         .bind(floor.cost),
     };
     Ok(q.execute(db).await?.rows_affected() == 1)
+}
+
+/// An operator's resolution of an `unresolved` operation.
+#[derive(Debug, Clone, Copy)]
+pub enum Reconcile {
+    /// Usage the operator states; `cost` stays as recorded when `None`.
+    Settled {
+        input: i64,
+        output: i64,
+        cost: Option<i64>,
+    },
+    NoCharge,
+}
+
+/// Move one `unresolved` operation to `settled` or `released_no_charge`, recording who and why.
+/// Returns whether this call changed the row (false when it is not `unresolved`).
+pub async fn reconcile<'e>(
+    db: impl PgExecutor<'e>,
+    id: Uuid,
+    to: Reconcile,
+    actor: Uuid,
+    reason: &str,
+) -> Result<bool, sqlx::Error> {
+    let (state, input, output, cost) = match to {
+        Reconcile::Settled { input, output, cost } => ("settled", Some(input), Some(output), cost),
+        Reconcile::NoCharge => ("released_no_charge", None, None, None),
+    };
+    let n = sqlx::query(
+        "UPDATE paid_operations
+            SET state = $2, input_tokens = COALESCE($3, input_tokens), output_tokens = COALESCE($4, output_tokens),
+                cost_micros = COALESCE($5, cost_micros), reconciled_by = $6, reconcile_reason = $7,
+                reconciled_at = now(), finished_at = COALESCE(finished_at, now())
+          WHERE request_id = $1 AND state = 'unresolved'",
+    )
+    .bind(id)
+    .bind(state)
+    .bind(input)
+    .bind(output)
+    .bind(cost)
+    .bind(actor)
+    .bind(reason)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
 }
 
 /// Every open operation becomes `unresolved` with `reason`: startup recovery

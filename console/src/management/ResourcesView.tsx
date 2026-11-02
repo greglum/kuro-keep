@@ -8,7 +8,7 @@ import { requestAll } from '../lib/api.ts';
 import { useLoad } from '../lib/hooks.ts';
 import type { Connection, Resource } from '../lib/types.ts';
 import { Page, Section, SubNav } from '../components/Page.tsx';
-import { Empty, Show } from '../components/State.tsx';
+import { Announce, Empty, Show } from '../components/State.tsx';
 import { ConnectionsView } from './ConnectionsView.tsx';
 import { ResourceCard } from './ResourceCard.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
@@ -63,6 +63,12 @@ const ALL = '';
 function GroupList({ group }: { group: Group }) {
   const [catalog, reload] = useLoad(`catalog-${group.id}`, loadCatalog);
   const [provider, setProvider] = useState(ALL);
+  // Each add remounts the form empty, so a second submit cannot resend the same ID.
+  const [added, setAdded] = useState(0);
+  const onAdded = () => {
+    setAdded((n) => n + 1);
+    reload();
+  };
   const filterId = `filter-${group.id}`;
   return (
     <>
@@ -129,17 +135,24 @@ function GroupList({ group }: { group: Group }) {
       </Section>
       <details class="disclosure">
         <summary>Add a {group.noun}</summary>
+        <Announce key={added} text={added ? `Added the ${group.noun}. It is listed under Registered.` : ''} />
         {group.kind === 'model' ? (
           <ModelResourceForm
+            key={added}
             capability={group.capability}
             connections={catalog.status === 'ok' ? catalog.data.connections : []}
             {...(catalog.status === 'ok' && catalog.data.connectionsFailed ? { retryConnections: reload } : {})}
-            onDone={reload}
+            onDone={onAdded}
           />
         ) : group.kind === 'sql' ? (
-          <SqlResourceForm onDone={reload} />
+          <SqlResourceForm key={added} onDone={onAdded} />
         ) : (
-          <ResourceForm kind={group.kind} connections={catalog.status === 'ok' ? catalog.data.connections : []} onDone={reload} />
+          <ResourceForm
+            key={added}
+            kind={group.kind}
+            connections={catalog.status === 'ok' ? catalog.data.connections : []}
+            onDone={onAdded}
+          />
         )}
       </details>
     </>

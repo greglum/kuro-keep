@@ -1,7 +1,12 @@
 import '@fontsource-variable/inter';
 import './styles/tokens.css';
 import './styles/base.css';
+import './styles/shell.css';
+import './styles/auth.css';
+import './styles/forms.css';
 import './styles/views.css';
+import './styles/tables.css';
+import './styles/controls.css';
 import './styles/tasks.css';
 import './styles/workbench.css';
 import './styles/sql.css';

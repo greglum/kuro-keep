@@ -16,6 +16,7 @@ import type { App, Corpus, Operation, Principal, Resource } from '../lib/types.t
 import { Section } from '../components/Page.tsx';
 import { ActionStatus, ErrorNotice } from '../components/State.tsx';
 import { GOALS, USE, operationsOf, planGrants, type Goal, type Step } from './grantPlan.ts';
+import { SubmitButton } from '../components/Controls.tsx';
 
 export interface Options {
   principals: Principal[];
@@ -232,14 +233,9 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
           )}
         </div>
         <div class="form-actions grant-submit">
-          <button
-            type="submit"
-            class="button button-primary"
-            aria-describedby="grant-summary"
-            disabled={state.status === 'pending' || !steps || !corporaReady}
-          >
+          <SubmitButton busy={state.status === 'pending'} disabled={!steps || !corporaReady} describedBy="grant-summary">
             Grant
-          </button>
+          </SubmitButton>
         </div>
         <ActionStatus
           state={state}

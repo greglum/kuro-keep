@@ -39,6 +39,17 @@ async fn refused(
     e
 }
 
+/// A `resources` insert failure: a `CHECK` violation (`23514`: the id or kind rule in SQL, both
+/// already checked above) is the caller's; anything else is internal and logged.
+fn insert_error(e: sqlx::Error) -> ApiError {
+    match &e {
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("23514") => {
+            ApiError::new(Code::ValidationFailed)
+        }
+        _ => ApiError::from(e),
+    }
+}
+
 /// A model resource that names a connection: it exists and serves every declared capability.
 /// The inline fixture provider needs `dev_fixture_providers`, and SQL Server `experimental_sqlserver`.
 async fn check_connection(
@@ -117,6 +128,9 @@ pub async fn create(
     let actor = op.principal.id;
     let db = &state.kernel.db;
     let result = async {
+        if !kernel::id::is_valid_id(&b.id) {
+            return Err(kernel::id::invalid_id());
+        }
         let cfg = ResourceConfig::parse(&b.kind, b.config.clone())?;
         if b.display_name.trim().is_empty() || b.display_name.len() > 200 {
             return Err(ApiError::validation("display_name is required"));
@@ -133,9 +147,9 @@ pub async fn create(
         .bind(b.enabled)
         .execute(&mut *tx)
         .await
-        .map_err(|_| ApiError::validation("id must match ^[a-z][a-z0-9-]{1,39}$"))?;
+        .map_err(insert_error)?;
         if inserted.rows_affected() == 0 {
-            return Err(ApiError::new(Code::Conflict));
+            return Err(kernel::id::id_taken("A resource", &b.id));
         }
         sqlx::query(
             "INSERT INTO resource_revisions (resource_id, revision, config, capabilities, created_by) VALUES ($1, 1, $2, $3, $4)",

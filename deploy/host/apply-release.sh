@@ -119,6 +119,8 @@ fi
 # 4. A schema change gets a verified off-host recovery set first, taken with the running
 # (old) image. Rolling back across a schema change is refused: restore instead (RECOVERY.md).
 cur_schema=""
+schema_changed=""
+recovery_set=""
 if [[ -n $current ]]; then
   # A replaced instance keeps state on the data volume but has no images yet: pull the current
   # image and start its stack, so the schema comparison and the pre-promotion backup are real.
@@ -137,7 +139,12 @@ if [[ -n $current && $new_schema != "$cur_schema" ]]; then
   fi
   log "schema changes ($cur_schema -> $new_schema): taking a recovery set first"
   [[ -n ${MW_CONFIG_B64:-}${MW_SITE_ENV_B64:-} ]] && log "backup uses the live site.env, not the staged one"
-  MW_LOCK_HELD=1 bash "$release_dir/host/backup.sh" || { discard_next; die "pre-promotion backup failed; nothing changed"; }
+  # Kept to name the set if the promotion fails after the new image may have migrated.
+  backup_out=$(MW_LOCK_HELD=1 bash "$release_dir/host/backup.sh" 2>&1) \
+    || { printf '%s\n' "$backup_out"; discard_next; die "pre-promotion backup failed; nothing changed"; }
+  printf '%s\n' "$backup_out"
+  recovery_set=$(sed -n 's/^backup: \(s3:\/\/[^ ]*\) verified and uploaded$/\1/p' <<<"$backup_out" | tail -n1)
+  schema_changed=1
 fi
 
 # Release identity before the swap: an image change must not change the active frontend release.
@@ -163,6 +170,23 @@ mv "$ROOT/.env.next" "$ROOT/.env"
 ln -sfn "$release_dir" "$ROOT/current.next" && mv -T "$ROOT/current.next" "$ROOT/current"
 
 restore() {
+  # Across a schema change the new image may already have migrated the database, and the previous
+  # image's migrator refuses newer migrations, so starting it cannot work. Stop the stack instead
+  # of serving an image that failed its checks, and leave config and `current` on the new release:
+  # they match the database. .env becomes .env.failed, so neither middleware.service at boot nor the
+  # next promotion's precheck starts the failed image. The way back is a restore from the recovery
+  # set taken earlier in this run.
+  if [[ -n $schema_changed ]]; then
+    log "FAILED: $1; the schema changed ($cur_schema -> $new_schema), so $current cannot start on it"
+    # PostgreSQL stays up (until a reboot): the restore starts with psql against it.
+    "${COMPOSE[@]}" stop middleware caddy || log "could not stop middleware and caddy"
+    mv -f "$ROOT/.env" "$ROOT/.env.failed" || log "could not rename .env; a reboot would start $image"
+    log "middleware and caddy stopped; .env moved to .env.failed; files left on the new release (*.prev keep the old ones)"
+    log "recovery set: ${recovery_set:-see the backup line above}"
+    log "restore per RECOVERY.md, \"Database and artifact restore\""
+    printf '%s %s FAILED %s %s (stopped; schema changed)\n' "$(date -u +%FT%TZ)" "$mode" "$image" "$1" >> "$STATE/history"
+    exit 1
+  fi
   log "FAILED: $1; restoring the previous release, config and site.env"
   for f in "$config" "$site_env" "$ROOT/.env"; do [[ -f $f.prev ]] && cp -p "$f.prev" "$f"; done
   if [[ -n $previous_link ]]; then

@@ -7,6 +7,7 @@ pub mod config;
 pub mod context;
 pub mod error;
 pub mod extract;
+pub mod id;
 pub mod openapi;
 pub mod secret;
 #[cfg(feature = "test-support")]

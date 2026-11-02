@@ -1,7 +1,7 @@
 import { useState } from 'preact/hooks';
 import type { AppResource } from '../lib/types.ts';
 import { Empty } from '../components/State.tsx';
-import { submitOnModEnter } from '../components/Controls.tsx';
+import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
 import { StreamView } from './StreamView.tsx';
 import { useStream } from './useStream.ts';
 
@@ -80,9 +80,7 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
           <MaxTokens />
         </div>
         <div class="form-actions">
-          <button class="button button-primary" type="submit" disabled={busy}>
-            {busy ? 'Generating…' : 'Generate'}
-          </button>
+          <SubmitButton busy={busy}>{busy ? 'Generating…' : 'Generate'}</SubmitButton>
           {busy && (
             <button class="button" type="button" onClick={cancel}>
               Stop

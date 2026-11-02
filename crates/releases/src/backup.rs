@@ -20,6 +20,11 @@ use crate::{hash::digest_file, manifest::FileEntry};
 const MANIFEST: &str = "recovery-manifest.json";
 const DUMP: &str = "control.dump";
 const ARTIFACTS: &str = "artifacts.tar";
+/// Longest a `pg_dump` may run before it is killed. The control database is small; a dump that
+/// runs this long is stuck, and it holds the snapshot transaction open. It sits inside the host
+/// job's 30-minute deadline (deploy/host/backup.sh), whose signal ends `docker compose exec` but
+/// is not relied on to stop the process inside the container, with room left for the artifact tar.
+const PG_DUMP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RecoveryManifest {
@@ -106,7 +111,7 @@ pub async fn backup(kernel: &Kernel, out_dir: &Path) -> Result<PathBuf, String> 
             .await
             .map_err(db)?;
     let pg_dump = std::env::var("MW_PG_DUMP").unwrap_or_else(|_| "pg_dump".into());
-    let status = tokio::process::Command::new(pg_dump)
+    let mut child = tokio::process::Command::new(pg_dump)
         .args([
             "--format=custom",
             "--no-password",
@@ -120,9 +125,19 @@ pub async fn backup(kernel: &Kernel, out_dir: &Path) -> Result<PathBuf, String> 
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .envs(password.map(|p| ("PGPASSWORD", p)))
-        .status()
-        .await
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| format!("cannot run pg_dump: {e}"))?;
+    let status = match tokio::time::timeout(PG_DUMP_TIMEOUT, child.wait()).await {
+        Ok(status) => status.map_err(|e| format!("cannot run pg_dump: {e}"))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(format!(
+                "pg_dump did not finish within {} minutes",
+                PG_DUMP_TIMEOUT.as_secs() / 60
+            ));
+        }
+    };
     tx.commit().await.map_err(db)?;
     if !status.success() {
         return Err(format!("pg_dump failed with {status}"));

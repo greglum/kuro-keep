@@ -4,7 +4,7 @@
 //! service takes (a key header, a SigV4 signature, a bearer token), the query text sent with no
 //! embedding call, visibility inside the service's filter (a restricted document appears only with
 //! its grant), the per-query price reserved and settled, and a service that ignores the filter or
-//! fails ending as `upstream_failed`.
+//! fails ending as `upstream_failed`, and a client that leaves after dispatch still ending the hold.
 
 mod common;
 
@@ -306,4 +306,55 @@ async fn every_managed_service_respects_the_deployment_ceiling_before_dispatch()
         assert_eq!(rows, 0, "{}: no reservation", service.protocol);
         assert!(requests.all().is_empty(), "{}: nothing sent", service.protocol);
     }
+}
+
+/// The client leaves once the query is sent and the service never answers: the search's owner
+/// still ends the hold (the send times out, so `unresolved`) and closes the request row, so the
+/// row stops counting against `max_concurrent` without a restart.
+#[tokio::test]
+async fn a_managed_search_whose_client_leaves_after_dispatch_still_ends_its_hold() {
+    let e = env(|limits| limits.sql_timeout_ms = 400).await;
+    e.budget(1_000_000, None, 10).await;
+    let (origin, rec) = store_server().await;
+    let (res, corpus) = setup(&e, &SERVICES[0], &origin, "hang").await;
+    let req = e.request(
+        "POST",
+        &format!("/_mw/api/v1/search/{res}/query"),
+        false,
+        &[("idempotency-key", &key())],
+        json!({ "corpus": corpus, "query": "salary", "k": 3 }),
+    );
+    let mut call = Box::pin(e.send(req));
+    tokio::select! {
+        biased;
+        _ = &mut call => panic!("the hanging service answered"),
+        () = async {
+            while rec.all().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
+    drop(call);
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT request_id FROM paid_operations WHERE resource_id = $1")
+        .bind(&res)
+        .fetch_one(e.db())
+        .await
+        .unwrap();
+    assert_eq!(
+        e.wait_terminal(id).await,
+        ("unresolved".into(), Some("upstream_failed".into()))
+    );
+    let finished: bool =
+        sqlx::query_scalar("SELECT finished_at IS NOT NULL FROM paid_operations WHERE request_id = $1")
+            .bind(id)
+            .fetch_one(e.db())
+            .await
+            .unwrap();
+    assert!(finished, "the hold records when it ended");
+    let outcome: String = sqlx::query_scalar("SELECT outcome FROM resource_requests WHERE id = $1")
+        .bind(id)
+        .fetch_one(e.db())
+        .await
+        .unwrap();
+    assert_eq!(outcome, "upstream_failed", "the request row is closed");
 }

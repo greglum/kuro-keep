@@ -3,6 +3,7 @@ import { useAction } from '../lib/hooks.ts';
 import type { AppResource, SqlOperation, SqlParam, SqlResult } from '../lib/types.ts';
 import { ActionStatus, Empty } from '../components/State.tsx';
 import { coerce, runSql, type ParamValue } from './calls.ts';
+import { SubmitButton } from '../components/Controls.tsx';
 
 export interface SqlChoice {
   resource: string;
@@ -200,9 +201,7 @@ export function SqlPanel({ resources }: { resources: AppResource[] }) {
           </p>
         )}
         <div class="form-actions">
-          <button class="button button-primary" type="submit" disabled={state.status === 'pending'}>
-            {state.status === 'pending' ? 'Running…' : 'Run'}
-          </button>
+          <SubmitButton busy={state.status === 'pending'}>{state.status === 'pending' ? 'Running…' : 'Run'}</SubmitButton>
         </div>
       </form>
       <ActionStatus

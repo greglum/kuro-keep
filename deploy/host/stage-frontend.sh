@@ -5,8 +5,9 @@
 #   stage-frontend.sh <app> <release> <bucket> <region> <sha256-hex> <activate:0|1> <verify-host>
 #
 #   1. holds state/promote.lock (shared with promotions and backups; refuses, never waits);
-#   2. downloads s3://<bucket>/artifacts/<app>/<release>.tar.gz to data/incoming/ with the
-#      instance role and checks its SHA-256 against the publisher's;
+#   2. downloads s3://<bucket>/artifacts/<app>/<release>.tar.gz to data/incoming/ (entered by its
+#      physical path, never through a symlink) with the instance role and checks its SHA-256
+#      against the publisher's;
 #   3. `middleware release-stage` in the running container (the upload route's validation,
 #      audited as the CLI); the staged release id and digest must match;
 #   4. with activate=1: `middleware release-status` for the current release_version, then
@@ -40,12 +41,22 @@ flock -n 9 || die "a promotion, backup or another publish holds $ROOT/state/prom
 
 # data/ is /var/lib/middleware in the container. incoming/ is not the server's staging_dir,
 # which the server empties on every start. Readable by the container's group only.
+# The container owns data/, so it could swap data/incoming (or data) for a symlink to a host path
+# at any moment. As in backup.sh's prune, root enters each directory once with `cd -P`, confirms
+# the physical path, and then works only on `.` and names relative to it. incoming/ itself is
+# root-owned 0750 (made so below, on the directory already entered), so once inside it the
+# container cannot change what root writes, and a later swap of the path cannot redirect it.
 incoming=$ROOT/data/incoming
-install -d -m 0750 -o root -g 10001 "$incoming"
+cd -P -- "$ROOT/data" || die "cannot enter $ROOT/data"
+[[ $(pwd -P) == "$ROOT/data" ]] || die "$ROOT/data resolves elsewhere; not staging"
+mkdir -- incoming 2>/dev/null || true
+cd -P -- incoming || die "cannot enter $incoming"
+[[ $(pwd -P) == "$incoming" ]] || die "$incoming resolves elsewhere; not staging"
+chown root:10001 . && chmod 0750 .
 # A run killed by the SSM timeout skips its EXIT trap; drop such leftovers (we hold the lock).
-find "$incoming" -type f -mmin +120 -delete
-tmp=$(mktemp "$incoming/$app.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
+find . -mindepth 1 -maxdepth 1 -type f -mmin +120 -delete
+tmp=$(mktemp "./$app.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
 chgrp 10001 "$tmp" && chmod 0640 "$tmp"
 
 key=artifacts/$app/$release.tar.gz

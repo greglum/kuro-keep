@@ -92,6 +92,8 @@ pub enum Paid {
 impl Paid {
     /// The ticket, or (for a duplicate key) the original's status as the response. The
     /// duplicate request's own row is closed as `duplicate`; nothing is dispatched or replayed.
+    /// The error is the finished response every caller returns as is, once per request.
+    #[allow(clippy::result_large_err)]
     pub async fn ticket(self, db: &PgPool, this_request: Uuid) -> Result<Ticket, Response> {
         match self {
             Self::Go(t) => Ok(*t),
@@ -221,31 +223,36 @@ pub async fn dispatch(
     t: &Ticket,
     gone: impl Future<Output = ()>,
 ) -> Result<OwnedSemaphorePermit, Code> {
-    let release = |code: Code, outcome: &'static str| async move {
-        if ledger::finish(&state.kernel.db, t.request_id, Terminal::NoCharge)
-            .await
-            .is_err()
-        {
-            tracing::error!(request_id = %t.request_id, "could not release reservation");
-        }
-        requests::finish(&state.kernel.db, t.request_id, outcome).await;
-        code
-    };
+    let (db, id) = (&state.kernel.db, t.request_id);
     let slot = tokio::select! {
         biased;
-        _ = gone => return Err(release(Code::Unavailable, "client_disconnect").await),
-        _ = state.shutdown.cancelled() => return Err(release(Code::Unavailable, "unavailable").await),
+        _ = gone => return Err(release(db, id, Code::Unavailable, "client_disconnect").await),
+        _ = state.shutdown.cancelled() => return Err(release(db, id, Code::Unavailable, "unavailable").await),
         r = timeout_at(t.deadline, state.slots.clone().acquire_owned()) => match r {
             Ok(Ok(p)) => p,
-            _ => return Err(release(Code::Overloaded, "overloaded").await),
+            _ => return Err(release(db, id, Code::Overloaded, "overloaded").await),
         },
     };
-    match ledger::mark_dispatched(&state.kernel.db, t.request_id).await {
-        Ok(true) => Ok(slot),
-        Ok(false) => Err(release(Code::Conflict, "conflict").await),
+    intend(db, id).await.map(|()| slot)
+}
+
+/// Persist dispatch intent, or release without charge (nothing has been sent).
+pub async fn intend(db: &PgPool, id: Uuid) -> Result<(), Code> {
+    match ledger::mark_dispatched(db, id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(release(db, id, Code::Conflict, "conflict").await),
         Err(e) => {
             tracing::error!(kind = %crate::state::db_kind(&e), "could not persist dispatch intent");
-            Err(release(Code::Unavailable, "unavailable").await)
+            Err(release(db, id, Code::Unavailable, "unavailable").await)
         }
     }
+}
+
+/// Release a hold that never reached a provider and close its request row with `outcome`.
+pub async fn release(db: &PgPool, id: Uuid, code: Code, outcome: &str) -> Code {
+    if ledger::finish(db, id, Terminal::NoCharge).await.is_err() {
+        tracing::error!(request_id = %id, "could not release reservation");
+    }
+    requests::finish(db, id, outcome).await;
+    code
 }

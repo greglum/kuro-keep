@@ -12,7 +12,7 @@ import type { PaidOperation } from '../lib/types.ts';
 const REASONS: Record<string, string> = { client_disconnect: 'the client disconnected' };
 const reasonText = (r: string) => REASONS[r] ?? r.replace(/_/g, ' ');
 import { Section } from '../components/Page.tsx';
-import { CopyButton, Time } from '../components/Controls.tsx';
+import { CopyButton, SubmitButton, Time } from '../components/Controls.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 
 export function UnresolvedPanel() {
@@ -178,9 +178,9 @@ function ReconcileForm({ op, onDone }: { op: PaidOperation; onDone: (outcome: Ou
       </label>
       <ActionStatus state={state} pending="Reconciling" />
       <div class="form-actions">
-        <button type="submit" class="button button-primary" disabled={state.status === 'pending'}>
+        <SubmitButton busy={state.status === 'pending'}>
           {outcome === 'settled' ? 'Settle charge' : 'Release with no charge'}
-        </button>
+        </SubmitButton>
       </div>
     </form>
   );

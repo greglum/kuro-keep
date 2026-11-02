@@ -7,6 +7,7 @@ use kernel::{
     audit::{self, Event},
     authz::Operation,
     context::{Operator, RequestCtx},
+    id::is_valid_id,
     page_limit,
 };
 use serde::Deserialize;
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::{AccessState, admin_apps::valid_id};
+use crate::AccessState;
 
 /// Whether the principal publishes releases for the app.
 pub async fn is_publisher(
@@ -59,7 +60,7 @@ impl Grant {
             })
         };
         let id = |v: &Option<String>, name: &str| match v {
-            Some(v) if valid_id(v) => Ok(v.clone()),
+            Some(v) if is_valid_id(v) => Ok(v.clone()),
             _ => Err(format!("{name} is required and must be a valid id")),
         };
         let principal = || {
@@ -300,11 +301,24 @@ pub(crate) async fn list(
     _op: Operator,
     Params(q): Params<ListQuery>,
 ) -> ApiResult<Json<Value>> {
-    let (table, has_principal, has_app, has_resource) = match q.kind.as_str() {
-        "user_app" => ("user_app_access", true, true, false),
-        "publisher" => ("app_publishers", true, true, false),
-        "app_resource" => ("app_resource_grants", false, true, true),
-        "user_resource" => ("user_resource_grants", true, false, true),
+    // The order is grant time, then the primary key, as each table's `<table>_granted` index has it.
+    let (table, key, has_principal, has_app, has_resource) = match q.kind.as_str() {
+        "user_app" => ("user_app_access", "principal_id, app_id", true, true, false),
+        "publisher" => ("app_publishers", "app_id, principal_id", true, true, false),
+        "app_resource" => (
+            "app_resource_grants",
+            "app_id, resource_id, operation",
+            false,
+            true,
+            true,
+        ),
+        "user_resource" => (
+            "user_resource_grants",
+            "principal_id, resource_id, operation",
+            true,
+            false,
+            true,
+        ),
         _ => {
             return Err(ApiError::validation(
                 "type must be user_app, app_resource, user_resource or publisher",
@@ -326,19 +340,24 @@ pub(crate) async fn list(
             .ok_or_else(|| ApiError::validation("cursor is invalid"))?,
     };
     let limit = page_limit(q.limit);
-    let filter = |present: bool, col: &str, n: u8, ty: &str| {
-        if present {
-            format!(" AND (${n}::{ty} IS NULL OR {col} = ${n})")
+    // Each sent filter is its own statement text, so a cached generic plan can use its index; an
+    // unsent one only types its parameter. Table and column names come from the fixed match
+    // above, never from input.
+    let filter = |sent: bool, col: &str, n: u8, ty: &str| {
+        if sent {
+            format!(" AND {col} = ${n}")
         } else {
             format!(" AND ${n}::{ty} IS NULL")
         }
     };
-    // Table and column names come from the fixed match above, never from input.
+    // Only the page's rows become JSON; the rows OFFSET skips are read from the index and dropped.
     let sql = format!(
-        "SELECT to_jsonb(t) FROM {table} t WHERE true{}{}{} ORDER BY granted_at, t::text OFFSET $4 LIMIT $5",
-        filter(has_principal, "principal_id", 1, "uuid"),
-        filter(has_app, "app_id", 2, "text"),
-        filter(has_resource, "resource_id", 3, "text"),
+        "SELECT to_jsonb(t) FROM (SELECT * FROM {table} WHERE true{}{}{}
+                                   ORDER BY granted_at, {key} OFFSET $4 LIMIT $5) t
+          ORDER BY granted_at, {key}",
+        filter(q.principal_id.is_some(), "principal_id", 1, "uuid"),
+        filter(q.app_id.is_some(), "app_id", 2, "text"),
+        filter(q.resource_id.is_some(), "resource_id", 3, "text"),
     );
     let items: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(q.principal_id)

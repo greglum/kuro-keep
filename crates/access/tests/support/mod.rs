@@ -22,7 +22,7 @@ use tower::ServiceExt;
 
 pub const DEFAULT_DB: &str = "postgres://postgres:dev@127.0.0.1:55432/mw_access";
 
-static KEY: OnceLock<rsa::RsaPrivateKey> = OnceLock::new();
+static KEY: OnceLock<aws_lc_rs::rsa::KeyPair> = OnceLock::new();
 
 pub struct Env {
     pub kernel: Kernel,

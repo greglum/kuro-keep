@@ -13,14 +13,27 @@ export class ApiError extends Error {
   readonly code: string;
   readonly requestId: string;
   readonly kind: ErrorKind;
+  /** The request body field at fault: a JSON pointer such as `/id`, or '' when none is named. */
+  readonly field: string;
+  /** One short sentence of what to do, when the server gives one. */
+  readonly fix: string;
 
-  constructor(status: number, code: string, message: string, requestId: string) {
+  constructor(status: number, code: string, message: string, requestId: string, detail: { field?: string; fix?: string } = {}) {
     super(message);
     this.status = status;
     this.code = code;
     this.requestId = requestId;
     this.kind = kindOf(status, code);
+    this.field = detail.field ?? '';
+    this.fix = detail.fix ?? '';
   }
+}
+
+/** The form control name an error's `field` points at: the last segment of a JSON pointer
+ * (`/params/region` names `region`), or the value itself when it is a bare name (`id`). */
+export function fieldName(field: string): string {
+  const last = field.split('/').pop() ?? '';
+  return last.replace(/~1/g, '/').replace(/~0/g, '~');
 }
 
 export function kindOf(status: number, code: string): ErrorKind {
@@ -189,9 +202,17 @@ export async function errorFrom(res: Response): Promise<ApiError> {
   const headerId = res.headers.get('x-mw-request-id') ?? '';
   try {
     if ((res.headers.get('content-type') ?? '').includes('application/json')) {
-      const body = (await res.json()) as { error?: { code?: string; message?: string; request_id?: string } };
+      const body = (await res.json()) as {
+        error?: { code?: string; message?: string; request_id?: string; field?: unknown; fix?: unknown };
+      };
       const e = body.error;
-      if (e) return new ApiError(res.status, e.code ?? '', e.message ?? res.statusText, e.request_id ?? headerId);
+      if (e) {
+        const detail = {
+          ...(typeof e.field === 'string' ? { field: e.field } : {}),
+          ...(typeof e.fix === 'string' ? { fix: e.fix } : {}),
+        };
+        return new ApiError(res.status, e.code ?? '', e.message ?? res.statusText, e.request_id ?? headerId, detail);
+      }
     }
   } catch {
     // Fall through to the status-only error.

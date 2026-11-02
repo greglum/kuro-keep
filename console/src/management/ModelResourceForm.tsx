@@ -11,12 +11,13 @@ import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { Connection, Resource } from '../lib/types.ts';
-import { ActionStatus } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldProps } from '../components/State.tsx';
 import { presetOf, supports } from './connectionPresets.ts';
 import { modelSettings } from './catalog.ts';
 import { pricingRule, type PricingRule } from './pricingRule.ts';
 import { DecideFields } from './DecideFields.tsx';
 import { buildOutput, draftOf } from './decideContract.ts';
+import { SubmitButton } from '../components/Controls.tsx';
 
 type Cap = 'model.generate' | 'model.embed' | 'model.decide';
 const CAPS: { id: Cap; label: string }[] = [
@@ -156,7 +157,15 @@ export function ModelResourceForm({
         <div class="form-row">
           <label class="field">
             <span>Resource ID</span>
-            <input name="id" required pattern="[a-z][a-z0-9\-]{1,39}" autocomplete="off" spellcheck={false} />
+            <input
+              name="id"
+              required
+              pattern="[a-z][a-z0-9\-]{1,39}"
+              autocomplete="off"
+              spellcheck={false}
+              {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`)}
+            />
+            <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} />
           </label>
           <label class="field">
             <span>Name</span>
@@ -322,11 +331,14 @@ export function ModelResourceForm({
           {problem}
         </p>
       )}
-      <ActionStatus state={state} pending="Saving" success={(r) => <p>Saved revision {r.current_revision}.</p>} />
+      <ActionStatus
+        state={state}
+        inline={existing ? [] : ['id']}
+        pending="Saving"
+        success={(r) => <p>Saved revision {r.current_revision}.</p>}
+      />
       <div class="form-actions">
-        <button type="submit" class="button button-primary" disabled={state.status === 'pending'}>
-          {existing ? 'Save revision' : 'Add model'}
-        </button>
+        <SubmitButton busy={state.status === 'pending'}>{existing ? 'Save revision' : 'Add model'}</SubmitButton>
         {onCancel && (
           <button type="button" class="button" onClick={onCancel}>
             Cancel

@@ -12,6 +12,7 @@ import { DataTable, type Column } from '../components/Table.tsx';
 import { readParams, SqlParamFields, type ParamField } from '../app/SqlPanel.tsx';
 import type { ParamValue } from '../app/calls.ts';
 import { ENGINES, type Engine } from './sqlConfig.ts';
+import { SubmitButton } from '../components/Controls.tsx';
 
 export interface TryOperation {
   /** Stable while the operation is edited, so a rename keeps the selection. */
@@ -148,9 +149,9 @@ export function SqlDryRun({
         </p>
       )}
       <div class="form-actions">
-        <button type="submit" class="button" disabled={state.status === 'pending' || !op.name}>
+        <SubmitButton busy={state.status === 'pending'} class="button" disabled={!op.name}>
           {state.status === 'pending' ? 'Running…' : 'Run dry run'}
-        </button>
+        </SubmitButton>
       </div>
       <ActionStatus
         state={state}

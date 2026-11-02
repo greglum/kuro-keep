@@ -3,6 +3,7 @@ import { useAction } from '../lib/hooks.ts';
 import type { AppResource, SearchTrace, VectorMatch } from '../lib/types.ts';
 import { ActionStatus, Empty } from '../components/State.tsx';
 import { runSearch, type SearchTarget } from './calls.ts';
+import { SubmitButton } from '../components/Controls.tsx';
 
 export interface CorpusChoice extends SearchTarget {
   label: string;
@@ -121,9 +122,7 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
             <span>Query</span>
             <input name="q" type="search" required maxLength={2000} autocomplete="off" enterKeyHint="search" />
           </label>
-          <button class="button button-primary" type="submit" disabled={state.status === 'pending'}>
-            {state.status === 'pending' ? 'Searching…' : 'Search'}
-          </button>
+          <SubmitButton busy={state.status === 'pending'}>{state.status === 'pending' ? 'Searching…' : 'Search'}</SubmitButton>
         </div>
         <div class="form-row">
           <CorpusSelect choices={choices} value={choice} onChange={setChoice} />

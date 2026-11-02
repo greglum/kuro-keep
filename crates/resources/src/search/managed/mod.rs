@@ -12,11 +12,17 @@
 //! allowance before anything is sent (the same idempotency, `max_concurrent` and `cost_limit`
 //! rules as model calls) and settled once the service answers. Nothing sent releases the hold; a
 //! send or status failure leaves it `unresolved` for an operator, like an ambiguous model call.
+//! Once reserved, a tracked owner task dispatches and settles, so a dropped handler cannot leave
+//! the hold open; a caller gone before dispatch releases without charge.
 
 pub mod azure;
 pub mod bedrock;
+mod call;
 mod sigv4;
 pub mod vertex;
+
+pub(super) use call::Call;
+use call::{PREPARE_MAX, parse, prepare, read, url_with, with_service_source};
 
 use std::time::Duration;
 
@@ -24,10 +30,12 @@ use axum::response::Response;
 use kernel::{ApiError, ApiResult, Code, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::{
-    Found, Hit,
+    Found,
     config::{self, StoreCorpus, Visibility},
     filter::Checked,
     store::{self, Plan, StoreWire},
@@ -38,7 +46,7 @@ use crate::{
     config::VectorConfig,
     connection::Protocol,
     ledger::{self, Terminal},
-    model::{ProviderError, auth, read_capped},
+    model::ProviderError,
     paid,
     requests::{self, Ask},
     state::State,
@@ -244,12 +252,32 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     if let Reservation::Duplicate { request_id, state: s } = reserved {
         return Ok(Err(paid::duplicate(db, ask.ctx.id, request_id, &s).await));
     }
+    // The reservation is committed: from here an owner task ends it, as `embed::run` does.
+    let gone = CancellationToken::new();
+    let _caller = gone.clone().drop_guard();
+    let (otx, orx) = oneshot::channel();
+    let st = state.clone();
     let id = ask.ctx.id;
+    state.tracker.spawn(async move {
+        let _ = otx.send(own(st, id, r, gone).await);
+    });
+    orx.await
+        .map_err(|_| ApiError::internal("managed search owner ended without a result"))?
+        .map(Ok)
+}
+
+/// Dispatch, send and settle. A caller gone before dispatch releases without charge; after
+/// dispatch the owner finishes and records whether or not anyone is waiting.
+async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiResult<Found> {
+    let db = &state.kernel.db;
+    let protocol = r.wire.protocol;
     let _queue = r.queue;
-    if !ledger::mark_dispatched(db, id).await? {
-        let _ = ledger::finish(db, id, Terminal::NoCharge).await;
-        return Err(ApiError::new(Code::Conflict));
+    if gone.is_cancelled() {
+        return Err(ApiError::new(
+            paid::release(db, id, Code::Unavailable, "client_disconnect").await,
+        ));
     }
+    paid::intend(db, id).await.map_err(ApiError::new)?;
     let plan = Plan {
         corpus: &r.corpus,
         vector: &[],
@@ -292,9 +320,16 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     if !ledger::finish(db, id, terminal).await.unwrap_or(false) {
         tracing::error!(request_id = %id, "could not record the managed search's terminal state");
     }
-    let hits = outcome.map_err(Failure::error)?;
+    let hits = match outcome {
+        Ok(hits) => hits,
+        Err(f) => {
+            let e = f.error();
+            requests::finish(db, id, e.code.as_str()).await;
+            return Err(e);
+        }
+    };
     requests::finish(db, id, "ok").await;
-    Ok(Ok(Found {
+    Ok(Found {
         request_id: id,
         corpus: r.corpus.id.clone(),
         k: r.k,
@@ -304,85 +339,7 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
         score_order: "higher_is_better",
         all_corpus: r.corpus.visibility == Visibility::AllCorpus,
         usage: terminal.usage(),
-    }))
-}
-
-/// One managed call as an adapter sees it.
-pub(super) struct Call<'a> {
-    pub wire: &'a StoreWire,
-    pub plan: &'a Plan<'a>,
-    pub query: &'a str,
-    pub timeout: Duration,
-    pub secrets_dir: &'a std::path::Path,
-    /// `dev_fixture_providers`: Bedrock signs with fixture credentials for a loopback base URL.
-    pub fixtures: bool,
-}
-
-/// The longest credential fetch, secret read and signing step allowed before the send.
-const PREPARE_MAX: Duration = Duration::from_secs(10);
-
-/// The request, ready to send: nothing has reached the service, so any failure is `NotSent`.
-async fn prepare(c: &Call<'_>) -> Result<reqwest::RequestBuilder, Failure> {
-    match c.wire.protocol {
-        Protocol::AzureAiSearch => {
-            let (url, body) = azure::request(c).map_err(Failure::NotSent)?;
-            with_header(c, &url, &body).await
-        }
-        Protocol::VertexAiSearch => {
-            let (url, body) = vertex::request(c).map_err(Failure::NotSent)?;
-            with_header(c, &url, &body).await
-        }
-        Protocol::BedrockKb => bedrock::prepare(c).await,
-        _ => Err(Failure::NotSent("not a managed search protocol")),
-    }
-}
-
-fn parse(c: &Call<'_>, answer: &Value) -> Result<Vec<Hit>, &'static str> {
-    match c.wire.protocol {
-        Protocol::AzureAiSearch => azure::hits(answer, c.plan),
-        Protocol::VertexAiSearch => vertex::hits(answer, c.plan),
-        _ => bedrock::hits(answer, c.plan),
-    }
-}
-
-/// A `POST` with the connection's credential header (Azure, Vertex).
-async fn with_header(c: &Call<'_>, url: &url::Url, body: &Value) -> Result<reqwest::RequestBuilder, Failure> {
-    let (http, header) = auth::connect(&c.wire.auth, c.wire.reach, c.timeout, c.secrets_dir)
-        .await
-        .map_err(|_| Failure::NotSent("search credential unavailable"))?;
-    Ok(auth::post(&http, url.as_str(), header.as_ref(), body)
-        .map_err(|_| Failure::NotSent("search request not built"))?
-        .timeout(c.timeout))
-}
-
-/// Send, refuse a non-success status (its body is never read: it can echo the query), and read
-/// a capped JSON answer.
-async fn read(req: reqwest::RequestBuilder, k: u32) -> Result<Value, Failure> {
-    let resp = auth::send(req)
-        .await
-        .map_err(|e| Failure::from_provider(&e, "search request failed or was refused"))?;
-    let bytes = read_capped(resp, store::answer_cap(k))
-        .await
-        .map_err(|_| Failure::Answered("search answer failed or was too large"))?;
-    serde_json::from_slice(&bytes).map_err(|_| Failure::Answered("search answer is not JSON"))
-}
-
-/// The connection's base URL with `segments` appended.
-fn url_with(base: &str, segments: &[&str]) -> Result<url::Url, &'static str> {
-    let mut url = url::Url::parse(base).map_err(|_| "search base_url is invalid")?;
-    url.path_segments_mut()
-        .map_err(|()| "search base_url cannot take a path")?
-        .pop_if_empty()
-        .extend(segments);
-    Ok(url)
-}
-
-/// A hit's title and source from the service's own document record, when the corpus maps none.
-fn with_service_source(mut h: Hit, title: Option<&Value>, source: Option<&Value>) -> Hit {
-    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
-    h.title = h.title.or_else(|| text(title));
-    h.source = h.source.or_else(|| text(source));
-    h
+    })
 }
 
 #[cfg(test)]

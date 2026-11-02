@@ -6,7 +6,9 @@ Resource configuration is versioned (`resource_revisions`); a request records th
 Credentials are references (`env:NAME` or `file:/run/secrets/name`) resolved at client creation;
 values never enter the DB, API responses, logs or audit. A `file:` reference must name a regular
 file of at most 16 KiB (symlinks are followed, as secret mounts use them); devices, FIFOs and
-directories are refused without being read. Disabling a resource blocks new admission
+directories are refused without being read. Connection credentials (model and store connections)
+are narrower: `env:MW_CONN_*`, or a file inside `connection_secrets_dir` with no symlink anywhere
+in its path. Disabling a resource blocks new admission
 and drops its pool/client; in-flight work keeps its deadline.
 
 SQL: operator-defined named operations with typed parameters (`text`, `int`, `bool`, `date`) bound
@@ -47,8 +49,8 @@ policy (connections and SQL databases) in `EGRESS.md`.
 
 Paid operation lifecycle (all in PostgreSQL, one owner task per request):
 `reserved -> dispatched -> settled | released_no_charge | unresolved`. Reservation is a
-transaction that locks the app's budget-period row, sums reserved + dispatched + unresolved +
-settled for the period, and inserts only if the estimate fits. When
+transaction that locks the app's budget-period row, sums every reserved, dispatched and unresolved
+row plus the period's settled rows, and inserts only if the estimate fits. When
 `limits.model_monthly_cost_micros` is set, the same transaction also takes one deployment-wide
 lock and refuses a call whose cost hold would take every app's cost obligations for the month
 past it (`allowance_exhausted`); it is off by default.
@@ -93,8 +95,9 @@ When a generate client disconnects or stops reading, the owner stops sending but
 the provider until it ends or the model deadline passes, and settles with the provider's
 end-of-stream usage; the request outcome still records `client_disconnect` or `slow_client`.
 The `Idempotency-Key` header is
-`v1.<unix_seconds>.<random>`; the stored key hash covers key, app, principal, operation, input
-hash and resource revision. Keys older than `idempotency_window` or more than 60 s in the future
+`v1.<unix_seconds>.<random>`; the record holds a hash of the key, scoped to app and principal, and a
+request hash over key, operation, input hash, resource and resource revision. Keys older than
+`idempotency_window_secs` or more than 60 s in the future
 are `key_expired`. A duplicate returns `200 {"duplicate": true, "request_id", "billing_state"}`
 for the original (`409 idempotency_conflict` if the hash differs), never dispatches and never
 replays output. Idempotency records are pruned only after their window plus the future skew and a

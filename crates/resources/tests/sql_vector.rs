@@ -95,6 +95,31 @@ async fn ac04_sql_params_are_bound_writes_refused_results_capped_and_timeout_can
         .unwrap();
     assert_eq!(before, after);
 
+    // The writable CTE passes the statement rules, so a login that may write is held back by the
+    // READ ONLY transaction alone. The superuser URL with another application_name is not the
+    // control URL by value, so the resource saves.
+    let mut writer_url = e.base_url.clone();
+    writer_url.set_query(Some("application_name=mw-test-writer"));
+    let writer = e.secret_value("sql-writer", writer_url.as_str());
+    let rw = unique("sqlw");
+    e.create_resource(&rw, "sql", sql_config(&writer, 1 << 20, 300))
+        .await;
+    e.grant(&rw, "sql.query").await;
+    let (s, v) = e
+        .call(
+            "POST",
+            &format!("/_mw/api/v1/sql/{rw}/write_note"),
+            &[],
+            json!({ "params": { "note": "x" } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM facts.internal_notes")
+        .fetch_one(e.db())
+        .await
+        .unwrap();
+    assert_eq!(before, after, "READ ONLY refused the write");
+
     // Row cap.
     let (_, v) = e.call("POST", &path("all_metrics"), &[], json!({})).await;
     assert_eq!(

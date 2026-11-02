@@ -291,3 +291,20 @@ pub fn make_read_only(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::normalize;
+
+    #[test]
+    fn normalize_refuses_traversal_and_absolute_paths() {
+        let parent = Err("archive contains a parent-directory path".to_owned());
+        assert_eq!(normalize(b"../evil", 255), parent);
+        assert_eq!(normalize(b"a/../b", 255), parent);
+        assert_eq!(
+            normalize(b"/abs", 255),
+            Err("archive contains an absolute path".to_owned())
+        );
+        assert_eq!(normalize(b"./a//./b.js", 255), Ok(Some("a/b.js".to_owned())));
+    }
+}
