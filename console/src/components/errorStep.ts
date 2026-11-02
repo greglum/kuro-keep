@@ -29,6 +29,25 @@ export function errorStep(error: Pick<ApiError, 'kind' | 'code' | 'field'>): Err
   }
 }
 
+/** How a notice offers its step: a sign-in link under the sentence, a button that reloads or
+ *  retries the view (only when the view can), or the sentence alone. */
+export type StepAction =
+  { kind: 'sign-in'; text: string } | { kind: 'button'; label: 'Reload' | 'Try again' } | { kind: 'text'; text: string };
+
+export function stepAction(step: ErrorStep, canRetry: boolean): StepAction | null {
+  if (step === null) return null;
+  if (step === 'sign-in' || step === 'fresh-session') return { kind: 'sign-in', text: STEP_TEXT[step] };
+  if ((step === 'reload' || step === 'retry') && canRetry)
+    return { kind: 'button', label: step === 'reload' ? 'Reload' : 'Try again' };
+  return { kind: 'text', text: STEP_TEXT[step] };
+}
+
+/** Whether the server's message shows under the title. Not when it is the title (a field
+ *  conflict) or when the step says it better: a sign-in, or a repeated CSRF refusal, whose raw
+ *  message would read as a missing grant. */
+export const showsMessage = (error: Pick<ApiError, 'kind' | 'code' | 'field'>) =>
+  !isFieldConflict(error) && error.kind !== 'unauthenticated' && !(error.kind === 'denied' && error.code === 'csrf_failed');
+
 /** The sentence each step leads with; State.tsx adds the link or button. A repeated CSRF refusal
  *  must read as a session problem, never as a missing grant. */
 export const STEP_TEXT: Record<NonNullable<ErrorStep>, string> = {

@@ -12,6 +12,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use axum::{Router, middleware, serve::ListenerExt};
 use kernel::{Config, Kernel, context::resolve_origin};
+use sqlx::{PgPool, migrate::Migrator};
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 
 const USAGE: &str = "usage: middleware <command> --config <path> [args]
@@ -57,7 +58,7 @@ async fn main() {
         return;
     }
     let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
-    migrate(&kernel, migration_bound(&command))
+    migrate_for(&kernel.db, &kernel::MIGRATOR, &command)
         .await
         .unwrap_or_else(|e| fail(format!("migration failed: {e}")));
     let result = match command.as_str() {
@@ -203,6 +204,11 @@ fn migration_bound(command: &str) -> Option<Duration> {
     (command == "serve").then_some(SERVE_MIGRATION_TIMEOUT)
 }
 
+/// Run `migrator` before `command`, with that command's bound.
+async fn migrate_for(db: &PgPool, migrator: &Migrator, command: &str) -> Result<(), String> {
+    migrate(db, migrator, migration_bound(command)).await
+}
+
 /// The session limits `migrate` sets: `bound` per statement (0 turns the statement timeout
 /// off), 30 s for lock waits, and a 1 s check for a client that went away, so a statement still
 /// running when a timed-out `serve` exits is cancelled by the server within a second instead of
@@ -226,13 +232,13 @@ const CLIENT_WRITE_STALL: Duration = Duration::from_secs(60);
 /// instance holds, or a table lock a long query holds, fails the run instead of queueing every
 /// request behind it. RESET returns the connection to the pool's defaults; after a timeout the
 /// connection is mid-statement, so it is not reused: the error ends the process.
-async fn migrate(kernel: &Kernel, bound: Option<Duration>) -> Result<(), String> {
-    let mut conn = kernel.db.acquire().await.map_err(|e| e.to_string())?;
+async fn migrate(db: &PgPool, migrator: &Migrator, bound: Option<Duration>) -> Result<(), String> {
+    let mut conn = db.acquire().await.map_err(|e| e.to_string())?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(migration_limits(bound)))
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
-    let run = kernel::MIGRATOR.run(&mut *conn);
+    let run = migrator.run(&mut *conn);
     let result = match bound {
         None => run.await.map_err(|e| e.to_string()),
         Some(bound) => tokio::time::timeout(bound, run)
@@ -249,9 +255,86 @@ async fn migrate(kernel: &Kernel, bound: Option<Duration>) -> Result<(), String>
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    #![allow(clippy::unwrap_used)]
 
-    use super::{migration_bound, migration_limits};
+    use std::{borrow::Cow, time::Duration};
+
+    use sqlx::{
+        Connection, PgConnection, PgPool, SqlSafeStr,
+        migrate::{Migration, MigrationType, Migrator},
+    };
+
+    use super::{migrate, migrate_for, migration_bound, migration_limits};
+
+    /// A migrator of one migration per statement, recorded in its own table so the real
+    /// migrations' history is untouched. Locking is off: a wait on the shared advisory lock would
+    /// also end a bounded run and hide whether the bound did.
+    fn migrator(table: &'static str, statements: &[&'static str]) -> Migrator {
+        let migrations = statements.iter().zip(1..).map(|(sql, version)| {
+            Migration::new(
+                version,
+                Cow::Borrowed("test"),
+                MigrationType::Simple,
+                sql.into_sql_str(),
+                false,
+            )
+        });
+        let mut migrator = Migrator::with_migrations(migrations.collect());
+        migrator.set_locking(false);
+        migrator.dangerous_set_table_name(table);
+        migrator
+    }
+
+    async fn drop_tables(url: &str) {
+        let mut conn = PgConnection::connect(url).await.unwrap();
+        sqlx::raw_sql(
+            "DROP TABLE IF EXISTS _mw_test_bound_slow, _mw_test_bound_serve, _mw_test_bound_migrate",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+
+    /// The bound ends a run that outlasts it, though each statement stays inside the statement
+    /// timeout; `serve` runs its migrations under the 75 s bound and `migrate` under none.
+    #[tokio::test]
+    async fn a_bounded_migration_run_stops_at_its_bound() {
+        let url = std::env::var("MW_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_server".into());
+        kernel::test_db::create_database(&url, false).await;
+        drop_tables(&url).await;
+        let db = PgPool::connect(&url).await.unwrap();
+
+        let slow = migrator("_mw_test_bound_slow", &["SELECT pg_sleep(0.5)"; 4]);
+        let started = std::time::Instant::now();
+        let result = migrate(&db, &slow, Some(Duration::from_secs(1))).await;
+        assert_eq!(result, Err("migrations did not finish within 1 seconds".into()));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let serve = migrator(
+            "_mw_test_bound_serve",
+            &[
+                "DO $$ BEGIN IF current_setting('statement_timeout')::interval <> interval '75 seconds' \
+               THEN RAISE EXCEPTION 'serve ran its migrations unbounded'; END IF; END $$",
+            ],
+        );
+        assert_eq!(migrate_for(&db, &serve, "serve").await, Ok(()));
+        let unbounded = migrator(
+            "_mw_test_bound_migrate",
+            &[
+                "DO $$ BEGIN IF current_setting('statement_timeout')::interval <> interval '0' \
+               THEN RAISE EXCEPTION 'migrate ran its migrations bounded'; END IF; END $$",
+            ],
+        );
+        assert_eq!(migrate_for(&db, &unbounded, "migrate").await, Ok(()));
+        // The timed-out connection may still be in the pool mid-statement.
+        db.close().await;
+        drop_tables(&url).await;
+    }
 
     /// `serve` runs migrations inside the deploy health window, so only it is bounded; the
     /// operator's `migrate` and the other commands must not be cut at 75 s.

@@ -50,7 +50,7 @@ pub fn check_policy(policy: &Map<String, Value>) -> Result<(), String> {
 
 /// Apply the policy to a response, skipping entries outside [`ALLOWED`] or with invalid
 /// values. A header the serving code already set (the manifest's
-/// `cross-origin-resource-policy` exception) is kept.
+/// `cross-origin-resource-policy` exception, or `same-origin` on a protected app's file) is kept.
 pub fn apply_policy(headers: &mut HeaderMap, policy: &Value) {
     let Some(map) = policy.as_object() else { return };
     for (k, v) in map {

@@ -129,8 +129,9 @@ multicast, reserved and IPv6 transition ranges are refused for every engine. See
 
 ## Value mapping
 
-Values become JSON as follows; any other column type is refused with `500 internal` naming the
-type (cast it in the approved view). `NULL` is always `null`.
+Values become JSON as follows; any other column type is refused with a bare `500 internal`. The
+answer does not name the type; the server log records it with the request id (cast it in the
+approved view). `NULL` is always `null`.
 
 | JSON | PostgreSQL | MySQL / MariaDB | SQL Server |
 | --- | --- | --- | --- |

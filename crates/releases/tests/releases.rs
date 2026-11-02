@@ -52,6 +52,8 @@ async fn ac01_independent_activation_pinning_rollback_and_platform_paths() {
         (StatusCode::OK, b"r1-js".as_ref())
     );
     assert_eq!(old.header("cache-control"), "public, max-age=31536000, immutable");
+    // Only protected files are pinned to their own origin.
+    assert_eq!(old.header("cross-origin-resource-policy"), "");
     assert_eq!(
         e.get(&hb, "/").await.body,
         "<html>b1</html>",

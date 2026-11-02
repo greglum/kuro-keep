@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { errorStep, STEP_TEXT } from '../src/components/errorStep.ts';
+import { errorStep, showsMessage, STEP_TEXT, stepAction } from '../src/components/errorStep.ts';
 
 test('errorStep sends a repeated CSRF refusal to sign in, not to an operator', () => {
   const step = (kind: string, code = '', field = '') => errorStep({ kind, code, field } as Parameters<typeof errorStep>[0]);
@@ -12,6 +12,33 @@ test('errorStep sends a repeated CSRF refusal to sign in, not to an operator', (
   assert.equal(step('budget'), 'wait-for-allowance');
   assert.equal(step('unavailable'), 'retry');
   assert.equal(step('validation'), null);
+});
+
+test('stepAction offers a sign-in link, a retry button, or the sentence alone', () => {
+  for (const step of ['sign-in', 'fresh-session'] as const) {
+    for (const canRetry of [true, false]) {
+      assert.deepEqual(stepAction(step, canRetry), { kind: 'sign-in', text: STEP_TEXT[step] }, `${step} links to sign in`);
+    }
+  }
+  assert.deepEqual(stepAction('reload', true), { kind: 'button', label: 'Reload' });
+  assert.deepEqual(stepAction('retry', true), { kind: 'button', label: 'Try again' });
+  assert.deepEqual(stepAction('reload', false), { kind: 'text', text: STEP_TEXT.reload }, 'no button without a retry');
+  assert.deepEqual(stepAction('retry', false), { kind: 'text', text: STEP_TEXT.retry });
+  assert.deepEqual(stepAction('ask-for-grant', true), { kind: 'text', text: STEP_TEXT['ask-for-grant'] });
+  assert.deepEqual(stepAction('wait-for-allowance', true), { kind: 'text', text: STEP_TEXT['wait-for-allowance'] });
+  assert.equal(stepAction(null, true), null);
+});
+
+test('showsMessage hides the raw message only where the title or step says it', () => {
+  const shows = (kind: string, code = '', field = '') =>
+    showsMessage({ kind, code, field } as Parameters<typeof showsMessage>[0]);
+  assert.equal(shows('denied', 'csrf_failed'), false, 'a repeated CSRF refusal reads as a session problem');
+  assert.equal(shows('unauthenticated', 'unauthenticated'), false);
+  assert.equal(shows('conflict', 'conflict', 'id'), false, 'a field conflict already shows its message as the title');
+  assert.equal(shows('denied', 'forbidden'), true);
+  assert.equal(shows('conflict', 'conflict'), true);
+  assert.equal(shows('validation', 'invalid'), true);
+  assert.equal(shows('unavailable'), true);
 });
 
 test('each next step reads as its own advice', () => {

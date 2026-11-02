@@ -87,8 +87,18 @@ are app configuration set by the operator, not manifest content. Every app-origi
 frames an app origin; the console frames only the preview origin. Apps with `asset_visibility =
 "protected"` require an app session with user-app access for every file, including `/_r/`; their
 `Cache-Control` is always `private` (a manifest `public` is replaced; `max-age` and `immutable`
-stay), so no shared cache keeps them.
+stay), so no shared cache keeps them. Their files also refuse (`403`) any request whose browser
+marks it `Sec-Fetch-Site: same-site` or `cross-site` and that is not a navigation: the app cookie
+is `SameSite=Lax`, so without this a sibling app on the same site could load a protected app's
+scripts with the viewer's session. Links from other sites still open the app; a protected app's
+`cross_origin_resource` files therefore load only from its own origin. Because a browser keys its
+cache by site, a sibling app could still get a cached copy without any request reaching that check,
+so every other protected file is also sent with `Cross-Origin-Resource-Policy: same-origin`, which
+browsers enforce on cached copies too. It replaces any `cross-origin-resource-policy` in the app's
+`header_policy` for those files. Public apps and previews are unchanged.
 
-Public egress guard: anonymous static bytes served per calendar month are counted and persisted;
-past `public_egress_budget_bytes` the app origin answers `503 egress_budget_exhausted`, so a flood
-cannot exceed the transfer budget.
+Public egress guard: every static byte served for a public app, signed in or not, and every
+cookieless release-pinned preview file of a public app, is counted per app per UTC calendar month
+and persisted; past `public_egress_budget_bytes` that app answers `503 egress_budget_exhausted`,
+so a flood cannot exceed the transfer budget. The budget applies to each app separately, so size
+it against the host quota divided by the number of public apps.

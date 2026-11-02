@@ -202,3 +202,23 @@ pub async fn mark_open_unresolved(db: &PgPool, reason: &str) -> Result<u64, sqlx
     .await?
     .rows_affected())
 }
+
+/// Release `reserved` holds older than `older_than_secs` with no charge (reason `no_owner`), at
+/// most `batch` per call. A request dropped after its reservation committed but before its owner
+/// task started leaves a `reserved` row no task will end; a live owner dispatches or releases its
+/// hold well within that age. `reserved` means dispatch intent never committed, so nothing was
+/// sent, and a late owner's `mark_dispatched` then matches no row. Run by the hourly retention.
+pub async fn mark_stale_reserved(db: &PgPool, older_than_secs: f64, batch: i64) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE paid_operations SET state = 'released_no_charge', unresolved_reason = 'no_owner', finished_at = now()
+          WHERE state = 'reserved' AND request_id IN (
+                SELECT request_id FROM paid_operations
+                 WHERE state = 'reserved' AND reserved_at < now() - make_interval(secs => $1)
+                 LIMIT $2)",
+    )
+    .bind(older_than_secs)
+    .bind(batch)
+    .execute(db)
+    .await?
+    .rows_affected())
+}

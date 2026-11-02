@@ -24,11 +24,11 @@ connection_secrets_dir = "/etc/middleware/connections"
 # Only the Caddy container (compose.yaml, network `edge`) may set X-Forwarded-For/Proto.
 trusted_proxies = ["192.168.240.2/32"]
 
-bootstrap_operators = [{ issuer = "https://issuer.example.test", subject = "replace-with-operator-subject" }]
+bootstrap_operators = [{ issuer = "https://issuer.example.test", subject = "REPLACE-with-operator-subject" }]
 
 [oidc]
 issuer = "https://issuer.example.test"
-client_id = "replace-with-client-id"
+client_id = "REPLACE-with-client-id"
 client_secret = "file:/run/secrets/oidc_client_secret"
 
 [limits]

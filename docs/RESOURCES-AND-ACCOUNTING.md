@@ -37,7 +37,7 @@ user `model.embed` grants there, or rejects a mismatched model, version or dimen
 before ranking on pgvector, and inside the store's query filter on a store. Search takes an
 `Idempotency-Key` because its embedding is paid.
 
-Models: `generate` (SSE) and `embed`. Provider SDK retries are disabled. SSE events: `start`
+Models: `generate` (SSE), `embed` and `decide` ([DECISIONS.md](DECISIONS.md)). Provider SDK retries are disabled. SSE events: `start`
 (`request_id`, `model`, `release`, `resource_revision`), `delta` (`text`), `usage`
 (`input_tokens`, `output_tokens`, `cost_micros`, `state`), then exactly one `done` or `error`
 (`code`); a client that stopped reading (`slow_client`) gets neither, and the stream closes. `model_timeout_secs` must be below `request_timeout_secs`: embed and search wait for the
@@ -94,7 +94,8 @@ Known limits, by design for now:
   times the difference between a call's settled usage and its hold (at most four fifths of
   `model_max_input_chars` input tokens each, by the byte bound). The next reservation sees the
   overrun and refuses. The deployment ceiling has the same overrun, bounded by
-  `model_max_concurrency` calls in flight.
+  `model_max_concurrency + model_queue_depth` reserved calls (20 by default): each one reserves
+  while it holds a queue permit, before it waits for a run slot.
 - Allowances are per app, not per user. One user of an app can use the whole allowance, and
   unresolved holds count until an operator reconciles them, so one user's unresolved calls can
   block every user of that app for the period.
@@ -103,7 +104,8 @@ When a generate client disconnects or stops reading, the owner stops sending but
 the provider until it ends or the model deadline passes, and settles with the provider's
 end-of-stream usage; the request outcome still records `client_disconnect` or `slow_client`.
 A vector search or SQL query whose handler is dropped before it answers also records
-`client_disconnect`, during the query embedding as well as the ranking. That drop is usually the
+`client_disconnect` at any point after its request row commits: during the reservation, the
+query embedding or the ranking (managed search hands the row to its owner task). That drop is usually the
 client leaving; the request timeout cuts the same way, though the model and SQL timeouts sit below
 it. The embedding's ledger entry still settles on its own. Startup closes any row a hard stop left
 `started` as `process_restart`.
@@ -116,7 +118,12 @@ for the original (`409 idempotency_conflict` if the hash differs), never dispatc
 replays output. Idempotency records are pruned only after their window plus the future skew and a
 margin. Dispatch intent is committed before the provider call; a client that leaves before that
 releases with no charge, and after it, only a provider's proof of no request releases without
-charge. Startup and shutdown mark every `reserved` or `dispatched` row `unresolved`. The owner
+charge. Startup and shutdown mark every `reserved` or `dispatched` row `unresolved`. A request
+dropped after its reservation committed but before its owner task started leaves a `reserved` row
+no task will end; the hourly retention releases such rows as `released_no_charge` (reason
+`no_owner`) once older than the request and model timeouts plus a minute. A `reserved` row never
+committed dispatch intent, so nothing was sent: the release is exact, and the row stops counting
+against `max_concurrent` and the app's allowance. The owner
 task that dispatched an operation may still settle it once with provider-reported usage after it
 was marked `unresolved`. Otherwise only an operator reconciliation (with a reason, audited) moves
 `unresolved` to `settled` (cost derived from the recorded revision's pricing when omitted) or

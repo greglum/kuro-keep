@@ -27,6 +27,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
+kernel = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lints]

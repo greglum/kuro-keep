@@ -2,7 +2,8 @@
 //! Paid calls that end badly after dispatch: a generate stream cut by the model deadline, and
 //! embed and decide callers that leave while the provider holds the request. Dispatch intent is
 //! committed in each, so the owner must close the hold as `unresolved` (never released without
-//! charge) and close the request row, whether or not the caller is still there.
+//! charge) and close the request row, whether or not the caller is still there. A reservation
+//! left with no owner at all is closed by retention.
 
 mod common;
 
@@ -214,4 +215,30 @@ async fn a_decision_whose_client_leaves_after_dispatch_still_closes_its_hold() {
     )
     .await;
     assert_left_unresolved(&closed(&e, id).await);
+}
+
+/// A `reserved` hold with no owner (its request dropped after the reservation committed, before
+/// the owner task started) was never sent, so retention releases it with no charge once older
+/// than any owner's deadline; a fresh reservation is left alone.
+#[tokio::test]
+async fn retention_releases_an_ownerless_reservation() {
+    let e = ready().await;
+    let res = unique("orphan");
+    e.create_resource(&res, "model", e.model_config(8)).await;
+    let (stale, fresh) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, age) in [(stale, 3600.0), (fresh, 0.0)] {
+        sqlx::query(
+            "WITH r AS (INSERT INTO resource_requests (id, app_id, principal_id, resource_id, resource_revision, operation, outcome)
+                        VALUES ($1, $2, $3, $4, 1, 'model.generate', 'started'))
+             INSERT INTO paid_operations (request_id, app_id, principal_id, resource_id, resource_revision, operation, period, state, est_tokens, reserved_at)
+             VALUES ($1, $2, $3, $4, 1, 'model.generate', date_trunc('month', now())::date, 'reserved', 50, now() - make_interval(secs => $5))",
+        )
+        .bind(id).bind(&e.app).bind(e.user).bind(&res).bind(age).execute(e.db()).await.unwrap();
+    }
+    resources::prune(&e.kernel).await;
+    assert_eq!(
+        e.op_state(stale).await,
+        Some(("released_no_charge".into(), Some("no_owner".into())))
+    );
+    assert_eq!(e.op_state(fresh).await, Some(("reserved".into(), None)));
 }

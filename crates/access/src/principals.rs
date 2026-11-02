@@ -22,8 +22,9 @@ fn is_bootstrap(config: &Config, issuer: &str, subject: &str) -> bool {
 }
 
 /// Insert or refresh the principal for `(issuer, subject)` on login. A configured bootstrap
-/// operator is created as an operator on first login; later logins leave the flag alone, so
-/// an operator's demotion holds (startup `apply_bootstrap` re-applies the config list).
+/// operator is created as an operator on first login; later logins leave the flag alone. An
+/// operator's demotion holds only for principals not in `bootstrap_operators`: every start runs
+/// `apply_bootstrap`, which promotes the listed principals again.
 pub(crate) async fn upsert_login(
     conn: &mut PgConnection,
     config: &Config,

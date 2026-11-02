@@ -202,4 +202,38 @@ mod tests {
             got += n;
         }
     }
+
+    /// A client that pauses but keeps reading keeps the connection: each write that completes
+    /// restarts the stall clock, so pauses shorter than the stall never add up to a cut-off. (The
+    /// reader still drains about 5 MB/s between pauses: a full socket wakes the writer only once
+    /// much of its queue drains, so a far slower reader can be cut, as the module notes.)
+    #[tokio::test]
+    async fn a_reader_that_pauses_but_keeps_reading_is_not_cut_off() {
+        // Far more than the socket buffers hold, so the server's writes stay pending throughout.
+        let app = Router::new().route("/paced", get(|| async { body(64, None) }));
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = StallListener::new(tcp, Duration::from_secs(1)).tap_io(|_| {});
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut reader = get_request(addr, "/paced").await;
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        // Three seconds (three stalls) of 512 KiB reads 100 ms apart, then the rest at full speed.
+        let paced_until = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut since_pause = 0usize;
+        while got < 64 << 20 {
+            let n = tokio::time::timeout(Duration::from_secs(10), reader.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(n, 0, "the paced reader was cut off after {got} bytes");
+            got += n;
+            since_pause += n;
+            if since_pause >= 512 << 10 && tokio::time::Instant::now() < paced_until {
+                since_pause = 0;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
 }

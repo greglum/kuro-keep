@@ -33,5 +33,8 @@ test('settle reports an answer or an error, and nothing once aborted', async () 
 test('asApiError keeps an ApiError and wraps anything else', () => {
   const e = new ApiError(403, 'denied', 'No.', 'r1');
   assert.equal(asApiError(e), e);
-  assert.ok(asApiError('boom') instanceof ApiError);
+  const wrapped = asApiError('boom');
+  assert.ok(wrapped instanceof ApiError);
+  // An unreadable answer is the service's fault: an alert with Try again, under its own code.
+  assert.deepEqual([wrapped.kind, wrapped.code, wrapped.status], ['unavailable', 'unavailable', 0]);
 });

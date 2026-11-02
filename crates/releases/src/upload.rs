@@ -23,6 +23,7 @@ use kernel::{
     context::{ManagementSession, RequestCtx},
 };
 use serde_json::{Value, json};
+use sqlx::Connection;
 use uuid::Uuid;
 
 use crate::{
@@ -365,6 +366,9 @@ async fn stage(
     let extracted = extracted.map_err(|e| e.into_failure(named, &digest))?;
     let release = extracted.manifest.release.clone();
     let manifest = serde_json::to_value(&extracted.manifest).map_err(ApiError::internal)?;
+    // The bound manifest (up to 8 MiB) grows the connection's send buffer, which a pooled
+    // connection keeps until it closes; shrink it once the insert is done.
+    let mut conn = k.db.acquire().await?;
     let claimed = sqlx::query(
         "INSERT INTO releases (upload_id, app_id, release_id, state, manifest, file_count, unpacked_bytes, archive_sha256, uploaded_by)
          VALUES ($1, $2, $3, 'staged', $4, $5, $6, $7, $8)",
@@ -377,8 +381,10 @@ async fn stage(
     .bind(extracted.unpacked_bytes as i64)
     .bind(&digest)
     .bind(actor.principal())
-    .execute(&k.db)
+    .execute(&mut *conn)
     .await;
+    conn.shrink_buffers();
+    drop(conn);
     match claimed {
         Ok(_) => {}
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {

@@ -222,11 +222,8 @@ async fn respond(
     match result {
         Ok(Ok(found)) => Json(view(found)).into_response(),
         Ok(Err(duplicate)) => duplicate,
-        Err(e) => {
-            // The request row may already exist (admitted, then failed); close it once.
-            requests::finish(&state.kernel.db, ask.ctx.id, e.code.as_str()).await;
-            requests::refused(&state.kernel.db, ask, e).await.into_response()
-        }
+        // An admitted row was closed by `search`; a refusal before admission is recorded here.
+        Err(e) => requests::refused(&state.kernel.db, ask, e).await.into_response(),
     }
 }
 
@@ -302,127 +299,141 @@ async fn search(
         None => None,
     };
     tx.commit().await?;
-
-    let rev = admitted.snapshot.resource_revision;
-    let (target, meta, declared) = match (vcfg.pgvector(), store_wire) {
-        (Some((_, schema)), None) => {
-            let Client::Pool(pool) = state.client(ask.resource, rev, &admitted.config).await? else {
-                return Err(ApiError::internal("vector resource built a non-pool client"));
-            };
-            let meta = pgvector::corpus_meta(&pool, schema, &b.corpus)
-                .await?
-                .ok_or_else(|| ApiError::new(Code::NotFound))?;
-            let schema = schema.to_owned();
-            (
-                Target::Pgvector { pool, schema },
-                Some(meta),
-                pgvector::declared(),
-            )
-        }
-        (None, Some(wire)) => {
-            if ask.op == Operation::VectorSearch {
-                return Err(ApiError::new(Code::UnsupportedCapability)
-                    .fix("Search this store with POST /_mw/api/v1/search/{resource}/query."));
+    // The request row is committed `started`: from here `row` is its one owner. It closes the row
+    // if this future is dropped (the client gone, or the request timeout) while the route, the
+    // reservation, the embedding or the ranking runs, and otherwise once with the result below.
+    // Managed search hands it to its owner task.
+    let mut row = requests::OpenRow::new(state, ask.ctx.id);
+    let result: ApiResult<Result<Found, Response>> = async {
+        let rev = admitted.snapshot.resource_revision;
+        let (target, meta, declared) = match (vcfg.pgvector(), store_wire) {
+            (Some((_, schema)), None) => {
+                let Client::Pool(pool) = state.client(ask.resource, rev, &admitted.config).await? else {
+                    return Err(ApiError::internal("vector resource built a non-pool client"));
+                };
+                let meta = pgvector::corpus_meta(&pool, schema, &b.corpus)
+                    .await?
+                    .ok_or_else(|| ApiError::new(Code::NotFound))?;
+                let schema = schema.to_owned();
+                (
+                    Target::Pgvector { pool, schema },
+                    Some(meta),
+                    pgvector::declared(),
+                )
             }
-            let corpus = vcfg
-                .corpora
-                .iter()
-                .find(|c| c.id == b.corpus)
-                .cloned()
-                .ok_or_else(|| ApiError::new(Code::NotFound))?;
-            let declared = config::declared(&corpus);
-            // A managed service embeds (or not) itself: no query embedding, no meta.
-            let meta = match wire.protocol.is_managed() {
-                true => None,
-                false => Some(vector_tier::store_meta(&corpus)?),
-            };
-            let corpus = Box::new(corpus);
-            (Target::Store { wire, corpus }, meta, declared)
+            (None, Some(wire)) => {
+                if ask.op == Operation::VectorSearch {
+                    return Err(ApiError::new(Code::UnsupportedCapability)
+                        .fix("Search this store with POST /_mw/api/v1/search/{resource}/query."));
+                }
+                let corpus = vcfg
+                    .corpora
+                    .iter()
+                    .find(|c| c.id == b.corpus)
+                    .cloned()
+                    .ok_or_else(|| ApiError::new(Code::NotFound))?;
+                let declared = config::declared(&corpus);
+                // A managed service embeds (or not) itself: no query embedding, no meta.
+                let meta = match wire.protocol.is_managed() {
+                    true => None,
+                    false => Some(vector_tier::store_meta(&corpus)?),
+                };
+                let corpus = Box::new(corpus);
+                (Target::Store { wire, corpus }, meta, declared)
+            }
+            _ => return Err(ApiError::internal("vector resource has neither form")),
+        };
+        let max_k = vcfg
+            .max_matches
+            .unwrap_or(limits.vector_max_matches)
+            .min(limits.vector_max_matches)
+            .min(if meta.is_none() { managed::MAX_K } else { u32::MAX });
+        if b.k == 0 || b.k > max_k {
+            return Err(ApiError::validation(format!("k must be 1-{max_k}"))
+                .field("/k")
+                .fix(format!("Use a k from 1 to {max_k}.")));
         }
-        _ => return Err(ApiError::internal("vector resource has neither form")),
-    };
-    let max_k = vcfg
-        .max_matches
-        .unwrap_or(limits.vector_max_matches)
-        .min(limits.vector_max_matches)
-        .min(if meta.is_none() { managed::MAX_K } else { u32::MAX });
-    if b.k == 0 || b.k > max_k {
-        return Err(ApiError::validation(format!("k must be 1-{max_k}"))
-            .field("/k")
-            .fix(format!("Use a k from 1 to {max_k}.")));
-    }
-    let mut terms = filter::check(&b.filter, &declared, "/filter")?;
-    if let Some(docs) = &b.documents {
-        // The filter language's caps; an empty list stays allowed (it matches nothing).
-        if docs.len() > filter::MAX_IN || docs.iter().any(|d| d.chars().count() > filter::MAX_STRING) {
-            return Err(ApiError::validation("filters.documents is too large")
-                .field("/filters/documents")
-                .fix(format!(
-                    "Send at most {} document ids of at most {} characters each.",
-                    filter::MAX_IN,
-                    filter::MAX_STRING
-                )));
+        let mut terms = filter::check(&b.filter, &declared, "/filter")?;
+        if let Some(docs) = &b.documents {
+            // The filter language's caps; an empty list stays allowed (it matches nothing).
+            if docs.len() > filter::MAX_IN || docs.iter().any(|d| d.chars().count() > filter::MAX_STRING) {
+                return Err(ApiError::validation("filters.documents is too large")
+                    .field("/filters/documents")
+                    .fix(format!(
+                        "Send at most {} document ids of at most {} characters each.",
+                        filter::MAX_IN,
+                        filter::MAX_STRING
+                    )));
+            }
+            terms.push(Checked {
+                name: "document_id".into(),
+                key: "id".into(),
+                op: Op::In,
+                values: docs.iter().map(|d| json!(d)).collect(),
+            });
         }
-        terms.push(Checked {
-            name: "document_id".into(),
-            key: "id".into(),
-            op: Op::In,
-            values: docs.iter().map(|d| json!(d)).collect(),
-        });
-    }
-    // The idempotency hash covers the request's own terms, not the operator's fixed filter.
-    let filter_key: Vec<(String, &str, Vec<Value>)> = terms
-        .iter()
-        .map(|t| (t.name.clone(), t.op.as_str(), t.values.clone()))
-        .collect();
-    if let Target::Store { corpus, .. } = &target {
-        let all_corpus = corpus.visibility == config::Visibility::AllCorpus;
-        if !all_corpus && restricted.len() > store::MAX_RESTRICTED {
-            return Err(ApiError::new(Code::Unavailable).fix(
-                "You hold more restricted-document grants on this corpus than a store search can send; ask an operator.",
-            ));
+        // The idempotency hash covers the request's own terms, not the operator's fixed filter.
+        let filter_key: Vec<(String, &str, Vec<Value>)> = terms
+            .iter()
+            .map(|t| (t.name.clone(), t.op.as_str(), t.values.clone()))
+            .collect();
+        if let Target::Store { corpus, .. } = &target {
+            let all_corpus = corpus.visibility == config::Visibility::AllCorpus;
+            if !all_corpus && restricted.len() > store::MAX_RESTRICTED {
+                return Err(ApiError::new(Code::Unavailable).fix(
+                    "You hold more restricted-document grants on this corpus than a store search can send; ask an operator.",
+                ));
+            }
+            // Checked on save; checked again so a stored revision cannot widen what it sends.
+            let fixed = filter::check(&corpus.fixed_filter, &declared, "/fixed_filter")
+                .map_err(|_| ApiError::internal("stored fixed filter fails its rules"))?;
+            terms.splice(0..0, fixed);
         }
-        // Checked on save; checked again so a stored revision cannot widen what it sends.
-        let fixed = filter::check(&corpus.fixed_filter, &declared, "/fixed_filter")
-            .map_err(|_| ApiError::internal("stored fixed filter fails its rules"))?;
-        terms.splice(0..0, fixed);
-    }
 
-    match (target, meta) {
-        (Target::Store { wire, corpus }, None) => {
-            let price = vcfg
-                .micros_per_query
-                .ok_or_else(|| ApiError::internal("managed search resource has no price"))?;
-            let ready = managed::Ready {
-                key,
-                queue,
-                revision: rev,
-                price,
-                query: b.query,
-                k: b.k,
-                terms,
-                filter_key,
-                restricted,
-                wire,
-                corpus,
-            };
-            managed::run(state, ask, ready).await
+        match (target, meta) {
+            (Target::Store { wire, corpus }, None) => {
+                let price = vcfg
+                    .micros_per_query
+                    .ok_or_else(|| ApiError::internal("managed search resource has no price"))?;
+                let ready = managed::Ready {
+                    key,
+                    queue,
+                    revision: rev,
+                    price,
+                    query: b.query,
+                    k: b.k,
+                    terms,
+                    filter_key,
+                    restricted,
+                    wire,
+                    corpus,
+                };
+                managed::run(state, ask, ready, &mut row).await
+            }
+            (target, Some(meta)) => {
+                let ready = vector_tier::Ready {
+                    key,
+                    queue,
+                    corpus: b.corpus,
+                    query: b.query,
+                    k: b.k,
+                    terms,
+                    filter_key,
+                    restricted,
+                    target,
+                    meta,
+                };
+                vector_tier::run(state, ask, ready).await
+            }
+            _ => Err(ApiError::internal("a pgvector corpus has no embedding metadata")),
         }
-        (target, Some(meta)) => {
-            let ready = vector_tier::Ready {
-                key,
-                queue,
-                corpus: b.corpus,
-                query: b.query,
-                k: b.k,
-                terms,
-                filter_key,
-                restricted,
-                target,
-                meta,
-            };
-            vector_tier::run(state, ask, ready).await
-        }
-        _ => Err(ApiError::internal("a pgvector corpus has no embedding metadata")),
     }
+    .await;
+    row.finish(match &result {
+        Ok(Ok(_)) => "ok",
+        Ok(Err(_)) => "duplicate",
+        Err(e) => e.code.as_str(),
+    })
+    .await;
+    result
 }

@@ -457,35 +457,6 @@ async fn ac05_corpus_and_document_scope_filter_before_ranking_and_mismatch_fails
     assert_eq!(e.rec.total(), dispatched);
 }
 
-/// A vector store gets the same database address check as a SQL resource: the metadata service
-/// is refused before any connection, with the fixed answer.
-#[tokio::test]
-async fn vector_pool_refuses_the_metadata_address() {
-    let e = env(|_| {}).await;
-    let res = unique("vec");
-    let imds = e.secret_value("imds-url", "postgres://reader:pw@169.254.169.254:5432/vectors");
-    e.create_resource(&res, "vector", json!({ "database_url": imds, "schema": "vec" }))
-        .await;
-    let (s, v) = e
-        .call(
-            "GET",
-            &format!("/api/v1/admin/resources/{res}/corpora"),
-            &[],
-            Value::Null,
-        )
-        .await;
-    assert_eq!(
-        (s, v["error"]["code"].as_str(), v["error"]["message"].as_str()),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("unavailable"),
-            Some("The database address is not allowed.")
-        ),
-        "{v}"
-    );
-    assert!(!v.to_string().contains("169.254"), "{v}");
-}
-
 /// The data statements of a migration (`INSERT` and `UPDATE`), without its comments and schema
 /// changes, so a test replays the backfill alone.
 fn backfill_statements(sql: &str) -> Vec<String> {

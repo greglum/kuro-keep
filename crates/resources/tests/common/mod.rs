@@ -434,6 +434,33 @@ impl Env {
         }
         panic!("the request row stayed started");
     }
+
+    /// Lock this app's budget row until the returned transaction drops, so a paid admission
+    /// stops inside its reservation (after its request row committed).
+    pub async fn hold_budget(&self) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = self.db().begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM app_budgets WHERE app_id = $1 FOR UPDATE")
+            .bind(&self.app)
+            .execute(&mut *tx)
+            .await
+            .expect("budget lock");
+        tx
+    }
+
+    /// Returns once a statement waits on a lock on the budget table (`hold_budget`).
+    pub async fn reserve_waits(&self) {
+        until(|| async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_stat_activity
+                  WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%app_budgets%'",
+            )
+            .fetch_one(self.db())
+            .await
+            .expect("activity")
+                > 0
+        })
+        .await;
+    }
 }
 
 /// Poll `cond` every 20 ms until it holds; panic after 3 s (a regression fails instead of hanging).

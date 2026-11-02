@@ -50,8 +50,12 @@ authority** (Let's Encrypt by default); without them no certificate is issued.
    file by hand in an SSM Session Manager shell; never pass a secret through Run Command, which is
    logged.
 3. **First operator:** their `(issuer, subject)` goes in `bootstrap_operators`. The host refuses a
-   config or site.env that still contains a `REPLACE-` placeholder, so nothing deploys before it
-   is real. (`middleware bootstrap-operator <issuer> <subject>` in the container also works.)
+   config or site.env that contains the exact, case-sensitive text `REPLACE-`, which marks the
+   identity values in the example config (`client_id` and the operator subject). The `issuer` and
+   the `*.example.test` hosts and public URLs must be replaced too but carry no marker: an
+   unreplaced issuer fails OIDC discovery, and an unreplaced host never receives requests. An empty `bootstrap_operators` is accepted
+   and starts with no operator. (`middleware bootstrap-operator <issuer> <subject>` in the container
+   also works.)
 4. Promote the first image with `--config` and `--site-env`. PostgreSQL runs
    `deploy/postgres/initdb/10-roles.sh` once, on the empty data directory.
 
@@ -60,7 +64,8 @@ authority** (Let's Encrypt by default); without them no certificate is issued.
 `apply-release.sh` holds `state/promote.lock` for the whole run (a second promotion or a backup
 fails at once; nothing clears the lock by hand). Before anything live changes it pulls by digest,
 checks `linux/arm64`, stages new config and site.env as `*.next` and runs the new image's
-`check-config` on them. If the image's `io.middleware.schema` label differs from the running
+`check-config` on the config. site.env gets only the `REPLACE-` check and, when it names
+`OIDC_SECRET_PARAMETER`, the `BACKUP_REGION` check. If the image's `io.middleware.schema` label differs from the running
 image's, it takes a recovery set with the running image first and stops if that fails.
 Then it swaps config, site.env, `.env` and `current` (keeping `*.prev` of the three files and
 the old `current` target for the run), waits for

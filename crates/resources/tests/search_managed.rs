@@ -366,3 +366,30 @@ async fn a_managed_search_whose_client_leaves_after_dispatch_still_ends_its_hold
     }
     assert_eq!(outcome, "upstream_failed", "the request row is closed");
 }
+
+/// A managed search dropped while its reservation waits (its request row already committed)
+/// closes that row as `client_disconnect` and reserves nothing.
+#[tokio::test]
+async fn a_managed_search_dropped_before_its_owner_closes_its_request_row() {
+    let e = env(|_| {}).await;
+    e.budget(1_000_000, None, 10).await;
+    let (origin, rec) = store_server().await;
+    let (res, corpus) = setup(&e, &SERVICES[0], &origin, SERVICES[0].collection).await;
+    let req = e.request(
+        "POST",
+        &format!("/_mw/api/v1/search/{res}/query"),
+        false,
+        &[("idempotency-key", &key())],
+        json!({ "corpus": corpus, "query": "salary", "k": 3 }),
+    );
+    let lock = e.hold_budget().await;
+    let outcome = e.outcome_after_drop(req, &res, e.reserve_waits()).await;
+    assert_eq!(outcome, "client_disconnect");
+    drop(lock);
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM paid_operations WHERE resource_id = $1")
+        .bind(&res)
+        .fetch_one(e.db())
+        .await
+        .unwrap();
+    assert_eq!((held, rec.all().len()), (0, 0), "nothing reserved or sent");
+}

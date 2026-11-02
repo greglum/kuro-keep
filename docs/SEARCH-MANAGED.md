@@ -78,7 +78,8 @@ Anything else is refused on save and at every search.
 
 Responses use the same results shape and `trace.tier: "managed"`. Scores stay provider-native and
 higher is better; compare rank within a response, not scores between providers. The managed path
-caps `k` at 100, with the resource's lower limit still applying. Bedrock query text is capped at
+caps `k` at the lowest of 100, `limits.vector_max_matches` (20 by default) and the resource's
+`max_matches`. Bedrock query text is capped at
 20,000 characters; other providers retain the 32,000-character contract.
 
 ## Filters and escapers

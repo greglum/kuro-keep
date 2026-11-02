@@ -6,7 +6,7 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef } from 'preact/hooks';
 import { fieldName, saveReturnHash, signInHref, type ApiError } from '../lib/api.ts';
 import type { ActionState, Load } from '../lib/hooks.ts';
-import { errorStep, isFieldConflict, STEP_TEXT } from './errorStep.ts';
+import { errorStep, isFieldConflict, showsMessage, stepAction } from './errorStep.ts';
 
 export function RequestId({ id }: { id: string | null | undefined }) {
   if (!id) return null;
@@ -99,30 +99,24 @@ function reloadFrom(e: Event, retry: () => void) {
 }
 
 function nextStep(error: ApiError, retry?: () => void) {
-  const step = errorStep(error);
-  switch (step) {
-    case null:
-      return null;
-    case 'sign-in':
-    case 'fresh-session':
-      return (
-        <>
-          <p>{STEP_TEXT[step]}</p>
-          <SignInLink label="Sign in again" />
-        </>
-      );
-    case 'reload':
-    case 'retry':
-      return retry ? (
+  const action = stepAction(errorStep(error), retry !== undefined);
+  if (action === null) return null;
+  if (action.kind === 'sign-in')
+    return (
+      <>
+        <p>{action.text}</p>
+        <SignInLink label="Sign in again" />
+      </>
+    );
+  if (action.kind === 'button')
+    return (
+      retry && (
         <button type="button" class="button button-small" onClick={(e) => reloadFrom(e, retry)}>
-          {step === 'reload' ? 'Reload' : 'Try again'}
+          {action.label}
         </button>
-      ) : (
-        <p>{STEP_TEXT[step]}</p>
-      );
-    default:
-      return <p>{STEP_TEXT[step]}</p>;
-  }
+      )
+    );
+  return <p>{action.text}</p>;
 }
 
 /** Validation and conflict read as warnings; everything else is an error announced as an alert. */
@@ -131,11 +125,10 @@ const isAlert = (error: ApiError) => error.kind !== 'validation' && error.kind !
 export function ErrorNotice({ error, retry }: { error: ApiError; retry?: () => void }) {
   const tone = isAlert(error) ? 'error' : 'warn';
   const ownTitle = isFieldConflict(error);
-  const showMessage = !ownTitle && error.kind !== 'unauthenticated' && !(error.kind === 'denied' && error.code === 'csrf_failed');
   return (
     <div class={`notice notice-${tone}`} role={tone === 'error' ? 'alert' : undefined}>
       <p class="notice-title">{ownTitle ? error.message : titles[error.kind]}</p>
-      {showMessage && <p>{error.message}</p>}
+      {showsMessage(error) && <p>{error.message}</p>}
       {error.fix && <p>{error.fix}</p>}
       {nextStep(error, retry)}
       {(error.code || error.status > 0 || error.requestId) && (

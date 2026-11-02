@@ -126,13 +126,14 @@ pub async fn finish_native(db: &PgPool, id: Uuid, outcome: &str, native_finish: 
 pub const CLIENT_GONE: &str = "client_disconnect";
 
 /// Closes an admitted request row as `client_disconnect` if the handler holding it is dropped
-/// while `open`. Clear `open` once the row is closed (or an error return will close it).
-/// The close runs as a tracked task: graceful shutdown drains those tasks, and a row a hard
-/// stop leaves `started` is closed as `process_restart` at the next start (`crate::init`).
+/// before `finish` or `disarm`. Create it as soon as the `started` row commits; its owner ends it
+/// once, so no exit path clears a flag by hand. The close runs as a tracked task: graceful
+/// shutdown drains those tasks, and a row a hard stop leaves `started` is closed as
+/// `process_restart` at the next start (`crate::init`).
 pub struct OpenRow {
-    pub state: crate::state::State,
-    pub id: Uuid,
-    pub open: bool,
+    state: crate::state::State,
+    id: Uuid,
+    open: bool,
 }
 
 impl OpenRow {
@@ -142,6 +143,19 @@ impl OpenRow {
             id,
             open: true,
         }
+    }
+
+    /// Close the row with `outcome` (`ok` or a stable error code), unless it was handed off.
+    pub async fn finish(mut self, outcome: &str) {
+        if self.open {
+            finish(&self.state.kernel.db, self.id, outcome).await;
+            self.open = false;
+        }
+    }
+
+    /// Hand the row to a spawned owner task, which closes it whether or not anyone waits.
+    pub fn disarm(&mut self) {
+        self.open = false;
     }
 }
 

@@ -48,7 +48,7 @@ use crate::{
     ledger::{self, Terminal},
     model::ProviderError,
     paid,
-    requests::{self, Ask},
+    requests::{self, Ask, OpenRow},
     state::State,
 };
 
@@ -213,7 +213,13 @@ pub fn max_query_chars(protocol: Protocol) -> Option<usize> {
 }
 
 /// Reserve the query's price, send it, settle. `Ok(Err(response))` is an idempotent replay.
-pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Result<Found, Response>> {
+/// `row` is the request row's guard: it covers the reservation and is handed to the owner task.
+pub(super) async fn run(
+    state: &State,
+    ask: &Ask<'_>,
+    r: Ready,
+    row: &mut OpenRow,
+) -> ApiResult<Result<Found, Response>> {
     let db = &state.kernel.db;
     let protocol = r.wire.protocol;
     if let Some(max) = max_query_chars(protocol)
@@ -258,6 +264,7 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     let (otx, orx) = oneshot::channel();
     let st = state.clone();
     let id = ask.ctx.id;
+    row.disarm();
     state.tracker.spawn(async move {
         let _ = otx.send(own(st, id, r, gone).await);
     });

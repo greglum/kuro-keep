@@ -74,6 +74,15 @@ fn is_document(method: &Method, req: &HeaderMap) -> bool {
         && (header("sec-fetch-dest") == "document" || header(header::ACCEPT.as_str()).contains("text/html"))
 }
 
+/// A subresource request (not a navigation) another origin's page made, by the browser's own
+/// `Sec-Fetch-Site`. The app cookie is `SameSite=Lax`, so a sibling app on the same site could
+/// otherwise run a protected app's scripts with the viewer's session. Requests without the
+/// header (older browsers, scripts) are not judged here.
+fn other_site_subresource(req: &HeaderMap) -> bool {
+    let header = |n: &str| req.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+    matches!(header("sec-fetch-site"), "same-site" | "cross-site") && header("sec-fetch-mode") != "navigate"
+}
+
 /// `Some(response)` when the request may not read this protected app's files.
 async fn protected_gate(
     st: &Shared,
@@ -82,6 +91,9 @@ async fn protected_gate(
     session: Option<&Session>,
     parts: &Parts,
 ) -> Option<Response> {
+    if other_site_subresource(&parts.headers) {
+        return Some(ctx.err(Code::Forbidden).into_response());
+    }
     let session = session.filter(|s| s.kind == SessionKind::App && s.app_id.as_deref() == Some(app));
     let Some(session) = session else {
         if is_document(&parts.method, &parts.headers) {
@@ -215,8 +227,13 @@ async fn finish(
             .into_response();
     }
     let mut response = planned.response;
+    // A protected file is `same-origin` even when the operator's policy says otherwise: the
+    // browser cache is keyed by site, so a sibling app could read a cached copy without a request
+    // reaching `protected_gate`. Browsers check this header on cached responses too.
     if m.cross_origin_resource.iter().any(|f| f == key) {
         headers::set(&mut response, "cross-origin-resource-policy", "cross-origin");
+    } else if protected {
+        headers::set(&mut response, "cross-origin-resource-policy", "same-origin");
     }
     headers::release_tag(&mut response, &m.app, &m.release);
     response

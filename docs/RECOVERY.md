@@ -78,15 +78,28 @@ isolated artifact directory first, never over the live ones.
      --dbname=postgres://mw_control@<host>/mw_restore <dir>/control.dump
    ```
 3. Before anything starts against it, remove every session and preview from the backup, and hold
-   paid model resources:
+   every resource that does paid work: model resources, and vector resources on a managed search
+   connection (Azure AI Search, Bedrock Knowledge Bases, Vertex AI Search), whose queries are
+   priced and reserved on the vector resource itself:
    ```sql
    DELETE FROM sessions; DELETE FROM login_flows;
    DELETE FROM preview_tokens; DELETE FROM preview_access;
-   UPDATE resources SET enabled = false WHERE kind = 'model';
+   UPDATE resources r SET enabled = false
+    WHERE r.enabled
+      AND (r.kind = 'model'
+       OR (r.kind = 'vector' AND EXISTS (
+             SELECT 1 FROM resource_revisions v
+               JOIN connections c ON c.id = v.config->>'connection'
+              WHERE v.resource_id = r.id AND v.revision = r.current_revision
+                AND c.protocol IN ('azure_ai_search', 'bedrock_kb', 'vertex_ai_search'))))
+   RETURNING r.id;
    ```
-   Everyone signs in again. Model resources stay disabled until `idempotency_window_secs` (24 hours by
-   default) has passed since `snapshot_at`. Idempotency keys used after the snapshot are missing
-   from the dump, so a client retrying one sooner would dispatch paid work a second time.
+   Save the ids it returns: only resources that were enabled in the backup, so step 9 does not
+   turn on one an operator had disabled. Everyone signs in again. Those resources stay disabled until
+   `idempotency_window_secs` (24 hours by default) has passed since `snapshot_at`. Idempotency
+   keys used after the snapshot are missing from the dump, so a client retrying one sooner would
+   dispatch paid work a second time. Other vector resources need no hold: a pgvector or store search
+   pays only for its query embedding, which is reserved on the embedding model resource.
 4. Extract the artifacts into an empty directory on the same filesystem as the staging directory
    (releases are moved in by rename):
    `mkdir <artifacts> && tar -xf <dir>/artifacts.tar -C <artifacts>`.
@@ -100,8 +113,8 @@ isolated artifact directory first, never over the live ones.
    reason. Never rerun it: the provider may already have charged for it.
 8. Re-apply revocations (next section).
 9. Only then promote: stop the live server, point the production config at the restored database
-   and artifact directory, and start it. Re-enable model resources once the window in step 3 has
-   passed.
+   and artifact directory, and start it. Re-enable exactly the ids step 3 returned once its window
+   has passed.
 
 ### Restored grants are the backup's grants
 
@@ -112,7 +125,9 @@ restore. Restore is therefore never an access rollback, and never a way to undo 
 After every restore, re-apply each revocation made at or after the backup's `snapshot_at`: removed
 user-app access, app-resource and user-resource grants, publisher grants, operator demotions and
 disabled apps or resources. Take the list from the live database's `audit_events` if it still
-exists, or from exported audit logs. Do this before promoting (step 9).
+exists, or from exported audit logs. Do this before promoting (step 9). A demoted operator who is
+still listed in the config's `bootstrap_operators` is made an operator again at the next start, so
+remove them from that list first.
 
 ### What a restore cannot recover
 

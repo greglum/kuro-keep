@@ -158,12 +158,26 @@ fn router(state: state::State) -> Router<Kernel> {
         .with_state(state)
 }
 
-/// Bounded retention for this crate's tables. Never deletes unresolved or open operations,
+/// Bounded retention for this crate's tables, after releasing ownerless `reserved` holds with no
+/// charge (`ledger::mark_stale_reserved`). Never deletes unresolved or open operations,
 /// operations from the current budget period, or idempotency records inside their window.
 /// Audit events are pruned by `access::prune`.
 pub async fn prune(kernel: &Kernel) {
     let l = &kernel.config.limits;
     let batch = i64::from(l.retention_batch);
+    // Every owner's deadline starts inside its request and ends within the model timeout.
+    let ownerless = l
+        .request_timeout_secs
+        .saturating_add(l.model_timeout_secs)
+        .saturating_add(60);
+    match ledger::mark_stale_reserved(&kernel.db, ownerless as f64, batch).await {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!(
+            count = n,
+            "reserved paid operations with no owner released with no charge"
+        ),
+        Err(e) => tracing::warn!(kind = %state::db_kind(&e), "could not mark ownerless reservations"),
+    }
     let days = i32::try_from(l.retention_days).unwrap_or(i32::MAX);
     let period = accounting::period_of(time::OffsetDateTime::now_utc());
     // Idempotency rows outlive their window by the future skew plus 5 s, so an app clock

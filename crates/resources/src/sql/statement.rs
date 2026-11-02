@@ -116,6 +116,34 @@ mod tests {
         }
     }
 
+    /// The limit counts UTF-8 bytes, as the console does, so multibyte text reaches it sooner.
+    #[test]
+    fn the_statement_limit_counts_bytes() {
+        let with = |sql: String| SqlConfig {
+            engine: Engine::Postgres,
+            database_url: "env:FACTS".to_owned().try_into().expect("ref"),
+            schema: "facts".into(),
+            max_rows: None,
+            max_bytes: None,
+            timeout_ms: None,
+            operations: vec![SqlOperation {
+                name: "all".into(),
+                description: None,
+                sql,
+                params: vec![],
+                max_rows: None,
+            }],
+        };
+        // `SELECT '` and `' AS a` take 14 bytes.
+        let ascii = |n: usize| format!("SELECT '{}' AS a", "x".repeat(n - 14));
+        assert_eq!(check(&with(ascii(MAX_STATEMENT_BYTES))), Ok(()));
+        assert!(check(&with(ascii(MAX_STATEMENT_BYTES + 1))).is_err());
+        // 5,001 two-byte characters: 10,016 bytes but only 5,015 characters.
+        let wide = format!("SELECT '{}' AS a", "é".repeat(5_001));
+        assert!(wide.chars().count() < MAX_STATEMENT_BYTES && wide.len() > MAX_STATEMENT_BYTES);
+        assert!(check(&with(wide)).is_err());
+    }
+
     fn used(engine: Engine, sql: &str) -> Option<usize> {
         lex(sql, engine).ok().map(|t| placeholders(engine, &t).0)
     }

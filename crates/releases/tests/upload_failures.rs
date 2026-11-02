@@ -34,6 +34,14 @@ fn streamed(e: &Env, app: &str) -> (mpsc::Sender<Chunk>, impl Future<Output = su
     (tx, e.upload_body(app, axum::body::Body::from_stream(stream)))
 }
 
+/// The upload and its feed, failing in ten seconds if the server never ends the upload: with a
+/// limit gone, the feed below would run forever and stall the suite instead of failing it.
+async fn ended<T>(both: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the server did not end the upload")
+}
+
 fn staging_entries(e: &Env) -> usize {
     std::fs::read_dir(&e.kernel.config.staging_dir).unwrap().count()
 }
@@ -72,7 +80,7 @@ async fn a_body_that_stops_arriving_is_rejected_after_the_idle_limit() {
         // Hold the body open, sending nothing, until the server gives up.
         tx.closed().await;
     };
-    let (reply, ()) = tokio::join!(upload, feed);
+    let (reply, ()) = ended(async { tokio::join!(upload, feed) }).await;
     rejected_then_reuploads(&e, &app, &reply, "the upload stalled").await;
 }
 
@@ -87,7 +95,7 @@ async fn a_body_still_trickling_at_the_deadline_is_rejected() {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     };
-    let (reply, ()) = tokio::join!(upload, feed);
+    let (reply, ()) = ended(async { tokio::join!(upload, feed) }).await;
     rejected_then_reuploads(&e, &app, &reply, "the upload took longer than 3 seconds").await;
 }
 
@@ -102,7 +110,7 @@ async fn a_body_that_breaks_midway_is_rejected() {
         let broken = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
         let _ = tx.send(Err(broken)).await;
     };
-    let (reply, ()) = tokio::join!(upload, feed);
+    let (reply, ()) = ended(async { tokio::join!(upload, feed) }).await;
     rejected_then_reuploads(&e, &app, &reply, "the upload was interrupted").await;
 }
 

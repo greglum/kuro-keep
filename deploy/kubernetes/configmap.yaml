@@ -17,7 +17,7 @@ data:
 
     [oidc]
     issuer = "https://issuer.example.test"
-    client_id = "replace-with-client-id"
+    client_id = "REPLACE-with-client-id"
     client_secret = "file:/run/secrets/oidc_client_secret"
 
     [limits]

@@ -318,11 +318,21 @@ async fn ac09_restart_prune_late_settlement_and_reconciliation_preserve_obligati
          VALUES ($1, $2, $3, $4, 1, 'model.generate', date_trunc('month', now())::date, 'dispatched', 50)",
     )
     .bind(crashed).bind(&e.app).bind(e.user).bind(&res).execute(e.db()).await.unwrap();
+    // `init` marks every open row in the shared database; safe because `cargo test` runs test binaries one at a time.
     let _router = resources::init(e.kernel.clone()).await.unwrap();
     assert_eq!(
         e.op_state(crashed).await.unwrap(),
         ("unresolved".into(), Some("process_restart".into()))
     );
+    // Its request row, left `started` by the dead process, is closed the same way.
+    let (outcome, finished): (String, bool) =
+        sqlx::query_as("SELECT outcome, finished_at IS NOT NULL FROM resource_requests WHERE id = $1")
+            .bind(crashed)
+            .fetch_one(e.db())
+            .await
+            .unwrap();
+    assert_eq!(outcome, "process_restart");
+    assert!(finished, "a closed request row has finished_at");
 
     // Late settlement through the owner: shutdown marks an in-flight stream unresolved, then
     // the provider reports usage. The owner settles the same obligation once; it is then no

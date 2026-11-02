@@ -56,7 +56,10 @@ app's SPA fallback: an unknown path there is a JSON `404 not_found`.
   token and an `Origin` header equal to the session origin.
 - `return_to` must be a relative path on the same origin.
 - Operator status comes only from `principals.is_operator`, set by the `bootstrap-operator`
-  CLI or by an existing operator. Publishers are per app (`app_publishers`).
+  CLI, by an existing operator, or by the config's `bootstrap_operators`: a listed principal is
+  created as an operator on first login, and every start promotes each listed principal that
+  already exists. A demotion in the console therefore lasts only until the next start unless the
+  principal is also removed from that list. Publishers are per app (`app_publishers`).
 
 ## Authorization
 

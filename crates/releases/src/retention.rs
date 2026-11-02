@@ -3,9 +3,10 @@
 //! a release has been retired for `retention_days`, its directory under `artifacts/<app>/` is
 //! removed and its row's `manifest` is cleared; the row stays, so the release list and audit keep
 //! its history and its release id stays claimed. Active, validated (including pinned) and staged
-//! releases are never touched. Rejected uploads normally leave no directory, since staging is
-//! removed on every path; the exception is a placement that failed after the rename, which an
-//! operator removes by hand.
+//! releases are never touched. Rejected uploads leave no directory for retention: staging is
+//! removed on every path, a placement whose `validated` write fails after the rename removes its
+//! files, and one whose row could not be read is cleaned up (files removed, row rejected) at the
+//! next start.
 //!
 //! The directory scan starts from the directories on disk, so a removed directory is never
 //! revisited and rows need no marker. At most `retention_batch` directories go per run. The

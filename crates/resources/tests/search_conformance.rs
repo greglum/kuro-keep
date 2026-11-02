@@ -301,15 +301,19 @@ async fn a_store_that_ignores_the_filter_or_fails_is_upstream_failed() {
     }
 }
 
-/// A search dropped (the client gone, or the request timeout) while the store ranks, or while
-/// the query embedding is still at the provider, closes its request row as `client_disconnect`
-/// instead of leaving it `started`.
+/// A search dropped (the client gone, or the request timeout) while its reservation waits, while
+/// the query embedding is still at the provider, or while the store ranks, closes its request row
+/// as `client_disconnect` instead of leaving it `started`.
 #[tokio::test]
 async fn a_dropped_search_closes_its_request_row() {
     let e = env(|_| {}).await;
     e.budget(1_000_000, None, 10).await;
     let (origin, rec) = store_server().await;
-    for (query, store) in [("salary", "hang"), ("[[hang]] salary", "embed")] {
+    for (query, store) in [
+        ("salary", "reserve"),
+        ("salary", "hang"),
+        ("[[hang]] salary", "embed"),
+    ] {
         let (res, corpus) = setup(&e, &STORES[0], &origin, store).await;
         let req = e.request(
             "POST",
@@ -319,14 +323,20 @@ async fn a_dropped_search_closes_its_request_row() {
             json!({ "corpus": corpus, "query": query, "k": 3 }),
         );
         let (ranked, embeds) = (rec.all().len(), e.rec.total());
-        let began = until(|| async {
-            if store == "hang" {
-                rec.all().len() > ranked
-            } else {
-                e.rec.total() > embeds
+        let lock = if store == "reserve" {
+            Some(e.hold_budget().await)
+        } else {
+            None
+        };
+        let began = async {
+            match store {
+                "reserve" => e.reserve_waits().await,
+                "hang" => until(|| async { rec.all().len() > ranked }).await,
+                _ => until(|| async { e.rec.total() > embeds }).await,
             }
-        });
+        };
         let outcome = e.outcome_after_drop(req, &res, began).await;
-        assert_eq!(outcome, "client_disconnect", "{query}");
+        assert_eq!(outcome, "client_disconnect", "{store}");
+        drop(lock);
     }
 }
