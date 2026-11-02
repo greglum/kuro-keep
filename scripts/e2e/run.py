@@ -14,7 +14,7 @@ import checks_access as access
 import checks_paid as paid
 import checks_releases as releases
 import checks_ui as ui
-from stack import CONSOLE, GIT, MW, STACK, WORKAROUNDS, Ledger, request
+from stack import CONSOLE, GIT, MW, STACK, Ledger, request
 
 CHECKS = [
     # id, title, function, needs
@@ -66,7 +66,6 @@ def main() -> int:
             continue
         st["_ev"] = {}
         ledger.run(cid, title, lambda fn=fn: fn(st), needs, partial=lambda: st["_ev"])
-    ledger.meta["harness_workarounds"] = sorted(WORKAROUNDS)
     ledger.meta["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     ledger.save()
     bad = [c["id"] for c in ledger.checks if c["result"] != "PASS"]

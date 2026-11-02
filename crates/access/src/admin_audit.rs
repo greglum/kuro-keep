@@ -12,6 +12,9 @@ use crate::AccessState;
 /// clause that only types the unused parameter. A shared `$n IS NULL OR ...` form lets a cached
 /// generic plan ignore the filter's index (a scan of every event for one filter's page). The
 /// same helper as `resources::admin_ledger`'s, copied: the crates share no module for it.
+/// The list also runs unprepared (`persistent(false)`), so each call is planned for its values:
+/// a generic plan guesses a filter matches 1/n of the table and walks the primary key, which
+/// reads every event when the value is rare.
 fn optional(sent: bool, present: &'static str, absent: &'static str) -> &'static str {
     if sent { present } else { absent }
 }
@@ -50,6 +53,7 @@ pub(crate) async fn list(
         optional(q.outcome.is_some(), "outcome = $6", "$6::text IS NULL"),
     );
     let rows: Vec<(i64, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .persistent(false)
         .bind(q.cursor)
         .bind(q.action)
         .bind(q.target_kind)

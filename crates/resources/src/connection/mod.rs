@@ -169,12 +169,14 @@ pub async fn check_priced_users(conn: &mut sqlx::PgConnection, id: &str) -> Resu
 /// point a client anywhere. An unpriced resource is refused unless its connection is
 /// pricing-exempt now (an inline Bedrock one never is), so a stored revision from before the
 /// rule loads but cannot spend. A call admitted under the exemption gets a private-only client
-/// ([`egress::Reach`]), so the address check holds at connect as well as here.
+/// ([`egress::Reach`]), so the address check holds at connect as well as here. Also returns the
+/// connection's settings the wire was built from (none for an inline provider), which the
+/// admission transaction checks again.
 pub async fn resolve(
-    conn: &mut sqlx::PgConnection,
+    db: &sqlx::PgPool,
     model: &ModelConfig,
     fixtures: bool,
-) -> Result<(Wire, Shape), ApiError> {
+) -> Result<(Wire, Shape, Option<Settings>), ApiError> {
     fixture_allowed(model, fixtures)?;
     let Some(id) = &model.connection else {
         return match model.provider {
@@ -185,17 +187,18 @@ pub async fn resolve(
                 let wire = Wire::Bedrock {
                     region: region_ok(model.region.as_deref())?,
                 };
-                Ok((wire, Shape::Bedrock))
+                Ok((wire, Shape::Bedrock, None))
             }
             Some(ProviderKind::HttpFixture) => {
                 let endpoint = model.endpoint.clone().unwrap_or_default();
                 egress_ok(&endpoint, true, false)?;
-                Ok((Wire::Fixture { endpoint }, Shape::Fixture))
+                Ok((Wire::Fixture { endpoint }, Shape::Fixture, None))
             }
             None => Err(ApiError::internal("model resource has no provider")),
         };
     };
-    let row = load(conn, id)
+    // The pooled connection goes back before the exemption's DNS lookup below.
+    let row = load(&mut *db.acquire().await?, id)
         .await?
         .ok_or_else(|| ApiError::internal("model resource names a missing connection"))?;
     if !row.enabled {
@@ -221,7 +224,11 @@ pub async fn resolve(
     if exempt && !pricing_exempt(&row.settings()).await {
         return Err(unpriced());
     }
-    Ok((wire(&row, exempt)?, Shape::of(model, Some(&row))))
+    Ok((
+        wire(&row, exempt)?,
+        Shape::of(model, Some(&row)),
+        Some(row.settings()),
+    ))
 }
 
 /// Why an inline fixture resource is refused when `dev_fixture_providers` is off.

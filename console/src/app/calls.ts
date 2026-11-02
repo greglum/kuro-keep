@@ -20,6 +20,21 @@ export function coerce(param: SqlParam, raw: FormDataEntryValue | null): { value
   return { value: text };
 }
 
+/** Read typed parameters from a form. Returns the first error or the values. */
+export function readParams(
+  form: FormData,
+  params: SqlParam[],
+  prefix: string,
+): { params: Record<string, ParamValue> } | { error: string } {
+  const out: Record<string, ParamValue> = {};
+  for (const p of params) {
+    const r = coerce(p, form.get(`${prefix}${p.name}`));
+    if ('error' in r) return r;
+    out[p.name] = r.value;
+  }
+  return { params: out };
+}
+
 export function runSql(resource: string, operation: string, params: Record<string, ParamValue>, signal?: AbortSignal) {
   return request<SqlResult>(`/sql/${encodeURIComponent(resource)}/${encodeURIComponent(operation)}`, {
     method: 'POST',

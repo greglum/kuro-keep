@@ -1,7 +1,7 @@
 /* The stage bar and the sheet. Loads after base.css. */
 
-/* The stage bar: brand, views, and who is signed in. On a phone the views get their own row
-   that scrolls sideways inside itself, so every view stays one tap away. */
+/* The stage bar: brand, views, and who is signed in. On a phone the views get their own rows and
+   wrap, so every view is on screen and one tap away. */
 .topbar {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -27,7 +27,7 @@ a.brand:hover {
 .mainnav {
   grid-area: nav;
   min-width: 0;
-  /* Contains the visually hidden labels, which would otherwise escape the scroller. */
+  /* Contains the visually hidden labels, so they never widen the page. */
   position: relative;
 }
 .mainnav ul {
@@ -110,12 +110,9 @@ a.brand:hover {
   }
   .mainnav {
     margin-inline: -0.75rem;
-    overflow-x: auto;
-    scrollbar-width: none;
-    overscroll-behavior-x: contain;
   }
-  .mainnav::-webkit-scrollbar {
-    display: none;
+  .mainnav ul {
+    flex-wrap: wrap;
   }
   .who-name {
     display: none;

@@ -421,10 +421,27 @@ async fn stage(
             .execute(&k.db)
             .await;
     if let Err(e) = validated {
-        // The row stays `staged` and a restart rejects it; without its directory the id can be
-        // uploaded again.
-        if let Err(rm) = tokio::fs::remove_dir_all(&target).await {
-            tracing::error!(error = %rm, app, release, "cannot remove an unvalidated release directory");
+        // An error does not prove the update did not commit (the reply can be lost after the
+        // commit), so look again. Validated: the files must stay. Still staged: remove them; the
+        // row keeps the id claimed until a restart rejects it. Unknown: keep both, and the restart
+        // removes the placed files of a row it rejects.
+        let state: Result<String, _> = sqlx::query_scalar("SELECT state FROM releases WHERE upload_id = $1")
+            .bind(upload_id)
+            .fetch_one(&k.db)
+            .await;
+        match state.as_deref() {
+            Ok("validated") => {
+                tracing::warn!(error = %e, app, release, "release validated although its update reported an error");
+                return Ok((release, digest, extracted));
+            }
+            Ok(_) => {
+                if let Err(rm) = tokio::fs::remove_dir_all(&target).await {
+                    tracing::error!(error = %rm, app, release, "cannot remove an unvalidated release directory");
+                }
+            }
+            Err(re) => {
+                tracing::error!(error = %re, app, release, "cannot read the state of an unvalidated release")
+            }
         }
         return Err(e.into());
     }

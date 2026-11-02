@@ -5,10 +5,15 @@
  * they belong to; the server checks every save again.
  */
 import { useEffect, useState } from 'preact/hooks';
+import { count } from '../lib/format.ts';
 import {
   DEFAULT_MAX_TOKENS,
+  MAX_DEPTH,
   MAX_LABELS,
   MAX_LABEL_CHARS,
+  MAX_MAX_TOKENS,
+  MAX_PROPERTIES,
+  MAX_SCHEMA_BYTES,
   labelProblems,
   labelRow,
   parseSchema,
@@ -56,13 +61,15 @@ export function DecideFields({
             name="decide_max_tokens"
             type="number"
             min={1}
-            max={32768}
+            max={MAX_MAX_TOKENS}
             step={1}
             inputMode="numeric"
             placeholder={String(DEFAULT_MAX_TOKENS)}
             defaultValue={maxTokens ? String(maxTokens) : ''}
           />
-          <small>1 to 32,768. Default {DEFAULT_MAX_TOKENS}, capped by the server.</small>
+          <small>
+            1 to {count(MAX_MAX_TOKENS)}. Default {DEFAULT_MAX_TOKENS}, capped by the server.
+          </small>
         </label>
       </div>
       <fieldset class="field">
@@ -227,7 +234,8 @@ function SchemaEditor({ id, text, onChange }: { id: string; text: string; onChan
       <small id={`${id}-schema-help`}>
         One <code>type</code> per node: object, array, string, number, integer, boolean or null. Allowed keywords: properties,
         required and additionalProperties: false (objects), items (arrays), maxLength (strings), minimum and maximum (numbers),
-        enum and description. At most 16 KiB, 8 levels deep and 64 properties per object.
+        enum and description. At most {MAX_SCHEMA_BYTES / 1024} KiB,
+        {MAX_DEPTH} levels deep and {MAX_PROPERTIES} properties per object.
       </small>
       {error && (
         <p id={`${id}-schema-error`} class="field-error">

@@ -104,6 +104,20 @@ async fn sessions_are_bound_to_host_and_kind_and_app_sessions_cannot_administer(
         e.get(&e.mgmt, "/api/v1/admin/apps", &mgmt.cookie).await.status,
         200
     );
+
+    // Signing in again on a host revokes the session the browser presented there.
+    let (url, binding) = e.start(&e.mgmt).await;
+    let callback = e.authorize(&url, "operator-1").await;
+    let both = format!("{binding}; {}", mgmt.cookie);
+    let again = e.finish(&e.mgmt, &callback, Some(&both)).await;
+    assert_eq!(again.status, 302);
+    let fresh = again.cookie("mw_session").expect("new session cookie");
+    assert_eq!(
+        e.get(&e.mgmt, "/api/v1/me", &mgmt.cookie).await.status,
+        401,
+        "replaced"
+    );
+    assert_eq!(e.get(&e.mgmt, "/api/v1/me", &fresh).await.status, 200);
 }
 
 #[tokio::test]
@@ -136,6 +150,19 @@ async fn mutations_need_csrf_token_and_origin_and_logout_revokes() {
             )
             .await;
         assert_eq!((r.status, r.code()), (403, "csrf_failed"));
+    }
+    // Every mutating method needs the token, not only POST.
+    let no_token: &[(&str, &str)] = &[("cookie", &op.cookie), ("origin", &origin)];
+    let patch_path = format!("/api/v1/admin/apps/{}", e.app_id);
+    for (method, path) in [
+        (Method::PATCH, patch_path.as_str()),
+        (Method::DELETE, "/api/v1/admin/grants"),
+        (Method::PUT, "/api/v1/admin/grants"),
+    ] {
+        let r = e
+            .send(method.clone(), &e.mgmt, path, no_token, Some(json!({})))
+            .await;
+        assert_eq!((r.status, r.code()), (403, "csrf_failed"), "{method}");
     }
     assert_eq!(
         e.mutate(Method::POST, &e.mgmt, "/api/v1/admin/apps", &op, body)

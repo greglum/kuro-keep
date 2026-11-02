@@ -56,7 +56,10 @@ async fn main() {
         return;
     }
     let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
-    migrate(&kernel)
+    // Only `serve` bounds its migrations: it runs inside a deploy's health window. `migrate`, the
+    // operator's path for a long backfill, and the other commands run them unbounded.
+    let bound = (command == "serve").then_some(SERVE_MIGRATION_TIMEOUT);
+    migrate(&kernel, bound)
         .await
         .unwrap_or_else(|e| fail(format!("migration failed: {e}")));
     let result = match command.as_str() {
@@ -183,17 +186,40 @@ async fn shutdown_signal() {
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }
 
-/// Run migrations on one control connection with no statement timeout: the pool's default
-/// (`statement_timeout`, see kernel) bounds request work, but a migration that backfills a large
-/// table may take longer. RESET returns the connection to the pool's default.
-async fn migrate(kernel: &Kernel) -> Result<(), String> {
+/// Longest the migrations `serve` runs at startup may take, as a whole and per statement. The
+/// port opens only after them, and `deploy/compose.yaml`'s healthcheck (start_period 30 s, then
+/// 5 failed probes 15 s apart) marks the container unhealthy at about 105 s, before
+/// `deploy/host/apply-release.sh`'s 180-second `--wait-timeout`; Kubernetes' startup probe allows
+/// 120 s. 75 s leaves room for the rest of startup inside the shorter window, so a stuck
+/// migration fails the deploy, whose rollback then runs, instead of running on in a container
+/// being replaced. A migration that needs longer runs unbounded with `middleware migrate` in a
+/// maintenance window, with the old image stopped (docs/ARCHITECTURE.md, Operations).
+const SERVE_MIGRATION_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Run migrations on one control connection in place of the pool's request `statement_timeout`
+/// (see kernel): bounded by `bound` (the whole run and each statement) when given, else
+/// unbounded. Lock waits stop after 30 s either way: the migration advisory lock another
+/// instance holds, or a table lock a long query holds, fails the run instead of queueing every
+/// request behind it. RESET returns the connection to the pool's defaults; after a timeout the
+/// connection is mid-statement, so it is not reused: the error ends the process.
+async fn migrate(kernel: &Kernel, bound: Option<Duration>) -> Result<(), String> {
     let mut conn = kernel.db.acquire().await.map_err(|e| e.to_string())?;
-    sqlx::query("SET statement_timeout = 0")
+    // Milliseconds; 0 turns the statement timeout off.
+    let statement = bound.map_or(0, |b| b.as_millis());
+    let limits = format!("SET statement_timeout = {statement}; SET lock_timeout = '30s'");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(limits))
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
-    let result = kernel::MIGRATOR.run(&mut *conn).await.map_err(|e| e.to_string());
-    sqlx::query("RESET statement_timeout")
+    let run = kernel::MIGRATOR.run(&mut *conn);
+    let result = match bound {
+        None => run.await.map_err(|e| e.to_string()),
+        Some(bound) => tokio::time::timeout(bound, run)
+            .await
+            .map_err(|_| format!("migrations did not finish within {} seconds", bound.as_secs()))?
+            .map_err(|e| e.to_string()),
+    };
+    sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout")
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;

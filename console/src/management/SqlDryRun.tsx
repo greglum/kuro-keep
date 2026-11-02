@@ -9,8 +9,8 @@ import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { ActionStatus, Empty } from '../components/State.tsx';
 import { DataTable, type Column } from '../components/Table.tsx';
-import { readParams, SqlParamFields, type ParamField } from '../app/SqlPanel.tsx';
-import type { ParamValue } from '../app/calls.ts';
+import { SqlParamFields, type ParamField } from '../app/SqlPanel.tsx';
+import { readParams, type ParamValue } from '../app/calls.ts';
 import { ENGINES, type Engine } from './sqlConfig.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 

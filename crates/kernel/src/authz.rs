@@ -67,6 +67,8 @@ pub struct GrantSnapshot {
     pub resource_id: String,
     pub operation: Operation,
     pub resource_revision: i32,
+    /// The app's active release when the decision was made, read in the same statement.
+    pub active_release: Option<String>,
 }
 
 /// Check all three grants in one statement. Callers pass a transaction when they need the
@@ -78,9 +80,9 @@ pub async fn authorize(
     resource_id: &str,
     operation: Operation,
 ) -> Result<GrantSnapshot, ApiError> {
-    let revision: Option<i32> = sqlx::query_scalar(
+    let row: Option<(i32, Option<String>)> = sqlx::query_as(
         r#"
-        SELECT r.current_revision
+        SELECT r.current_revision, a.active_release
           FROM resources r
           JOIN apps a ON a.id = $2 AND a.enabled
           JOIN user_app_access ua ON ua.app_id = a.id AND ua.principal_id = $1
@@ -96,13 +98,14 @@ pub async fn authorize(
     .bind(operation.kind())
     .fetch_optional(&mut *conn)
     .await?;
-    match revision {
-        Some(resource_revision) => Ok(GrantSnapshot {
+    match row {
+        Some((resource_revision, active_release)) => Ok(GrantSnapshot {
             app_id: app_id.into(),
             principal_id,
             resource_id: resource_id.into(),
             operation,
             resource_revision,
+            active_release,
         }),
         None => Err(missing_grant(conn, principal_id, app_id, resource_id, operation).await?),
     }

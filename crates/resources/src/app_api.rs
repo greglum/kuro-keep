@@ -29,7 +29,7 @@ use crate::{
 
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct SqlBody {
+pub(crate) struct SqlBody {
     #[serde(default)]
     params: Map<String, Value>,
 }
@@ -49,7 +49,7 @@ pub async fn sql(
         resource: &resource,
         op: Operation::SqlQuery,
     };
-    let parsed: SqlBody = match crate::body::parse(&body, &crate::body::Keys::Any, "sql") {
+    let parsed: SqlBody = match crate::body::parse_plain(&body, "sql") {
         Ok(b) => b,
         Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
     };
@@ -397,9 +397,10 @@ pub async fn usage_summary(db: &PgPool, app: &str) -> ApiResult<Value> {
         .ok_or_else(|| ApiError::internal("usage summary returned no row"))
 }
 
-/// Period usage for each app, in the order given, in one query. Only this period's settled rows
-/// (`paid_operations_period`) and the open states from any period (`paid_operations_open`) are
-/// read; they are the only rows the sums count, and the two sets never overlap.
+/// Period usage for each app, in the order given, in one query. Settled usage is the app's
+/// running total for this period (`paid_app_period_totals`, kept by `ledger` as rows settle), so
+/// the cost does not grow with the month's volume; only the open states from any period are read
+/// row by row (`paid_operations_open`).
 pub async fn usage_summaries(db: &PgPool, apps: &[String]) -> ApiResult<Vec<Value>> {
     let period = period_of(time::OffsetDateTime::now_utc());
     let v: Vec<Value> = sqlx::query_scalar(
@@ -407,22 +408,21 @@ pub async fn usage_summaries(db: &PgPool, apps: &[String]) -> ApiResult<Vec<Valu
                   'app_id', a.app_id, 'period', $2::date,
                   'token_limit', b.token_limit, 'cost_limit_micros', b.cost_limit_micros,
                   'max_concurrent', b.max_concurrent,
-                  'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0))
-                                       FILTER (WHERE p.state = 'settled' AND p.period = $2), 0),
-                  'settled_cost_micros', COALESCE(SUM(p.cost_micros) FILTER (WHERE p.state = 'settled' AND p.period = $2), 0),
-                  'open_tokens', COALESCE(SUM(p.est_tokens) FILTER (WHERE p.state IN ('reserved', 'dispatched')), 0),
-                  'unresolved_tokens', COALESCE(SUM(p.est_tokens) FILTER (WHERE p.state = 'unresolved'), 0),
-                  'unresolved_count', COUNT(p.request_id) FILTER (WHERE p.state = 'unresolved'))
+                  'settled_tokens', COALESCE(t.settled_tokens, 0),
+                  'settled_cost_micros', COALESCE(t.settled_cost_micros, 0),
+                  'open_tokens', COALESCE(o.open_tokens, 0),
+                  'unresolved_tokens', COALESCE(o.unresolved_tokens, 0),
+                  'unresolved_count', o.unresolved_count)
            FROM unnest($1::text[]) WITH ORDINALITY AS a(app_id, ord)
            LEFT JOIN app_budgets b ON b.app_id = a.app_id
-           LEFT JOIN LATERAL (
-                 SELECT request_id, state, period, est_tokens, input_tokens, output_tokens, cost_micros
-                   FROM paid_operations WHERE app_id = a.app_id AND period = $2 AND state = 'settled'
-                 UNION ALL
-                 SELECT request_id, state, period, est_tokens, input_tokens, output_tokens, cost_micros
-                   FROM paid_operations WHERE app_id = a.app_id AND state IN ('reserved', 'dispatched', 'unresolved')
-           ) p ON true
-          GROUP BY a.ord, a.app_id, b.token_limit, b.cost_limit_micros, b.max_concurrent
+           LEFT JOIN paid_app_period_totals t ON t.app_id = a.app_id AND t.period = $2
+           CROSS JOIN LATERAL (
+                 SELECT SUM(est_tokens) FILTER (WHERE state IN ('reserved', 'dispatched')) AS open_tokens,
+                        SUM(est_tokens) FILTER (WHERE state = 'unresolved') AS unresolved_tokens,
+                        COUNT(*) FILTER (WHERE state = 'unresolved') AS unresolved_count
+                   FROM paid_operations
+                  WHERE app_id = a.app_id AND state IN ('reserved', 'dispatched', 'unresolved')
+           ) o
           ORDER BY a.ord",
     )
     .bind(apps)

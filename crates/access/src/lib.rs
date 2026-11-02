@@ -30,8 +30,9 @@ pub(crate) struct AccessState {
     pub kernel: Kernel,
     pub oidc: Arc<oidc::Oidc>,
     pub limiter: Arc<ratelimit::RateLimiter>,
-    /// Sign-in starts per client (`limits.login_starts_burst`): with the defaults one client holds
-    /// at most about 10 open flows, so filling the host ceiling takes some 20 clients.
+    /// Sign-in starts per client (`limits.login_starts_burst`): with the defaults one client (an
+    /// IPv4 address or an IPv6 /64) holds at most about 10 open flows, so filling the host ceiling
+    /// of 10,000 takes about a thousand clients at once.
     pub login_starts: Arc<ratelimit::RateLimiter>,
 }
 

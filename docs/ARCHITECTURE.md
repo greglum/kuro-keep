@@ -97,10 +97,23 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 - `GET /healthz` (process up) and `GET /readyz` (DB reachable, migrations current, artifact dir
   exists) on every origin, no auth, no detail.
 - Shutdown: stop accepting, wait `shutdown_grace_secs` for in-flight requests, flush the egress
-  counters (also bounded by `shutdown_grace_secs`), then mark still-open paid operations
-  `unresolved` before exit.
+  counters (also bounded by `shutdown_grace_secs`), wait up to `shutdown_grace_secs` plus 5 seconds
+  for paid owners to drain, then mark still-open paid operations `unresolved` before exit. The
+  worst case is 3 × `shutdown_grace_secs` + 5 (65 seconds at the default 20), so Compose and
+  Kubernetes allow 70 seconds before they kill the process. A kill before the last step is still
+  safe: startup marks operations left `dispatched` as `process_restart`.
 - Control database: a pool of 16 connections, a 5-second acquire wait, and a 120-second session
   `statement_timeout` on every connection (`kernel::Kernel::connect`).
+- Migrations run before every command on one connection with a 30-second `lock_timeout` (the
+  migration lock or a table lock). Under `serve` they also have a 75-second bound per statement
+  and for the whole run: the port opens only after them, and the compose healthcheck
+  (`start_period` 30 s, then 5 failed probes 15 s apart) marks the container unhealthy at about
+  105 s, before the 180-second wait of `deploy/host/apply-release.sh`. A run that hits a bound
+  exits with an error and the deploy rolls back. `middleware migrate` and the other CLI commands
+  have no run or statement bound. A migration that needs longer (a large backfill) runs in a
+  maintenance window: take a recovery set, stop the running middleware (the old image refuses
+  to start on a newer schema, as RECOVERY.md describes), run `middleware migrate` from the new
+  image, then promote it. Going back after that is a restore, not a rollback.
 - Logs are JSON lines with request id, origin, route template, status, latency, app, release,
   principal id, resource id, operation id. Never bodies, prompts, model text, SQL rows, documents,
   cookies, tokens or credentials.

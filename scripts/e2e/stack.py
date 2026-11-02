@@ -6,6 +6,7 @@ Compose helpers. Evidence never holds cookies, CSRF tokens, preview tokens or id
 from __future__ import annotations
 
 import http.client
+import http.cookiejar
 import json
 import os
 import shutil
@@ -32,7 +33,6 @@ PREVIEW = "http://preview.localhost:8080"
 MODEL = "http://127.0.0.1:9091"
 
 
-WORKAROUNDS: set[str] = set()
 State = dict[str, Any]  # shared run state passed to every check
 
 
@@ -147,16 +147,9 @@ def request(
 
 
 def parse_jar(path: Path) -> dict[str, str]:
-    out = {}
-    for line in path.read_text().splitlines():
-        if line.startswith("#HttpOnly_"):
-            line = line[len("#HttpOnly_") :]
-        elif not line or line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) == 7:
-            out[parts[5]] = parts[6]
-    return out
+    jar = http.cookiejar.MozillaCookieJar(path)
+    jar.load(ignore_discard=True, ignore_expires=True)
+    return {c.name: c.value for c in jar if c.value is not None}
 
 
 @dataclass

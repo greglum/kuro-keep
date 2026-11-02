@@ -26,6 +26,13 @@ proxy, init and backup files extracted from that image), `current ->` the active
 `previous`, `rejected`, `history`, `promote.lock`, `egress-quota`). `middleware.service` starts
 the stack at boot; Compose restarts a failing container at most five times.
 
+At shutdown its `compose stop` runs under systemd's default 90 s stop timeout, while the
+middleware may take up to its 70 s stop grace and PostgreSQL up to 60 s after it. If systemd
+times out it kills only the `compose` client; dockerd keeps stopping each container within its own
+grace, and PostgreSQL recovers from its WAL if it is cut short. Set `TimeoutStopSec=150` in the unit
+(`infra/terraform/envs/middleware/user_data.sh.tftpl`) at the next planned instance rebuild: any
+edit to that template replaces the instance on the next apply (`user_data_replace_on_change`).
+
 ## First-time setup
 
 Prerequisites: DNS A records for every host, and **CAA records that allow Caddy's certificate

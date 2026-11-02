@@ -36,10 +36,7 @@ pub async fn admit_in(conn: &mut PgConnection, ask: &Ask<'_>) -> ApiResult<Admit
     if !caps.iter().any(|c| c == ask.op.as_str()) {
         return Err(ApiError::new(Code::UnsupportedCapability));
     }
-    let release: Option<String> = sqlx::query_scalar("SELECT active_release FROM apps WHERE id = $1")
-        .bind(ask.app)
-        .fetch_one(&mut *conn)
-        .await?;
+    let release = snapshot.active_release.clone();
     sqlx::query(
         "INSERT INTO resource_requests
            (id, app_id, release, principal_id, resource_id, resource_revision, operation, outcome)

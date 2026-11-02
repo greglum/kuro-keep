@@ -51,11 +51,11 @@ export function OperationsView({ route }: { route: string[] }) {
 }
 
 function PreviewPicker() {
-  const [apps] = useLoad('preview-apps', (signal) => requestAll<App>('/admin/apps', { signal }));
+  const [apps, reloadApps] = useLoad('preview-apps', (signal) => requestAll<App>('/admin/apps', { signal }));
   const [appId, setAppId] = useState('');
   return (
     <Section title="Choose an app to preview" panel={false}>
-      <Show load={apps} label="Loading apps">
+      <Show load={apps} label="Loading apps" retry={reloadApps}>
         {(page) =>
           page.items.length === 0 ? (
             <Empty>
@@ -84,9 +84,9 @@ function PreviewPicker() {
 }
 
 function AppPreview({ appId }: { appId: string }) {
-  const [list] = useLoad(`preview-releases-${appId}`, (signal) => loadReleases(appId, signal));
+  const [list, reloadList] = useLoad(`preview-releases-${appId}`, (signal) => loadReleases(appId, signal));
   return (
-    <Show load={list} label="Loading releases">
+    <Show load={list} label="Loading releases" retry={reloadList}>
       {(data) => {
         const ready = data.items.filter((r) => r.state === 'validated').flatMap((r) => (r.release ? [r.release] : []));
         return ready.length === 0 ? (

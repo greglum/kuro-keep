@@ -176,7 +176,8 @@ pub fn is_private(ip: IpAddr) -> bool {
     check_addr(ip, false).is_err() && check_addr(ip, true).is_ok()
 }
 
-/// How long [`private_only`] waits for DNS. It runs inside open transactions.
+/// How long [`private_only`] waits for DNS. It runs inside the transactions that save a
+/// resource or connection; paid admission runs it before its transaction opens.
 const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether `raw`'s host is a private IP literal or a name that resolves, now, only to private

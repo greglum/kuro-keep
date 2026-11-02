@@ -29,18 +29,24 @@ update records the changed field names and, when `base_url` changes, its old and
 ## Protocols and presets
 
 Protocols: `openai_compatible`, `anthropic`, `gemini`, `cohere` and `bedrock` (a region;
-credentials from the host role), and the search stores `qdrant`, `opensearch`, `elasticsearch`,
-`chroma`, `weaviate`, `milvus`, `pinecone` and `redis` (below). Every protocol but `bedrock` needs a `base_url` that passes the
-egress policy ([EGRESS.md](EGRESS.md)) and takes no `region`; `api_version` applies to `openai_compatible` and
-`anthropic` only. A connection that sends a credential (auth kind not `none`) needs an `https`
-`base_url` whatever `allow_private_network` says, except to a loopback IP literal
-(`127.0.0.0/8`, `::1`), where the key never crosses a network; checked on save and at admission. Each preset belongs to one protocol, and a preset on another protocol is
-refused. The deterministic `http_fixture` is an inline test provider only, never a connection. `auth` is
-`{kind: none | bearer | api_key_header, secret, header}` with `secret` a reference;
-`api_key_header` takes a lowercase header name that is not a framing, hop-by-hop, proxy or
-forwarding header (`host`, `content-*`, `transfer-encoding`, `connection`, `keep-alive`,
-`proxy-*`, `authorization`, `cookie`, `te`, `trailer`, `upgrade`, `expect`, `http2-settings`,
-`forwarded`, `x-forwarded-*`). Presets only supply defaults and checks. On `openai_compatible`:
+credentials from the host role), the search stores `qdrant`, `opensearch`, `elasticsearch`,
+`chroma`, `weaviate`, `milvus`, `pinecone` and `redis`, and the managed retrieval services
+`azure_ai_search`, `bedrock_kb` and `vertex_ai_search` (below). `bedrock` takes a `region` and no
+`base_url`. `bedrock_kb` needs a `region` and takes an optional `base_url`. Every other protocol
+needs a `base_url` that passes the egress policy ([EGRESS.md](EGRESS.md)) and takes no `region`.
+`api_version` applies to `openai_compatible`, `anthropic` and `azure_ai_search` only. A connection
+that sends a credential (auth kind not `none`) needs an `https` `base_url` whatever
+`allow_private_network` says, except to a loopback IP literal (`127.0.0.0/8`, `::1`), where the
+key never crosses a network; checked on save and at admission. Each preset belongs to one
+protocol, and a preset on another protocol is refused. The deterministic `http_fixture` is an
+inline test provider only, never a connection. `auth` is
+`{kind: none | bearer | api_key_header | basic | api_key, secret, header}` with `secret` a
+reference (`basic` and `api_key` are for search stores, below). `api_key_header` takes a lowercase
+header name that is not one of these framing, hop-by-hop, proxy, routing or credential headers:
+`host`, `content-length`, `content-type`, `content-encoding`, `accept-encoding`,
+`transfer-encoding`, `connection`, `keep-alive`, `proxy-connection`, `proxy-authorization`,
+`proxy-authenticate`, `authorization`, `cookie`, `te`, `trailer`, `upgrade`, `expect`,
+`http2-settings`, `forwarded`, `x-forwarded-for`, `x-forwarded-host` and `x-forwarded-proto`. Presets only supply defaults and checks. On `openai_compatible`:
 `openai` (default base URL, bearer only, sends `dimensions` and `max_completion_tokens`),
 `azure_openai` (`api-key` header by default, sends `dimensions` and `max_completion_tokens`,
 `api_version` becomes the `api-version` query), `ollama` (default `http://127.0.0.1:11434/v1`,

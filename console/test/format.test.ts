@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ago, billing, bytes, dollars, isoOf, manyIssuers, personLabel, short, when } from '../src/lib/format.ts';
+import { ago, billing, bytes, countOf, dollars, isoOf, manyIssuers, personLabel, short, when } from '../src/lib/format.ts';
 import { archiveType, uploadError } from '../src/lib/upload.ts';
 
 test('dollars shows four places only for small non-zero amounts', () => {
@@ -68,4 +68,9 @@ test('upload sends the archive type and reads a refusal envelope', () => {
   assert.deepEqual([field.field, field.fix], ['/release', 'Bump it.']);
   const bare = uploadError(413, '<html>', 'h2');
   assert.deepEqual([bare.code, bare.message, bare.requestId], ['', 'The server answered 413 without details.', 'h2']);
+});
+
+test('countOf says "or more" only when the list stopped at its page cap', () => {
+  assert.equal(countOf(200, false), '200');
+  assert.equal(countOf(10000, true), '10,000 or more');
 });

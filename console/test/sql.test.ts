@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { draftProblem, emptyOperation, emptyParam, statementProblem, type SqlDraft } from '../src/management/sqlConfig.ts';
-import { coerce } from '../src/app/calls.ts';
+import { coerce, readParams } from '../src/app/calls.ts';
 
 const op = (sql: string, params = 0) => ({
   ...emptyOperation(),
@@ -57,4 +57,19 @@ test('coerce turns form text into the declared parameter type', () => {
   assert.deepEqual(coerce(param('date'), '2026-11-01'), { value: '2026-11-01' });
   assert.deepEqual(coerce(param('date'), '11/01/2026'), { error: 'n must be a date.' });
   assert.deepEqual(coerce(param('text'), ' west '), { value: 'west' });
+});
+
+test('readParams reads each parameter under its prefix and stops at the first error', () => {
+  const params = [
+    { name: 'region', type: 'text' as const, required: true },
+    { name: 'limit', type: 'int' as const, required: false },
+  ];
+  const form = new FormData();
+  form.set('dry-region', 'west');
+  form.set('region', 'east');
+  form.set('dry-limit', '5');
+  assert.deepEqual(readParams(form, params, 'dry-'), { params: { region: 'west', limit: 5 } });
+  form.set('dry-limit', 'x');
+  assert.deepEqual(readParams(form, params, 'dry-'), { error: 'limit must be a whole number.' });
+  assert.deepEqual(readParams(new FormData(), params, 'dry-'), { error: 'region is required.' });
 });

@@ -74,6 +74,10 @@ async fn ac01_independent_activation_pinning_rollback_and_platform_paths() {
     assert_eq!(e.retire(&a, "r1").await.status, StatusCode::CONFLICT);
     assert_eq!(e.retire(&a, "r2").await.status, StatusCode::OK);
     assert_eq!(e.get(&ha, "/_r/r2/app.js").await.status, StatusCode::NOT_FOUND);
+    // A retired release cannot be activated: the app would serve nothing.
+    let retired = e.activate(&a, "r2", 3).await;
+    assert_eq!(retired.json()["error"]["code"], "validation_failed");
+    assert_eq!(e.active_release(&a).await.as_deref(), Some("r1"));
 
     // Platform paths answer JSON 404, never the SPA.
     let mw = e.get(&ha, "/_mw/api/unknown").await;
@@ -122,9 +126,12 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         "cross_origin_resource": vec!["index.html"; 257],
     })
     .to_string();
-    let cases: Vec<(&str, Vec<u8>)> = vec![
+    // Each case names the reason it must be refused for: a weaker check can still refuse the
+    // archive later (an extra file), which a count alone would not notice.
+    let cases: Vec<(&str, &str, Vec<u8>)> = vec![
         (
             "traversal",
+            "parent-directory path",
             raw_tar(
                 &[
                     Raw::File(b"manifest.json", &m),
@@ -136,6 +143,7 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         ),
         (
             "symlink",
+            "is not a regular file",
             raw_tar(
                 &[
                     Raw::File(b"manifest.json", &m),
@@ -147,6 +155,7 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         ),
         (
             "duplicate",
+            "more than once",
             raw_tar(
                 &[
                     Raw::File(b"manifest.json", &m),
@@ -158,6 +167,7 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         ),
         (
             "digest",
+            "sha256 of",
             raw_tar(
                 &[
                     Raw::File(b"manifest.json", &wrong),
@@ -168,6 +178,7 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         ),
         (
             "extra",
+            "is not listed in the manifest",
             raw_tar(
                 &[
                     Raw::File(b"manifest.json", &m),
@@ -179,6 +190,7 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         ),
         (
             "size bomb",
+            "more bytes than the limit",
             raw_tar(
                 &[
                     Raw::File(b"manifest.json", bomb_manifest.as_bytes()),
@@ -191,6 +203,7 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         // numeric array once expanded to hundreds of MB there (see archive::named_release).
         (
             "array manifest",
+            "manifest.json is invalid",
             raw_tar(
                 &[
                     Raw::File(b"manifest.json", array_manifest.as_bytes()),
@@ -201,6 +214,7 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         ),
         (
             "long list",
+            "cross_origin_resource has more than 256 entries",
             raw_tar(
                 &[
                     Raw::File(b"manifest.json", long_list.as_bytes()),
@@ -212,6 +226,7 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
         // tar reads long-name records whole before any entry check; the reader budget stops it.
         (
             "long name header",
+            "headers or data exceed the size limit",
             raw_tar(
                 &[
                     Raw::File(b"manifest.json", &m),
@@ -221,12 +236,24 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
                 true,
             ),
         ),
+        (
+            "case collision",
+            "differs from another only by case",
+            raw_tar(
+                &[
+                    Raw::File(b"manifest.json", &m),
+                    Raw::File(b"index.html", index),
+                    Raw::File(b"Index.html", index),
+                ],
+                false,
+            ),
+        ),
     ];
-    for (name, archive) in cases {
-        let r = e.upload(&app, archive).await;
+    for (name, _, archive) in &cases {
+        let r = e.upload(&app, archive.clone()).await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {:?}", r.body);
         assert_eq!(r.json()["error"]["code"], "validation_failed", "{name}");
-        if name == "traversal" {
+        if *name == "traversal" {
             // The extra file would also fail the manifest check; the path guard must answer first.
             assert_eq!(
                 r.json()["error"]["message"],
@@ -239,13 +266,17 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
             "{name}"
         );
     }
-    let rejected: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM releases WHERE app_id = $1 AND state = 'rejected'")
-            .bind(&app)
-            .fetch_one(&e.kernel.db)
-            .await
-            .unwrap();
-    assert_eq!(rejected, 9);
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT reason FROM releases WHERE app_id = $1 AND state = 'rejected' ORDER BY upload_id",
+    )
+    .bind(&app)
+    .fetch_all(&e.kernel.db)
+    .await
+    .unwrap();
+    assert_eq!(reasons.len(), cases.len());
+    for ((name, want, _), got) in cases.iter().zip(&reasons) {
+        assert!(got.contains(want), "{name}: {got}");
+    }
     // The wrong-digest case still names its release from a manifest with fields the display
     // parse does not know about; the array manifest names none.
     let named: Vec<Option<String>> = sqlx::query_scalar(
@@ -257,17 +288,6 @@ async fn ac01_malicious_archives_are_rejected_and_active_release_is_unchanged() 
     .unwrap();
     assert_eq!(named[3].as_deref(), Some("bad"), "wrong digest: {named:?}");
     assert_eq!(named[6], None, "array manifest: {named:?}");
-    let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM releases WHERE app_id = $1 AND state = 'rejected' ORDER BY upload_id OFFSET 7 LIMIT 1",
-    )
-    .bind(&app)
-    .fetch_one(&e.kernel.db)
-    .await
-    .unwrap();
-    assert!(
-        reason.contains("cross_origin_resource has more than 256 entries"),
-        "{reason}"
-    );
     assert_eq!(e.active_release(&app).await.as_deref(), Some("good"));
     assert!(!e.kernel.config.artifacts_dir.join(&app).join("bad").exists());
 }

@@ -141,7 +141,7 @@ finish() { # $1 = case name
     echo "  --- script output"; while IFS= read -r line; do echo "  | $line"; done <<<"$OUT"
   fi
   echo "  --- stub calls (count, call; $(grep -c '^sleep ' "$CALLS") sleep calls not listed)"
-  grep -v '^sleep ' "$CALLS" | uniq -c | sed -e 's/^ */  | /' -e "s#$WORK#\$WORK#g"
+  { grep -v '^sleep ' "$CALLS" || true; } | uniq -c | sed -e 's/^ */  | /' -e "s#$WORK#\$WORK#g"
   echo
 }
 OLD_DIR=${OLD_IMAGE##*sha256:}
@@ -209,5 +209,16 @@ check "FAILED history line" last_history_has "FAILED $NEW_IMAGE caddy did not be
 check "readyz never checked" no_call "/readyz"
 finish "case 4: bad Caddyfile"
 
-if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 4 cases PASS"
+# --- Case 5: an image from another registry than the running one -----------------------------------
+echo "case 5: other registry"
+case_ok=1; setup_root 5; before=$(snapshot)
+NEW_IMAGE=other.test/mw@sha256:$(printf 'c%.0s' {1..64}) run_case 5
+echo "  exit=$RC"
+check "exit non-zero" test "$RC" -ne 0
+check "names the registry" grep -q "registry other.test differs" <<<"$OUT"
+check "nothing pulled" no_call "pull"
+check "config, site.env, .env, current, state unchanged" test "$(snapshot)" == "$before"
+finish "case 5: other registry"
+
+if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 5 cases PASS"
 else echo "apply-release probe: $failures case(s) FAIL"; exit 1; fi

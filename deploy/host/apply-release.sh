@@ -45,6 +45,11 @@ flock -n 9 || die "another promotion or backup holds $STATE/promote.lock; refusi
 digest=${image##*@}
 registry=${image%%/*}
 current=$(cat "$STATE/current" 2>/dev/null || true)
+# Once a host runs an image, later images come from the same registry; moving registries is a
+# deliberate host change (edit state/current), not a promote argument.
+if [[ -n $current && $registry != "${current%%/*}" ]]; then
+  die "image registry $registry differs from the running image's ${current%%/*}"
+fi
 if [[ $mode == rollback ]]; then
   [[ $image != "$current" ]] || die "already running the previous image; promote an explicit digest"
   grep -qxF "$image" "$STATE/rejected" 2>/dev/null && die "$image was rolled away from before; promote an explicit digest"

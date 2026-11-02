@@ -28,6 +28,11 @@ export function count(value: number | null | undefined): string {
   return value == null ? '' : numberFormat.format(value);
 }
 
+/** A count of a list read whole: `truncated` (it stopped at its page cap) means there are more. */
+export function countOf(value: number, truncated: boolean): string {
+  return truncated ? `${count(value)} or more` : count(value);
+}
+
 /** Money is stored in millionths of a US dollar. A charge under $0.0001 reads as such, never as $0.0000. */
 export function dollars(micros: number | null | undefined): string {
   if (micros == null) return '';

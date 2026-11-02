@@ -1,7 +1,8 @@
 //! Paid admission shared by generate, embed, decide and the query embedding inside vector search.
-//! Order: shutdown and queue gate, disk pressure, key window, then a transaction that
-//! authorizes the paid operation, records the request and reserves; then a run slot,
-//! dispatch intent, provider.
+//! Order: shutdown and queue gate, disk pressure, key window, the provider route (outside any
+//! transaction: it may wait on DNS and a credential read), then a transaction that authorizes
+//! the paid operation, records the request and reserves; then a run slot, dispatch intent,
+//! provider.
 
 use std::{future::Future, sync::Arc};
 
@@ -29,7 +30,7 @@ use crate::{
     },
     capabilities::Shape,
     config::{ModelConfig, ResourceConfig, load_revision, model_timeout},
-    connection,
+    connection::{self, Settings},
     ledger::{self, Terminal},
     model::Provider,
     requests::{self, Admitted, Ask},
@@ -122,19 +123,97 @@ pub struct Spec<'a> {
     pub max_tokens: u32,
 }
 
+/// The provider side of one paid admission, resolved before its transaction opens, so the
+/// pricing exemption's DNS lookup (up to 2 s) and the client build (a credential read on a cache
+/// miss) never run while a control connection is held.
+pub struct Route {
+    routed: Routed,
+    provider: Arc<Provider>,
+}
+
+/// What `route` resolved the provider client for.
+struct Routed {
+    revision: i32,
+    /// The connection's settings then; `None` for an inline provider.
+    connection: Option<Settings>,
+}
+
+impl Routed {
+    /// Inside the admission transaction: the model revision is the one routed (revisions never
+    /// change once written, so the same number means the same configuration the route was
+    /// resolved and checked for), and its connection, `now`, is still enabled with the settings
+    /// the client was built from. Otherwise an operator edit landed in between: `conflict`.
+    fn holds(&self, revision: i32, now: Option<&connection::Row>) -> ApiResult<()> {
+        let same_connection = match &self.connection {
+            None => true,
+            Some(s) => now.is_some_and(|row| row.enabled && row.settings() == *s),
+        };
+        if revision != self.revision || !same_connection {
+            return Err(ApiError::with_message(
+                Code::Conflict,
+                "The model resource or its connection changed during admission. Retry the request.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Authorize `spec.op` on its resource for this app and user, check the capability, resolve the
+/// connection, run `check` on the request's options and get the provider client. Each database
+/// read returns its connection before the next step. The transaction authorizes again and
+/// refuses with `conflict` if the resource's revision moved or its connection changed in between
+/// (`Routed::holds`).
+pub async fn route(
+    state: &State,
+    ask: &Ask<'_>,
+    spec: &Spec<'_>,
+    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
+) -> ApiResult<Route> {
+    let (revision, cfg) = authorized(&mut *state.kernel.db.acquire().await?, ask, spec).await?;
+    let ResourceConfig::Model(model) = &cfg else {
+        return Err(ApiError::new(Code::UnsupportedCapability));
+    };
+    let (wire, shape, connection) =
+        connection::resolve(&state.kernel.db, model, state.kernel.config.dev_fixture_providers).await?;
+    // Request options against this resource's capability matrix, before anything is reserved.
+    check(model, shape)?;
+    let timeout = model_timeout(&state.kernel, model);
+    let provider = state
+        .model_client(spec.resource, revision, &wire, timeout)
+        .await?;
+    Ok(Route {
+        routed: Routed { revision, connection },
+        provider,
+    })
+}
+
+/// `spec.op` authorized on `spec.resource` for this app and user, with the revision it saw.
+async fn authorized(
+    conn: &mut PgConnection,
+    ask: &Ask<'_>,
+    spec: &Spec<'_>,
+) -> ApiResult<(i32, ResourceConfig)> {
+    let snap = authorize(conn, ask.principal, ask.app, spec.resource, spec.op).await?;
+    let (_, cfg, caps) = load_revision(conn, spec.resource, snap.resource_revision).await?;
+    if !caps.iter().any(|c| c == spec.op.as_str()) {
+        return Err(ApiError::new(Code::UnsupportedCapability));
+    }
+    Ok((snap.resource_revision, cfg))
+}
+
 /// Inside the caller's transaction: authorize `spec.op` on its resource for this app and
-/// user, check the capability, resolve the connection, run `check` on the request's options,
-/// build the provider client, then reserve. The caller commits only when this returns `Ok`.
+/// user, confirm `route` was resolved for the same revision, then reserve. The caller resolves
+/// `route` before opening the transaction and commits only when this returns `Ok`.
 pub async fn reserve_in(
     conn: &mut PgConnection,
     state: &State,
     ask: &Ask<'_>,
     key: &IdemKey,
     spec: Spec<'_>,
-    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
+    route: Route,
     queue: OwnedSemaphorePermit,
 ) -> ApiResult<Paid> {
-    reserve_with(conn, state, ask, None, key, spec, check, queue).await
+    reserve_with(conn, state, ask, None, key, spec, route, queue).await
 }
 
 /// `reserve_in`, given this transaction's admission (`requests::admit_in`). When the admission
@@ -149,7 +228,7 @@ async fn reserve_with(
     admitted: Option<&Admitted>,
     key: &IdemKey,
     spec: Spec<'_>,
-    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
+    route: Route,
     queue: OwnedSemaphorePermit,
 ) -> ApiResult<Paid> {
     let same = |_: &&Admitted| ask.resource == spec.resource && ask.op == spec.op;
@@ -157,18 +236,19 @@ async fn reserve_with(
     let (revision, cfg) = match admitted.filter(same) {
         Some(a) => (a.snapshot.resource_revision, &a.config),
         None => {
-            let snap = authorize(conn, ask.principal, ask.app, spec.resource, spec.op).await?;
-            let (_, cfg, caps) = load_revision(conn, spec.resource, snap.resource_revision).await?;
-            if !caps.iter().any(|c| c == spec.op.as_str()) {
-                return Err(ApiError::new(Code::UnsupportedCapability));
-            }
+            let (revision, cfg) = authorized(conn, ask, &spec).await?;
             loaded = cfg;
-            (snap.resource_revision, &loaded)
+            (revision, &loaded)
         }
     };
     let ResourceConfig::Model(model) = cfg else {
         return Err(ApiError::new(Code::UnsupportedCapability));
     };
+    let now = match (&route.routed.connection, &model.connection) {
+        (Some(_), Some(id)) => connection::load(conn, id).await?,
+        _ => None,
+    };
+    route.routed.holds(revision, now.as_ref())?;
     // A decision's output cap and prompt come from the resource, so its estimate is known only
     // once the revision is loaded. A decide call on a revision without a decide configuration
     // is refused here, before anything is reserved.
@@ -183,17 +263,6 @@ async fn reserve_with(
         (Operation::ModelDecide, None) => return Err(ApiError::new(Code::UnsupportedCapability)),
         _ => (spec.max_tokens, spec.input_tokens),
     };
-    let (wire, shape) = connection::resolve(conn, model, state.kernel.config.dev_fixture_providers).await?;
-    // Request options against this resource's capability matrix, before anything is reserved.
-    check(model, shape)?;
-    let provider = state
-        .model_client(
-            spec.resource,
-            revision,
-            &wire,
-            model_timeout(&state.kernel, model),
-        )
-        .await?;
     let hash = request_hash(key, spec.op.as_str(), &spec.input_hash, spec.resource, revision);
     let r = Reserve {
         request_id: ask.ctx.id,
@@ -215,7 +284,7 @@ async fn reserve_with(
             request_id: ask.ctx.id,
             revision,
             model: model.clone(),
-            provider,
+            provider: route.provider,
             request_hash: hash,
             deadline: Instant::now() + model_timeout(&state.kernel, model),
             _queue: queue,
@@ -223,8 +292,8 @@ async fn reserve_with(
     })
 }
 
-/// Generate, embed and decide: gate, key, then one transaction that records the request, checks
-/// the request's options (`check`) and reserves.
+/// Generate, embed and decide: gate, key, the provider route, then one transaction that records
+/// the request and reserves.
 pub async fn admit(
     state: &State,
     ask: &Ask<'_>,
@@ -234,9 +303,10 @@ pub async fn admit(
 ) -> ApiResult<(Paid, Admitted)> {
     let queue = gate(state)?;
     let key = key(state, headers)?;
+    let route = route(state, ask, &spec, check).await?;
     let mut tx = state.kernel.db.begin().await?;
     let admitted = requests::admit_in(&mut tx, ask).await?;
-    let paid = reserve_with(&mut tx, state, ask, Some(&admitted), &key, spec, check, queue).await?;
+    let paid = reserve_with(&mut tx, state, ask, Some(&admitted), &key, spec, route, queue).await?;
     tx.commit().await?;
     Ok((paid, admitted))
 }
@@ -281,4 +351,66 @@ pub async fn release(db: &PgPool, id: Uuid, code: Code, outcome: &str) -> Code {
     }
     requests::finish(db, id, outcome).await;
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Routed;
+    use crate::connection::{Auth, Protocol, Row};
+
+    fn row() -> Row {
+        Row {
+            id: "c".into(),
+            display_name: "C".into(),
+            protocol: Protocol::OpenaiCompatible,
+            preset: None,
+            base_url: Some("http://10.0.0.5/v1".into()),
+            region: None,
+            api_version: None,
+            auth: sqlx::types::Json(Auth::default()),
+            allow_private_network: true,
+            enabled: true,
+        }
+    }
+
+    /// An edit between the route and the admission transaction refuses the call: a new model
+    /// revision, or a connection disabled, removed or pointed elsewhere. A rename does not.
+    #[test]
+    fn admission_refuses_a_route_an_edit_overtook() {
+        let routed = Routed {
+            revision: 3,
+            connection: Some(row().settings()),
+        };
+        let code = |revision, now: Option<Row>| {
+            routed
+                .holds(revision, now.as_ref())
+                .err()
+                .map(|e| e.code.as_str().to_owned())
+        };
+        assert_eq!(code(3, Some(row())), None);
+        let renamed = Row {
+            display_name: "Renamed".into(),
+            ..row()
+        };
+        assert_eq!(code(3, Some(renamed)), None);
+        let conflict = Some("conflict".to_owned());
+        assert_eq!(code(4, Some(row())), conflict, "new revision");
+        assert_eq!(code(3, None), conflict, "connection removed");
+        let disabled = Row {
+            enabled: false,
+            ..row()
+        };
+        assert_eq!(code(3, Some(disabled)), conflict);
+        let moved = Row {
+            base_url: Some("http://10.0.0.6/v1".into()),
+            ..row()
+        };
+        assert_eq!(code(3, Some(moved)), conflict);
+        let inline = Routed {
+            revision: 3,
+            connection: None,
+        };
+        assert!(inline.holds(3, None).is_ok());
+        assert!(inline.holds(2, None).is_err());
+    }
 }

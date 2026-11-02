@@ -2,8 +2,9 @@ import { useState } from 'preact/hooks';
 import { useAction } from '../lib/hooks.ts';
 import type { AppResource, SqlOperation, SqlParam, SqlResult } from '../lib/types.ts';
 import { ActionStatus, Empty } from '../components/State.tsx';
-import { coerce, runSql, type ParamValue } from './calls.ts';
+import { readParams, runSql, type ParamValue } from './calls.ts';
 import { SubmitButton } from '../components/Controls.tsx';
+import { TableRegion } from '../components/Table.tsx';
 
 export interface SqlChoice {
   resource: string;
@@ -17,21 +18,6 @@ export function sqlChoices(resources: AppResource[]): SqlChoice[] {
 }
 
 const choiceKey = (c: SqlChoice) => `${c.resource}/${c.op.name}`;
-
-/** Read typed parameters from a form. Returns the first error or the values. */
-export function readParams(
-  form: FormData,
-  params: SqlParam[],
-  prefix: string,
-): { params: Record<string, ParamValue> } | { error: string } {
-  const out: Record<string, ParamValue> = {};
-  for (const p of params) {
-    const r = coerce(p, form.get(`${prefix}${p.name}`));
-    if ('error' in r) return r;
-    out[p.name] = r.value;
-  }
-  return { params: out };
-}
 
 export function SqlChoiceFields({
   choices,
@@ -138,7 +124,7 @@ export function SqlTable({ result, caption }: { result: SqlResult; caption: stri
         {result.rows.length} {result.rows.length === 1 ? 'row' : 'rows'}
         {result.truncated ? ', truncated' : ''}
       </p>
-      <div class="table-wrap table-scroll" role="region" aria-label={`${caption} table`} tabIndex={0}>
+      <TableRegion class="table-scroll" label={`${caption} table`}>
         <table>
           <caption class="visually-hidden">{caption}</caption>
           <thead>
@@ -160,7 +146,7 @@ export function SqlTable({ result, caption }: { result: SqlResult; caption: stri
             ))}
           </tbody>
         </table>
-      </div>
+      </TableRegion>
       {result.truncated && <p class="small">Truncated: the result reached the operation’s row or size limit.</p>}
     </>
   );

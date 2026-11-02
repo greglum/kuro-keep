@@ -94,7 +94,8 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
-    stop_grace_period: 30s
+    # 3 x shutdown_grace_secs + 5 (65 s at the default 20): requests, egress flush, owner drain.
+    stop_grace_period: 70s
     mem_limit: ${MIDDLEWARE_MEM_LIMIT:-512m}
     pids_limit: 512
 

@@ -15,6 +15,8 @@ use crate::model::{Message, ResponseSchema, Role};
 /// Output tokens a decision may use when the resource sets none; always capped by the
 /// deployment's `model_max_output_tokens`.
 pub const DEFAULT_MAX_TOKENS: u32 = 512;
+/// The largest `max_tokens` a decision resource may set.
+pub(super) const MAX_MAX_TOKENS: u32 = 32_768;
 pub(super) const MAX_LABELS: usize = 64;
 pub(super) const MAX_LABEL_CHARS: usize = 64;
 
@@ -42,8 +44,11 @@ impl DecideModel {
         if self.model.is_empty() {
             return Err("decide needs a model".into());
         }
-        if self.max_tokens.is_some_and(|n| !(1..=32_768).contains(&n)) {
-            return Err("decide.max_tokens must be 1-32768".into());
+        if self
+            .max_tokens
+            .is_some_and(|n| !(1..=MAX_MAX_TOKENS).contains(&n))
+        {
+            return Err(format!("decide.max_tokens must be 1-{MAX_MAX_TOKENS}"));
         }
         match &self.output {
             Output::Label { labels } => {

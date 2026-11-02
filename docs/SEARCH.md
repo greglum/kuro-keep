@@ -158,11 +158,13 @@ restricted documents.
 
 A user with no document grants sends the public match alone. Every store hit is checked on its
 returned payload: a hit that is neither public nor granted, or that fails the operator's fixed
-filter or the app's `document_id` terms (exact match; numbers compare as numbers; a missing or
-array value fails), means the store ignored a filter. The search fails with `502 upstream_failed`
+filter or the app's `document_id` terms, means the store ignored a filter. `eq` and `in` need an
+exact match, and numbers compare as numbers; `gt`, `gte`, `lt` and `lte` hold only for a number
+in range. A missing or array value fails every op. The search fails with `502 upstream_failed`
 and nothing is returned. The check applies to `all_corpus` corpora too. Fixed-filter fields are
-declared metadata, so they are always requested; a fixed-filter field must hold a single value. A user with more than 1,024 document grants on one store corpus is
-refused (`503`), since the ids travel in the request.
+declared metadata, so they are always requested; a fixed-filter field must hold a single value.
+A user with more than 1,024 document grants on one store corpus is refused (`503`), since the ids
+travel in the request; an `all_corpus` corpus sends no grants, so it has no such limit.
 
 ## Corpus mapping (store resources)
 

@@ -29,7 +29,10 @@ the app holds no grant on, gets plain `forbidden`), which allowance limit was re
 `Idempotency-Key`, an egress budget or endpoint refusal, or a `decision_invalid` retry. Neither
 ever carries secrets, SQL values, provider bodies or model text. Codes are stable; round 4 adds
 `422 unsupported_option` (an option outside the resource's capability matrix,
-[CAPABILITIES.md](CAPABILITIES.md)). Generated OpenAPI documents: `GET /api/v1/admin/openapi.json`
+[CAPABILITIES.md](CAPABILITIES.md)). The paid app routes (`/models/{resource}/generate`, `embed`
+and `decide`, and both vector searches, which embed the query) answer `409 conflict` when an
+operator changes the model resource's revision, or disables or edits its connection, while the
+call is being admitted; nothing is reserved, and a retry runs on the new configuration. Generated OpenAPI documents: `GET /api/v1/admin/openapi.json`
 (operator surface, operators) and `GET /_mw/api/v1/openapi.json` (app surface, app sessions).
 
 Management origin, prefix `/api/v1` (all need a management session; mutations need CSRF):

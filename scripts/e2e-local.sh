@@ -14,10 +14,10 @@
 #                inside the parent repository, else .local/e2e/e2e-local-<date>.json)
 #
 # Inputs in .local/e2e/: portfolio.tar.gz (a `middleware pack` release 5.0.0-test1) and policy.json
-# (its app record: display_name, asset_visibility, header_policy). Browser checks need Node 26,
-# chrome-headless-shell ($CHROME_PATH) and playwright-core ($PLAYWRIGHT_CORE, a package directory)
-# plus axe-core ($AXE_CORE). Screenshots go to .local/e2e-shots/. Exit status: 0 only if every check
-# is PASS.
+# (its app record: display_name, asset_visibility, header_policy). Browser checks need Node (the
+# exact version in console/.nvmrc, installed with fnm), chrome-headless-shell ($CHROME_PATH),
+# playwright-core ($PLAYWRIGHT_CORE, a package directory) and axe-core ($AXE_CORE). Screenshots go
+# to .local/e2e-shots/. Exit status: 0 only if every check is PASS.
 set -euo pipefail
 
 mw=$(cd "$(dirname "$0")/.." && pwd)
@@ -48,6 +48,10 @@ check_tool() { # name expected found
 check_tool playwright-core 1.64.1 "$(pkg_version "$PLAYWRIGHT_CORE")"
 check_tool axe-core 4.14.0 "$(pkg_version "$AXE_CORE")"
 check_tool chrome-headless-shell 156.0.8078.4 "$("$CHROME_PATH" --version 2>/dev/null | awk '{print $NF}')"
+node_version=$(<"$mw/console/.nvmrc")
+export PATH=$HOME/.local/share/fnm/node-versions/v$node_version/installation/bin:$PATH
+unset NODE_USE_SYSTEM_CA
+check_tool node "$node_version" "$(node --version 2>/dev/null | sed 's/^v//')"
 check_tool python3 3.14 "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)"
 ((drift == 0)) || exit 2
 
@@ -84,8 +88,6 @@ for _ in $(seq 1 120); do
 done
 
 export E2E_STACK_DIR=$stack E2E_WORK=$work E2E_SHOTS=$mw/.local/e2e-shots
-export PATH=$HOME/.local/share/fnm/node-versions/v26.12.1/installation/bin:$PATH
-unset NODE_USE_SYSTEM_CA
 args=(--out "$out")
 [[ -n $only ]] && args+=(--only "$only")
 exec python3 "$mw/scripts/e2e/run.py" "${args[@]}"

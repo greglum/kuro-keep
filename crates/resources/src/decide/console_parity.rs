@@ -35,6 +35,7 @@ fn console_decide_limits_match_the_server() {
         ("MAX_LABELS", contract::MAX_LABELS.to_string()),
         ("MAX_LABEL_CHARS", contract::MAX_LABEL_CHARS.to_string()),
         ("DEFAULT_MAX_TOKENS", contract::DEFAULT_MAX_TOKENS.to_string()),
+        ("MAX_MAX_TOKENS", contract::MAX_MAX_TOKENS.to_string()),
         ("MAX_SCHEMA_BYTES", schema::MAX_SCHEMA_BYTES.to_string()),
         ("MAX_DEPTH", schema::MAX_DEPTH.to_string()),
         ("MAX_PROPERTIES", schema::MAX_PROPERTIES.to_string()),

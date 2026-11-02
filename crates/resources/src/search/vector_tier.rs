@@ -75,7 +75,6 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     let db = &state.kernel.db;
     // The query embedding is authorized as `model.embed` for this app and user, and checked
     // against the corpus before anything is reserved.
-    let mut tx = db.begin().await?;
     let spec = Spec {
         resource: &r.meta.embedding_resource,
         op: Operation::ModelEmbed,
@@ -91,16 +90,9 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
         input_tokens: text_tokens([r.query.as_str()]),
         max_tokens: 0,
     };
-    let paid = paid::reserve_in(
-        &mut tx,
-        state,
-        ask,
-        &r.key,
-        spec,
-        |m, _| compatible(&r.meta, m),
-        r.queue,
-    )
-    .await?;
+    let route = paid::route(state, ask, &spec, |m, _| compatible(&r.meta, m)).await?;
+    let mut tx = db.begin().await?;
+    let paid = paid::reserve_in(&mut tx, state, ask, &r.key, spec, route, r.queue).await?;
     tx.commit().await?;
     let ticket = match paid.ticket(db, ask.ctx.id).await {
         Ok(t) => t,

@@ -8,8 +8,8 @@ and auth: [CONNECTIONS.md](CONNECTIONS.md), "Search connections". Addresses: [EG
 exactly in the store: Qdrant `keyword` payload index, OpenSearch and Elasticsearch `keyword`
 fields, Weaviate `text` properties with `field` tokenization, Milvus VARCHAR, Redis `TAG
 CASESENSITIVE` attributes, and on Pinecone a single string value, never a list (Pinecone matches
-a list when any element matches). The hit check compares the returned values exactly; where a
-store matches more loosely (case folding, tokenizing, list membership), the check fails those
+a list when any element matches). The hit check compares the returned values exactly for `eq`
+and `in`, and as numbers for the range ops; where a store matches more loosely (case folding, tokenizing, list membership), the check fails those
 searches with `502 upstream_failed` rather than letting a looser match through.
 
 Each request carries the corpus's fixed filter, the app's typed filter and the visibility filter

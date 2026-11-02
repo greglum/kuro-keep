@@ -45,7 +45,6 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    body::Keys,
     config::ResourceConfig,
     paid,
     requests::{self, Ask},
@@ -69,7 +68,7 @@ pub struct Hit {
 /// `search.query` request body.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct QueryBody {
+pub(crate) struct QueryBody {
     corpus: String,
     query: String,
     k: u32,
@@ -78,17 +77,10 @@ struct QueryBody {
     filter: Vec<Term>,
 }
 
-const QUERY_KEYS: Keys = Keys::Obj(&[
-    ("corpus", Keys::Any),
-    ("query", Keys::Any),
-    ("k", Keys::Any),
-    ("filter", Keys::Any),
-]);
-
 /// The original `vector.search` body.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct SearchBody {
+pub(crate) struct SearchBody {
     corpus: String,
     query: String,
     k: u32,
@@ -143,7 +135,7 @@ pub async fn query(
         resource: &resource,
         op: Operation::SearchQuery,
     };
-    let parsed = crate::body::parse::<QueryBody>(&body, &QUERY_KEYS, "search").map(|b| Request {
+    let parsed = crate::body::parse::<QueryBody>(&body, "search").map(|b| Request {
         corpus: b.corpus,
         query: b.query,
         k: b.k,
@@ -186,7 +178,7 @@ pub async fn handler(
         resource: &resource,
         op: Operation::VectorSearch,
     };
-    let parsed = crate::body::parse::<SearchBody>(&body, &Keys::Any, "search").map(|b| Request {
+    let parsed = crate::body::parse_plain::<SearchBody>(&body, "search").map(|b| Request {
         corpus: b.corpus,
         query: b.query,
         k: b.k,

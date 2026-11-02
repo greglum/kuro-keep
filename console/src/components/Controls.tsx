@@ -38,9 +38,9 @@ export function CopyButton({ text, label, small = true }: { text: string; label:
 const FOCUSABLE = 'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled)';
 
 /**
- * First press arms the action, second press runs it. Escape or Cancel disarms. Focus moves to the
- * confirm button, which the confirm text describes, so Enter or Space confirms without hunting
- * for it. After confirming, the confirm button stays until the action stops being busy; then
+ * First press arms the action, second press runs it. Escape or Cancel disarms. Focus moves to
+ * Cancel, as in a Dialog, so a repeated Enter or Space disarms instead of confirming; the confirm
+ * button sits just before it (Shift+Tab). The confirm text describes both buttons. After confirming, the confirm button stays until the action stops being busy; then
  * focus returns to the opener, or to the row's next control if the opener stays disabled. A row
  * that goes away with the change leaves focus to the view's own announcement.
  */
@@ -61,6 +61,7 @@ export function InlineConfirm({
 }) {
   const [phase, setPhase] = useState<'idle' | 'armed' | 'sent'>('idle');
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const openerRef = useRef<HTMLButtonElement>(null);
   const rowRef = useRef<Element | null>(null);
   const textId = useId();
@@ -77,7 +78,7 @@ export function InlineConfirm({
       if (row?.isConnected) row.querySelector<HTMLElement>(FOCUSABLE)?.focus();
     });
   useEffect(() => {
-    if (phase === 'armed') confirmRef.current?.focus();
+    if (phase === 'armed') cancelRef.current?.focus();
   }, [phase]);
   useEffect(() => {
     if (phase !== 'sent' || busy) return;
@@ -128,7 +129,14 @@ export function InlineConfirm({
         {sent ? label : confirm}
       </button>
       {!sent && (
-        <button type="button" class="button button-small button-quiet" onKeyDown={onEscape} onClick={disarm}>
+        <button
+          ref={cancelRef}
+          type="button"
+          class="button button-small button-quiet"
+          aria-describedby={children ? textId : undefined}
+          onKeyDown={onEscape}
+          onClick={disarm}
+        >
           Cancel
         </button>
       )}

@@ -6,6 +6,7 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef } from 'preact/hooks';
 import { fieldName, saveReturnHash, signInHref, type ApiError } from '../lib/api.ts';
 import type { ActionState, Load } from '../lib/hooks.ts';
+import { errorStep, isFieldConflict } from './errorStep.ts';
 
 export function RequestId({ id }: { id: string | null | undefined }) {
   if (!id) return null;
@@ -84,30 +85,25 @@ const titles: Record<ApiError['kind'], string> = {
   unavailable: 'The service is unavailable',
 };
 
-/** A conflict that names a field is a refused create (the ID is taken), not stale data: its own
- * message is the title and a reload would not help. */
-const isFieldConflict = (error: ApiError) => error.kind === 'conflict' && error.field !== '';
-
 function nextStep(error: ApiError, retry?: () => void) {
-  if (isFieldConflict(error)) return null;
-  switch (error.kind) {
-    case 'unauthenticated':
+  switch (errorStep(error)) {
+    case 'sign-in':
       return (
         <>
           <p>Sign in again to come back to this page.</p>
           <SignInLink label="Sign in again" />
         </>
       );
-    case 'denied':
-      return error.code === 'csrf_failed' ? (
+    case 'fresh-session':
+      return (
         <>
           <p>The session check failed twice, so the change was not made. Signing in again starts a fresh session.</p>
           <SignInLink label="Sign in again" />
         </>
-      ) : (
-        <p>Access is granted by an operator. Ask one for the grant this needs.</p>
       );
-    case 'conflict':
+    case 'ask-for-grant':
+      return <p>Access is granted by an operator. Ask one for the grant this needs.</p>;
+    case 'reload':
       return retry ? (
         <button type="button" class="button button-small" onClick={retry}>
           Reload
@@ -115,9 +111,9 @@ function nextStep(error: ApiError, retry?: () => void) {
       ) : (
         <p>Reload to see the current state, then try again.</p>
       );
-    case 'budget':
+    case 'wait-for-allowance':
       return <p>New paid work is refused until the period resets or an operator raises the allowance.</p>;
-    case 'unavailable':
+    case 'retry':
       return retry ? (
         <button type="button" class="button button-small" onClick={retry}>
           Try again

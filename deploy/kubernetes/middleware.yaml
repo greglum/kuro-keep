@@ -32,7 +32,8 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      terminationGracePeriodSeconds: 30
+      # 3 x shutdown_grace_secs + 5 (65 s at the default 20): requests, egress flush, owner drain.
+      terminationGracePeriodSeconds: 70
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

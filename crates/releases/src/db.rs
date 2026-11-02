@@ -3,9 +3,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     hash::Hash,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use kernel::{ApiError, Kernel};
@@ -18,17 +19,34 @@ use crate::manifest::Manifest;
 /// few hundred ordinary ones, well inside the container's memory limit.
 const MANIFEST_CACHE_BYTES: usize = 32 << 20;
 
+/// Manifest loads that may run at once, across all releases. Near the upload limits a load holds
+/// the 8 MiB row text and about 10 MiB of parsed manifest (plus the row's receive buffer while it
+/// decodes), so loads in flight stay a small multiple of that beside the cache's budget however
+/// many requests miss together.
+const MANIFEST_LOADS: usize = 2;
+
+type Key = (String, String);
+
 /// Parsed manifests, least recently used evicted first once their estimated size passes the
 /// budget. Anonymous visitors choose which activated release loads through `/_r/<release>/`, so
-/// the bound is on bytes, not entries.
+/// the bound is on bytes, not entries. Callers reach `get` only for a release that exists:
+/// `/_r/` paths after `app_row`'s `pinned_servable` check, the active release, and a preview
+/// grant's release.
 pub struct ManifestCache {
-    inner: Mutex<ByteLru<(String, String), Arc<Manifest>>>,
+    inner: Mutex<ByteLru<Key, Arc<Manifest>>>,
+    /// One entry per release being loaded, removed when its load ends, so the map holds at most
+    /// one entry per request in flight. Concurrent misses for one release wait on the first load
+    /// and then read it from the cache (single flight); other releases do not wait on it.
+    flights: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    loads: tokio::sync::Semaphore,
 }
 
 impl Default for ManifestCache {
     fn default() -> Self {
         Self {
             inner: Mutex::new(ByteLru::new(MANIFEST_CACHE_BYTES)),
+            flights: Mutex::default(),
+            loads: tokio::sync::Semaphore::new(MANIFEST_LOADS),
         }
     }
 }
@@ -43,26 +61,79 @@ impl ManifestCache {
         app: &str,
         release: &str,
     ) -> Result<Option<Arc<Manifest>>, ApiError> {
-        let key = (app.to_owned(), release.to_owned());
-        if let Some(m) = self.inner.lock().ok().and_then(|mut c| c.get(&key)) {
+        self.get_or_load((app.to_owned(), release.to_owned()), || async {
+            // Read as text and parse once, straight into `Manifest` (a jsonb `Value` first would
+            // build a second full tree).
+            let row: Option<String> = sqlx::query_scalar(
+                "SELECT manifest::text FROM releases WHERE app_id = $1 AND release_id = $2
+                    AND state IN ('validated', 'retired') AND manifest IS NOT NULL",
+            )
+            .bind(app)
+            .bind(release)
+            .fetch_optional(&kernel.db)
+            .await?;
+            row.map(|text| serde_json::from_str(&text).map_err(ApiError::internal))
+                .transpose()
+        })
+        .await
+    }
+
+    /// The cached manifest for `key`, or `load`'s, run once however many callers miss together
+    /// and only while a load slot is free.
+    async fn get_or_load<F, Fut>(&self, key: Key, load: F) -> Result<Option<Arc<Manifest>>, ApiError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<Manifest>, ApiError>>,
+    {
+        if let Some(m) = self.cached(&key) {
             return Ok(Some(m));
         }
-        let row: Option<Value> = sqlx::query_scalar(
-            "SELECT manifest FROM releases WHERE app_id = $1 AND release_id = $2
-                AND state IN ('validated', 'retired') AND manifest IS NOT NULL",
-        )
-        .bind(app)
-        .bind(release)
-        .fetch_optional(&kernel.db)
-        .await?;
-        let Some(value) = row else { return Ok(None) };
-        let manifest: Manifest = serde_json::from_value(value).map_err(ApiError::internal)?;
+        let flight = lock(&self.flights).entry(key.clone()).or_default().clone();
+        let _turn = flight.lock().await;
+        // Dropped before `_turn`: the entry goes while this caller still holds the flight, so the
+        // next caller for the key either waits here and then reads the cache, or starts afresh.
+        let _leave = Leave {
+            flights: &self.flights,
+            key: &key,
+            flight: &flight,
+        };
+        if let Some(m) = self.cached(&key) {
+            return Ok(Some(m));
+        }
+        let _slot = self.loads.acquire().await.map_err(ApiError::internal)?;
+        let Some(manifest) = load().await? else {
+            return Ok(None);
+        };
         let bytes = estimated_bytes(&manifest);
         let manifest = Arc::new(manifest);
-        if let Ok(mut c) = self.inner.lock() {
-            c.insert(key, manifest.clone(), bytes);
-        }
+        lock(&self.inner).insert(key.clone(), manifest.clone(), bytes);
         Ok(Some(manifest))
+    }
+
+    fn cached(&self, key: &Key) -> Option<Arc<Manifest>> {
+        lock(&self.inner).get(key)
+    }
+}
+
+/// The guarded maps hold no invariant a panic could break halfway, so a poisoned lock is used as is.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Removes a release's flight entry when its load ends, by any path (cancelled included), unless
+/// a later flight has replaced it.
+struct Leave<'a> {
+    flights: &'a Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    key: &'a Key,
+    flight: &'a Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        let mut flights = lock(self.flights);
+        if flights.get(self.key).is_some_and(|f| Arc::ptr_eq(f, self.flight)) {
+            flights.remove(self.key);
+        }
     }
 }
 
@@ -204,8 +275,62 @@ pub async fn can_publish(kernel: &Kernel, principal: uuid::Uuid, app: &str) -> R
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::ByteLru;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{ByteLru, ManifestCache, lock};
+    use crate::manifest::Manifest;
+
+    fn manifest(release: &str) -> Manifest {
+        Manifest {
+            schema: 1,
+            app: "app".into(),
+            release: release.into(),
+            base: format!("/_r/{release}/"),
+            entry: "index.html".into(),
+            files: Default::default(),
+            routing: Default::default(),
+            stable_paths: vec![],
+            cache: vec![],
+            cross_origin_resource: vec![],
+        }
+    }
+
+    /// Two misses for one release run one load; another release loads (and an absent one
+    /// answers) while that load is still waiting; nothing is left in flight afterwards.
+    #[tokio::test]
+    async fn concurrent_misses_share_one_load_and_other_releases_do_not_wait() {
+        let cache = ManifestCache::default();
+        let key = |r: &str| ("app".to_owned(), r.to_owned());
+        let (count, open) = (AtomicUsize::new(0), tokio::sync::Semaphore::new(0));
+        let slow = || async {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = open.acquire().await;
+            Ok(Some(manifest("a")))
+        };
+        // A regression (a second load waiting on the first) hangs here; fail instead.
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                cache.get_or_load(key("a"), slow),
+                cache.get_or_load(key("a"), slow),
+                async {
+                    let b = cache
+                        .get_or_load(key("b"), || async { Ok(Some(manifest("b"))) })
+                        .await;
+                    assert_eq!(b.unwrap().unwrap().release, "b");
+                    let absent = cache.get_or_load(key("gone"), || async { Ok(None) }).await;
+                    assert!(absent.unwrap().is_none());
+                    open.add_permits(1);
+                }
+            )
+        });
+        let (first, second, ()) = joined.await.expect("a load waited on another release");
+        assert_eq!(count.load(Ordering::SeqCst), 1, "one load for both misses");
+        assert_eq!(first.unwrap().unwrap().release, "a");
+        assert_eq!(second.unwrap().unwrap().release, "a");
+        assert!(lock(&cache.flights).is_empty());
+    }
 
     #[test]
     fn evicts_least_recently_used_until_the_budget_fits() {

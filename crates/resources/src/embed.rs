@@ -22,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     accounting::{cost_micros, text_bound, text_tokens},
-    body::Keys,
     capabilities,
     ledger::{self, Terminal},
     model::{EmbedPurpose, EmbedRequest, EmbedResult},
@@ -33,7 +32,7 @@ use crate::{
 
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct EmbedBody {
+pub(crate) struct EmbedBody {
     inputs: Vec<String>,
     /// `document` (the default) or `query`.
     #[serde(default)]
@@ -42,12 +41,6 @@ struct EmbedBody {
     #[serde(default)]
     dimensions: Option<u32>,
 }
-
-const KEYS: Keys = Keys::Obj(&[
-    ("inputs", Keys::Any),
-    ("purpose", Keys::Any),
-    ("dimensions", Keys::Any),
-]);
 
 pub struct Embedded {
     pub result: EmbedResult,
@@ -155,7 +148,7 @@ pub async fn handler(
 }
 
 async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) -> ApiResult<Response> {
-    let parsed: EmbedBody = crate::body::parse(body, &KEYS, "embed")?;
+    let parsed: EmbedBody = crate::body::parse(body, "embed")?;
     let chars: usize = parsed.inputs.iter().map(|s| s.chars().count()).sum();
     let limits = &state.kernel.config.limits;
     if parsed.inputs.is_empty()

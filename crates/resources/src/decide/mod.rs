@@ -39,7 +39,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     accounting::{chat_tokens, cost_micros, request_input_bound},
-    body::Keys,
     ledger::{self, Terminal},
     model::{GenerateRequest, Native, ProviderEvent},
     paid::{self, Spec, Ticket},
@@ -53,7 +52,7 @@ const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DecideBody {
+pub(crate) struct DecideBody {
     input: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context: Option<String>,
@@ -82,8 +81,7 @@ pub async fn handler(
 }
 
 async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) -> ApiResult<Response> {
-    const KEYS: Keys = Keys::Obj(&[("input", Keys::Any), ("context", Keys::Any)]);
-    let parsed: DecideBody = crate::body::parse(body, &KEYS, "decide")?;
+    let parsed: DecideBody = crate::body::parse(body, "decide")?;
     let chars = parsed.input.chars().count() + parsed.context.as_ref().map_or(0, |c| c.chars().count());
     let max = state.kernel.config.limits.model_max_input_chars;
     if parsed.input.trim().is_empty() || chars > max {

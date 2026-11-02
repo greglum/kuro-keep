@@ -37,13 +37,13 @@ pub(crate) async fn check_file(path: &FsPath, limit: u64) -> Result<(), Failure>
 }
 
 /// A staging file the server could not create or write is the server's fault, not the archive's:
-/// a full disk or quota is `storage_pressure`, anything else `internal`. Neither records a
-/// `rejected` row.
+/// a full disk, a quota or the process file-size limit is `storage_pressure`, anything else
+/// `internal`. Neither records a `rejected` row.
 pub(crate) fn staging_failed(e: std::io::Error) -> Failure {
     use std::io::ErrorKind;
     tracing::error!(error = %e, "staging write failed");
     let code = match e.kind() {
-        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Code::StoragePressure,
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge => Code::StoragePressure,
         _ => Code::Internal,
     };
     Failure::Internal(ApiError::new(code))
@@ -105,12 +105,13 @@ mod tests {
         }
     }
 
-    /// A full disk or quota is `storage_pressure`; any other write failure is `internal`. Neither
+    /// A full disk, quota or file-size limit is `storage_pressure`; any other write failure is `internal`. Neither
     /// is a rejection of the archive.
     #[test]
     fn a_full_disk_is_storage_pressure() {
         assert_eq!(code(ErrorKind::StorageFull), Some(Code::StoragePressure));
         assert_eq!(code(ErrorKind::QuotaExceeded), Some(Code::StoragePressure));
+        assert_eq!(code(ErrorKind::FileTooLarge), Some(Code::StoragePressure));
         assert_eq!(code(ErrorKind::PermissionDenied), Some(Code::Internal));
     }
 }

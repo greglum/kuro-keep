@@ -28,8 +28,7 @@ use tokio::{sync::mpsc, time::sleep_until};
 
 use crate::{
     accounting::{chat_tokens, cost_micros, request_input_bound},
-    body::Keys,
-    capabilities::{self, ProviderOptions, provider_options},
+    capabilities::{self, ProviderOptions},
     config::ResourceConfig,
     ledger::{self, Terminal},
     model::{GenerateRequest, Message, Native, ProviderEvent},
@@ -50,14 +49,6 @@ pub struct GenerateBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_options: Option<ProviderOptions>,
 }
-
-/// The keys a generate body may carry; anything else is `unsupported_option`.
-const KEYS: Keys = Keys::Obj(&[
-    ("system", Keys::Any),
-    ("messages", Keys::Any),
-    ("max_tokens", Keys::Any),
-    ("provider_options", provider_options::KEYS),
-]);
 
 /// Events buffered per client. A full buffer for longer than `stall` stops sending to that
 /// client; the provider stream is still read to its end so usage settles.
@@ -126,7 +117,7 @@ async fn admit(
     body: &Bytes,
 ) -> ApiResult<(paid::Paid, GenerateBody, requests::Admitted)> {
     let limits = &state.kernel.config.limits;
-    let parsed: GenerateBody = crate::body::parse(body, &KEYS, "generate")?;
+    let parsed: GenerateBody = crate::body::parse(body, "generate")?;
     let chars: usize = parsed
         .messages
         .iter()

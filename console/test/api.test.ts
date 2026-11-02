@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { errorFrom, fieldName, kindOf } from '../src/lib/api.ts';
+import { ApiError, configure, errorFrom, fieldName, kindOf, request, setCsrfToken } from '../src/lib/api.ts';
 
 test('kindOf reads the error code first, then the status', () => {
   const cases: [number, string, string][] = [
@@ -47,3 +47,30 @@ test('errorFrom keeps the envelope field and fix, and falls back without JSON', 
   const bare = await errorFrom(new Response('oops', { status: 502, headers: { 'x-mw-request-id': 'r2' } }));
   assert.deepEqual([bare.kind, bare.code, bare.field, bare.requestId], ['unavailable', '', '', 'r2']);
 });
+
+// request() is behind every console mutation: a stale CSRF token is refreshed once, then the
+// mutation is retried once with the new token, and a second refusal is final.
+const csrfFailure = () => Response.json({ error: { code: 'csrf_failed' } }, { status: 403 });
+for (const scenario of [
+  { name: 'stale token recovers', retry: () => Response.json({ id: 'a' }), calls: 3 },
+  { name: 'second refusal is final', retry: csrfFailure, calls: 3, rejects: true },
+  { name: 'failed refresh is final', refresh: () => new Response(null, { status: 401 }), calls: 2, rejects: true },
+]) {
+  test(`request csrf retry: ${scenario.name}`, async (t) => {
+    const calls: { url: string; token: string | null }[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit = {}) => {
+      calls.push({ url, token: new Headers(options.headers).get('x-csrf-token') });
+      if (url === '/api/v1/me') return (scenario.refresh ?? (() => Response.json({ csrf_token: 'fresh' })))();
+      return calls.length === 1 ? csrfFailure() : scenario.retry!();
+    });
+    configure({ mode: 'management', apiBase: '/api/v1', basePath: '/', managementOrigin: '', managementBasePath: '/', workbench: null });
+    setCsrfToken('stale');
+    const run = request('/admin/apps', { method: 'POST', body: {} });
+    if (scenario.rejects) await assert.rejects(run, (e: unknown) => e instanceof ApiError && e.code === 'csrf_failed');
+    else assert.deepEqual((await run).data, { id: 'a' });
+    assert.equal(calls.length, scenario.calls);
+    assert.deepEqual(calls[0], { url: '/api/v1/admin/apps', token: 'stale' });
+    assert.equal(calls[1]?.url, '/api/v1/me');
+    if (calls[2]) assert.deepEqual(calls[2], { url: '/api/v1/admin/apps', token: 'fresh' });
+  });
+}

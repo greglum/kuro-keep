@@ -8,6 +8,7 @@ import { useAction, useLoad } from '../lib/hooks.ts';
 import { credentialsOf, type Connection, type Corpus, type Resource } from '../lib/types.ts';
 import { ActionStatus, Announce, Show } from '../components/State.tsx';
 import { InlineConfirm } from '../components/Controls.tsx';
+import { TableRegion } from '../components/Table.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
 import { ModelResourceForm } from './ModelResourceForm.tsx';
 import { SqlResourceForm } from './SqlResourceForm.tsx';
@@ -243,7 +244,7 @@ function Corpora({ resourceId }: { resourceId: string }) {
               No corpora loaded. pgvector corpora are loaded offline; a store’s corpora are mapped in the resource settings.
             </p>
           ) : (
-            <div class="table-wrap" role="region" aria-label={`Corpora in ${resourceId}`} tabIndex={0}>
+            <TableRegion label={`Corpora in ${resourceId}`}>
               <table>
                 <thead>
                   <tr>
@@ -268,7 +269,7 @@ function Corpora({ resourceId }: { resourceId: string }) {
                   ))}
                 </tbody>
               </table>
-            </div>
+            </TableRegion>
           )
         }
       </Show>

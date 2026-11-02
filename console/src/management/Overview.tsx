@@ -5,8 +5,8 @@
  */
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
-import { request, requestAll, type Page as ListPage } from '../lib/api.ts';
-import { count, dollars, manyIssuers, personLabel } from '../lib/format.ts';
+import { request, requestAll, type AllItems, type Page as ListPage } from '../lib/api.ts';
+import { count, countOf, dollars, manyIssuers, personLabel } from '../lib/format.ts';
 import { useLoad, type Load } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import {
@@ -73,6 +73,10 @@ export function OverviewView() {
     return { data: { events: changes, names }, requestId: events.requestId };
   });
 
+  // Usage rows carry only the app ID; name them as the Apps card does once the fleet is in.
+  const appNames = new Map(fleet.status === 'ok' ? fleet.data.apps.map((a) => [a.id, a.display_name]) : []);
+  const appName = (id: string) => appNames.get(id) || id;
+
   const refresh = () => {
     reloadFleet();
     reloadUnresolved();
@@ -94,6 +98,7 @@ export function OverviewView() {
         fleet={fleet}
         unresolved={unresolved}
         spend={spend}
+        appName={appName}
         onActivated={(rel) => {
           if (rel) setLive(`Release ${rel} is live.`);
           reloadFleet();
@@ -107,13 +112,13 @@ export function OverviewView() {
           </Show>
         </Section>
         <Section title="Spending this period" aside={<a href={href('operations', 'usage')}>Allowances</a>}>
-          <Show load={spend} label="Loading usage">
-            {(s) => <SpendList rows={s.items} />}
+          <Show load={spend} label="Loading usage" retry={reloadSpend}>
+            {(s) => <SpendList rows={s.items} appName={appName} />}
           </Show>
         </Section>
       </div>
       <Section title="Recent changes" aside={<a href={href('operations', 'audit')}>Audit log</a>}>
-        <Show load={audit} label="Loading recent changes">
+        <Show load={audit} label="Loading recent changes" retry={reloadAudit}>
           {({ events, names }) =>
             events.length === 0 ? (
               <Empty>
@@ -146,24 +151,27 @@ function NeedsYou({
   fleet,
   unresolved,
   spend,
+  appName,
   onActivated,
 }: {
   fleet: Load<Fleet>;
-  unresolved: Load<ListPage<PaidOperation>>;
+  unresolved: Load<AllItems<PaidOperation>>;
   spend: Load<ListPage<UsageRow>>;
+  appName: (id: string) => string;
   onActivated: (release: string) => void;
 }) {
   const items: JSX.Element[] = [];
   if (unresolved.status === 'ok' && unresolved.data.items.length > 0) {
     const n = unresolved.data.items.length;
+    // Summed over the loaded pages only, so a truncated list makes it a lower bound.
     const held = unresolved.data.items.reduce((sum, op) => sum + (op.est_cost_micros ?? 0), 0);
     items.push(
       <li key="unresolved" class="attention-alert">
         <span>
           <strong>
-            {n === 200 ? '200 or more' : count(n)} unresolved {n === 1 ? 'charge' : 'charges'}
+            {countOf(n, unresolved.data.truncated)} unresolved {n === 1 ? 'charge' : 'charges'}
           </strong>{' '}
-          with about {dollars(held)} of estimated cost and no known outcome.
+          with {unresolved.data.truncated ? 'at least' : 'about'} {dollars(held)} of estimated cost and no known outcome.
         </span>
         <a class="button button-small button-primary" href={href('operations', 'unresolved')}>
           Reconcile
@@ -225,7 +233,8 @@ function NeedsYou({
         items.push(
           <li key={`spend-${row.app_id}`}>
             <span>
-              <strong>{row.app_id}</strong> has used {Math.min(999, Math.round(used * 100))}% of its allowance this month.
+              <strong>{appName(row.app_id)}</strong> has used {Math.min(999, Math.round(used * 100))}% of its allowance this
+              month.
             </span>
             <a class="button button-small" href={href('operations', 'usage')}>
               Allowance
@@ -294,7 +303,7 @@ function AppHealth({ fleet }: { fleet: Fleet }) {
   );
 }
 
-function SpendList({ rows }: { rows: UsageRow[] }) {
+function SpendList({ rows, appName }: { rows: UsageRow[]; appName: (id: string) => string }) {
   if (rows.length === 0)
     return (
       <Empty>
@@ -308,7 +317,7 @@ function SpendList({ rows }: { rows: UsageRow[] }) {
         return (
           <li key={row.app_id} class="spend">
             <span class="row-main">
-              <span class="row-title">{row.app_id}</span>
+              <span class="row-title">{appName(row.app_id)}</span>
               <span class="row-sub">
                 {dollars(row.settled_cost_micros)}
                 {row.cost_limit_micros != null ? ` of ${dollars(row.cost_limit_micros)}` : ''} · {count(tokensUsed(row))}

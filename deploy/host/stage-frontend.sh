@@ -82,14 +82,26 @@ if out is None:
     sys.exit(1)
 print(json.dumps(out, sort_keys=True))'
 }
-field() { python3 -I -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print("" if v is None else v)' "$1" "$2"; }
+# One field of a container answer, which must match the field's whole shape (a Python regular
+# expression; a missing or null field reads as empty). Only the expected characters pass, so no
+# value can forge `state` lines in the publish record or reach a terminal as control bytes.
+release_id='[A-Za-z0-9][A-Za-z0-9._-]{0,63}'
+field() {
+  python3 -I -c '
+import json, re, sys
+v = json.loads(sys.argv[1]).get(sys.argv[2])
+v = "" if v is None else str(v)
+if not re.fullmatch(sys.argv[3], v, re.ASCII):
+    sys.exit("field " + sys.argv[2] + " has an unexpected form")
+print(v)' "$1" "$2" "$3"
+}
 mw() { "${COMPOSE[@]}" exec -T middleware middleware "$@"; }
 
 in_container=/var/lib/middleware/incoming/${tmp##*/}
 staged=$(mw release-stage "$app" "$in_container" | result) || die "release-stage refused the archive (see the error above)"
-[[ $(field "$staged" release) == "$release" ]] || die "staged release $(field "$staged" release) is not $release"
-[[ $(field "$staged" archive_sha256) == "$sha" ]] || die "staged digest differs from the uploaded one"
-[[ $(field "$staged" state) == validated ]] || die "release is not validated: $staged"
+[[ $(field "$staged" release "$release_id") == "$release" ]] || die "staged release is not $release: $staged"
+[[ $(field "$staged" archive_sha256 '[0-9a-f]{64}') == "$sha" ]] || die "staged digest differs from the uploaded one"
+[[ $(field "$staged" state '[a-z_]+') == validated ]] || die "release is not validated: $staged"
 log "staged $staged"
 echo "state staged=$app@$release"
 
@@ -100,15 +112,17 @@ if [[ $activate == 0 ]]; then
 fi
 
 status=$(mw release-status "$app" | result) || die "release-status failed"
-version=$(field "$status" release_version)
-visibility=$(field "$status" asset_visibility)
-[[ $version =~ ^[0-9]+$ ]] || die "could not read release_version"
+version=$(field "$status" release_version '[0-9]+') || die "could not read release_version"
+visibility=$(field "$status" asset_visibility '[a-z_]+') || die "could not read asset_visibility"
 activated=$(mw release-activate "$app" "$release" --expected-version "$version" | result) \
   || die "activation refused (see the error above); the active release is unchanged"
 log "activated $activated"
 echo "state activated=$app@$release"
-echo "state release_version=$(field "$activated" release_version)"
-echo "state previous=$(field "$status" active_release)"
+new_version=$(field "$activated" release_version '[0-9]+') || die "could not read the new release_version"
+# Empty when no release was active before.
+previous=$(field "$status" active_release "($release_id)?") || die "could not read the previous release"
+echo "state release_version=$new_version"
+echo "state previous=$previous"
 
 if [[ $visibility != public ]]; then
   echo "state verified=skipped-protected"

@@ -74,16 +74,19 @@ Admission refuses any option outside the matrix with `422 unsupported_option`, `
 option's JSON pointer and a `fix`. Nothing is dropped. The checks run before anything is reserved
 or sent:
 
-1. Before admission, the body's keys are checked against the operation's key tree. An unknown
-   top-level key (`/temperature`), an unknown namespace (`/provider_options/cohere`) or an unknown
-   option name (`/provider_options/openai_compatible/seed`) is `unsupported_option`. A wrong type
-   or a missing required field is `422 validation_failed` with the pointer
-   (`/max_tokens`, `/messages/0/role`).
-2. Inside the admission transaction, after the connection is resolved: a namespace other than the
-   resource's protocol (`/provider_options/anthropic` on an OpenAI-compatible resource), an option
-   the resource does not enable or its preset does not offer, and an embed `dimensions` other than
-   the resource's are `unsupported_option`. Ranges that depend on the request
-   (`budget_tokens < max_tokens`) are `validation_failed` with the pointer.
+1. Before admission, the body is parsed as the operation's body type, which refuses any key it
+   does not declare. An unknown top-level key (`/temperature`), an unknown namespace
+   (`/provider_options/cohere`) or an unknown option name
+   (`/provider_options/openai_compatible/seed`) is `unsupported_option`, at any depth. A wrong
+   type or a missing required field is `422 validation_failed` with the pointer
+   (`/max_tokens`, `/messages/0/role`). A body with several problems gets one refusal.
+2. After the connection is resolved and before the admission transaction opens: a namespace
+   other than the resource's protocol (`/provider_options/anthropic` on an OpenAI-compatible
+   resource), an option the resource does not enable or its preset does not offer, and an embed
+   `dimensions` other than the resource's are `unsupported_option`. Ranges that depend on the
+   request (`budget_tokens < max_tokens`) are `validation_failed` with the pointer. The
+   transaction then refuses with `409 conflict` if the resource's revision or its connection
+   changed since that check; nothing is reserved, and the call can be retried.
 
 SQL bodies and the original vector search body keep `validation_failed` for unknown keys, with the
 pointer where the parser knows it (`/params/<name>`, `/k`, `/corpus`, `/query`). `search.query`

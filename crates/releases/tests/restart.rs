@@ -30,6 +30,11 @@ async fn startup_clears_staging_and_closes_interrupted_uploads() {
     std::fs::create_dir_all(&placed).unwrap();
     std::fs::write(placed.join("index.html"), b"old").unwrap();
 
+    // A staged release, its upload still open, cannot be activated.
+    let early = e.activate(&app, "v1", 0).await;
+    assert_eq!(early.json()["error"]["code"], "validation_failed");
+    assert_eq!(e.active_release(&app).await, None);
+
     releases::init(e.kernel.clone()).await.unwrap();
 
     assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0, "staging is empty");

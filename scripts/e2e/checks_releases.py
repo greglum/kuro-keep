@@ -46,7 +46,8 @@ APP_HEADER_POLICY = {
 }
 EVIDENCE = REPO / "docs/specs/middleware-evidence"
 PORTFOLIO_RELEASE = "5.0.0-test1"
-NODE_BIN = Path.home() / ".local/share/fnm/node-versions/v26.12.1/installation/bin"
+NODE_VERSION = (MW / "console/.nvmrc").read_text().strip()
+NODE_BIN = Path.home() / f".local/share/fnm/node-versions/v{NODE_VERSION}/installation/bin"
 OPS = [
     ("facts-sql", "sql.query"),
     ("docs-vector", "vector.search"),

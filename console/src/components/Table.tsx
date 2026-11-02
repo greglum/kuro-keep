@@ -3,6 +3,38 @@
  * whose cells carry their column name (`data-label`), so a phone never scrolls sideways.
  */
 import type { ComponentChildren } from 'preact';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
+
+/**
+ * A named region around a table. It is a Tab stop only while the table is wider than the region,
+ * so a keyboard user can scroll it; a table that fits adds no stop. It watches both the region
+ * (the window resizes) and the table (rows arrive or widen).
+ */
+export function TableRegion({ label, class: cls, children }: { label: string; class?: string; children: ComponentChildren }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [scrolls, setScrolls] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const check = () => setScrolls(el.scrollWidth > el.clientWidth);
+    check();
+    const watch = new ResizeObserver(check);
+    watch.observe(el);
+    if (el.firstElementChild) watch.observe(el.firstElementChild);
+    return () => watch.disconnect();
+  }, []);
+  return (
+    <div
+      ref={ref}
+      class={cls ? `table-wrap ${cls}` : 'table-wrap'}
+      role="region"
+      aria-label={label}
+      tabIndex={scrolls ? 0 : undefined}
+    >
+      {children}
+    </div>
+  );
+}
 
 export interface Column<T> {
   label: string;
@@ -31,7 +63,7 @@ export function DataTable<T>({
   rowKey: (row: T, index: number) => string;
 }) {
   return (
-    <div class="table-wrap" role="region" aria-label={label} tabIndex={0}>
+    <TableRegion label={label}>
       <table class="dtable">
         <thead>
           <tr>
@@ -65,6 +97,6 @@ export function DataTable<T>({
           ))}
         </tbody>
       </table>
-    </div>
+    </TableRegion>
   );
 }

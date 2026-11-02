@@ -7,10 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{
-    body::Keys,
-    connection::{Preset, Protocol},
-};
+use crate::connection::{Preset, Protocol};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -140,25 +137,6 @@ pub const SPECS: &[Spec] = &[
         },
     },
 ];
-
-/// The key tree of `provider_options` for the body check (`body::Keys`).
-pub const KEYS: Keys = Keys::Obj(&[
-    ("openai_compatible", Keys::Obj(&[("reasoning_effort", Keys::Any)])),
-    (
-        "anthropic",
-        Keys::Obj(&[(
-            "thinking",
-            Keys::Obj(&[("type", Keys::Any), ("budget_tokens", Keys::Any)]),
-        )]),
-    ),
-    (
-        "gemini",
-        Keys::Obj(&[(
-            "thinkingConfig",
-            Keys::Obj(&[("thinkingBudget", Keys::Any), ("thinkingLevel", Keys::Any)]),
-        )]),
-    ),
-]);
 
 impl Spec {
     pub fn available(&self, protocol: Protocol, preset: Option<Preset>) -> bool {
