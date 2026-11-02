@@ -227,9 +227,11 @@ async fn finish(
             .into_response();
     }
     let mut response = planned.response;
-    // A protected file is `same-origin` even when the operator's policy says otherwise: the
-    // browser cache is keyed by site, so a sibling app could read a cached copy without a request
-    // reaching `protected_gate`. Browsers check this header on cached responses too.
+    // A file the manifest lists in `cross_origin_resource` is `cross-origin`, on a protected app
+    // too (the publisher's opt-in). Every other protected file is `same-origin`, whatever the
+    // operator's policy says: the browser cache is keyed by site, so a sibling app could read a
+    // cached copy without a request reaching `protected_gate`. Browsers check this header on
+    // cached responses too.
     if m.cross_origin_resource.iter().any(|f| f == key) {
         headers::set(&mut response, "cross-origin-resource-policy", "cross-origin");
     } else if protected {

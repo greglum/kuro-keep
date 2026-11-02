@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { errorStep, showsMessage, STEP_TEXT, stepAction } from '../src/components/errorStep.ts';
+import type { ErrorKind } from '../src/lib/api.ts';
+import { errorStep, isAlert, showsMessage, STEP_TEXT, stepAction } from '../src/components/errorStep.ts';
 
 test('errorStep sends a repeated CSRF refusal to sign in, not to an operator', () => {
   const step = (kind: string, code = '', field = '') => errorStep({ kind, code, field } as Parameters<typeof errorStep>[0]);
@@ -47,4 +48,19 @@ test('each next step reads as its own advice', () => {
   assert.match(STEP_TEXT['ask-for-grant'], /operator/);
   assert.match(STEP_TEXT['sign-in'], /[Ss]ign in/);
   assert.equal(new Set(Object.values(STEP_TEXT)).size, Object.keys(STEP_TEXT).length, 'no two steps share a sentence');
+});
+
+test('isAlert announces failures as alerts and leaves fixable input and stale data as warnings', () => {
+  const alerts: Record<ErrorKind, boolean> = {
+    unauthenticated: true,
+    denied: true,
+    validation: false,
+    conflict: false,
+    budget: true,
+    not_found: true,
+    unavailable: true,
+  };
+  for (const [kind, alert] of Object.entries(alerts)) {
+    assert.equal(isAlert({ kind: kind as ErrorKind }), alert, kind);
+  }
 });

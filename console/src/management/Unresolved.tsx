@@ -5,14 +5,14 @@
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
-import { count, dollars } from '../lib/format.ts';
+import { count, dollars, isoOf, tail, when } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { PaidOperation } from '../lib/types.ts';
 
 const REASONS: Record<string, string> = { client_disconnect: 'the client disconnected' };
 const reasonText = (r: string) => REASONS[r] ?? r.replace(/_/g, ' ');
 import { Section } from '../components/Page.tsx';
-import { CopyButton, SubmitButton, Time } from '../components/Controls.tsx';
+import { CopyButton, SubmitButton } from '../components/Controls.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 
 export function UnresolvedPanel() {
@@ -39,54 +39,65 @@ export function UnresolvedPanel() {
             </Empty>
           ) : (
             <ul class="ops">
-              {items.map((op) => (
-                <li key={op.request_id} class="op">
-                  <div class="op-head">
-                    <div>
-                      <p class="op-title">
-                        <code>{op.operation}</code> on {op.resource_id}
-                      </p>
-                      <p class="op-meta">
-                        {op.app_id} · started <Time value={op.reserved_at ?? op.dispatched_at} />
-                        {op.unresolved_reason && <> · {reasonText(op.unresolved_reason)}</>}
+              {items.map((op) => {
+                // Rows from one app and operation look alike, so each names its request and start time.
+                const started = op.reserved_at ?? op.dispatched_at;
+                const which = `request ${tail(op.request_id)}${started ? `, started ${when(started)}` : ''}`;
+                return (
+                  <li key={op.request_id} class="op">
+                    <div class="op-head">
+                      <div>
+                        <p class="op-title">
+                          <code>{op.operation}</code> on {op.resource_id}
+                        </p>
+                        <p class="op-meta">
+                          {op.app_id} · request <code title={op.request_id}>{tail(op.request_id)}</code>
+                          {started && (
+                            <>
+                              {' '}
+                              · started <time dateTime={isoOf(started)}>{when(started)}</time>
+                            </>
+                          )}
+                          {op.unresolved_reason && <> · {reasonText(op.unresolved_reason)}</>}
+                        </p>
+                      </div>
+                      <p class="op-amount">
+                        {op.est_cost_micros != null ? dollars(op.est_cost_micros) : `${count(op.est_tokens ?? 0)} tokens`}
+                        <span class="dim"> estimated</span>
                       </p>
                     </div>
-                    <p class="op-amount">
-                      {op.est_cost_micros != null ? dollars(op.est_cost_micros) : `${count(op.est_tokens ?? 0)} tokens`}
-                      <span class="dim"> estimated</span>
-                    </p>
-                  </div>
-                  <div class="form-actions">
-                    <button
-                      type="button"
-                      class={`button button-small${open === op.request_id ? '' : ' button-primary'}`}
-                      aria-expanded={open === op.request_id}
-                      aria-controls={`rec-${op.request_id}`}
-                      onClick={() => setOpen(open === op.request_id ? null : op.request_id)}
-                    >
-                      {open === op.request_id ? 'Close' : 'Reconcile'}
-                      <span class="visually-hidden">
-                        {' '}
-                        {op.operation} for {op.app_id}
-                      </span>
-                    </button>
-                    <CopyButton text={op.request_id} label="Copy request ID" />
-                  </div>
-                  {open === op.request_id && (
-                    <ReconcileForm
-                      op={op}
-                      onDone={(outcome) => {
-                        setOpen(null);
-                        setGone((g) => [...g, op.request_id]);
-                        setDone(
-                          `${op.operation} for ${op.app_id} is ${outcome === 'settled' ? 'settled' : 'released with no charge'}.`,
-                        );
-                        reload();
-                      }}
-                    />
-                  )}
-                </li>
-              ))}
+                    <div class="form-actions">
+                      <button
+                        type="button"
+                        class={`button button-small${open === op.request_id ? '' : ' button-primary'}`}
+                        aria-expanded={open === op.request_id}
+                        aria-controls={`rec-${op.request_id}`}
+                        onClick={() => setOpen(open === op.request_id ? null : op.request_id)}
+                      >
+                        {open === op.request_id ? 'Close' : 'Reconcile'}
+                        <span class="visually-hidden">
+                          {' '}
+                          {op.operation} for {op.app_id}, {which}
+                        </span>
+                      </button>
+                      <CopyButton text={op.request_id} label="Copy request ID" detail={tail(op.request_id)} />
+                    </div>
+                    {open === op.request_id && (
+                      <ReconcileForm
+                        op={op}
+                        onDone={(outcome) => {
+                          setOpen(null);
+                          setGone((g) => [...g, op.request_id]);
+                          setDone(
+                            `${op.operation} for ${op.app_id} is ${outcome === 'settled' ? 'settled' : 'released with no charge'}.`,
+                          );
+                          reload();
+                        }}
+                      />
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           );
         }}

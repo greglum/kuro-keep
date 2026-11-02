@@ -9,7 +9,8 @@
 //! `done`, `[[hang]]` receives the request but never sends response headers.
 //! `POST /v1/embed` returns hashed bag-of-words vectors (similar texts score closer) of the
 //! requested dimension, plus `input_tokens`; an input containing `[[fail]]` returns 502, and one
-//! containing `[[hang]]` is received but never answered.
+//! containing `[[hang]]` is received but not answered until a test calls `Recorder::release_hung`
+//! (never, in the binary).
 //! `GET /v1/dispatches` reports how many requests arrived per `x-request-hash` header.
 //!
 //! This file is also compiled into the resources crate's tests (`#[path]`), so it uses only
@@ -18,7 +19,10 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -38,6 +42,9 @@ use super::serve;
 #[derive(Default)]
 pub struct Recorder {
     by_hash: Mutex<HashMap<String, u64>>,
+    /// Set by `release_hung`; a hung embed request then answers.
+    released: AtomicBool,
+    release: tokio::sync::Notify,
 }
 
 // `total` and `count` are read by the resources crate's tests, not the binary.
@@ -64,6 +71,23 @@ impl Recorder {
     pub fn count(&self, hash: &str) -> u64 {
         let map = self.by_hash.lock().unwrap_or_else(|p| p.into_inner());
         map.get(hash).copied().unwrap_or(0)
+    }
+
+    /// Let every embed request held by `[[hang]]`, now or later, answer normally.
+    pub fn release_hung(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+
+    async fn hang(&self) {
+        loop {
+            // Created before the check, so a release between the two still wakes it.
+            let woken = self.release.notified();
+            if self.released.load(Ordering::SeqCst) {
+                return;
+            }
+            woken.await;
+        }
     }
 }
 
@@ -220,7 +244,7 @@ async fn embed(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(body):
         .unwrap_or_default();
     if inputs.iter().any(|s| s.contains("[[hang]]")) {
         // Dropped when the client disconnects.
-        std::future::pending::<()>().await;
+        rec.hang().await;
     }
     if inputs.iter().any(|s| s.contains("[[fail]]")) {
         return (

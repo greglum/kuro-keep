@@ -52,7 +52,7 @@ export function AccessView({ route }: { route: string[] }) {
       {section === 'people' ? (
         <People />
       ) : (
-        <Show load={options} label="Loading people, apps and resources" retry={reloadOptions}>
+        <Show load={options} label="Loading people, apps and resources" retry={reloadOptions} retryFocus="grant-form">
           {(opts) => (
             <>
               {opts.partial && (

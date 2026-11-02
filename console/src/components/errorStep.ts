@@ -48,6 +48,9 @@ export function stepAction(step: ErrorStep, canRetry: boolean): StepAction | nul
 export const showsMessage = (error: Pick<ApiError, 'kind' | 'code' | 'field'>) =>
   !isFieldConflict(error) && error.kind !== 'unauthenticated' && !(error.kind === 'denied' && error.code === 'csrf_failed');
 
+/** Validation and conflict read as warnings; everything else is an error announced as an alert. */
+export const isAlert = (error: Pick<ApiError, 'kind'>) => error.kind !== 'validation' && error.kind !== 'conflict';
+
 /** The sentence each step leads with; State.tsx adds the link or button. A repeated CSRF refusal
  *  must read as a session problem, never as a missing grant. */
 export const STEP_TEXT: Record<NonNullable<ErrorStep>, string> = {

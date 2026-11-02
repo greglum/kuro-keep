@@ -3,7 +3,8 @@
 Part of the middleware contract (`ARCHITECTURE.md`, "Resources and accounting"). Code:
 `crates/resources/src/connection/` (`secrets.rs` for credential scope), `admin_connections.rs`,
 `egress.rs`, `model/` (`openai.rs`, `anthropic.rs`, `gemini.rs`, `gemini_embed.rs`, `cohere.rs`,
-`sse.rs`, `auth.rs`); migrations `2001_connections.sql` and `2002_connection_protocols.sql`.
+`sse.rs`, `auth.rs`); migrations `2001_connections.sql` and `2002_connection_protocols.sql` (2005 to 2007 redefine its
+protocol check for search).
 
 Resources are grouped by capability (`model.generate`, `model.embed`, `model.decide`); the vendor or host is a
 detail of a connection. Three layers: a connection (protocol, endpoint, region, credential
@@ -24,7 +25,7 @@ update records the changed field names and, when `base_url` changes, its old and
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET /api/v1/admin/connections`        | List (`limit`, `cursor`); secrets shown as `{ref, set}`                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `POST /api/v1/admin/connections`       | Create: `id`, `display_name`, `protocol`, `preset`, `base_url`, `region`, `api_version`, `auth`, `allow_private_network` (default false), `enabled`                                                                                                                                                                                                                                                                                                                      |
-| `PATCH /api/v1/admin/connections/{id}` | Change `display_name`, `base_url`, `region`, `api_version`, `auth`, `allow_private_network`, `enabled`; omitted fields keep their values and an explicit `null` clears `base_url` (back to the preset default), `region` or `api_version`. An empty patch is `422`. Protocol and preset are fixed. A patch of only `display_name` and `enabled` skips the settings checks, so a row saved under older rules can still be renamed or disabled; admission still refuses it |
+| `PATCH /api/v1/admin/connections/{id}` | Change `display_name`, `base_url`, `region`, `api_version`, `auth`, `allow_private_network`, `enabled`; omitted fields keep their values and an explicit `null` clears `base_url` (back to the preset default), `region` or `api_version`; a null `api_version` on `anthropic` or `azure_ai_search` restores that protocol's default version. An empty patch is `422`. Protocol and preset are fixed. A patch of only `display_name` and `enabled` skips the settings checks, so a row saved under older rules can still be renamed or disabled; admission still refuses it |
 
 ## Protocols and presets
 

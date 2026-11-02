@@ -171,9 +171,11 @@ pub async fn prune(kernel: &Kernel) {
         .saturating_add(l.model_timeout_secs)
         .saturating_add(60);
     match ledger::mark_stale_reserved(&kernel.db, ownerless as f64, batch).await {
-        Ok(0) => {}
-        Ok(n) => tracing::warn!(
-            count = n,
+        Ok(ids) if ids.is_empty() => {}
+        // Request ids only, at most `retention_batch` of them, so an operator can trace each one.
+        Ok(ids) => tracing::warn!(
+            count = ids.len(),
+            request_ids = ?ids,
             "reserved paid operations with no owner released with no charge"
         ),
         Err(e) => tracing::warn!(kind = %state::db_kind(&e), "could not mark ownerless reservations"),

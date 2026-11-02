@@ -108,7 +108,8 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
   `process_restart`.
 - Control database: a pool of 16 connections, a 5-second acquire wait, and a 120-second session
   `statement_timeout` on every connection (`kernel::Kernel::connect`).
-- Migrations run before every command on one connection with a 30-second `lock_timeout` (the
+- Migrations run before every command except `pack`, `verify-backup` and `check-config`, which
+  never touch the database. They run on one connection with a 30-second `lock_timeout` (the
   migration lock or a table lock). Under `serve` they also have a 75-second bound per statement
   and for the whole run: the port opens only after them, and the compose healthcheck
   (`start_period` 30 s, then 5 failed probes 15 s apart) marks the container unhealthy at about
@@ -152,9 +153,11 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
   release and `release_version`, and `release-activate <app> <release> --expected-version N`
   activates. Each calls the same function as the matching admin route (same validation,
   transaction and rejection rows), with no session and no authorization check. Trust boundary:
-  only root on the host can exec into the container, and the only remote path to root is SSM Run
-  Command through the `middleware-deployer` role, which is limited to this instance and the stock
-  shell document and assumable only by the named admin principals. Every action is audited with
+  only root on the host can exec into the container, and the remote paths to root both go through
+  SSM and IAM: Run Command through the `middleware-deployer` role, which is limited to this
+  instance and the stock shell document and assumable only by the named admin principals, and a
+  Session Manager shell (the instance role grants its channels; which principals may call
+  `ssm:StartSession` is set by IAM outside this environment). Every action is audited with
   `actor_principal` NULL and `"source": "cli"` in the detail, and staged releases record
   `uploaded_by` NULL. `deploy/publish-frontend.sh` is the non-interactive release path that uses
   it (docs/OPERATIONS.md).

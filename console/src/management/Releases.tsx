@@ -39,11 +39,11 @@ export function ReleasesPanel({ appId, canPreview, onLive }: { appId: string; ca
   return (
     <>
       <Announce text={live} />
-      <Show load={list} label="Loading releases" retry={reload}>
+      <Show load={list} label="Loading releases" retry={reload} retryFocus="s-releases">
         {(data) => (
           <>
             <UploadRelease appId={appId} list={data} onUploaded={reload} onLive={changed} />
-            <Section title="Releases" panel={false}>
+            <Section title="Releases" id="s-releases" panel={false}>
               {data.items.length === 0 ? (
                 <Empty>
                   <p>No releases yet. Upload a built archive above.</p>

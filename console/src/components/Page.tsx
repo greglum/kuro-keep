@@ -55,8 +55,19 @@ export function SubNav({
   current: string;
   items: { id: string; label: string; count?: number | undefined }[];
 }) {
+  // On a narrow screen the strip scrolls sideways; bring the current section into view, again when a
+  // count arrives and widens a link. `block: 'nearest'` keeps the page itself still.
+  const ref = useRef<HTMLElement>(null);
+  const counts = items.map((i) => i.count ?? '').join();
+  useEffect(() => {
+    ref.current?.querySelector('a[aria-current="page"]')?.scrollIntoView({
+      inline: 'nearest',
+      block: 'nearest',
+      behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+    });
+  }, [current, counts]);
   return (
-    <nav class="subnav" aria-label={label}>
+    <nav ref={ref} class="subnav" aria-label={label}>
       <ul>
         {items.map((item) => (
           <li key={item.id}>

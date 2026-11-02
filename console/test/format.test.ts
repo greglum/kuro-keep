@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ago, billing, bytes, countOf, dollars, heldCost, isoOf, manyIssuers, personLabel, short, when } from '../src/lib/format.ts';
+import { ago, billing, bytes, countOf, dollars, heldCost, isoOf, manyIssuers, personLabel, short, tail, when } from '../src/lib/format.ts';
 import { archiveType, uploadError } from '../src/lib/upload.ts';
 
 test('dollars shows four places only for small non-zero amounts', () => {
@@ -78,4 +78,14 @@ test('countOf says "or more" only when the list stopped at its page cap', () => 
 test('heldCost is a lower bound only when the unresolved list was truncated', () => {
   assert.equal(heldCost(1_500_000, false), 'about $1.50');
   assert.equal(heldCost(1_500_000, true), 'at least $1.50');
+});
+
+test('tail tells apart UUID v7 request IDs from the same minute', () => {
+  const a = '019a4c2e-7b10-7f3a-9c41-5d2e8a61b0f4';
+  const b = '019a4c2e-7c55-7d02-8e19-a3f07c4d92e1';
+  assert.equal(short(a), short(b));
+  assert.notEqual(tail(a), tail(b));
+  assert.equal(tail(a), '…8a61b0f4');
+  assert.equal(tail('fx-1'), 'fx-1');
+  assert.equal(tail(null), '');
 });

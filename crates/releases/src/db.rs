@@ -11,7 +11,6 @@ use std::{
 
 use kernel::{ApiError, Kernel};
 use serde_json::Value;
-use sqlx::Connection;
 
 use crate::manifest::Manifest;
 
@@ -23,8 +22,8 @@ const MANIFEST_CACHE_BYTES: usize = 32 << 20;
 /// Manifest loads that may run at once, across all releases. Near the upload limits a load holds
 /// the 8 MiB row text and about 10 MiB of parsed manifest, so loads in flight stay a small
 /// multiple of that beside the cache's budget however many requests miss together. A pooled
-/// connection keeps its largest receive buffer until it closes, so each load shrinks its
-/// connection's buffers afterwards (`shrink_buffers`); without that, 16 connections could each
+/// connection keeps its largest receive buffer until it closes, so each load closes its
+/// connection instead of returning it (`close_on_drop`); without that, 16 connections could each
 /// keep 8 MiB.
 const MANIFEST_LOADS: usize = 2;
 
@@ -66,18 +65,23 @@ impl ManifestCache {
     ) -> Result<Option<Arc<Manifest>>, ApiError> {
         self.get_or_load((app.to_owned(), release.to_owned()), || async {
             // Read as text and parse once, straight into `Manifest` (a jsonb `Value` first would
-            // build a second full tree).
+            // build a second full tree). A manifest (up to 8 MiB) grows the connection's receive
+            // buffer, and a pooled connection keeps that until it closes: `shrink_buffers` still
+            // leaves the last large block referenced until the next read. So this connection is
+            // closed rather than returned, also when the load is cancelled mid-read (the pool's
+            // return path would drain the row into the buffer). One reconnect per cache miss, at
+            // most `MANIFEST_LOADS` at a time. It is released before the parse.
             let mut conn = kernel.db.acquire().await?;
-            let row: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+            conn.close_on_drop();
+            let row: Option<String> = sqlx::query_scalar(
                 "SELECT manifest::text FROM releases WHERE app_id = $1 AND release_id = $2
                     AND state IN ('validated', 'retired') AND manifest IS NOT NULL",
             )
             .bind(app)
             .bind(release)
             .fetch_optional(&mut *conn)
-            .await;
-            conn.shrink_buffers();
-            let row = row?;
+            .await?;
+            drop(conn);
             row.map(|text| serde_json::from_str(&text).map_err(ApiError::internal))
                 .transpose()
         })

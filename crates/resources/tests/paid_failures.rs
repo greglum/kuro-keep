@@ -22,9 +22,14 @@ use uuid::Uuid;
 const MODEL_TIMEOUT_SECS: u64 = 2;
 
 async fn ready() -> Env {
+    ready_with(|_| {}).await
+}
+
+async fn ready_with(tune: impl FnOnce(&mut kernel::config::Limits)) -> Env {
     let e = env(|l| {
         l.model_timeout_secs = MODEL_TIMEOUT_SECS;
         l.request_timeout_secs = 10;
+        tune(l);
     })
     .await;
     e.budget(1_000_000, Some(1_000_000_000), 50).await;
@@ -219,14 +224,24 @@ async fn a_decision_whose_client_leaves_after_dispatch_still_closes_its_hold() {
 
 /// A `reserved` hold with no owner (its request dropped after the reservation committed, before
 /// the owner task started) was never sent, so retention releases it with no charge once older
-/// than any owner's deadline; a fresh reservation is left alone.
+/// than any owner's deadline. A hold just inside that window may still have a live owner waiting
+/// for a provider slot, so it is left alone.
 #[tokio::test]
 async fn retention_releases_an_ownerless_reservation() {
-    let e = ready().await;
+    // Terms of 120, 60 and 60 s, so leaving any one out of the window puts it below `fresh`'s age.
+    let e = ready_with(|l| {
+        l.request_timeout_secs = 120;
+        l.model_timeout_secs = 60;
+    })
+    .await;
     let res = unique("orphan");
     e.create_resource(&res, "model", e.model_config(8)).await;
+    // The window `resources::prune` uses: the request and model timeouts, plus 60 s (240 s here).
+    let l = &e.kernel.config.limits;
+    let window = (l.request_timeout_secs + l.model_timeout_secs + 60) as f64;
     let (stale, fresh) = (Uuid::now_v7(), Uuid::now_v7());
-    for (id, age) in [(stale, 3600.0), (fresh, 0.0)] {
+    // 30 s either side of the edge, so a slow test run cannot move a row across it.
+    for (id, age) in [(stale, window + 30.0), (fresh, window - 30.0)] {
         sqlx::query(
             "WITH r AS (INSERT INTO resource_requests (id, app_id, principal_id, resource_id, resource_revision, operation, outcome)
                         VALUES ($1, $2, $3, $4, 1, 'model.generate', 'started'))
@@ -236,9 +251,75 @@ async fn retention_releases_an_ownerless_reservation() {
         .bind(id).bind(&e.app).bind(e.user).bind(&res).bind(age).execute(e.db()).await.unwrap();
     }
     resources::prune(&e.kernel).await;
-    assert_eq!(
-        e.op_state(stale).await,
-        Some(("released_no_charge".into(), Some("no_owner".into())))
-    );
+    assert_eq!(e.op_state(stale).await, Some(("released_no_charge".into(), None)));
     assert_eq!(e.op_state(fresh).await, Some(("reserved".into(), None)));
+}
+
+/// An owner that waited for a provider slot until retention released its hold finds no
+/// `reserved` row at dispatch: the call is refused as a conflict, nothing is sent, and the
+/// released row is left as retention closed it.
+#[tokio::test]
+async fn a_late_owner_cannot_dispatch_a_hold_retention_released() {
+    // Long deadlines: the busy call keeps the only slot until the test releases its provider
+    // request, so the sweep below has no clock to beat.
+    let e = ready_with(|l| {
+        l.model_max_concurrency = 1;
+        l.model_timeout_secs = 30;
+        l.request_timeout_secs = 40;
+    })
+    .await;
+    let (busy, late) = (unique("busy"), unique("late"));
+    for res in [&busy, &late] {
+        e.create_resource(res, "model", e.model_config(8)).await;
+        e.grant(res, "model.embed").await;
+    }
+    let before = e.rec.total();
+    // The provider holds this call, and its owner keeps the only slot until the test releases it.
+    leave_after_dispatch(
+        &e,
+        &busy,
+        &format!("/_mw/api/v1/models/{busy}/embed"),
+        json!({ "inputs": ["wait [[hang]]"] }),
+        || e.rec.total() > before,
+    )
+    .await;
+    let (path, idem) = (format!("/_mw/api/v1/models/{late}/embed"), key());
+    let headers = [("idempotency-key", idem.as_str())];
+    let call = e.call("POST", &path, &headers, json!({ "inputs": ["hello"] }));
+    let sweep = async {
+        let id = loop {
+            let reserved: Option<Uuid> = sqlx::query_scalar(
+                "SELECT request_id FROM paid_operations WHERE resource_id = $1 AND state = 'reserved'",
+            )
+            .bind(&late)
+            .fetch_optional(e.db())
+            .await
+            .unwrap();
+            if let Some(id) = reserved {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        sqlx::query(
+            "UPDATE paid_operations SET reserved_at = now() - interval '1 hour' WHERE request_id = $1",
+        )
+        .bind(id)
+        .execute(e.db())
+        .await
+        .unwrap();
+        resources::prune(&e.kernel).await;
+        let released = e.op_state(id).await;
+        assert_eq!(
+            released.as_ref().map(|(state, _)| state.as_str()),
+            Some("released_no_charge"),
+            "retention released the waiting hold"
+        );
+        // Only now does the busy call answer and free the slot the late owner waits for.
+        e.rec.release_hung();
+        (id, released)
+    };
+    let ((s, v), (id, released)) = tokio::join!(call, sweep);
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(e.rec.total(), before + 1, "the late call was never sent");
+    assert_eq!(e.op_state(id).await, released, "the released row is unchanged");
 }

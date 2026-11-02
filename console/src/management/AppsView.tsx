@@ -6,7 +6,17 @@ import type { App, Me } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ActionStatus, Empty, ErrorNotice, FieldError, fieldError, fieldFix, fieldProps, Show } from '../components/State.tsx';
+import {
+  ActionStatus,
+  Empty,
+  ErrorNotice,
+  FieldError,
+  fieldError,
+  fieldFix,
+  fieldProps,
+  Loading,
+  Show,
+} from '../components/State.tsx';
 import { ReleasesPanel } from './Releases.tsx';
 
 export function AppsView({ me, route }: { me: Me; route: string[] }) {
@@ -154,7 +164,9 @@ function AppDetail({ me, appId }: { me: Me; appId: string }) {
     reload,
   );
   const a = app.status === 'ok' ? app.data : null;
-  const missing = me.is_operator && app.status === 'ok' && !a;
+  // Releases load only for an app known to exist, so an unknown ID never sends a request that 404s.
+  const known = me.is_operator ? a !== null : me.publisher_apps.includes(appId);
+  const missing = me.is_operator ? app.status === 'ok' && !a : !known;
   return (
     <Page
       title={a?.display_name ?? appId}
@@ -196,12 +208,16 @@ function AppDetail({ me, appId }: { me: Me; appId: string }) {
       {missing ? (
         <Empty>
           <p>
-            No app with the ID <code>{appId}</code> is registered. <a href={href('apps')}>See all apps</a>.
+            {me.is_operator ? 'No app with the ID ' : 'You don’t publish an app with the ID '}
+            <code>{appId}</code>
+            {me.is_operator ? ' is registered' : ''}. <a href={href('apps')}>See {me.is_operator ? 'all apps' : 'your apps'}</a>.
           </p>
         </Empty>
-      ) : (
+      ) : app.status === 'loading' && me.is_operator ? (
+        <Loading label="Loading app" />
+      ) : known ? (
         <ReleasesPanel appId={appId} canPreview={me.is_operator} onLive={reload} />
-      )}
+      ) : null}
     </Page>
   );
 }

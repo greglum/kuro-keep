@@ -15,7 +15,8 @@ whose writes make no progress for 60 s (a client that stopped reading) loses its
 which ends a streamed file or event body. The body limit (`request_body_bytes`, 1 MiB by
 default) also covers the fallback, so a request to an unmatched app-origin path whose
 `Content-Length` is over it gets `413`. Paged lists take `limit` (default 50, clamped to 1-200)
-and an opaque `cursor`, and answer `{items, <next>}` where `<next>` is null on the last page. The
+and an opaque `cursor`, and answer `{items, <next>}` where `<next>` is null once a page
+comes back short (a full last page still carries one, and the page after it is empty). The
 name of the next-page key differs by crate: `access` (apps, principals, grants, audit) and
 `releases` (release list) use `next_cursor`; `resources` (resources, connections, requests,
 operations, corpus grants) uses `cursor`. Not paged: `GET /admin/resources/{id}/schema` (bounded, see SQL.md), `GET /admin/usage` (one row per app, at most 200 apps),

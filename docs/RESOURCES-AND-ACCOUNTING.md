@@ -105,7 +105,9 @@ the provider until it ends or the model deadline passes, and settles with the pr
 end-of-stream usage; the request outcome still records `client_disconnect` or `slow_client`.
 A vector search or SQL query whose handler is dropped before it answers also records
 `client_disconnect` at any point after its request row commits: during the reservation, the
-query embedding or the ranking (managed search hands the row to its owner task). That drop is usually the
+query embedding or the ranking. Managed search hands the row to its owner task: a caller gone
+before dispatch records `client_disconnect`, and after dispatch the owner records the provider's
+outcome (`ok` or the error code) whether or not anyone is waiting. That drop is usually the
 client leaving; the request timeout cuts the same way, though the model and SQL timeouts sit below
 it. The embedding's ledger entry still settles on its own. Startup closes any row a hard stop left
 `started` as `process_restart`.
@@ -120,8 +122,9 @@ margin. Dispatch intent is committed before the provider call; a client that lea
 releases with no charge, and after it, only a provider's proof of no request releases without
 charge. Startup and shutdown mark every `reserved` or `dispatched` row `unresolved`. A request
 dropped after its reservation committed but before its owner task started leaves a `reserved` row
-no task will end; the hourly retention releases such rows as `released_no_charge` (reason
-`no_owner`) once older than the request and model timeouts plus a minute. A `reserved` row never
+no task will end; the hourly retention releases such rows as `released_no_charge` once older
+than the request and model timeouts plus a minute, and logs a warning with their count. They
+never became `unresolved`, so `unresolved_reason` stays null. A `reserved` row never
 committed dispatch intent, so nothing was sent: the release is exact, and the row stops counting
 against `max_concurrent` and the app's allowance. The owner
 task that dispatched an operation may still settle it once with provider-reported usage after it

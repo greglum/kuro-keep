@@ -58,18 +58,25 @@ async fn main() {
         return;
     }
     let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
-    migrate_for(&kernel.db, &kernel::MIGRATOR, &command)
+    run(kernel, &kernel::MIGRATOR, &command, &args[1..])
         .await
-        .unwrap_or_else(|e| fail(format!("migration failed: {e}")));
-    let result = match command.as_str() {
+        .unwrap_or_else(|e| fail(e));
+}
+
+/// Run `migrator` under `command`'s bound, then `command`, so the bound and the command come
+/// from the same argument.
+async fn run(kernel: Kernel, migrator: &Migrator, command: &str, args: &[String]) -> Result<(), String> {
+    migrate(&kernel.db, migrator, migration_bound(command))
+        .await
+        .map_err(|e| format!("migration failed: {e}"))?;
+    match command {
         "migrate" => {
             println!("migrations applied");
             Ok(())
         }
         "serve" => serve(kernel).await,
-        _ => cli::run(&kernel, &command, &args[1..]).await,
-    };
-    result.unwrap_or_else(|e| fail(e));
+        _ => cli::run(&kernel, command, args).await,
+    }
 }
 
 fn take_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
@@ -204,11 +211,6 @@ fn migration_bound(command: &str) -> Option<Duration> {
     (command == "serve").then_some(SERVE_MIGRATION_TIMEOUT)
 }
 
-/// Run `migrator` before `command`, with that command's bound.
-async fn migrate_for(db: &PgPool, migrator: &Migrator, command: &str) -> Result<(), String> {
-    migrate(db, migrator, migration_bound(command)).await
-}
-
 /// The session limits `migrate` sets: `bound` per statement (0 turns the statement timeout
 /// off), 30 s for lock waits, and a 1 s check for a client that went away, so a statement still
 /// running when a timed-out `serve` exits is cancelled by the server within a second instead of
@@ -257,14 +259,14 @@ async fn migrate(db: &PgPool, migrator: &Migrator, bound: Option<Duration>) -> R
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use std::{borrow::Cow, time::Duration};
+    use std::{borrow::Cow, sync::Arc, time::Duration};
 
     use sqlx::{
         Connection, PgConnection, PgPool, SqlSafeStr,
         migrate::{Migration, MigrationType, Migrator},
     };
 
-    use super::{migrate, migrate_for, migration_bound, migration_limits};
+    use super::{migrate, migration_bound, migration_limits, run};
 
     /// A migrator of one migration per statement, recorded in its own table so the real
     /// migrations' history is untouched. Locking is off: a wait on the shared advisory lock would
@@ -295,8 +297,44 @@ mod tests {
         .unwrap();
     }
 
+    /// A kernel on `db` for `run`; the config is never read before the migrations end. Each call
+    /// writes its own directory, so test runs from other worktrees cannot rewrite the file
+    /// while this one loads it.
+    fn kernel_on(db: &PgPool) -> kernel::Kernel {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mw-server-migration-bound-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = format!(
+            r#"
+            listen = "127.0.0.1:0"
+            database_url = "env:MW_TEST_UNUSED"
+            artifacts_dir = "{dir}/artifacts"
+            staging_dir = "{dir}/staging"
+            console_dir = "{dir}"
+            connection_secrets_dir = "{dir}"
+            dev_insecure_cookies = true
+            [oidc]
+            issuer = "http://127.0.0.1:9"
+            client_id = "middleware-test"
+            [[origins]]
+            host = "console.localhost"
+            kind = "management"
+            public_url = "http://console.localhost"
+            "#,
+            dir = dir.display(),
+        );
+        let path = dir.join("middleware.toml");
+        std::fs::write(&path, toml).unwrap();
+        kernel::Kernel {
+            config: Arc::new(kernel::Config::load(&path).unwrap()),
+            db: db.clone(),
+        }
+    }
+
     /// The bound ends a run that outlasts it, though each statement stays inside the statement
-    /// timeout; `serve` runs its migrations under the 75 s bound and `migrate` under none.
+    /// timeout; `serve` runs its migrations under the 75 s bound (its check fails the run, so
+    /// it never starts serving) and `migrate` under none.
     #[tokio::test]
     async fn a_bounded_migration_run_stops_at_its_bound() {
         let url = std::env::var("MW_TEST_DATABASE_URL")
@@ -318,11 +356,18 @@ mod tests {
         let serve = migrator(
             "_mw_test_bound_serve",
             &[
-                "DO $$ BEGIN IF current_setting('statement_timeout')::interval <> interval '75 seconds' \
-               THEN RAISE EXCEPTION 'serve ran its migrations unbounded'; END IF; END $$",
+                "DO $$ BEGIN IF current_setting('statement_timeout')::interval = interval '75 seconds' \
+               THEN RAISE EXCEPTION 'bounded as serve'; END IF; END $$",
             ],
         );
-        assert_eq!(migrate_for(&db, &serve, "serve").await, Ok(()));
+        // Unbounded, the check passes and `serve` starts: the timeout then fails the test.
+        let served = tokio::time::timeout(Duration::from_secs(10), run(kernel_on(&db), &serve, "serve", &[]))
+            .await
+            .expect("serve ran its migrations unbounded");
+        assert!(
+            served.as_ref().is_err_and(|e| e.contains("bounded as serve")),
+            "{served:?}"
+        );
         let unbounded = migrator(
             "_mw_test_bound_migrate",
             &[
@@ -330,7 +375,7 @@ mod tests {
                THEN RAISE EXCEPTION 'migrate ran its migrations bounded'; END IF; END $$",
             ],
         );
-        assert_eq!(migrate_for(&db, &unbounded, "migrate").await, Ok(()));
+        assert_eq!(run(kernel_on(&db), &unbounded, "migrate", &[]).await, Ok(()));
         // The timed-out connection may still be in the pool mid-statement.
         db.close().await;
         drop_tables(&url).await;

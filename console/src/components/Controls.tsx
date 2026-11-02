@@ -6,7 +6,18 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import { ago, isoOf, when } from '../lib/format.ts';
 
-export function CopyButton({ text, label, small = true }: { text: string; label: string; small?: boolean }) {
+/** `detail` is added to the button's name for screen readers, to tell several copy buttons apart. */
+export function CopyButton({
+  text,
+  label,
+  detail,
+  small = true,
+}: {
+  text: string;
+  label: string;
+  detail?: string;
+  small?: boolean;
+}) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   useEffect(() => {
     if (state === 'idle') return;
@@ -26,6 +37,7 @@ export function CopyButton({ text, label, small = true }: { text: string; label:
         }
       >
         {state === 'copied' ? 'Copied' : label}
+        {detail && <span class="visually-hidden"> {detail}</span>}
       </button>
       <span class="visually-hidden" role="status">
         {state === 'copied' ? 'Copied to the clipboard' : state === 'failed' ? 'The browser blocked the clipboard' : ''}

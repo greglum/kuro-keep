@@ -3,10 +3,10 @@
  * unavailable and success read the same everywhere.
  */
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { fieldName, saveReturnHash, signInHref, type ApiError } from '../lib/api.ts';
 import type { ActionState, Load } from '../lib/hooks.ts';
-import { errorStep, isFieldConflict, showsMessage, stepAction } from './errorStep.ts';
+import { errorStep, isAlert, isFieldConflict, showsMessage, stepAction } from './errorStep.ts';
 
 export function RequestId({ id }: { id: string | null | undefined }) {
   if (!id) return null;
@@ -119,9 +119,6 @@ function nextStep(error: ApiError, retry?: () => void) {
   return <p>{action.text}</p>;
 }
 
-/** Validation and conflict read as warnings; everything else is an error announced as an alert. */
-const isAlert = (error: ApiError) => error.kind !== 'validation' && error.kind !== 'conflict';
-
 export function ErrorNotice({ error, retry }: { error: ApiError; retry?: () => void }) {
   const tone = isAlert(error) ? 'error' : 'warn';
   const ownTitle = isFieldConflict(error);
@@ -146,20 +143,41 @@ export function ErrorNotice({ error, retry }: { error: ApiError; retry?: () => v
   );
 }
 
-/** Render a loaded value, or its loading or error state. */
+/**
+ * Render a loaded value, or its loading or error state. Outside a section, "Try again" can only park
+ * focus on the h1 while the content reloads; `retryFocus` names the element (a heading with
+ * tabindex -1, or a control) that takes focus once a retried load arrives.
+ */
 export function Show<T>({
   load,
   label,
   retry,
+  retryFocus,
   children,
 }: {
   load: Load<T>;
   label?: string;
   retry?: () => void;
+  retryFocus?: string;
   children: (data: T, requestId: string) => ComponentChildren;
 }) {
+  const [retried, setRetried] = useState(false);
+  useEffect(() => {
+    // Only success moves focus. A second failure leaves it on the h1; its alert announces itself.
+    if (load.status !== 'ok' || !retried) return;
+    setRetried(false);
+    if (retryFocus) document.getElementById(retryFocus)?.focus();
+  }, [load.status, retried, retryFocus]);
   if (load.status === 'loading') return <Loading {...(label ? { label } : {})} />;
-  if (load.status === 'error') return <ErrorNotice error={load.error} {...(retry ? { retry } : {})} />;
+  if (load.status === 'error') {
+    const again = retry
+      ? () => {
+          setRetried(true);
+          retry();
+        }
+      : undefined;
+    return <ErrorNotice error={load.error} {...(again ? { retry: again } : {})} />;
+  }
   return <>{children(load.data, load.requestId)}</>;
 }
 

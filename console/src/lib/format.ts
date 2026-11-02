@@ -62,6 +62,15 @@ export function short(id: string | null | undefined): string {
   return id.length > 12 ? `${id.slice(0, 8)}…` : id;
 }
 
+/**
+ * The end of an ID, for telling rows apart. Request IDs are UUID v7, whose start is a timestamp:
+ * requests in the same minute share it, so `short` would show them the same. The end is random.
+ */
+export function tail(id: string | null | undefined): string {
+  if (!id) return '';
+  return id.length > 12 ? `…${id.slice(-8)}` : id;
+}
+
 /** Billing states in words. */
 export function billing(state: string | null | undefined): string {
   switch (state) {
