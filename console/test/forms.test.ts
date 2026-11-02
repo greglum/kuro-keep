@@ -55,6 +55,12 @@ test('connection edit sends only the changed fields', () => {
   // A new auth kind keeps the stored reference when the secret field is blank.
   assert.deepEqual(patchBody(c, spec, form(same), 'api_key'), { auth: { kind: 'api_key', secret: 'env:MW_CONN_OLD' } });
   assert.match(String(patchBody(c, spec, form({ ...same, secret: 'plain' }), 'bearer')), /needs a reference/);
+  // A new header name alone is a change: it is sent with the stored reference.
+  const keyed = { ...(c as object), auth: { kind: 'api_key_header', header: 'x-old', secret: { ref: 'env:MW_CONN_OLD', set: true } } } as never;
+  assert.equal(patchBody(keyed, spec, form({ ...same, header: 'x-old' }), 'api_key_header'), 'Nothing to save: no field changed.');
+  assert.deepEqual(patchBody(keyed, spec, form({ ...same, header: 'x-new' }), 'api_key_header'), {
+    auth: { kind: 'api_key_header', secret: 'env:MW_CONN_OLD', header: 'x-new' },
+  });
 });
 
 test('resource settings must be an object with a database or store reference', () => {

@@ -1,4 +1,5 @@
-"""Checks h-j: AC14 preview isolation, AC12 accessibility and layout, AC15 console at a subpath.
+"""Checks h-k: AC14 preview isolation, AC12 accessibility and layout, AC15 console at a subpath, and
+the console forms journey.
 HTTP-level checks run here; browser work runs in browser.mjs (chrome-headless-shell).
 """
 
@@ -8,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -337,4 +339,64 @@ def ac15(st: State) -> dict[str, Any]:
         )
     finally:
         compose("rm", "-sf", "middleware-subpath", profile=True, check=False)
+    return ev
+
+
+def _form_problems(b: dict, server: dict) -> list[str]:
+    dup, table = b.get("duplicate") or {}, b.get("grantsTable") or {}
+    problems = []
+    if dup.get("ariaInvalid") != "true" or not dup.get("focused"):
+        problems.append(f"duplicate ID not marked or focused: {dup}")
+    if "conn-new-id-error" not in (dup.get("describedBy") or []):
+        problems.append(f"ID field not described by its error: {dup.get('describedBy')}")
+    if "already exists" not in (dup.get("errorText") or ""):
+        problems.append(f"duplicate error text {dup.get('errorText')!r}")
+    if dup.get("errorColor") != dup.get("borderColor"):
+        problems.append(f"error {dup.get('errorColor')} and invalid border {dup.get('borderColor')} differ")
+    if (table.get("overflowPx") or 0) > 0 or table.get("removeOutside"):
+        problems.append(f"Grants table does not fit at 1280: {table}")
+    if not (server["connection"] and server["resource"]):
+        problems.append(f"server state {server}")
+    if server["grants_left"] or not b.get("removeGone"):
+        problems.append(f"grant not removed: {server['grants_left']} left")
+    if b.get("pageErrors"):
+        problems.append(f"page errors {b['pageErrors'][:2]}")
+    return problems
+
+
+def forms(st: State) -> dict[str, Any]:
+    """The console's forms in the browser: connection, duplicate ID inline, model resource, grant."""
+    o, ev = op(st), st["_ev"]
+    run = format(int(time.time()), "x")
+    conn, res = f"e2e-conn-{run}", f"e2e-model-{run}"
+    # One unbroken 200-character name, the longest the server takes: the Grants table must wrap it.
+    name = (f"journey-{res}-" + "long" * 50)[:200]
+    grant = {"type": "app_resource", "app_id": PORTFOLIO_APP, "resource_id": res, "operation": "model.generate"}
+    try:
+        b = browser(
+            {
+                "task": "forms",
+                "console": CONSOLE,
+                "cookies": cookies_for(o),
+                "connection": conn,
+                "resource": res,
+                "resourceName": name,
+                "app": PORTFOLIO_APP,
+                "baseUrl": "http://127.0.0.1:9091/v1",
+            }
+        )
+        ev["browser"] = b
+        conns = {c["id"] for c in o.get("/admin/connections?limit=200").json["items"]}
+        model = next((r for r in o.get("/admin/resources?limit=200").json["items"] if r["id"] == res), None)
+        left = o.get(f"/admin/grants?type=app_resource&resource_id={res}").json["items"]
+        ev["server"] = {"connection": conn in conns, "resource": model is not None, "grants_left": len(left)}
+        problems = _form_problems(b, ev["server"])
+        expect(not problems, "; ".join(problems))
+    finally:
+        # Reruns use fresh IDs, and disabled leftovers take no new work. 404 where a step never ran.
+        ev["cleanup"] = {
+            "grant": o.call("DELETE", "/admin/grants", grant).status,
+            "resource": o.call("PATCH", f"/admin/resources/{res}", {"enabled": False}).status,
+            "connection": o.call("PATCH", f"/admin/connections/{conn}", {"enabled": False}).status,
+        }
     return ev

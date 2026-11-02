@@ -34,6 +34,9 @@ async fn ac01_independent_activation_pinning_rollback_and_platform_paths() {
         let r = e.upload(app, site(app, rel)).await;
         assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     }
+    // Placed files are read-only, nested ones included.
+    let clip = e.kernel.config.artifacts_dir.join(&a).join("r1/media/clip.bin");
+    assert!(std::fs::metadata(clip).unwrap().permissions().readonly());
     assert_eq!(e.activate(&a, "r1", 0).await.status, StatusCode::OK);
     assert_eq!(e.activate(&b, "b1", 0).await.status, StatusCode::OK);
     assert_eq!(e.get(&ha, "/").await.body, "<html>r1</html>");
@@ -427,32 +430,6 @@ async fn uploads_run_one_at_a_time() {
     assert_eq!(busy.json()["error"]["code"], "overloaded");
     drop(held);
     assert_eq!(e.upload(&app, site(&app, "v1")).await.status, StatusCode::CREATED);
-}
-
-#[tokio::test]
-async fn prune_removes_files_of_long_retired_releases_only() {
-    let app = unique("t");
-    let e = env(&[(&app, "public")]).await;
-    for rel in ["old", "recent", "live"] {
-        assert_eq!(e.upload(&app, site(&app, rel)).await.status, StatusCode::CREATED);
-    }
-    assert_eq!(e.activate(&app, "live", 0).await.status, StatusCode::OK);
-    for rel in ["old", "recent"] {
-        assert_eq!(e.retire(&app, rel).await.status, StatusCode::OK);
-    }
-    sqlx::query(
-        "UPDATE releases SET retired_at = now() - interval '31 days' WHERE app_id = $1 AND release_id = 'old'",
-    )
-    .bind(&app)
-    .execute(&e.kernel.db)
-    .await
-    .unwrap();
-    releases::prune(&e.kernel).await;
-    let dir = e.kernel.config.artifacts_dir.join(&app);
-    assert!(!dir.join("old").exists());
-    assert!(dir.join("recent/index.html").exists());
-    assert!(dir.join("live/index.html").exists());
-    assert_eq!(e.get(&app_host(&app), "/").await.body, "<html>live</html>");
 }
 
 #[tokio::test]

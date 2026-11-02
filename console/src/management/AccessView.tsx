@@ -107,6 +107,7 @@ function People() {
                   },
                   {
                     label: 'Identity',
+                    wrap: true,
                     cell: (p) => (
                       <>
                         <code>{p.subject}</code> <span class="dim">at {p.issuer}</span>

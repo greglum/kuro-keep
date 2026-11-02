@@ -6,8 +6,9 @@
 //! Cancellation: if the handler is dropped (client gone), hits its deadline or truncates, the
 //! connection is closed instead of returned to the pool and `pg_cancel_backend` is sent for its
 //! backend pid over its own short-lived connection (not the pool, which may be full), so the
-//! server-side statement stops. `statement_timeout` is the backstop if the cancel cannot be
-//! delivered.
+//! server-side statement stops. The cancel, connect included, gets `CANCEL_TIMEOUT`, so an
+//! unreachable server cannot pile up cancel tasks. `statement_timeout` is the backstop if the
+//! cancel cannot be delivered.
 
 use futures::StreamExt;
 use kernel::{ApiError, ApiResult, Code};
@@ -18,6 +19,9 @@ use tokio::time::{Duration, Instant, timeout_at};
 
 use super::{Bound, Limits, Output, bind_params, timed_out};
 use crate::config::SqlOperation;
+
+/// Longest a cancel may take, connect included, before it is abandoned.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Closes the connection and cancels its backend unless the statement finished cleanly.
 struct Guard {
@@ -37,7 +41,7 @@ impl Drop for Guard {
         }
         let (opts, pid) = (self.pool.connect_options(), self.pid);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
+            rt.spawn(tokio::time::timeout(CANCEL_TIMEOUT, async move {
                 if let Ok(mut c) = <sqlx::PgConnection as sqlx::Connection>::connect_with(&opts).await {
                     let _ = sqlx::query("SELECT pg_cancel_backend($1)")
                         .bind(pid)
@@ -45,7 +49,7 @@ impl Drop for Guard {
                         .await;
                     let _ = sqlx::Connection::close(c).await;
                 }
-            });
+            }));
         }
     }
 }

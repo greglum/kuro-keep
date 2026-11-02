@@ -71,8 +71,15 @@ impl fmt::Debug for Secret {
 #[error("secret reference {0:?} is unavailable")]
 pub struct SecretUnavailable(pub SecretRef);
 
-/// The largest secret file read. A database URL or client secret is far smaller.
+/// The largest secret file read, here and for connection credentials. A database URL or
+/// client secret is far smaller.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024;
+
+/// A read value with its trailing line ending removed, or `None` when nothing is left. Every
+/// secret reader (here and `resources::connection::secrets`) uses this one rule.
+pub fn trimmed(value: &str) -> Option<&str> {
+    Some(value.trim_end_matches(['\n', '\r'])).filter(|v| !v.is_empty())
+}
 
 /// A regular file of at most `MAX_FILE_BYTES`, checked before opening and again on the open
 /// handle, so `/dev/zero`, a FIFO or a directory is refused rather than read without end or
@@ -101,9 +108,9 @@ impl SecretRef {
             Self::File(p) => read_small_file(p),
         };
         value
-            .map(|v| v.trim_end_matches(['\n', '\r']).to_owned())
-            .filter(|v| !v.is_empty())
-            .map(Secret)
+            .as_deref()
+            .and_then(trimmed)
+            .map(|v| Secret(v.to_owned()))
             .ok_or_else(|| SecretUnavailable(self.clone()))
     }
 

@@ -1,8 +1,8 @@
 //! Release staging, shared by `POST /api/v1/admin/apps/{app}/releases` and the
 //! `middleware release-stage` CLI: take the archive (streamed to staging and counted against
 //! `upload_compressed_bytes`, or a local file checked against the same limit), extract and verify
-//! it off the async runtime, claim the release id, rename into `artifacts/<app>/<release>/`, make
-//! files read-only, then mark it validated. Extraction runs one upload at a time. Every
+//! it off the async runtime, claim the release id, make files read-only, rename into
+//! `artifacts/<app>/<release>/`, then mark it validated. Extraction runs one upload at a time. Every
 //! rejection records a `rejected` row with a safe reason; the active release never changes.
 
 use std::{
@@ -343,7 +343,7 @@ async fn stage(
     actor: Actor,
 ) -> Result<(String, String, Extracted), Failure> {
     let limits = &k.config.limits;
-    tokio::fs::create_dir(staging).await.map_err(ApiError::internal)?;
+    tokio::fs::create_dir(staging).await.map_err(staging_failed)?;
     let (src, dst, app_owned) = (archive_path.to_path_buf(), staging.to_path_buf(), app.to_owned());
     let lim = archive::Limits {
         max_files: limits.upload_max_files,
@@ -391,17 +391,19 @@ async fn stage(
         }
         Err(e) => return Err(e.into()),
     }
+    // Files go read-only while still in staging, so the rename is the last filesystem step: a
+    // failure before it leaves nothing under `artifacts/` (the caller removes staging).
     let target = db::release_dir(k, app, &release);
     let placed = async {
+        let s = staging.to_path_buf();
+        tokio::task::spawn_blocking(move || archive::make_read_only(&s))
+            .await
+            .map_err(std::io::Error::other)??;
         tokio::fs::create_dir_all(target.parent().unwrap_or(&k.config.artifacts_dir)).await?;
         if tokio::fs::try_exists(&target).await? {
             return Err(std::io::Error::other("artifact directory already exists"));
         }
-        tokio::fs::rename(staging, &target).await?;
-        let t = target.clone();
-        tokio::task::spawn_blocking(move || archive::make_read_only(&t))
-            .await
-            .map_err(std::io::Error::other)?
+        tokio::fs::rename(staging, &target).await
     }
     .await;
     if let Err(e) = placed {
@@ -411,11 +413,20 @@ async fn stage(
             .bind("the release could not be stored")
             .execute(&k.db)
             .await?;
-        return Err(Failure::Internal(ApiError::new(Code::Internal)));
+        return Err(staging_failed(e));
     }
-    sqlx::query("UPDATE releases SET state = 'validated', validated_at = now() WHERE upload_id = $1")
-        .bind(upload_id)
-        .execute(&k.db)
-        .await?;
+    let validated =
+        sqlx::query("UPDATE releases SET state = 'validated', validated_at = now() WHERE upload_id = $1")
+            .bind(upload_id)
+            .execute(&k.db)
+            .await;
+    if let Err(e) = validated {
+        // The row stays `staged` and a restart rejects it; without its directory the id can be
+        // uploaded again.
+        if let Err(rm) = tokio::fs::remove_dir_all(&target).await {
+            tracing::error!(error = %rm, app, release, "cannot remove an unvalidated release directory");
+        }
+        return Err(e.into());
+    }
     Ok((release, digest, extracted))
 }

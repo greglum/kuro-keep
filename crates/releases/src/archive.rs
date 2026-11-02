@@ -393,6 +393,12 @@ mod tests {
         let got = extract(&archive, &dest, "app", &limits);
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(got, Err(ExtractError::Write(_))));
+        // A full disk during extraction is `storage_pressure`, as for the staging file.
+        let full = ExtractError::Write(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert!(matches!(
+            full.into_failure(None, "d"),
+            crate::upload::Failure::Internal(e) if e.code == kernel::Code::StoragePressure
+        ));
     }
 
     #[test]

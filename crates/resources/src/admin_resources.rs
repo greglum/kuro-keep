@@ -132,9 +132,7 @@ pub async fn create(
             return Err(kernel::id::invalid_id());
         }
         let cfg = ResourceConfig::parse(&b.kind, b.config.clone())?;
-        if b.display_name.trim().is_empty() || b.display_name.len() > 200 {
-            return Err(ApiError::validation("display_name is required"));
-        }
+        kernel::id::check_display_name(&b.display_name)?;
         let mut tx = db.begin().await?;
         check_connection(&state, &mut tx, &cfg).await?;
         let inserted = sqlx::query(
@@ -190,11 +188,8 @@ pub async fn patch(
     let actor = op.principal.id;
     let db = &state.kernel.db;
     let result = async {
-        if b.display_name
-            .as_ref()
-            .is_some_and(|n| n.trim().is_empty() || n.len() > 200)
-        {
-            return Err(ApiError::validation("display_name must be 1-200 characters"));
+        if let Some(n) = &b.display_name {
+            kernel::id::check_display_name(n)?;
         }
         let mut tx = db.begin().await?;
         let row: Option<(bool, String)> = sqlx::query_as(

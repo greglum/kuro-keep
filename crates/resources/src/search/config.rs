@@ -7,7 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::filter::{Kind, Term};
-use crate::config::{VectorConfig, is_connection_id, is_ident};
+use crate::config::{VectorConfig, is_ident};
+use kernel::id::is_valid_id;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,7 +167,7 @@ pub fn check(c: &VectorConfig) -> Result<(), String> {
             }
         }
         (None, None, Some(id)) => {
-            if !is_connection_id(id) {
+            if !is_valid_id(id) {
                 return Err("connection must be a connection id".into());
             }
             if c.corpora.is_empty() || c.corpora.len() > MAX_CORPORA {
@@ -208,10 +209,7 @@ fn check_corpus(c: &StoreCorpus) -> Result<(), String> {
     {
         return Err("embedding_model, model_version and a dimension of 1-16000 are required".into());
     }
-    if c.embedding_resource
-        .as_ref()
-        .is_some_and(|r| !is_connection_id(r))
-    {
+    if c.embedding_resource.as_ref().is_some_and(|r| !is_valid_id(r)) {
         return Err("embedding_resource must be a resource id".into());
     }
     if let Visibility::Field { public, .. } = &c.visibility

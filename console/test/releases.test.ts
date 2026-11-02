@@ -13,6 +13,16 @@ test('activeOf and isRollback compare against the live release', () => {
   assert.equal(isRollback(list(null, rel('1.0', 10)), rel('1.0', 10)), false);
 });
 
+test('uploads in the same second fall back to the server order, newest first', () => {
+  const name = (r: unknown) => (r as { release: string } | null)?.release ?? null;
+  // A rejected re-upload of the live ID is newer but is not the live upload.
+  const l = list('2.0', rel('3.0', 20), rel('2.0', 20, 'rejected'), rel('2.0', 20), rel('1.0', 20));
+  assert.equal((activeOf(l) as { state: string } | undefined)?.state, 'validated');
+  assert.equal(isRollback(l, rel('1.0', 20)), true);
+  assert.equal(isRollback(l, rel('3.0', 20)), false);
+  assert.equal(name(readyRelease(l)), '3.0');
+});
+
 test('readyRelease is the newest validated release newer than the live one', () => {
   const name = (r: unknown) => (r as { release: string } | null)?.release ?? null;
   assert.equal(name(readyRelease(list(null, rel('1.0', 10), rel('2.0', 20)))), '2.0');

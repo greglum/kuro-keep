@@ -1,41 +1,61 @@
-//! Response headers on app and preview origins. An app's `header_policy` is operator
-//! configuration: a flat JSON object of header name to string value, e.g.
-//! `{"content-security-policy": "default-src 'self'", "x-frame-options": "DENY"}`.
-//! Headers this crate owns for correctness or session safety cannot be overridden by it. The
-//! server adds a baseline (`nosniff`, a referrer policy, `frame-ancestors 'none'`) to every
-//! app-origin response where this policy sets none (server/src/management_headers.rs).
+//! Response headers on app and preview origins, and the one owner of the app header policy.
+//!
+//! An app's `header_policy` is operator configuration: a flat JSON object of header name to
+//! string value, e.g. `{"content-security-policy": "default-src 'self'", "x-frame-options":
+//! "DENY"}`. The admin API stores only names in [`ALLOWED`] ([`check_policy`]), and serving
+//! applies only those names, so headers this crate owns for correctness or session safety
+//! (`set-cookie`, `cache-control`, `x-mw-*`, CORS) can never be set by it. Every app-origin
+//! response also gets [`app_baseline`] where the policy sets none (server/src/management_headers.rs).
 
 use axum::{
     http::{HeaderMap, HeaderName, HeaderValue},
     response::Response,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-const RESERVED: &[&str] = &[
-    "set-cookie",
-    "content-type",
-    "content-length",
-    "content-range",
-    "content-encoding",
-    "transfer-encoding",
-    "etag",
-    "location",
-    "cache-control",
-    "accept-ranges",
-    "connection",
+/// Response headers an operator may set on an app. Anything else is refused on save and
+/// skipped on serving.
+pub const ALLOWED: [&str; 8] = [
+    "x-content-type-options",
+    "content-security-policy",
+    "strict-transport-security",
+    "x-frame-options",
+    "referrer-policy",
+    "permissions-policy",
+    "cross-origin-opener-policy",
+    "cross-origin-resource-policy",
 ];
 
-pub fn policy_header_allowed(name: &str) -> bool {
-    !RESERVED.contains(&name) && !name.starts_with("x-mw-") && !name.starts_with("access-control-")
+/// Longest value an app's `header_policy` may set (release manifests bound theirs separately).
+pub const MAX_VALUE: usize = 4096;
+
+/// Header names must be allowed and lowercase; values printable ASCII and bounded. The error
+/// is a short operator-facing message.
+pub fn check_policy(policy: &Map<String, Value>) -> Result<(), String> {
+    for (name, value) in policy {
+        if !ALLOWED.contains(&name.as_str()) {
+            return Err(format!("header {name:?} is not allowed in header_policy"));
+        }
+        let Some(v) = value.as_str() else {
+            return Err(format!("header {name} must be a string"));
+        };
+        if v.is_empty() || v.len() > MAX_VALUE || !v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            return Err(format!(
+                "header {name} must be 1 to {MAX_VALUE} printable ASCII characters"
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// Apply the policy to a response, skipping invalid or reserved entries. A header the serving
-/// code already set (the manifest's `cross-origin-resource-policy` exception) is kept.
+/// Apply the policy to a response, skipping entries outside [`ALLOWED`] or with invalid
+/// values. A header the serving code already set (the manifest's
+/// `cross-origin-resource-policy` exception) is kept.
 pub fn apply_policy(headers: &mut HeaderMap, policy: &Value) {
     let Some(map) = policy.as_object() else { return };
     for (k, v) in map {
         let name = k.to_ascii_lowercase();
-        if !policy_header_allowed(&name) {
+        if !ALLOWED.contains(&name.as_str()) {
             continue;
         }
         let (Ok(n), Some(Ok(val))) = (
@@ -47,6 +67,28 @@ pub fn apply_policy(headers: &mut HeaderMap, policy: &Value) {
         if !headers.contains_key(&n) {
             headers.insert(n, val);
         }
+    }
+}
+
+/// App-origin baseline. Nothing frames an app origin by design (the console frames only the
+/// preview origin), so framing is refused unless the operator's `header_policy` says otherwise.
+/// It sets no other CSP directive: an app's content policy belongs to its operator. Every name
+/// is in [`ALLOWED`], so the operator can replace each one.
+const APP_BASELINE: [(&str, &str); 3] = [
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "strict-origin-when-cross-origin"),
+    ("content-security-policy", "frame-ancestors 'none'"),
+];
+
+/// Add the app baseline where the response has no value of its own. An operator CSP or
+/// `x-frame-options` already decides framing, so the baseline CSP is left out then.
+pub fn app_baseline(h: &mut HeaderMap) {
+    let framing_set = h.contains_key("content-security-policy") || h.contains_key("x-frame-options");
+    for (name, value) in APP_BASELINE {
+        if name == "content-security-policy" && framing_set {
+            continue;
+        }
+        h.entry(name).or_insert(HeaderValue::from_static(value));
     }
 }
 
@@ -88,4 +130,31 @@ pub fn preview_policy(response: &mut Response, management_url: &str, top_level: 
     set(response, "x-content-type-options", "nosniff");
     // The sandboxed document has an opaque origin, which `same-site` would block.
     set(response, "cross-origin-resource-policy", "cross-origin");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_baseline_is_replaceable_and_owned_headers_are_never_applied() {
+        for (name, _) in APP_BASELINE {
+            assert!(ALLOWED.contains(&name), "{name}");
+        }
+        let mut h = HeaderMap::new();
+        h.insert("cache-control", HeaderValue::from_static("no-cache"));
+        let policy = json!({
+            "Set-Cookie": "a=b",
+            "cache-control": "public",
+            "x-mw-release": "x@y",
+            "access-control-allow-origin": "*",
+            "X-Frame-Options": "DENY",
+        });
+        apply_policy(&mut h, &policy);
+        assert_eq!(h.len(), 2, "{h:?}");
+        assert_eq!(h["cache-control"], "no-cache");
+        assert_eq!(h["x-frame-options"], "DENY");
+        assert!(check_policy(policy.as_object().expect("object")).is_err());
+    }
 }

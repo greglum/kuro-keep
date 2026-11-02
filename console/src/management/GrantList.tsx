@@ -1,7 +1,7 @@
 /**
  * Every grant in one list, as sentences: who can do what. Grants come from `/admin/grants` (four
- * types, every page) and `/admin/corpus-grants` (one list of at most 1,000 rows); removal sends back
- * the fields that identify the row.
+ * types) and `/admin/corpus-grants`, every page of each; removal sends back the fields that identify
+ * the row.
  */
 import { useEffect, useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
@@ -49,9 +49,6 @@ const KINDS: { id: Kind | 'all'; label: string }[] = [
 
 const TYPES: GrantType[] = ['user_app', 'app_resource', 'user_resource', 'publisher'];
 
-/** `/admin/corpus-grants` is not paged; it answers at most this many rows. */
-const CORPUS_LIMIT = 1000;
-
 export function GrantList({ options, version }: { options: Options; version: number }) {
   const [list, reload] = useLoad('grant-list', async (signal) => {
     const [grants, corpus] = await Promise.all([
@@ -63,12 +60,12 @@ export function GrantList({ options, version }: { options: Options; version: num
           })),
         ),
       ),
-      request<{ items: CorpusRow[] }>('/admin/corpus-grants', { signal }).then((r) => r.data.items),
+      requestAll<CorpusRow>('/admin/corpus-grants', { signal }).then((r) => r.data),
     ]);
     const data = {
       grants: grants.flatMap((g) => g.items),
-      corpus,
-      partial: grants.some((g) => g.truncated) || corpus.length >= CORPUS_LIMIT,
+      corpus: corpus.items,
+      partial: grants.some((g) => g.truncated) || corpus.truncated,
     };
     return { data, requestId: '' };
   });
@@ -177,8 +174,7 @@ export function GrantList({ options, version }: { options: Options; version: num
               </div>
               {data.partial && (
                 <p class="notice notice-warn">
-                  Not every grant is shown: the server lists at most {CORPUS_LIMIT.toLocaleString()} corpus grants, and the
-                  console reads at most 10,000 grants of each kind.
+                  Not every grant is shown: the console reads at most 10,000 grants of each kind.
                 </p>
               )}
               {remove.status === 'ok' && (
@@ -204,7 +200,7 @@ export function GrantList({ options, version }: { options: Options; version: num
                         </>
                       ),
                     },
-                    { label: 'Can', cell: (r) => r.can },
+                    { label: 'Can', wrap: true, cell: (r) => r.can },
                     { label: 'Since', cell: (r) => (r.at ? <Time value={r.at} /> : <span class="dim">Unknown</span>) },
                     {
                       label: 'Remove',

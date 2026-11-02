@@ -1,5 +1,6 @@
 //! The one id form shared by apps, connections and resources: `^[a-z][a-z0-9-]{1,39}$`.
-//! The migrations' `CHECK` constraints hold the same rule in SQL.
+//! The migrations' `CHECK` constraints hold the same rule in SQL. The display names those
+//! records carry share one rule too ([`check_display_name`]).
 
 use crate::{ApiError, Code};
 
@@ -28,9 +29,43 @@ pub fn id_taken(what: &str, id: &str) -> ApiError {
         .fix("Choose another ID.")
 }
 
+/// Longest display name, in characters. The columns are plain `text`; the console's
+/// connection form holds the same limit.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 200;
+
+/// The refusal text for a display name that breaks the rule.
+pub const DISPLAY_NAME_RULE: &str = "display_name must be 1-200 characters, with no control characters";
+
+/// Not blank, at most `MAX_DISPLAY_NAME_CHARS` characters, no control characters. Apps,
+/// connections and resources all check names with this.
+pub fn is_valid_display_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.chars().count() <= MAX_DISPLAY_NAME_CHARS
+        && !name.chars().any(char::is_control)
+}
+
+/// `Ok` for a valid display name, else a refusal pointing at the body's `/display_name`.
+pub fn check_display_name(name: &str) -> Result<(), ApiError> {
+    if is_valid_display_name(name) {
+        Ok(())
+    } else {
+        Err(ApiError::validation(DISPLAY_NAME_RULE).field("/display_name"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_valid_id;
+    use super::{MAX_DISPLAY_NAME_CHARS, is_valid_display_name, is_valid_id};
+
+    #[test]
+    fn display_names_count_characters_and_refuse_control_characters() {
+        let longest = "é".repeat(MAX_DISPLAY_NAME_CHARS);
+        assert!(is_valid_display_name(&longest), "200 two-byte characters fit");
+        assert!(is_valid_display_name("Facts store"));
+        for bad in ["", "   ", "a\nb", "tab\there", &format!("{longest}x")] {
+            assert!(!is_valid_display_name(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn the_id_rule_matches_the_sql_check() {

@@ -27,14 +27,28 @@ export async function loadReleases(appId: string, signal: AbortSignal): Promise<
   return { data: { ...first, items: all.data.items }, requestId: all.requestId };
 }
 
+/** The live release's own upload: a rejected re-upload can carry the same release ID. */
 export function activeOf(list: ReleaseList): Release | undefined {
-  return list.items.find((r) => r.release === list.active_release);
+  return list.items.find((r) => r.release === list.active_release && r.state === 'validated');
+}
+
+/**
+ * Whether upload `a` came after upload `b`. Times are whole seconds, so two uploads in the same
+ * second tie; the server lists newest first, so the list order breaks the tie.
+ */
+function newer(list: ReleaseList, a: Release, b: Release): boolean {
+  const at = a.created_at ?? 0;
+  const bt = b.created_at ?? 0;
+  if (at !== bt) return at > bt;
+  const ia = list.items.findIndex((x) => x.upload_id === a.upload_id);
+  const ib = list.items.findIndex((x) => x.upload_id === b.upload_id);
+  return ia >= 0 && ib >= 0 && ia < ib;
 }
 
 /** Older than the active release: activating it is a rollback. */
 export function isRollback(list: ReleaseList, r: Release): boolean {
   const active = activeOf(list);
-  return Boolean(active?.created_at && r.created_at && r.created_at < active.created_at);
+  return Boolean(active?.created_at && r.created_at && newer(list, active, r));
 }
 
 /** The newest validated release that is newer than the live one: the next thing to publish. */
@@ -42,8 +56,8 @@ export function readyRelease(list: ReleaseList): Release | null {
   const active = activeOf(list);
   return list.items
     .filter((r) => r.state === 'validated' && r.release && r.release !== list.active_release)
-    .filter((r) => !active?.created_at || (r.created_at ?? 0) > active.created_at)
-    .reduce<Release | null>((best, r) => (!best || (r.created_at ?? 0) > (best.created_at ?? 0) ? r : best), null);
+    .filter((r) => !active?.created_at || newer(list, r, active))
+    .reduce<Release | null>((best, r) => (!best || newer(list, r, best) ? r : best), null);
 }
 
 /** Activation carries the version the list was read at, so two operators cannot overwrite each other. */

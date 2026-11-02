@@ -118,7 +118,8 @@
 /* States. */
 .state {
   color: var(--muted-foreground);
-  margin: 0.5rem 0;
+  /* Block margins only: a state placed straight on the sheet keeps the sheet's centring. */
+  margin-block: 0.5rem;
 }
 @keyframes breathe {
   from {
@@ -141,7 +142,7 @@
   border-radius: 1rem;
   border: 1px solid var(--border);
   background: var(--card);
-  margin: 0.75rem 0;
+  margin-block: 0.75rem;
 }
 .notice > :last-child {
   margin-bottom: 0;

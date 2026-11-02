@@ -8,6 +8,14 @@ use uuid::Uuid;
 
 use crate::AccessState;
 
+/// One optional filter as its own statement text: `present` when the caller sent it, otherwise a
+/// clause that only types the unused parameter. A shared `$n IS NULL OR ...` form lets a cached
+/// generic plan ignore the filter's index (a scan of every event for one filter's page). The
+/// same helper as `resources::admin_ledger`'s, copied: the crates share no module for it.
+fn optional(sent: bool, present: &'static str, absent: &'static str) -> &'static str {
+    if sent { present } else { absent }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct AuditQuery {
     limit: Option<i64>,
@@ -27,28 +35,30 @@ pub(crate) async fn list(
     Params(q): Params<AuditQuery>,
 ) -> ApiResult<Json<Value>> {
     let limit = page_limit(q.limit);
-    let rows: Vec<(i64, Value)> = sqlx::query_as(
+    let sql = format!(
         "SELECT id, jsonb_build_object('id', id, 'at', at, 'actor', actor_principal, 'action', action,
                 'target_kind', target_kind, 'target_id', target_id, 'outcome', outcome,
                 'request_id', request_id, 'detail', detail)
            FROM audit_events
-          WHERE ($1::bigint IS NULL OR id < $1)
-            AND ($2::text IS NULL OR action = $2)
-            AND ($3::text IS NULL OR target_kind = $3)
-            AND ($4::text IS NULL OR target_id = $4)
-            AND ($5::uuid IS NULL OR actor_principal = $5)
-            AND ($6::text IS NULL OR outcome = $6)
+          WHERE {} AND {} AND {} AND {} AND {} AND {}
           ORDER BY id DESC LIMIT $7",
-    )
-    .bind(q.cursor)
-    .bind(q.action)
-    .bind(q.target_kind)
-    .bind(q.target_id)
-    .bind(q.actor)
-    .bind(q.outcome)
-    .bind(limit)
-    .fetch_all(&st.kernel.db)
-    .await?;
+        optional(q.cursor.is_some(), "id < $1", "$1::bigint IS NULL"),
+        optional(q.action.is_some(), "action = $2", "$2::text IS NULL"),
+        optional(q.target_kind.is_some(), "target_kind = $3", "$3::text IS NULL"),
+        optional(q.target_id.is_some(), "target_id = $4", "$4::text IS NULL"),
+        optional(q.actor.is_some(), "actor_principal = $5", "$5::uuid IS NULL"),
+        optional(q.outcome.is_some(), "outcome = $6", "$6::text IS NULL"),
+    );
+    let rows: Vec<(i64, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(q.cursor)
+        .bind(q.action)
+        .bind(q.target_kind)
+        .bind(q.target_id)
+        .bind(q.actor)
+        .bind(q.outcome)
+        .bind(limit)
+        .fetch_all(&st.kernel.db)
+        .await?;
     let next = (rows.len() as i64 == limit)
         .then(|| rows.last().map(|r| r.0.to_string()))
         .flatten();

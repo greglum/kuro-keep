@@ -102,6 +102,9 @@ async fn protected_gate(
     }
 }
 
+/// The platform namespace on app origins: `/_mw` itself and everything under `/_mw/`. No
+/// route answers bare `/_mw`, but it is still reserved, so an app's files or SPA never serve it.
+/// The server's origin guard (server/src/origin_paths.rs) uses this same test.
 pub fn is_platform(path: &str) -> bool {
     path == "/_mw" || path.starts_with("/_mw/")
 }

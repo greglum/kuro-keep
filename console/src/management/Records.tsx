@@ -132,6 +132,7 @@ export function RequestsTable({ app, limit = 50, label }: { app?: string; limit?
                 },
                 {
                   label: 'App',
+                  wrap: true,
                   cell: (r) => (
                     <>
                       {r.app_id ?? <span class="dim">Console</span>}

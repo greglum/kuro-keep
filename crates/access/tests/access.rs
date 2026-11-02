@@ -294,6 +294,42 @@ async fn revoked_grant_denies_the_next_authorize() {
             .iter()
             .any(|i| i["actor"] == op_id)
     );
+
+    // Each filter keeps only matching events, and the cursor continues below the last id.
+    let event = audit.body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|i| i["detail"]["resource_id"] == resource)
+        .expect("the revocation")
+        .clone();
+    for field in ["action", "target_kind", "target_id", "actor", "outcome"] {
+        let value = event[field].as_str().expect(field);
+        let query: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(field, value)
+            .append_pair("limit", "200")
+            .finish();
+        let r = e
+            .get(&e.mgmt, &format!("/api/v1/admin/audit?{query}"), &op.cookie)
+            .await;
+        let items = r.body["items"].as_array().expect("items");
+        assert!(items.iter().any(|i| i["id"] == event["id"]), "{field}");
+        assert!(items.iter().all(|i| i[field] == event[field]), "{field}");
+        let next = e
+            .get(
+                &e.mgmt,
+                &format!("/api/v1/admin/audit?{query}&cursor={}", event["id"]),
+                &op.cookie,
+            )
+            .await;
+        let below = next.body["items"].as_array().expect("items");
+        assert!(
+            below
+                .iter()
+                .all(|i| i[field] == event[field] && i["id"].as_i64() < event["id"].as_i64()),
+            "{field}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -368,7 +404,7 @@ async fn login_needs_an_enabled_origin_and_open_flows_are_capped_per_host() {
 }
 
 #[tokio::test]
-async fn prune_removes_audit_events_past_retention_only() {
+async fn prune_removes_old_audit_events_and_sessions_only() {
     let e = env().await;
     let target = format!("prune-{}", e.suffix);
     sqlx::query(
@@ -380,7 +416,28 @@ async fn prune_removes_audit_events_past_retention_only() {
     .execute(&e.kernel.db)
     .await
     .expect("insert");
+    // Expired and long-revoked sessions go (separate statements); one revoked an hour ago stays.
+    sqlx::query(
+        "WITH p AS (INSERT INTO principals (id, issuer, subject) VALUES (gen_random_uuid(), 'prune', $1) RETURNING id)
+         INSERT INTO sessions (id, token_hash, principal_id, kind, host, csrf_token, expires_at, revoked_at)
+         SELECT gen_random_uuid(), $1 || v.host, p.id, 'management', v.host, 'c', now() + v.ttl, now() - v.revoked
+           FROM p, (VALUES ('expired', interval '-1 hour', NULL::interval),
+                           ('revoked', interval '1 hour', interval '2 days'),
+                           ('kept', interval '1 hour', interval '1 hour')) v (host, ttl, revoked)",
+    )
+    .bind(&target)
+    .execute(&e.kernel.db)
+    .await
+    .expect("insert sessions");
     access::prune(&e.kernel).await;
+    let sessions: Vec<String> = sqlx::query_scalar(
+        "SELECT s.host FROM sessions s JOIN principals p ON p.id = s.principal_id WHERE p.subject = $1",
+    )
+    .bind(&target)
+    .fetch_all(&e.kernel.db)
+    .await
+    .expect("select sessions");
+    assert_eq!(sessions, ["kept"]);
     let left: Vec<String> =
         sqlx::query_scalar("SELECT action FROM audit_events WHERE target_id = $1 ORDER BY action")
             .bind(&target)

@@ -18,7 +18,6 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    config::is_connection_id,
     connection::{self, Auth, COLUMNS, Preset, Protocol, Row, Settings, secrets},
     state::State,
 };
@@ -51,13 +50,6 @@ async fn check_secret(state: &State, auth: &Auth) -> Result<(), ApiError> {
             .map_err(ApiError::validation),
         None => Ok(()),
     }
-}
-
-fn check_name(name: &str) -> Result<(), ApiError> {
-    if name.trim().is_empty() || name.len() > 200 {
-        return Err(ApiError::validation("display_name must be 1-200 characters"));
-    }
-    Ok(())
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/connections", tag = "connections", responses((status = 200, description = "Paged connections, secrets as {ref, set}", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
@@ -121,10 +113,10 @@ pub async fn create(
     let actor = op.principal.id;
     let db = &state.kernel.db;
     let result = async {
-        if !is_connection_id(&b.id) {
+        if !kernel::id::is_valid_id(&b.id) {
             return Err(kernel::id::invalid_id());
         }
-        check_name(&b.display_name)?;
+        kernel::id::check_display_name(&b.display_name)?;
         let mut s = Settings {
             protocol: b.protocol,
             preset: b.preset,
@@ -226,7 +218,7 @@ pub async fn patch(
             return Err(ApiError::validation("a patch must change at least one field"));
         }
         if let Some(n) = &b.display_name {
-            check_name(n)?;
+            kernel::id::check_display_name(n)?;
         }
         let mut tx = db.begin().await?;
         let sql = format!("SELECT {COLUMNS} FROM connections WHERE id = $1 FOR UPDATE");

@@ -1,7 +1,7 @@
 //! Fixed security headers on every management-origin response: console files, `/api/v1` and
 //! `/auth`. App-origin responses, `/_mw/*` and refusals included, get a small baseline that the
-//! app's operator-set `header_policy` can replace; the preview origin has its own policy
-//! (releases::headers::preview_policy).
+//! app's operator-set `header_policy` can replace (`releases::headers::app_baseline`); the preview
+//! origin has its own policy (`releases::headers::preview_policy`).
 
 use std::sync::Arc;
 
@@ -61,27 +61,6 @@ pub fn policy(config: &Config) -> Result<Policy, String> {
     Ok(Arc::new(headers))
 }
 
-/// App-origin baseline. Nothing frames an app origin by design (the console frames only the
-/// preview origin), so framing is refused unless the operator's `header_policy` says otherwise.
-/// It sets no other CSP directive: an app's content policy belongs to its operator.
-const APP_BASELINE: [(&str, &str); 3] = [
-    ("x-content-type-options", "nosniff"),
-    ("referrer-policy", "strict-origin-when-cross-origin"),
-    ("content-security-policy", "frame-ancestors 'none'"),
-];
-
-/// Add the app baseline where the response has no value of its own. An operator CSP or
-/// `x-frame-options` already decides framing, so the baseline CSP is left out then.
-fn app_baseline(h: &mut HeaderMap) {
-    let framing_set = h.contains_key("content-security-policy") || h.contains_key("x-frame-options");
-    for (name, value) in APP_BASELINE {
-        if name == "content-security-policy" && framing_set {
-            continue;
-        }
-        h.entry(name).or_insert(HeaderValue::from_static(value));
-    }
-}
-
 fn secure(kind: Option<OriginKind>, policy: &Policy, h: &mut HeaderMap) {
     match kind {
         Some(OriginKind::Management) => {
@@ -89,7 +68,7 @@ fn secure(kind: Option<OriginKind>, policy: &Policy, h: &mut HeaderMap) {
                 h.insert(name.clone(), value.clone());
             }
         }
-        Some(OriginKind::App) => app_baseline(h),
+        Some(OriginKind::App) => releases::headers::app_baseline(h),
         Some(OriginKind::Preview) | None => {}
     }
 }

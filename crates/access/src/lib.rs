@@ -85,21 +85,29 @@ pub async fn prune(kernel: &Kernel) {
     let l = &kernel.config.limits;
     let batch = i64::from(l.retention_batch);
     let days = i32::try_from(l.retention_days).unwrap_or(i32::MAX);
+    // `ctid = ANY(ARRAY(...))` runs the bounded select once and deletes only its rows (a TID
+    // scan), where `id IN (subquery)` can hash-join a scan of the whole table per batch. Expired
+    // and revoked sessions are separate statements so each uses its own index.
     let statements = [
         (
             "sessions",
-            "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions
-               WHERE expires_at < now() OR revoked_at < now() - interval '1 day' LIMIT $1)",
+            "DELETE FROM sessions WHERE ctid = ANY(ARRAY(SELECT ctid FROM sessions
+               WHERE expires_at < now() LIMIT $1))",
+        ),
+        (
+            "sessions",
+            "DELETE FROM sessions WHERE ctid = ANY(ARRAY(SELECT ctid FROM sessions
+               WHERE revoked_at < now() - interval '1 day' LIMIT $1))",
         ),
         (
             "login_flows",
-            "DELETE FROM login_flows WHERE state_hash IN (SELECT state_hash FROM login_flows
-               WHERE expires_at < now() LIMIT $1)",
+            "DELETE FROM login_flows WHERE ctid = ANY(ARRAY(SELECT ctid FROM login_flows
+               WHERE expires_at < now() LIMIT $1))",
         ),
         (
             "audit_events",
-            "DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events
-               WHERE at < now() - make_interval(days => $2) LIMIT $1)",
+            "DELETE FROM audit_events WHERE ctid = ANY(ARRAY(SELECT ctid FROM audit_events
+               WHERE at < now() - make_interval(days => $2) LIMIT $1))",
         ),
     ];
     // Batches repeat until one comes back short, so the backlog drains however fast rows arrive;

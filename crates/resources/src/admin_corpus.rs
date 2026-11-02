@@ -6,6 +6,7 @@ use kernel::{
     ApiError, ApiResult, Body, Code, Params,
     audit::{self, Event},
     context::{Operator, RequestCtx},
+    page_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,30 +29,111 @@ pub struct GrantBody {
 #[derive(Deserialize)]
 pub struct ListQuery {
     resource: Option<String>,
+    limit: Option<i64>,
+    /// Opaque to clients: the sort key of the last grant on the previous page.
+    cursor: Option<String>,
 }
 
-#[utoipa::path(get, path = "/api/v1/admin/corpus-grants", tag = "corpus-grants", responses((status = 200, description = "Corpus grants of a resource", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+/// One grant type's rows for the list: its sort key `(resource, corpus, type, who, document)`
+/// as columns and as the JSON text a cursor carries, then the item. `who` is the app or the
+/// principal as text (a uuid's text sorts as the uuid does) and `document` is empty for app and
+/// user grants. Each arm reads its `(resource_id, corpus, ...)` index in order and stops at the
+/// page size; the cursor clause starts the index range at the cursor's resource and corpus.
+/// `who` is aliased in every arm so each arm's `ORDER BY principal_id` names the uuid column
+/// (index order), not the text output column a bare `principal_id::text` would be named.
+const ARMS: [(&str, &str, &str, &str); 3] = [
+    (
+        "app",
+        "app_id",
+        "''",
+        "SELECT resource_id, corpus, 'app' AS type, app_id AS who, '' AS document,
+                jsonb_build_object('type', 'app', 'resource', resource_id, 'corpus', corpus, 'app', app_id,
+                                   'granted_at', granted_at) AS item
+           FROM app_corpus_grants WHERE {resource} AND {after} ORDER BY resource_id, corpus, app_id",
+    ),
+    (
+        "user",
+        "principal_id::text",
+        "''",
+        "SELECT resource_id, corpus, 'user', principal_id::text AS who, '',
+                jsonb_build_object('type', 'user', 'resource', resource_id, 'corpus', corpus,
+                                   'principal', principal_id, 'granted_at', granted_at)
+           FROM user_corpus_grants WHERE {resource} AND {after} ORDER BY resource_id, corpus, principal_id",
+    ),
+    (
+        "document",
+        "principal_id::text",
+        "document_id",
+        "SELECT resource_id, corpus, 'document', principal_id::text AS who, document_id,
+                jsonb_build_object('type', 'document', 'resource', resource_id, 'corpus', corpus,
+                                   'principal', principal_id, 'document', document_id, 'granted_at', granted_at)
+           FROM document_grants WHERE {resource} AND {after} ORDER BY resource_id, corpus, principal_id, document_id",
+    ),
+];
+
+/// The list statement for the filters sent. As in `admin_ledger`, an absent filter only types
+/// its parameter, so a cached generic plan never trades an index for a `$n IS NULL OR` scan.
+fn list_sql(resource: bool, cursor: bool) -> String {
+    let arms: Vec<String> = ARMS
+        .iter()
+        .map(|(kind, who, document, sql)| {
+            let after = if cursor {
+                format!(
+                    "(resource_id, corpus) >= ($2, $3)
+                     AND (resource_id, corpus, '{kind}', {who}, {document}) > ($2, $3, $4, $5, $6)"
+                )
+            } else {
+                "$2::text IS NULL AND $3::text IS NULL AND $4::text IS NULL AND $5::text IS NULL AND $6::text IS NULL"
+                    .to_owned()
+            };
+            let filter = if resource { "resource_id = $1" } else { "$1::text IS NULL" };
+            format!("({} LIMIT $7)", sql.replace("{resource}", filter).replace("{after}", &after))
+        })
+        .collect();
+    format!(
+        "SELECT jsonb_build_array(resource_id, corpus, type, who, document)::text, item
+           FROM ({}) g
+          ORDER BY resource_id, corpus, type, who, document LIMIT $7",
+        arms.join(" UNION ALL ")
+    )
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/corpus-grants", tag = "corpus-grants", responses((status = 200, description = "Paged corpus grants, optionally of one resource", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn list(
     AxState(state): AxState<State>,
     _op: Operator,
     Params(q): Params<ListQuery>,
 ) -> ApiResult<Json<Value>> {
-    let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('type', 'app', 'resource', resource_id, 'corpus', corpus, 'app', app_id, 'granted_at', granted_at)
-           FROM app_corpus_grants WHERE ($1::text IS NULL OR resource_id = $1)
-         UNION ALL
-         SELECT jsonb_build_object('type', 'user', 'resource', resource_id, 'corpus', corpus, 'principal', principal_id, 'granted_at', granted_at)
-           FROM user_corpus_grants WHERE ($1::text IS NULL OR resource_id = $1)
-         UNION ALL
-         SELECT jsonb_build_object('type', 'document', 'resource', resource_id, 'corpus', corpus, 'principal', principal_id,
-                                   'document', document_id, 'granted_at', granted_at)
-           FROM document_grants WHERE ($1::text IS NULL OR resource_id = $1)
-         LIMIT 1000",
-    )
-    .bind(q.resource)
-    .fetch_all(&state.kernel.db)
-    .await?;
-    Ok(Json(json!({ "items": rows })))
+    let limit = page_limit(q.limit);
+    let after: Option<[String; 5]> = q
+        .cursor
+        .as_deref()
+        .map(serde_json::from_str::<[String; 5]>)
+        .transpose()
+        .ok()
+        // PostgreSQL text cannot hold a NUL byte; refuse it here rather than fail at execution.
+        .filter(|a| !a.iter().flatten().any(|s| s.contains('\0')))
+        .ok_or_else(|| {
+            ApiError::validation("The cursor is invalid.")
+                .fix("Send back the cursor of the previous page unchanged, or none for the first page.")
+        })?;
+    let sql = list_sql(q.resource.is_some(), after.is_some());
+    let [r, c, t, w, d] = after.map(|a| a.map(Some)).unwrap_or_default();
+    let rows: Vec<(String, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(q.resource)
+        .bind(r)
+        .bind(c)
+        .bind(t)
+        .bind(w)
+        .bind(d)
+        .bind(limit)
+        .fetch_all(&state.kernel.db)
+        .await?;
+    let next = (rows.len() as i64 == limit)
+        .then(|| rows.last().map(|r| r.0.clone()))
+        .flatten();
+    let items: Vec<Value> = rows.into_iter().map(|r| r.1).collect();
+    Ok(Json(json!({ "items": items, "cursor": next })))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/corpus-grants", tag = "corpus-grants", request_body = serde_json::Value, responses((status = 200, description = "The change", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]

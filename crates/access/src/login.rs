@@ -40,9 +40,9 @@ const MAX_OPEN_FLOWS_PER_HOST: i64 = 10_000;
 /// unauthenticated request would let anyone write to the audit table at will.
 static ANON_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
-/// The origin kind a path family belongs to: `/_mw/` paths are app-origin routes.
+/// The origin kind a path family belongs to: platform (`/_mw`) paths are app-origin routes.
 fn expected_kind(uri: &Uri) -> OriginKind {
-    if uri.path().starts_with("/_mw/") {
+    if releases::is_platform(uri.path()) {
         OriginKind::App
     } else {
         OriginKind::Management

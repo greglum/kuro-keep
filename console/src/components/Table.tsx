@@ -15,6 +15,8 @@ export interface Column<T> {
   actions?: boolean;
   /** Hide the column header text visually (it stays for screen readers). */
   hiddenLabel?: boolean;
+  /** Free text that may break anywhere (operator-chosen names). Other values keep whole tokens. */
+  wrap?: boolean;
 }
 
 export function DataTable<T>({
@@ -55,7 +57,7 @@ export function DataTable<T>({
                     class={c.actions ? 'cell-actions' : undefined}
                   >
                     {/* One wrapper, so on narrow screens the value is a single grid item beside its label. */}
-                    <span class="cell-value">{c.cell(row)}</span>
+                    <span class={c.wrap ? 'cell-value cell-wrap' : 'cell-value'}>{c.cell(row)}</span>
                   </td>
                 ),
               )}

@@ -84,8 +84,11 @@ assume() {
 read -r p_ak p_sk p_st < <(assume "$MW_PUBLISHER_ROLE") || die "could not assume the publisher role"
 read -r d_ak d_sk d_st < <(assume "$MW_DEPLOYER_ROLE") || die "could not assume the deployer role"
 [[ -n ${d_st:-} && -n ${p_st:-} ]] || die "could not assume the publisher and deployer roles"
-as_publisher() { env -u AWS_PROFILE AWS_ACCESS_KEY_ID="$p_ak" AWS_SECRET_ACCESS_KEY="$p_sk" AWS_SESSION_TOKEN="$p_st" AWS_REGION="$MW_REGION" "$@"; }
-as_deployer() { env -u AWS_PROFILE AWS_ACCESS_KEY_ID="$d_ak" AWS_SECRET_ACCESS_KEY="$d_sk" AWS_SESSION_TOKEN="$d_st" AWS_REGION="$MW_REGION" "$@"; }
+# export is a builtin, so the temporary keys never appear in any process argv (ps).
+# shellcheck disable=SC2030,SC2031 # the subshell keeps the keys out of the parent on purpose
+as_publisher() { ( unset AWS_PROFILE; export AWS_ACCESS_KEY_ID="$p_ak" AWS_SECRET_ACCESS_KEY="$p_sk" AWS_SESSION_TOKEN="$p_st" AWS_REGION="$MW_REGION"; exec "$@" ); }
+# shellcheck disable=SC2030,SC2031 # the subshell keeps the keys out of the parent on purpose
+as_deployer() { ( unset AWS_PROFILE; export AWS_ACCESS_KEY_ID="$d_ak" AWS_SECRET_ACCESS_KEY="$d_sk" AWS_SESSION_TOKEN="$d_st" AWS_REGION="$MW_REGION"; exec "$@" ); }
 
 err=$(mktemp); trap 'rm -f "$err"' EXIT
 if got=$(as_publisher aws s3api put-object --bucket "$MW_ARTIFACT_BUCKET" --key "$key" --body "$archive" \

@@ -15,8 +15,8 @@ use crate::model::{Message, ResponseSchema, Role};
 /// Output tokens a decision may use when the resource sets none; always capped by the
 /// deployment's `model_max_output_tokens`.
 pub const DEFAULT_MAX_TOKENS: u32 = 512;
-const MAX_LABELS: usize = 64;
-const MAX_LABEL_CHARS: usize = 64;
+pub(super) const MAX_LABELS: usize = 64;
+pub(super) const MAX_LABEL_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

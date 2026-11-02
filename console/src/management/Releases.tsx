@@ -135,7 +135,7 @@ function ReleaseTable({
                 <span class={`badge badge-${live ? 'ok' : r.state === 'rejected' ? 'bad' : 'off'}`}>
                   {live ? 'Live' : stateLabel[r.state]}
                 </span>
-                {r.reason && <p class="small">{r.reason}</p>}
+                {r.reason && <p class="small cell-wrap">{r.reason}</p>}
               </>
             );
           },

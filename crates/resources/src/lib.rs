@@ -158,30 +158,32 @@ pub async fn prune(kernel: &Kernel) {
     // Every statement binds the same parameters through `p`; each uses what it needs.
     let params =
         "WITH p AS (SELECT $1::bigint AS batch, $2::int AS days, $3::date AS period, $4::float8 AS margin) ";
+    // `ctid = ANY(ARRAY(...))` runs the bounded select once and deletes only its rows (a TID
+    // scan); `key IN (subquery)` planned a hash join over a scan of the whole table per batch.
     let statements: [(&str, &str); 3] = [
         (
             "idempotency_keys",
-            "DELETE FROM idempotency_keys WHERE ctid IN
-               (SELECT ctid FROM idempotency_keys, p
-                 WHERE expires_at < now() - make_interval(secs => p.margin) LIMIT (SELECT batch FROM p))",
+            "DELETE FROM idempotency_keys WHERE ctid = ANY(ARRAY(
+               SELECT ctid FROM idempotency_keys, p
+                 WHERE expires_at < now() - make_interval(secs => p.margin) LIMIT (SELECT batch FROM p)))",
         ),
         (
             "paid_operations",
-            "DELETE FROM paid_operations WHERE request_id IN
-               (SELECT o.request_id FROM paid_operations o, p
+            "DELETE FROM paid_operations WHERE ctid = ANY(ARRAY(
+               SELECT o.ctid FROM paid_operations o, p
                  WHERE o.state IN ('settled', 'released_no_charge') AND o.period < p.period
                    AND COALESCE(o.finished_at, o.reserved_at) < now() - make_interval(days => p.days)
                    AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.request_id = o.request_id)
-                 LIMIT (SELECT batch FROM p))",
+                 LIMIT (SELECT batch FROM p)))",
         ),
         (
             "resource_requests",
-            "DELETE FROM resource_requests WHERE id IN
-               (SELECT q.id FROM resource_requests q, p
+            "DELETE FROM resource_requests WHERE ctid = ANY(ARRAY(
+               SELECT q.ctid FROM resource_requests q, p
                  WHERE q.started_at < now() - make_interval(days => p.days)
                    AND NOT EXISTS (SELECT 1 FROM paid_operations o WHERE o.request_id = q.id)
                    AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.request_id = q.id)
-                 LIMIT (SELECT batch FROM p))",
+                 LIMIT (SELECT batch FROM p)))",
         ),
     ];
     // Batches repeat until one comes back short, so the backlog drains however fast rows arrive;

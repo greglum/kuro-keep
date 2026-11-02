@@ -53,8 +53,10 @@ before clearing staging and closing `staged` rows. Stored rejection reasons are 
 Upload states: `staged -> validated -> retired` or `staged -> rejected`. Live is not a state: the
 active release is `apps.active_release`, and it stays `validated` (the release list marks it with
 `active: true`). Only a validated, non-active release can be retired. Files are extracted
-into a staging directory, verified, then renamed into `artifacts/<app>/<release>/` and made
-read-only. Activation is `UPDATE apps SET active_release = $new, release_version = release_version + 1
+into a staging directory, verified, made read-only, then renamed into
+`artifacts/<app>/<release>/`. A placement that fails before the rename marks the row `rejected`
+("the release could not be stored"; `503 storage_pressure` on a full disk, else `500`). If the
+`validated` write fails after the rename, the directory is removed so the id can be uploaded again. Activation is `UPDATE apps SET active_release = $new, release_version = release_version + 1
 WHERE id = $app AND release_version = $expected`; a stale `expected` returns `409 conflict`.
 The same transaction stamps the release: `activated_at` keeps its first activation (what lets
 `/_r/<release>/` serve), and `last_activated_at` moves on every activation, rollbacks included.
@@ -64,7 +66,8 @@ activation functions as these routes, so its archives meet the same limits and c
 
 Serving on an app origin, in order:
 1. `/_mw/*` platform routes; `/_r/<release>/<path>` serves that release's file if the release
-   exists and is not retired (`404` otherwise, never another release's bytes).
+   is `validated` (not staged, rejected or retired) and was activated at least once (`404`
+   otherwise, never another release's bytes). A release never activated is reachable only through preview.
 2. Manifest redirects, then trailing-slash rule.
 3. Manifest rewrites and `/` to the entry.
 4. `stable_paths`: exact files or prefixes resolved against the active release.

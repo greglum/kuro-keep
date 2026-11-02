@@ -25,10 +25,18 @@ async fn startup_clears_staging_and_closes_interrupted_uploads() {
     std::fs::write(staging.join("body.tmp"), b"partial").unwrap();
     std::fs::create_dir_all(staging.join("extract/assets")).unwrap();
     std::fs::write(staging.join("extract/assets/app.js"), b"js").unwrap();
+    // A crash after the staged tree moved into artifacts/ but before it was marked validated.
+    let placed = e.kernel.config.artifacts_dir.join(&app).join("v1");
+    std::fs::create_dir_all(&placed).unwrap();
+    std::fs::write(placed.join("index.html"), b"old").unwrap();
 
     releases::init(e.kernel.clone()).await.unwrap();
 
     assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0, "staging is empty");
+    assert!(
+        !placed.exists(),
+        "the interrupted upload's placed files are removed"
+    );
     let (state, reason): (String, Option<String>) =
         sqlx::query_as("SELECT state, reason FROM releases WHERE upload_id = $1")
             .bind(upload)

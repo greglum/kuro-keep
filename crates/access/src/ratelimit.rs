@@ -53,14 +53,33 @@ impl RateLimiter {
     /// client address share one bucket.
     pub fn check(&self, ctx: &RequestCtx) -> ApiResult<()> {
         let ip = client_key(ctx.client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
-        let now = Instant::now();
+        if self.take(ip, Instant::now()) {
+            Ok(())
+        } else {
+            Err(ApiError::with_message(
+                Code::Overloaded,
+                "Too many sign-in attempts. Try again shortly.",
+            ))
+        }
+    }
+
+    /// The bucket logic for one client key at `now`.
+    ///
+    /// A full map first forgets clients whose bucket has refilled (they hold no state worth
+    /// keeping), then, if still full, the least recently seen client. Newcomers are never refused
+    /// for lack of room, so filling the map cannot lock an operator out of sign-in. The cost: a
+    /// flood from many addresses can reset other clients' buckets early.
+    fn take(&self, ip: IpAddr, now: Instant) -> bool {
         let mut map = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
         if map.len() >= MAX_CLIENTS && !map.contains_key(&ip) {
-            // Forget clients whose bucket has refilled: they hold no state worth keeping.
             map.retain(|_, (t, at)| self.refilled(*t, *at, now) < self.burst);
+            if map.len() >= MAX_CLIENTS
+                && let Some(oldest) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k)
+            {
+                map.remove(&oldest);
+            }
         }
-        let full = map.len() >= MAX_CLIENTS;
-        let allowed = match map.get_mut(&ip) {
+        match map.get_mut(&ip) {
             Some((tokens, at)) => {
                 *tokens = self.refilled(*tokens, *at, now);
                 *at = now;
@@ -71,20 +90,39 @@ impl RateLimiter {
                     false
                 }
             }
-            // Still full of active clients: refuse newcomers rather than grow without bound.
-            None if full => false,
             None => {
                 map.insert(ip, (self.burst - 1.0, now));
                 true
             }
-        };
-        if allowed {
-            Ok(())
-        } else {
-            Err(ApiError::with_message(
-                Code::Overloaded,
-                "Too many sign-in attempts. Try again shortly.",
-            ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_full_map_evicts_the_least_recently_seen_client() {
+        // No refill, so the retain pass frees nothing and only eviction makes room.
+        let limiter = RateLimiter::new(1.0, 0.0);
+        let start = Instant::now();
+        for i in 0..MAX_CLIENTS as u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(i + 1));
+            assert!(limiter.take(ip, start + Duration::from_micros(u64::from(i))));
+        }
+        let oldest = IpAddr::V4(Ipv4Addr::from(1));
+        let operator = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let later = start + Duration::from_secs(1);
+        assert!(
+            limiter.take(operator, later),
+            "a newcomer gets in while the map is full"
+        );
+        assert!(!limiter.take(operator, later), "and keeps its own bucket");
+        let map = limiter.buckets.lock().expect("lock");
+        assert_eq!(map.len(), MAX_CLIENTS);
+        assert!(!map.contains_key(&oldest), "the least recently seen client went");
     }
 }

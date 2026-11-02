@@ -1,7 +1,9 @@
 //! Connection credential scope. A connection sends its credential to an operator-chosen host,
 //! so a reference must not reach the control database URL, the OIDC client secret or any other
 //! host secret: environment references must be `env:MW_CONN_*`, and file references must name
-//! a regular file of at most 16 KiB inside `connection_secrets_dir`.
+//! a regular file of at most 16 KiB (`kernel::secret::MAX_FILE_BYTES`) inside
+//! `connection_secrets_dir`. Trimming follows `kernel::secret::trimmed`; only the path rules
+//! differ: host secrets follow symlinks (secret mounts can be links), connection secrets never.
 //!
 //! A file is opened relative to a handle on the canonical directory, one component at a time,
 //! and no component may be a symlink (`O_NOFOLLOW` at every step), so swapping a subdirectory
@@ -21,14 +23,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use kernel::secret::{Secret, SecretRef};
+use kernel::secret::{MAX_FILE_BYTES, Secret, SecretRef, trimmed};
 use rustix::{
     fs::{AtFlags, FileType, Mode, OFlags, Stat},
     io::Errno,
 };
 
 pub const ENV_PREFIX: &str = "MW_CONN_";
-pub const MAX_BYTES: u64 = 16 * 1024;
 
 const OUT_OF_SCOPE: &str = "connection secrets must be env:MW_CONN_* or a file inside connection_secrets_dir";
 const NOT_A_SMALL_FILE: &str =
@@ -104,7 +105,7 @@ fn read_blocking(path: &Path, dir: &Path) -> Result<Option<Vec<u8>>, &'static st
         Ok(st) => st,
         Err(e) => return open_err(e),
     };
-    if kind(&checked) != FileType::RegularFile || checked.st_size as u64 > MAX_BYTES {
+    if kind(&checked) != FileType::RegularFile || checked.st_size as u64 > MAX_FILE_BYTES {
         return Err(NOT_A_SMALL_FILE);
     }
     // NONBLOCK and NOCTTY: a FIFO or terminal swapped in since the check neither waits for a
@@ -115,16 +116,18 @@ fn read_blocking(path: &Path, dir: &Path) -> Result<Option<Vec<u8>>, &'static st
         Err(e) => return open_err(e),
     };
     let opened = rustix::fs::fstat(&fd).map_err(|_| UNREADABLE)?;
-    if !same(&opened, &checked) || kind(&opened) != FileType::RegularFile || opened.st_size as u64 > MAX_BYTES
+    if !same(&opened, &checked)
+        || kind(&opened) != FileType::RegularFile
+        || opened.st_size as u64 > MAX_FILE_BYTES
     {
         return Err(NOT_A_SMALL_FILE);
     }
     let mut buf = Vec::new();
     std::fs::File::from(fd)
-        .take(MAX_BYTES + 1)
+        .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|_| UNREADABLE)?;
-    if buf.len() as u64 > MAX_BYTES {
+    if buf.len() as u64 > MAX_FILE_BYTES {
         return Err(NOT_A_SMALL_FILE);
     }
     Ok(Some(buf))
@@ -164,10 +167,7 @@ pub async fn resolve(r: &SecretRef, dir: &Path) -> Result<Secret, &'static str> 
             String::from_utf8(buf).map_err(|_| "connection credential is not UTF-8")?
         }
     };
-    let value = value.trim_end_matches(['\n', '\r']);
-    if value.is_empty() {
-        return Err("connection credential is empty");
-    }
+    let value = trimmed(&value).ok_or("connection credential is empty")?;
     Ok(Secret::new(value.to_owned()))
 }
 

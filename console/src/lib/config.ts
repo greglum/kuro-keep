@@ -28,13 +28,23 @@ export interface RuntimeConfig {
 const APP_API = '/_mw/api/v1';
 const MANAGEMENT_API = '/api/v1';
 
+/**
+ * A path on this origin. `//host` and `/\host` (browsers read a backslash as a slash) name another
+ * origin, and browsers drop tabs and newlines, so `/\t/host` would too.
+ */
+function onThisOrigin(value: unknown): value is string {
+  return (
+    typeof value === 'string' && value.startsWith('/') && !/[\t\n\r]/.test(value) && value[1] !== '/' && value[1] !== '\\'
+  );
+}
+
 function cleanPath(value: unknown, fallback: string): string {
-  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return fallback;
+  if (!onThisOrigin(value)) return fallback;
   return value.endsWith('/') ? value : `${value}/`;
 }
 
 function cleanApi(value: unknown, fallback: string): string {
-  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return fallback;
+  if (!onThisOrigin(value)) return fallback;
   return value.replace(/\/+$/, '');
 }
 

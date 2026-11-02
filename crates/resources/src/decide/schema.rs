@@ -12,12 +12,12 @@ use serde_json::{Map, Value};
 
 /// Largest stored schema, serialized.
 pub const MAX_SCHEMA_BYTES: usize = 16 * 1024;
-const MAX_DEPTH: usize = 8;
-const MAX_PROPERTIES: usize = 64;
-const MAX_ENUM: usize = 64;
-const MAX_DESCRIPTION: usize = 500;
+pub(super) const MAX_DEPTH: usize = 8;
+pub(super) const MAX_PROPERTIES: usize = 64;
+pub(super) const MAX_ENUM: usize = 64;
+pub(super) const MAX_DESCRIPTION: usize = 500;
 
-const TYPES: &[&str] = &[
+pub(super) const TYPES: &[&str] = &[
     "object", "array", "string", "number", "integer", "boolean", "null",
 ];
 

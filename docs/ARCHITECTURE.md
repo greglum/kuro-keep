@@ -20,7 +20,7 @@ describes.
 | `crates/server` | Binary: router assembly, startup checks, bounded shutdown, health/readiness, CLI |
 | `crates/fixtures` | Binary: protocol-faithful local OIDC issuer, deterministic model provider, OpenAI-compatible provider, other model vendor doubles (`vendors`) and vector store doubles (`stores`) (dev/test only) |
 | `console/` | Portable operator console (Vite + Preact), also the Workbench app release |
-| `migrations/` | SQLx migrations. `0001` kernel, `1xxx` access/releases, `2xxx` resources |
+| `migrations/` | SQLx migrations. `0xxx` kernel, `1xxx` access/releases, `2xxx` resources |
 | `deploy/` | Dockerfiles, Compose, Caddy, Kubernetes manifests |
 | `docs/` | This contract, operations and recovery runbooks |
 
@@ -96,19 +96,27 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 
 - `GET /healthz` (process up) and `GET /readyz` (DB reachable, migrations current, artifact dir
   exists) on every origin, no auth, no detail.
-- Shutdown: stop accepting, wait `shutdown_grace_secs` for in-flight requests, then mark
-  still-open paid operations `unresolved` before exit.
+- Shutdown: stop accepting, wait `shutdown_grace_secs` for in-flight requests, flush the egress
+  counters (also bounded by `shutdown_grace_secs`), then mark still-open paid operations
+  `unresolved` before exit.
+- Control database: a pool of 16 connections, a 5-second acquire wait, and a 120-second session
+  `statement_timeout` on every connection (`kernel::Kernel::connect`).
 - Logs are JSON lines with request id, origin, route template, status, latency, app, release,
   principal id, resource id, operation id. Never bodies, prompts, model text, SQL rows, documents,
   cookies, tokens or credentials.
-- Retention: hourly, in bounded batches. Request metadata and audit events older than
+- Retention: hourly. Row deletes run in batches of `retention_batch`, repeated until the backlog
+  is gone or the statement has run 2 minutes; release directories go at most `retention_batch`
+  per run. Request metadata and audit events older than
   `retention_days` are deleted (audit events by `access::prune`), except unresolved operations
   and idempotency records still inside their window. Expired sessions and login flows go too.
   Rejected upload rows go after `retention_days`. They normally leave no files; a placement that
   failed after the rename leaves `artifacts/<app>/<release>/` for an operator to remove. The files of a release
   retired more than `retention_days` ago are removed from `artifacts/<app>/` (a retired release
-  never serves or activates again); the row stays for the release list. Active, validated and
-  staged releases keep their files.
+  never serves or activates again), and its stored manifest is cleared; the row stays for the
+  release list and keeps the release id claimed. Active, validated and staged releases keep
+  their files and manifests.
+- Manifest cache: parsed manifests of servable releases stay in memory up to an estimated
+  32 MiB, least recently used evicted first (a manifest near the upload limits is about 10 MiB).
 - Sign-in cost: an origin serves `/auth/*` or `/_mw/auth/*` only when login is enabled
   (`login`, default on for the management origin, off for app origins; preview never), else
   404. At most 10,000 unexpired login flows per host, so a flood on one host cannot refuse sign-in

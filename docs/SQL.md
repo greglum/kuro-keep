@@ -89,7 +89,8 @@ write permission the login holds as a warning.
 Time limits and cancellation:
 
 - PostgreSQL: a run that is dropped, times out or truncates closes its connection and sends
-  `pg_cancel_backend` over a fresh connection; `statement_timeout` is the backstop.
+  `pg_cancel_backend` over a fresh connection, abandoned after 5 seconds (connect included);
+  `statement_timeout` is the backstop.
 - MySQL and MariaDB: the same with `KILL QUERY <connection id>` (a login may kill its own
   threads). `MAX_EXECUTION_TIME` covers `SELECT` only, which is all an operation may be. The
   setup statements run under the same client deadline. Timeouts (MySQL 3024 or 1028, MariaDB 1969, lock wait 1205, killed 1317) answer

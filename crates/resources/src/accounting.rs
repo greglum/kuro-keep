@@ -194,8 +194,9 @@ pub enum Reservation {
     },
 }
 
-/// Inside the caller's transaction: lock the app's budget row, check the key, sum the
-/// period's obligations and insert the reservation only if the estimate fits.
+/// Inside the caller's transaction: lock the app's budget row, check the key, add the period's
+/// settled usage (the app's running total) to every open or unresolved hold, and insert the
+/// reservation only if the estimate fits.
 pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -> ApiResult<Reservation> {
     let budget: Option<(i64, Option<i64>, i32)> = sqlx::query_as(
         "SELECT token_limit, cost_limit_micros, max_concurrent FROM app_budgets WHERE app_id = $1 FOR UPDATE",
@@ -266,15 +267,20 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
     };
 
     let period = period_of(OffsetDateTime::now_utc());
-    let (used_tokens, used_cost, open): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT COALESCE(SUM(CASE WHEN state = 'settled'
-                                  THEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
-                                  ELSE est_tokens END), 0)::bigint,
-                {USED_COST},
-                COUNT(*) FILTER (WHERE state IN ('reserved', 'dispatched'))
-           FROM paid_operations
-          WHERE app_id = $2 AND {COUNTS_IN_PERIOD}"
-    )))
+    // One statement reads the app's settled total and its holds, so a concurrent settle (which
+    // does not take the budget row lock) is seen either as its hold or as its usage, never both
+    // or neither. Holds count whatever their period until they are resolved.
+    let (used_tokens, used_cost, open): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (COALESCE(t.settled_tokens, 0) + h.tokens)::bigint,
+                (COALESCE(t.settled_cost_micros, 0) + h.cost)::bigint,
+                h.open
+           FROM (SELECT COALESCE(SUM(est_tokens), 0) AS tokens,
+                        COALESCE(SUM(COALESCE(est_cost_micros, 0)), 0) AS cost,
+                        COUNT(*) FILTER (WHERE state IN ('reserved', 'dispatched')) AS open
+                   FROM paid_operations
+                  WHERE app_id = $2 AND state IN ('reserved', 'dispatched', 'unresolved')) h
+           LEFT JOIN paid_app_period_totals t ON t.app_id = $2 AND t.period = $1",
+    )
     .bind(period)
     .bind(r.app)
     .fetch_one(&mut *conn)
@@ -322,17 +328,18 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
 /// Every app's cost obligations for `period`, counted as `reserve` counts one app's, must leave
 /// room for `cost` under the deployment's monthly ceiling. One transaction lock serializes the
 /// check across apps; it is taken after the app's budget row, as every reservation takes them.
-/// Settled cost comes from the period's running total (`paid_period_totals`, kept by `ledger`
-/// in the statement that settles a row), so the check sums only open and unresolved holds, a few
-/// rows found by an index on `state`, instead of the whole month. One statement reads both, so a settle
-/// is seen either as its hold or as its cost, never both or neither.
+/// Settled cost comes from the apps' running totals for the period (`paid_app_period_totals`,
+/// kept by `ledger` in the statement that settles a row), so the check sums one row per app and
+/// the open and unresolved holds, a few rows found by an index on `state`, instead of the whole
+/// month. One statement reads both, so a settle is seen either as its hold or as its cost, never
+/// both or neither.
 async fn deployment_ceiling(conn: &mut PgConnection, period: Date, cost: i64, ceiling: u64) -> ApiResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(CEILING_LOCK)
         .execute(&mut *conn)
         .await?;
     let used: i64 = sqlx::query_scalar(
-        "SELECT (COALESCE((SELECT settled_cost_micros FROM paid_period_totals WHERE period = $1), 0)
+        "SELECT (COALESCE((SELECT SUM(settled_cost_micros) FROM paid_app_period_totals WHERE period = $1), 0)
                + COALESCE((SELECT SUM(COALESCE(est_cost_micros, 0)) FROM paid_operations
                             WHERE state IN ('reserved', 'dispatched', 'unresolved')), 0))::bigint",
     )
@@ -349,17 +356,6 @@ async fn deployment_ceiling(conn: &mut PgConnection, period: Date, cost: i64, ce
     }
     Ok(())
 }
-
-/// What counts against a budget for the period in `$1`: settled usage in its own period, and
-/// every open or unresolved hold until it is resolved, whatever its period. `reserve` (one app)
-/// counts these rows; `deployment_ceiling` (every app) counts the same obligations from the
-/// period's settled total plus the open and unresolved holds.
-const COUNTS_IN_PERIOD: &str =
-    "((period = $1 AND state = 'settled') OR state IN ('reserved', 'dispatched', 'unresolved'))";
-
-/// The cost those rows count: settled cost, or the hold's estimate.
-const USED_COST: &str = "COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(cost_micros, 0)
-                                  ELSE COALESCE(est_cost_micros, 0) END), 0)::bigint";
 
 /// Advisory lock key for `deployment_ceiling`.
 const CEILING_LOCK: i64 = 0x6d77_6365_696c; // "mwceil"

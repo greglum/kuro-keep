@@ -86,7 +86,7 @@ function GroupList({ group }: { group: Group }) {
                 <>
                   {failedNotice}
                   <Empty>
-                    <p>No {group.label.toLowerCase()} yet. Add one below.</p>
+                    <p>No {group.noun}s yet. Add one below.</p>
                   </Empty>
                 </>
               );

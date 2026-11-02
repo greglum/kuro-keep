@@ -136,6 +136,12 @@ textarea {
   font: inherit;
   font-size: 1rem;
 }
+/* The control the server refused takes the same colour as its message (non-text contrast over 3:1 in both themes). */
+input[aria-invalid='true'],
+select[aria-invalid='true'],
+textarea[aria-invalid='true'] {
+  border-color: var(--destructive);
+}
 input:disabled,
 select:disabled {
   color: var(--muted-foreground);
@@ -165,7 +171,9 @@ input[type='radio'] {
   gap: 0.5rem;
   align-items: center;
 }
-.field-error {
+/* `.field .field-error` outranks the `.field small` hint colour; the error is a hint no longer. */
+.field-error,
+.field .field-error {
   color: var(--destructive);
   font-weight: 500;
   margin: 0;

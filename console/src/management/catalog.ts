@@ -17,7 +17,7 @@ export interface Group {
   capability: string;
   kind: Resource['kind'];
   intro: string;
-  /** Singular, for "Add a …". */
+  /** Singular, for "Add a …"; every noun takes a plain -s plural ("No SQL databases yet"). */
   noun: string;
 }
 

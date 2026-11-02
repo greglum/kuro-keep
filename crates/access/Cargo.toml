@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 utoipa.workspace = true
 kernel.workspace = true
+releases.workspace = true
 axum.workspace = true
 tokio.workspace = true
 sqlx.workspace = true

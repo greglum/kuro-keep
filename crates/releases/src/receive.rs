@@ -88,3 +88,29 @@ pub(crate) async fn receive(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use kernel::Code;
+
+    use super::staging_failed;
+    use crate::upload::Failure;
+
+    fn code(kind: ErrorKind) -> Option<Code> {
+        match staging_failed(Error::from(kind)) {
+            Failure::Internal(e) => Some(e.code),
+            Failure::Rejected { .. } => None,
+        }
+    }
+
+    /// A full disk or quota is `storage_pressure`; any other write failure is `internal`. Neither
+    /// is a rejection of the archive.
+    #[test]
+    fn a_full_disk_is_storage_pressure() {
+        assert_eq!(code(ErrorKind::StorageFull), Some(Code::StoragePressure));
+        assert_eq!(code(ErrorKind::QuotaExceeded), Some(Code::StoragePressure));
+        assert_eq!(code(ErrorKind::PermissionDenied), Some(Code::Internal));
+    }
+}

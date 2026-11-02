@@ -51,15 +51,17 @@ policy (connections and SQL databases) in `EGRESS.md`.
 
 Paid operation lifecycle (all in PostgreSQL, one owner task per request):
 `reserved -> dispatched -> settled | released_no_charge | unresolved`. Reservation is a
-transaction that locks the app's budget-period row, sums every reserved, dispatched and unresolved
-row plus the period's settled rows, and inserts only if the estimate fits. When
+transaction that locks the app's budget-period row, adds the app's settled tokens and cost for the
+period (a running total, `paid_app_period_totals`, one row per app and period) to the holds of
+its reserved, dispatched and unresolved rows, and inserts only if the estimate fits. When
 `limits.model_monthly_cost_micros` is set, the same transaction also takes one deployment-wide
 lock and refuses a call whose cost hold would take every app's cost obligations for the month
-past it (`allowance_exhausted`); it is off by default. The ceiling reads the month's settled cost
-from a running total (`paid_period_totals`, one row per period) plus the cost holds of every
-reserved, dispatched and unresolved row, so its cost stays flat as the month fills. The ledger
-adds a row's cost to that total in the same statement that makes the row `settled` (an owner's
-settle or an operator's reconciliation); a settled row never changes again.
+past it (`allowance_exhausted`); it is off by default. The ceiling sums the period's running
+totals (one row per app) plus the cost holds of every reserved, dispatched and unresolved row.
+Both checks read the totals and the holds in one statement, so their cost stays flat as the month
+fills. The ledger adds a row's tokens and cost to its app's total in the same statement that makes
+the row `settled` (an owner's settle or an operator's reconciliation); a settled row never changes
+again.
 
 The estimate is the output cap plus an estimate of the input shaped like a BPE pre-tokenizer:
 each run of ASCII letters at four bytes a token, each run of digits at three, spaces after the

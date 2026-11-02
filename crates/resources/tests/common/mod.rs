@@ -97,21 +97,35 @@ async fn prepare(base: &url::Url) -> PgPool {
         .execute(&mut *conn)
         .await
         .expect("lock");
-    for sql in seed {
-        sqlx::raw_sql(sql).execute(&mut *conn).await.expect("seed");
-    }
-    for role in ["mw_sql_reader", "mw_vector_reader"] {
-        let q = format!("ALTER ROLE {role} PASSWORD '{READER_PASSWORD}'");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(q))
-            .execute(&mut *conn)
-            .await
-            .expect("password");
+    // Roles are shared by every database on the server, and the advisory lock above is per
+    // database, so test runs against two databases can race on the role statements ("tuple
+    // concurrently updated"). Retry briefly.
+    for attempt in 1..=5 {
+        match seed_roles(&mut conn, &seed).await {
+            Ok(()) => break,
+            Err(e) if attempt < 5 => {
+                eprintln!("seed attempt {attempt} failed, retrying: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(200 * attempt)).await;
+            }
+            Err(e) => panic!("seed: {e}"),
+        }
     }
     sqlx::query("SELECT pg_advisory_unlock(20260)")
         .execute(&mut *conn)
         .await
         .expect("unlock");
     pool
+}
+
+async fn seed_roles(conn: &mut sqlx::PgConnection, seed: &[&'static str]) -> Result<(), sqlx::Error> {
+    for &sql in seed {
+        sqlx::raw_sql(sql).execute(&mut *conn).await?;
+    }
+    for role in ["mw_sql_reader", "mw_vector_reader"] {
+        let q = format!("ALTER ROLE {role} PASSWORD '{READER_PASSWORD}'");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(q)).execute(&mut *conn).await?;
+    }
+    Ok(())
 }
 
 fn config(app: &str, dir: &std::path::Path, secret: &std::path::Path) -> Config {

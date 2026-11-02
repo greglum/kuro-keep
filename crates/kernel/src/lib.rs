@@ -15,7 +15,10 @@ pub mod test_db;
 
 use std::sync::Arc;
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 
 pub use config::Config;
 pub use error::{ApiError, ApiResult, Code};
@@ -30,6 +33,15 @@ pub struct Kernel {
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
+/// The session `statement_timeout` for every control-database connection, so a stuck statement
+/// cannot hold a pool connection or its locks forever. Request-path queries must finish inside
+/// the 30-second default request timeout and retention prunes in small batches; migrations (DDL
+/// on small tables, and sqlx's wait for its migration lock) run on this pool too, hence the
+/// margin. A `SET LOCAL statement_timeout` (vector search) still overrides it per transaction.
+/// The backup's snapshot transaction is idle, not one long statement, and `pg_dump` uses its own
+/// connection, so neither is bounded by this.
+const CONTROL_STATEMENT_TIMEOUT: &str = "120s";
+
 impl Kernel {
     /// Startup errors are plain strings: printed once, then the process exits.
     pub async fn connect(config: Config) -> Result<Self, String> {
@@ -38,10 +50,15 @@ impl Kernel {
             .resolve_blocking_pool()
             .await
             .map_err(|e| e.to_string())?;
+        let options = url
+            .expose()
+            .parse::<PgConnectOptions>()
+            .map_err(|e| format!("invalid control database URL: {e}"))?
+            .options([("statement_timeout", CONTROL_STATEMENT_TIMEOUT)]);
         let db = PgPoolOptions::new()
             .max_connections(16)
             .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect(url.expose())
+            .connect_with(options)
             .await
             .map_err(|e| format!("cannot connect to the control database: {e}"))?;
         Ok(Self {

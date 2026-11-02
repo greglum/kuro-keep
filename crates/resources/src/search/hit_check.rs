@@ -256,6 +256,73 @@ mod tests {
         }
     }
 
+    /// Range terms (SEARCH.md, "Filters": `gt`, `gte`, `lt`, `lte` on numbers): a returned value
+    /// satisfies one only as a number on the right side of the bound. Integers compare exactly;
+    /// a missing value, a string, a bool, an array or null never satisfies one.
+    #[test]
+    fn range_terms_check_the_bound_and_refuse_non_numbers() {
+        use filter::Op::{Gt, Gte, Lt, Lte};
+        let term = |op, bound: Value| Checked {
+            name: "year".into(),
+            key: "year".into(),
+            op,
+            values: vec![bound],
+        };
+        let past = 9_007_199_254_740_993_i64; // 2^53 + 1: f64 reads it as 2^53.
+        // (bound, value, [gt, gte, lt, lte])
+        let rows = [
+            (json!(2020), json!(2019), [false, false, true, true]),
+            (json!(2020), json!(2020), [false, true, false, true]),
+            (json!(2020), json!(2021), [true, true, false, false]),
+            (json!(2020), json!(2020.0), [false, true, false, true]),
+            (json!(2020.5), json!(2020), [false, false, true, true]),
+            (json!(2020), json!(2020.5), [true, true, false, false]),
+            (json!(-1), json!(-1.5), [false, false, true, true]),
+            (json!(past), json!(past - 1), [false, false, true, true]),
+            (json!(past - 1), json!(past), [true, true, false, false]),
+            (json!(i64::MAX), json!(u64::MAX), [true, true, false, false]),
+            (json!(2020), json!("2021"), [false; 4]),
+            (json!(2020), json!("2020"), [false; 4]),
+            (json!(1), json!(true), [false; 4]),
+            (json!(2020), json!([2021]), [false; 4]),
+            (json!(2020), json!({ "v": 2021 }), [false; 4]),
+            (json!(2020), Value::Null, [false; 4]),
+        ];
+        for (bound, value, want) in &rows {
+            for (op, ok) in [Gt, Gte, Lt, Lte].into_iter().zip(want) {
+                assert_eq!(
+                    satisfies(&term(op, bound.clone()), Some(value)),
+                    *ok,
+                    "{value} {op:?} {bound}"
+                );
+            }
+        }
+        for op in [Gt, Gte, Lt, Lte] {
+            assert!(!satisfies(&term(op, json!(2020)), None), "missing, {op:?}");
+        }
+
+        // Through `hit`: a fixed `year >= 2020` filter fails a search whose store returned 2019.
+        let mut c = corpus("docs");
+        c.visibility = Visibility::AllCorpus;
+        c.fixed_filter = vec![filter::Term {
+            field: "year".into(),
+            op: "gte".into(),
+            value: json!(2020),
+        }];
+        let t = [term(Gte, json!(2020))];
+        let plan = Plan {
+            corpus: &c,
+            vector: &[0.0],
+            k: 3,
+            terms: &t,
+            restricted: &[],
+        };
+        for (year, ok) in [(json!(2020), true), (json!(2019), false), (json!("2021"), false)] {
+            let payload = json!({ "doc_id": "guide", "year": year });
+            assert_eq!(hit(&payload, None, 0.5, &plan, Keys::Path).is_ok(), ok, "{year}");
+        }
+    }
+
     /// One row per payload shape: whether each store shape accepts it (Path for Qdrant and Vertex,
     /// Either for OpenSearch and Elasticsearch, Literal for Chroma and the dot-free stores).
     #[test]

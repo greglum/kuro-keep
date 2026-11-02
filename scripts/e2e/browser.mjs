@@ -2,11 +2,13 @@
 // Browser checks for scripts/e2e-local.sh, driven by checks_ui.py. Reads one JSON task on stdin and
 // prints one JSON result. Uses chrome-headless-shell ($CHROME_PATH) through playwright-core
 // ($PLAYWRIGHT_CORE), never an installed Google Chrome, and axe-core ($AXE_CORE).
-// Tasks: preview (AC14), a11y (AC12), subpath (AC15). Preview tokens never reach the output.
+// Tasks: preview (AC14), a11y (AC12), subpath (AC15), forms (forms_journey.mjs). Preview tokens
+// never reach the output.
 
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { formsJourney } from "./forms_journey.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_CORE);
@@ -25,7 +27,12 @@ const browser = await chromium.launch({
   headless: true,
 });
 try {
-  const handlers = { preview, a11y, subpath };
+  const handlers = {
+    preview,
+    a11y,
+    subpath,
+    forms: (t) => formsJourney(browser, t, shots),
+  };
   const result = await handlers[task.task](task);
   process.stdout.write(`${JSON.stringify(result)}\n`);
 } finally {

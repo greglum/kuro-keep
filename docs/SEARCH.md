@@ -83,8 +83,9 @@ be read is `503 unavailable`.
 `POST /_mw/api/v1/vector/{resource}/search` keeps its body (`{corpus, query, k, filters:
 {documents}}`), its answer (`{corpus, matches: [{document_id, title, source_ref, chunk, text,
 score}], usage}`) and its `vector.search` grants, on pgvector resources only. It runs the same code
-as `search.query`. A store resource answers it with `422 unsupported_capability`. Existing apps
-need no change.
+as `search.query`, and `filters.documents` takes the filter language's caps (at most 64 ids of
+at most 256 characters each; `422 validation_failed` otherwise). A store resource answers it with
+`422 unsupported_capability`. Existing apps need no change.
 
 Idempotency across the 5a upgrade: the `Idempotency-Key` header format is unchanged, but 5a
 changed what the stored request hash covers on this route (it now includes the operation name and

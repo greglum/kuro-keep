@@ -111,7 +111,7 @@ impl Checked {
 
 pub const MAX_TERMS: usize = 16;
 pub const MAX_IN: usize = 64;
-const MAX_STRING: usize = 256;
+pub const MAX_STRING: usize = 256;
 
 /// Check `terms` against the declared fields. `at` is the pointer of the list (`/filter`).
 pub fn check(terms: &[Term], declared: &[Declared], at: &str) -> ApiResult<Vec<Checked>> {

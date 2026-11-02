@@ -11,7 +11,7 @@ mod db;
 mod egress;
 mod files;
 mod hash;
-mod headers;
+pub mod headers;
 mod manifest;
 pub mod openapi;
 pub mod pack;
@@ -37,6 +37,7 @@ use kernel::{
     context::{RequestCtx, Session},
 };
 
+pub use app_origin::is_platform;
 use egress::Egress;
 
 pub(crate) struct Shared {
@@ -163,6 +164,27 @@ async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
         };
         removed.map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
     }
+    // A crash between moving a staged tree into artifacts/ and marking it validated leaves that
+    // directory behind, and it would block every later upload of the same release id. A staged
+    // row's directory belongs to it alone (the unique index allows one non-rejected row per id).
+    let staged: Vec<(String, String)> = sqlx::query_as(
+        "SELECT app_id, release_id FROM releases WHERE state = 'staged' AND release_id IS NOT NULL",
+    )
+    .fetch_all(&kernel.db)
+    .await
+    .map_err(|e| format!("cannot list interrupted uploads: {e}"))?;
+    for (app, release) in staged {
+        let target = db::release_dir(kernel, &app, &release);
+        match tokio::fs::remove_dir_all(&target).await {
+            Ok(()) => tracing::warn!(
+                app,
+                release,
+                "removed the files of an upload interrupted by a restart"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
+        }
+    }
     sqlx::query("UPDATE releases SET state = 'rejected', reason = 'upload interrupted by a restart' WHERE state = 'staged'")
         .execute(&kernel.db)
         .await
@@ -182,33 +204,9 @@ async fn fallback(State(st): State<Arc<Shared>>, ctx: RequestCtx, req: Request) 
     .into_response()
 }
 
-/// Retention: expired preview records, old rejected uploads and the files of releases retired
-/// more than `retention_days` ago, in bounded batches.
+/// Retention: expired preview records, old rejected uploads, and the manifests and files of
+/// releases retired more than `retention_days` ago, in bounded batches.
 pub async fn prune(kernel: &Kernel) {
-    let l = &kernel.config.limits;
-    let batch = i64::from(l.retention_batch);
-    let expired = [
-        "DELETE FROM preview_tokens WHERE token_hash IN
-           (SELECT token_hash FROM preview_tokens WHERE expires_at < now() LIMIT $1)",
-        "DELETE FROM preview_access WHERE access_hash IN
-           (SELECT access_hash FROM preview_access WHERE expires_at < now() LIMIT $1)",
-    ];
-    for sql in expired {
-        if let Err(e) = sqlx::query(sql).bind(batch).execute(&kernel.db).await {
-            tracing::warn!(error = %e, "release retention prune failed");
-        }
-    }
-    let rejected = sqlx::query(
-        "DELETE FROM releases WHERE upload_id IN
-           (SELECT upload_id FROM releases WHERE state = 'rejected'
-               AND created_at < now() - make_interval(days => $2) LIMIT $1)",
-    )
-    .bind(batch)
-    .bind(i32::try_from(l.retention_days).unwrap_or(i32::MAX))
-    .execute(&kernel.db)
-    .await;
-    if let Err(e) = rejected {
-        tracing::warn!(error = %e, "release retention prune failed");
-    }
+    retention::prune_rows(kernel).await;
     retention::remove_retired(kernel).await;
 }

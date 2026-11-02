@@ -1,16 +1,88 @@
-//! Disk retention for release artifacts. A retired release never serves again: activation needs a
-//! `validated` release, and `/_r/<release>/` serves only validated ones. Once a release has been
-//! retired for `retention_days`, its directory under `artifacts/<app>/` is removed. Active,
-//! validated (including pinned) and staged releases are never touched. Rejected uploads normally
-//! leave no directory, since staging is removed on every path; the exception is a placement that
-//! failed after the rename, which an operator removes by hand.
+//! Retention for release records and artifacts. A retired release never serves again: activation
+//! needs a `validated` release, and `/_r/<release>/` and previews serve only validated ones. Once
+//! a release has been retired for `retention_days`, its directory under `artifacts/<app>/` is
+//! removed and its row's `manifest` is cleared; the row stays, so the release list and audit keep
+//! its history and its release id stays claimed. Active, validated (including pinned) and staged
+//! releases are never touched. Rejected uploads normally leave no directory, since staging is
+//! removed on every path; the exception is a placement that failed after the rename, which an
+//! operator removes by hand.
 //!
-//! The scan starts from the directories on disk, so a removed directory is never revisited and
-//! rows need no marker. At most `retention_batch` directories go per run.
+//! The directory scan starts from the directories on disk, so a removed directory is never
+//! revisited and rows need no marker. At most `retention_batch` directories go per run. The
+//! manifest is cleared by age alone, so a directory removed by hand loses its manifest too.
+
+use std::time::{Duration, Instant};
 
 use kernel::Kernel;
 
 use crate::db;
+
+/// Each statement stops after this long so one hourly run has a finite cost; the rest waits for
+/// the next run.
+const PRUNE_BUDGET: Duration = Duration::from_secs(120);
+
+/// Expired preview records, rejected upload rows older than `retention_days`, and the manifests
+/// of releases retired longer than that. Each statement repeats in `retention_batch` batches
+/// until one comes back short, so a backlog drains however fast rows arrive.
+pub(crate) async fn prune_rows(kernel: &Kernel) {
+    let l = &kernel.config.limits;
+    let batch = i64::from(l.retention_batch);
+    let days = i32::try_from(l.retention_days).unwrap_or(i32::MAX);
+    // `ctid = ANY(ARRAY(...))` runs the bounded select once and touches only its rows (a TID
+    // scan), where `key IN (subquery)` may hash-join a scan of the whole table per batch.
+    let statements = [
+        (
+            "preview_tokens",
+            "DELETE FROM preview_tokens WHERE ctid = ANY(ARRAY(SELECT ctid FROM preview_tokens
+               WHERE expires_at < now() LIMIT $1))",
+        ),
+        (
+            "preview_access",
+            "DELETE FROM preview_access WHERE ctid = ANY(ARRAY(SELECT ctid FROM preview_access
+               WHERE expires_at < now() LIMIT $1))",
+        ),
+        (
+            "rejected releases",
+            "DELETE FROM releases WHERE ctid = ANY(ARRAY(SELECT ctid FROM releases
+               WHERE state = 'rejected' AND created_at < now() - make_interval(days => $2) LIMIT $1))",
+        ),
+        (
+            "retired manifests",
+            "UPDATE releases SET manifest = NULL WHERE ctid = ANY(ARRAY(SELECT r.ctid FROM releases r
+               WHERE r.state = 'retired' AND r.manifest IS NOT NULL
+                 AND r.retired_at < now() - make_interval(days => $2)
+                 AND NOT EXISTS (SELECT 1 FROM apps a WHERE a.id = r.app_id AND a.active_release = r.release_id)
+               LIMIT $1))",
+        ),
+    ];
+    for (table, sql) in statements {
+        let deadline = Instant::now() + PRUNE_BUDGET;
+        let mut total = 0u64;
+        loop {
+            let q = sqlx::query(sql).bind(batch);
+            let q = if sql.contains("$2") { q.bind(days) } else { q };
+            match q.execute(&kernel.db).await {
+                Ok(r) => {
+                    total += r.rows_affected();
+                    if (r.rows_affected() as i64) < batch {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        tracing::warn!(table, "release retention prune hit its time budget");
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, table, "release retention prune failed");
+                    break;
+                }
+            }
+        }
+        if total > 0 {
+            tracing::info!(table, rows = total, "release retention pruned");
+        }
+    }
+}
 
 pub(crate) async fn remove_retired(kernel: &Kernel) {
     let l = &kernel.config.limits;

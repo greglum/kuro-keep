@@ -28,9 +28,10 @@ export function count(value: number | null | undefined): string {
   return value == null ? '' : numberFormat.format(value);
 }
 
-/** Money is stored in millionths of a US dollar. */
+/** Money is stored in millionths of a US dollar. A charge under $0.0001 reads as such, never as $0.0000. */
 export function dollars(micros: number | null | undefined): string {
   if (micros == null) return '';
+  if (micros !== 0 && Math.abs(micros) < 100) return micros < 0 ? '-<$0.0001' : '<$0.0001';
   return `$${(micros / 1_000_000).toFixed(micros !== 0 && Math.abs(micros) < 10_000 ? 4 : 2)}`;
 }
 

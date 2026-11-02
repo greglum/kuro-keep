@@ -31,6 +31,8 @@ CHECKS = [
     ("h2", "AC14 preview renders the full release (iframe and direct visit)", ui.ac14_render, ("h",)),
     ("i", "AC12 console and workbench accessibility, layout, keyboard", ui.ac12, ("d",)),
     ("j", "AC15 console at /platform/: deep link, assets, sign-in, API, SSE", ui.ac15, ("d",)),
+    # Last, so the records it leaves (disabled) never change an earlier check's evidence.
+    ("k", "Console forms: connection, duplicate ID inline, model resource, grant and removal", ui.forms, ("d",)),
 ]
 
 

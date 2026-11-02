@@ -74,7 +74,8 @@ push)
   read -r ak sk st < <(aws sts assume-role --role-arn "$MW_PUBLISHER_ROLE" \
     --role-session-name "publish-$sha" --duration-seconds 900 \
     --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
-  pub() { env -u AWS_PROFILE AWS_ACCESS_KEY_ID="$ak" AWS_SECRET_ACCESS_KEY="$sk" AWS_SESSION_TOKEN="$st" AWS_REGION="$region" "$@"; }
+  # export is a builtin, so the temporary keys never appear in any process argv (ps).
+  pub() { ( unset AWS_PROFILE; export AWS_ACCESS_KEY_ID="$ak" AWS_SECRET_ACCESS_KEY="$sk" AWS_SESSION_TOKEN="$st" AWS_REGION="$region"; exec "$@" ); }
 
   # A throwaway Docker config holds the 12-hour registry token; it is deleted on exit.
   # A throwaway config holds the short-lived registry login. Keep the active daemon endpoint,

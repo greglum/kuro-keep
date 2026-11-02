@@ -7,7 +7,8 @@
 //!
 //! Cancellation mirrors PostgreSQL: a run that is dropped, hits its deadline or truncates closes
 //! its connection and sends `KILL QUERY <connection id>` over a fresh connection as the same
-//! login (a login may kill its own threads). The session limit is the backstop.
+//! login (a login may kill its own threads), abandoned after `CANCEL_TIMEOUT`. The session
+//! limit is the backstop.
 
 use futures::StreamExt;
 use kernel::{ApiError, ApiResult, Code};
@@ -22,6 +23,9 @@ use tokio::time::{Duration, Instant, timeout_at};
 
 use super::{Bound, Limits, Output, bind_params, timed_out};
 use crate::config::SqlOperation;
+
+/// Longest a `KILL QUERY`, connect included, may take before it is abandoned.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Guard {
     pool: MySqlPool,
@@ -43,14 +47,14 @@ impl Drop for Guard {
         }
         let (opts, id) = (self.pool.connect_options(), self.id);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
+            rt.spawn(tokio::time::timeout(CANCEL_TIMEOUT, async move {
                 if let Ok(mut c) = <sqlx::MySqlConnection as sqlx::Connection>::connect_with(&opts).await {
                     // `id` is the server's own integer connection id.
                     let kill = format!("KILL QUERY {id}");
                     let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(kill)).execute(&mut c).await;
                     let _ = sqlx::Connection::close(c).await;
                 }
-            });
+            }));
         }
     }
 }

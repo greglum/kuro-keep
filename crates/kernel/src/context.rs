@@ -36,14 +36,6 @@ impl RequestCtx {
     pub fn err(&self, code: Code) -> ApiError {
         ApiError::new(code).request(self.id)
     }
-
-    /// Path app IDs must equal the app resolved from the origin.
-    pub fn require_app(&self, path_app: &str) -> Result<(), ApiError> {
-        match self.app_id() {
-            Some(app) if app == path_app => Ok(()),
-            _ => Err(self.err(Code::AppContextMismatch)),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]

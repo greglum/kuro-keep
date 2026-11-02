@@ -12,6 +12,7 @@ dependencies = [
  "jsonwebtoken",
  "kernel",
  "rand",
+ "releases",
  "reqwest",
  "serde",
  "serde_json",

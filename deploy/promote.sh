@@ -68,8 +68,11 @@ refresh() {
 }
 cmd_id=""
 refresh
-as_deployer() { env -u AWS_PROFILE AWS_ACCESS_KEY_ID="$d_ak" AWS_SECRET_ACCESS_KEY="$d_sk" AWS_SESSION_TOKEN="$d_st" AWS_REGION="$MW_REGION" "$@"; }
-as_publisher() { env -u AWS_PROFILE AWS_ACCESS_KEY_ID="$p_ak" AWS_SECRET_ACCESS_KEY="$p_sk" AWS_SESSION_TOKEN="$p_st" AWS_REGION="$MW_REGION" "$@"; }
+# export is a builtin, so the temporary keys never appear in any process argv (ps).
+# shellcheck disable=SC2030,SC2031 # the subshell keeps the keys out of the parent on purpose
+as_deployer() { ( unset AWS_PROFILE; export AWS_ACCESS_KEY_ID="$d_ak" AWS_SECRET_ACCESS_KEY="$d_sk" AWS_SESSION_TOKEN="$d_st" AWS_REGION="$MW_REGION"; exec "$@" ); }
+# shellcheck disable=SC2030,SC2031 # the subshell keeps the keys out of the parent on purpose
+as_publisher() { ( unset AWS_PROFILE; export AWS_ACCESS_KEY_ID="$p_ak" AWS_SECRET_ACCESS_KEY="$p_sk" AWS_SESSION_TOKEN="$p_st" AWS_REGION="$MW_REGION"; exec "$@" ); }
 
 b64() { base64 < "$1" | tr -d '\n'; }
 envs=""

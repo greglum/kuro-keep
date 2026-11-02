@@ -56,8 +56,7 @@ async fn main() {
         return;
     }
     let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
-    kernel::MIGRATOR
-        .run(&kernel.db)
+    migrate(&kernel)
         .await
         .unwrap_or_else(|e| fail(format!("migration failed: {e}")));
     let result = match command.as_str() {
@@ -140,15 +139,20 @@ async fn serve(kernel: Kernel) -> Result<(), String> {
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal());
-    // After the signal, in-flight requests get `grace`; then paid owners drain and open
-    // operations are marked unresolved, never silently released.
+    // After the signal, in-flight requests get `grace`; then the egress counters flush (also
+    // within `grace`, so a slow control database cannot hold shutdown), then paid owners drain
+    // and open operations are marked unresolved, never silently released.
     tokio::select! {
         result = server => result.map_err(|e| e.to_string())?,
         _ = async { shutdown_signal().await; tokio::time::sleep(grace).await } => {
             tracing::warn!("shutdown grace elapsed with requests still open");
         }
     }
-    releases.flush().await;
+    if tokio::time::timeout(grace, releases.flush()).await.is_err() {
+        tracing::warn!(
+            "egress flush did not finish within the shutdown grace; counts since the last flush are lost"
+        );
+    }
     resources::shutdown(&kernel, grace).await;
     Ok(())
 }
@@ -177,4 +181,21 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// Run migrations on one control connection with no statement timeout: the pool's default
+/// (`statement_timeout`, see kernel) bounds request work, but a migration that backfills a large
+/// table may take longer. RESET returns the connection to the pool's default.
+async fn migrate(kernel: &Kernel) -> Result<(), String> {
+    let mut conn = kernel.db.acquire().await.map_err(|e| e.to_string())?;
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    let result = kernel::MIGRATOR.run(&mut *conn).await.map_err(|e| e.to_string());
+    sqlx::query("RESET statement_timeout")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    result
 }

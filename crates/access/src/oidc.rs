@@ -76,7 +76,11 @@ impl Oidc {
             Some(r) => Some(r.resolve_blocking_pool().await.map_err(|e| e.to_string())?),
             None => None,
         };
+        // No proxy from the environment: sign-in traffic, the client secret included, goes
+        // straight to the configured issuer. Its address is operator configuration, so the
+        // connection egress resolver (`resources::egress::Pinned`) does not apply.
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())

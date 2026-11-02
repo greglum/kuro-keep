@@ -10,6 +10,8 @@
 //! The owner runs as a tracked task, like embed's: a caller gone before dispatch intent releases
 //! without charge; after it, the owner finishes and records.
 
+#[cfg(test)]
+mod console_parity;
 mod contract;
 pub mod provider_schema;
 pub mod schema;

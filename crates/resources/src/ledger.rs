@@ -86,15 +86,22 @@ pub async fn mark_dispatched(db: &PgPool, id: Uuid) -> Result<bool, sqlx::Error>
     Ok(n == 1)
 }
 
-/// Follows a `moved AS (UPDATE paid_operations ... RETURNING period, state, cost_micros)` CTE:
-/// adds the cost of a row that became `settled` to its period's running total in the same
-/// statement, so the total and the row commit together, and returns how many rows moved. Every
-/// transition into `settled` goes through it; a settled row never changes state or cost again.
+/// Follows a `moved AS (UPDATE paid_operations ... RETURNING app_id, period, state, input_tokens,
+/// output_tokens, cost_micros)` CTE: adds the tokens and cost of a row that became `settled` to its
+/// app's running total for its period in the same statement, so the total and the row commit
+/// together, and returns how many rows moved. Every transition into `settled` goes through it; a
+/// settled row never changes state, tokens or cost again.
 const ADD_SETTLED: &str = ", total AS (
-    INSERT INTO paid_period_totals AS t (period, settled_cost_micros)
-    SELECT period, COALESCE(cost_micros, 0) FROM moved WHERE state = 'settled'
-    ON CONFLICT (period) DO UPDATE SET settled_cost_micros = t.settled_cost_micros + EXCLUDED.settled_cost_micros)
+    INSERT INTO paid_app_period_totals AS t (app_id, period, settled_tokens, settled_cost_micros)
+    SELECT app_id, period, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0), COALESCE(cost_micros, 0)
+      FROM moved WHERE state = 'settled'
+    ON CONFLICT (app_id, period) DO UPDATE
+       SET settled_tokens = t.settled_tokens + EXCLUDED.settled_tokens,
+           settled_cost_micros = t.settled_cost_micros + EXCLUDED.settled_cost_micros)
   SELECT count(*) FROM moved";
+
+/// What `moved` returns for `ADD_SETTLED`.
+const MOVED: &str = "RETURNING app_id, period, state, input_tokens, output_tokens, cost_micros";
 
 /// Record the owner's terminal state. Returns whether this call changed the row.
 pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Result<bool, sqlx::Error> {
@@ -106,7 +113,7 @@ pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Resul
                       SET state = 'settled', input_tokens = $2, output_tokens = $3, cost_micros = $4,
                           finished_at = now()
                     WHERE request_id = $1 AND state IN ('dispatched', 'unresolved')
-                RETURNING period, state, cost_micros){ADD_SETTLED}"
+                {MOVED}){ADD_SETTLED}"
             )))
             .bind(id)
             .bind(input)
@@ -169,7 +176,7 @@ pub async fn reconcile<'e>(
                   cost_micros = COALESCE($5, cost_micros), reconciled_by = $6, reconcile_reason = $7,
                   reconciled_at = now(), finished_at = COALESCE(finished_at, now())
             WHERE request_id = $1 AND state = 'unresolved'
-        RETURNING period, state, cost_micros){ADD_SETTLED}"
+        {MOVED}){ADD_SETTLED}"
     )))
     .bind(id)
     .bind(state)

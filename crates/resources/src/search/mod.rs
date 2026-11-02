@@ -361,6 +361,16 @@ async fn search(
     }
     let mut terms = filter::check(&b.filter, &declared, "/filter")?;
     if let Some(docs) = &b.documents {
+        // The filter language's caps; an empty list stays allowed (it matches nothing).
+        if docs.len() > filter::MAX_IN || docs.iter().any(|d| d.chars().count() > filter::MAX_STRING) {
+            return Err(ApiError::validation("filters.documents is too large")
+                .field("/filters/documents")
+                .fix(format!(
+                    "Send at most {} document ids of at most {} characters each.",
+                    filter::MAX_IN,
+                    filter::MAX_STRING
+                )));
+        }
         terms.push(Checked {
             name: "document_id".into(),
             key: "id".into(),

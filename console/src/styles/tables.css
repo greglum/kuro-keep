@@ -45,10 +45,21 @@ thead th {
 tbody th {
   font-weight: 500;
 }
-/* A long unbroken name wraps inside its cell instead of widening the table at phone width. */
+/* A long unbroken name wraps inside its cell instead of widening the table past its frame. Only
+   row headers and columns marked `wrap` (free names) break anywhere: numbers, ids and states keep
+   whole tokens, and a wide table scrolls inside .table-wrap instead. The row header keeps a floor
+   so it never shrinks to a few characters beside one long name. */
 .cell-head,
-.cell-head a {
+.cell-head a,
+.cell-wrap {
   overflow-wrap: anywhere;
+  min-width: 0;
+}
+.cell-head {
+  min-width: 8rem;
+}
+td time {
+  white-space: nowrap;
 }
 .cell-actions {
   text-align: right;

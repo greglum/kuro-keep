@@ -6,6 +6,9 @@ import { archiveType, uploadError } from '../src/lib/upload.ts';
 test('dollars shows four places only for small non-zero amounts', () => {
   assert.equal(dollars(null), '');
   assert.equal(dollars(0), '$0.00');
+  assert.equal(dollars(9), '<$0.0001');
+  assert.equal(dollars(-9), '-<$0.0001');
+  assert.equal(dollars(100), '$0.0001');
   assert.equal(dollars(2_500), '$0.0025');
   assert.equal(dollars(-2_500), '$-0.0025');
   assert.equal(dollars(10_000), '$0.01');

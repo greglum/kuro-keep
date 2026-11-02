@@ -192,8 +192,8 @@ release; do not copy the set off by hand as root.
 - Model spend is bounded by each app's allowance (`PUT /api/v1/admin/budgets/{app}`) and, when
   set, by `limits.model_monthly_cost_micros`, a monthly ceiling across every app checked at
   reservation (`429 allowance_exhausted`). It is off by default; set it on any deployment with priced models.
-- Only the middleware container can reach the instance metadata service; Caddy's requests to it
-  are dropped on the host.
+- No container can reach the instance metadata service: the host drops forwarded traffic to it
+  (`metadata_guard`) and the hop limit is 1. Host scripts use the instance role.
 
 ## Cutover from a previous host
 

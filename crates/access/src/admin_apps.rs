@@ -1,4 +1,5 @@
-//! Operator app registry: create, list and update apps, including the response header policy.
+//! Operator app registry: create, list and update apps, including the response header policy
+//! (its rule lives in `releases::headers`, which serves it).
 //! Create and update are shared with the `app-ensure` CLI.
 
 use axum::{Json, extract::State, http::StatusCode};
@@ -6,7 +7,7 @@ use kernel::{
     ApiError, ApiResult, Body, Code, Kernel, Params, PathArgs,
     audit::{self, Actor},
     context::{Operator, RequestCtx},
-    id::{ID_RULE, id_taken, is_valid_id},
+    id::{DISPLAY_NAME_RULE, ID_RULE, id_taken, is_valid_display_name, is_valid_id},
     page_limit,
 };
 use serde::Deserialize;
@@ -14,49 +15,11 @@ use serde_json::{Map, Value, json};
 
 use crate::AccessState;
 
-/// Response headers an operator may set on an app. Anything else is rejected.
-const ALLOWED_HEADERS: [&str; 8] = [
-    "x-content-type-options",
-    "content-security-policy",
-    "strict-transport-security",
-    "x-frame-options",
-    "referrer-policy",
-    "permissions-policy",
-    "cross-origin-opener-policy",
-    "cross-origin-resource-policy",
-];
-/// Longest value an app's `header_policy` may set (release manifests bound theirs separately).
-const MAX_POLICY_HEADER_VALUE: usize = 4096;
-
-fn valid_display_name(name: &str) -> bool {
-    let n = name.trim();
-    !n.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control)
-}
-
 fn check_visibility(v: &str) -> Result<(), String> {
     match v {
         "public" | "protected" => Ok(()),
         _ => Err("asset_visibility must be public or protected".into()),
     }
-}
-
-/// Header names must be allowed and lowercase; values printable ASCII and bounded.
-fn check_header_policy(policy: &Map<String, Value>) -> Result<(), String> {
-    for (name, value) in policy {
-        if !ALLOWED_HEADERS.contains(&name.as_str()) {
-            return Err(format!("header {name:?} is not allowed in header_policy"));
-        }
-        let Some(v) = value.as_str() else {
-            return Err(format!("header {name} must be a string"));
-        };
-        if v.is_empty() || v.len() > MAX_POLICY_HEADER_VALUE || !v.bytes().all(|b| (0x20..0x7f).contains(&b))
-        {
-            return Err(format!(
-                "header {name} must be 1 to {MAX_POLICY_HEADER_VALUE} printable ASCII characters"
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -133,14 +96,14 @@ async fn create_app(k: &Kernel, actor: Actor, app: &NewApp) -> ApiResult<()> {
         Err(ID_RULE.to_owned())
     })
     .and_then(|_| {
-        if valid_display_name(&app.display_name) {
+        if is_valid_display_name(&app.display_name) {
             Ok(())
         } else {
-            Err("display_name is invalid".into())
+            Err(DISPLAY_NAME_RULE.to_owned())
         }
     })
     .and_then(|_| check_visibility(&app.asset_visibility))
-    .and_then(|_| check_header_policy(&app.header_policy));
+    .and_then(|_| releases::headers::check_policy(&app.header_policy));
     if let Err(m) = checked {
         let detail = json!({ "reason": "validation_failed" });
         audit::refused_by(&k.db, actor, "app.create", ("app", &app.id), detail).await;
@@ -199,15 +162,15 @@ pub(crate) async fn update(
 async fn update_app(k: &Kernel, actor: Actor, app: &str, patch: &AppPatch) -> ApiResult<()> {
     let mut checked = Ok(());
     if let Some(n) = &patch.display_name
-        && !valid_display_name(n)
+        && !is_valid_display_name(n)
     {
-        checked = Err("display_name is invalid".to_owned());
+        checked = Err(DISPLAY_NAME_RULE.to_owned());
     }
     if let Some(v) = &patch.asset_visibility {
         checked = checked.and_then(|_| check_visibility(v));
     }
     if let Some(p) = &patch.header_policy {
-        checked = checked.and_then(|_| check_header_policy(p));
+        checked = checked.and_then(|_| releases::headers::check_policy(p));
     }
     if let Err(m) = checked {
         let detail = json!({ "reason": "validation_failed" });

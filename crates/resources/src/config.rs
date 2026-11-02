@@ -316,9 +316,6 @@ pub fn is_region(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// Connection and resource ids share one form with apps: `kernel::id`.
-pub use kernel::id::is_valid_id as is_connection_id;
-
 fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
     if c.generate.is_none() && c.embed.is_none() && c.decide.is_none() {
         return Err(bad("a model resource needs generate, embed or decide"));
@@ -327,7 +324,7 @@ fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
         (None, Some(id)) => {
             // The connection's existence and capabilities are checked against the database
             // when the revision is saved (`connection::check_resource`).
-            if !is_connection_id(id) {
+            if !kernel::id::is_valid_id(id) {
                 return Err(bad("connection must be a connection id"));
             }
             if c.region.is_some() || c.endpoint.is_some() {

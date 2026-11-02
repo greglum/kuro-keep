@@ -134,15 +134,41 @@ pub async fn reserve_in(
     check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
     queue: OwnedSemaphorePermit,
 ) -> ApiResult<Paid> {
-    let snap = authorize(conn, ask.principal, ask.app, spec.resource, spec.op).await?;
-    let revision = snap.resource_revision;
-    let (_, cfg, caps) = load_revision(conn, spec.resource, revision).await?;
-    let ResourceConfig::Model(model) = &cfg else {
+    reserve_with(conn, state, ask, None, key, spec, check, queue).await
+}
+
+/// `reserve_in`, given this transaction's admission (`requests::admit_in`). When the admission
+/// already authorized `spec.op` on `spec.resource` and checked that capability, its grant
+/// snapshot and revision are used instead of reading them again, so the request row and the
+/// reservation name the same revision.
+#[allow(clippy::too_many_arguments)] // `reserve_in`'s arguments and the admission.
+async fn reserve_with(
+    conn: &mut PgConnection,
+    state: &State,
+    ask: &Ask<'_>,
+    admitted: Option<&Admitted>,
+    key: &IdemKey,
+    spec: Spec<'_>,
+    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
+    queue: OwnedSemaphorePermit,
+) -> ApiResult<Paid> {
+    let same = |_: &&Admitted| ask.resource == spec.resource && ask.op == spec.op;
+    let loaded;
+    let (revision, cfg) = match admitted.filter(same) {
+        Some(a) => (a.snapshot.resource_revision, &a.config),
+        None => {
+            let snap = authorize(conn, ask.principal, ask.app, spec.resource, spec.op).await?;
+            let (_, cfg, caps) = load_revision(conn, spec.resource, snap.resource_revision).await?;
+            if !caps.iter().any(|c| c == spec.op.as_str()) {
+                return Err(ApiError::new(Code::UnsupportedCapability));
+            }
+            loaded = cfg;
+            (snap.resource_revision, &loaded)
+        }
+    };
+    let ResourceConfig::Model(model) = cfg else {
         return Err(ApiError::new(Code::UnsupportedCapability));
     };
-    if !caps.iter().any(|c| c == spec.op.as_str()) {
-        return Err(ApiError::new(Code::UnsupportedCapability));
-    }
     // A decision's output cap and prompt come from the resource, so its estimate is known only
     // once the revision is loaded. A decide call on a revision without a decide configuration
     // is refused here, before anything is reserved.
@@ -210,7 +236,7 @@ pub async fn admit(
     let key = key(state, headers)?;
     let mut tx = state.kernel.db.begin().await?;
     let admitted = requests::admit_in(&mut tx, ask).await?;
-    let paid = reserve_in(&mut tx, state, ask, &key, spec, check, queue).await?;
+    let paid = reserve_with(&mut tx, state, ask, Some(&admitted), &key, spec, check, queue).await?;
     tx.commit().await?;
     Ok((paid, admitted))
 }
