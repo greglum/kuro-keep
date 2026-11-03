@@ -8,7 +8,8 @@
 #   - a `make <target>` names no Makefile target, or a relative link points nowhere.
 # Paths resolve against the Markdown file's folder, apps/middleware and the repository root;
 # a path that does not start at a top-level folder may also be a suffix of a file in the subtree
-# (`search/resp.rs`). Host paths (`state/...`, `current/...`) and paths with placeholders are
+# (`search/resp.rs`). Only the files local CI's middleware gate selects count (INPUTS below), so a
+# reference elsewhere in the repository fails as not found. Host paths (`state/...`, `current/...`) and paths with placeholders are
 # not checked. Needs the parent repository; a clean export skips the check.
 # Usage: scripts/check-docs.sh [--list]   (--list prints what it checks)
 set -euo pipefail
@@ -30,7 +31,11 @@ if not repo or not os.path.isdir(os.path.join(repo, "apps", "middleware")) or \
 
 files = subprocess.run(["git", "-C", repo, "ls-files", "--cached", "--others", "--exclude-standard"],
                        capture_output=True, text=True, check=True).stdout.splitlines()
-files = [f for f in files if os.path.exists(os.path.join(repo, f))]
+# Only the files local CI's middleware gate selects and keys on (scripts/ci/changed-paths.mjs
+# MIDDLEWARE, gate-reuse.sh), so a change anywhere else cannot break this check unseen.
+INPUTS = ("apps/middleware/", "scripts/middleware/", "infra/terraform/envs/middleware/",
+          "docs/specs/middleware-cutover-runbook.md", "docs/specs/middleware-evidence/")
+files = [f for f in files if f.startswith(INPUTS) and os.path.exists(os.path.join(repo, f))]
 dirs = set()
 for f in files:
     d = os.path.dirname(f)
@@ -66,7 +71,7 @@ def exists(rel, base):
     for root in (base, mw, repo):
         p = os.path.normpath(os.path.join(root, rel.rstrip("/")))
         r = os.path.relpath(p, repo)
-        if not r.startswith("..") and (r in dirs or os.path.isfile(p)):
+        if not r.startswith("..") and (r in dirs or (r.startswith(INPUTS) and os.path.isfile(p))):
             return True
     return False
 
