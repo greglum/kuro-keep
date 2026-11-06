@@ -5,7 +5,8 @@
 //! 30 minutes and sets an `HttpOnly; Secure; SameSite=None; Partitioned` cookie, because the
 //! framed document has an opaque origin and its no-cors requests (images, media, classic
 //! scripts, navigations) are cross-site for cookie purposes. CORS-mode requests from an opaque
-//! origin (Vite's `<script type="module" crossorigin>`, fonts) carry no cookies at all, so
+//! origin (the site's `import()` of its entry from `start-app.js`, its `crossorigin` module
+//! preloads, fonts) carry no cookies at all, so
 //! release-pinned `/_r/<release>/` files on this origin are also served while any unexpired
 //! preview access exists for that release of a public app, with
 //! `access-control-allow-origin: *`, and those cookieless bytes count toward the app's public
