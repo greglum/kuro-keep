@@ -1,0 +1,128 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2016,SC2034,SC2154 # sourced by recovery.sh, which sets ROOT, SETS, RESTORE_DB,
+# RESTORE_DIR, HERE, stamp and the compose helpers; `sh -c` scripts expand inside the container.
+# The isolated copy: fetch a set from S3, restore it into mw_restore and data/restore, carry
+# revocations over from the live database, hold paid resources (HELD, read by recovery.sh), and check
+# it against the manifest.
+
+# Copy a set from S3 into the container. Root never opens files on the data volume (the
+# container owns it): each file lands in a root-only directory and is written in by the container.
+fetch_set() {
+  local stamp=$1 bucket region copy f
+  setting() { sed -n "s/^$1=//p" "$ROOT/site.env" | tail -n1; }
+  bucket=$(setting BACKUP_BUCKET) region=$(setting BACKUP_REGION)
+  [[ -n $bucket && -n $region ]] || die "no set $stamp on the host, and no BACKUP_BUCKET/BACKUP_REGION in site.env"
+  copy=$(mktemp -d "$ROOT/state/restore-download.XXXXXX")
+  # shellcheck disable=SC2064 # expand $copy now
+  trap "rm -rf -- '$copy'" EXIT
+  for f in recovery-manifest.json control.dump artifacts.tar; do
+    aws s3api get-object --region "$region" --bucket "$bucket" --key "backups/$stamp/$f" \
+      --checksum-mode ENABLED "$copy/$f" >/dev/null || die "download of backups/$stamp/$f failed"
+    box sh -c 'mkdir -p -- "$1" && cat > "$1/$2"' sh "$SETS/$stamp" "$f" <"$copy/$f" \
+      || die "cannot write $f into the container"
+    rm -f -- "$copy/$f"
+  done
+  rmdir -- "$copy"
+  trap - EXIT
+  log "copied s3://$bucket/backups/$stamp into data/backups/$stamp"
+}
+
+# The live control database's name, from secrets/control_db_url (never printed). The local e2e
+# stack has no secrets directory; its live database is mw_control.
+live_db() {
+  local url=$ROOT/secrets/control_db_url name
+  [[ -e $url ]] || { echo mw_control; return; }
+  name=$(python3 -I -c 'import sys; from urllib.parse import urlsplit
+print(urlsplit(open(sys.argv[1]).read().strip()).path.lstrip("/"))' "$url") || return 1
+  [[ $name =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || return 1
+  echo "$name"
+}
+
+# Carry revocations from the live database into the copy (the two SQL files beside this script).
+# Without the live database there is nothing to compare: refuse unless the operator chose to keep
+# the snapshot's grants and re-apply revocations by hand (docs/RECOVERY.md).
+sync_revocations() {
+  local live rows
+  if [[ -n $AS_OF_SNAPSHOT ]]; then
+    log "revocations not synced (--grants-as-of-snapshot): re-apply those made after the snapshot by hand"
+    return 0
+  fi
+  live=$(live_db) || die "cannot read the live database name from secrets/control_db_url"
+  rows=$(ctl -d "$live" <"$HERE/revocations-read.sql") \
+    || die "cannot read grants from the live database $live; if it is lost, rerun with --grants-as-of-snapshot"
+  { echo 'CREATE TEMP TABLE live (t text NOT NULL, k text NOT NULL);'; printf '%s\n' "$rows"
+    cat "$HERE/revocations-apply.sql"; } | ctl -d "$RESTORE_DB" | sed 's/^/recovery: /' \
+    || die "applying revocations to $RESTORE_DB failed"
+}
+
+# Restore a verified set into mw_restore and data/restore, carry over revocations, hold paid
+# resources, and check the copy against the manifest. HELD lists the held resources.
+restore_set() {
+  local set=$1 manifest want got missing version
+  manifest=$(box cat -- "$set/recovery-manifest.json")
+  sql -d postgres -c "CREATE DATABASE $RESTORE_DB"
+  CLEANUP_DB=1
+  # Closed to other roles like mw_control (initdb/10-roles.sh), since promote makes it live.
+  sql -d postgres -c "REVOKE ALL ON DATABASE $RESTORE_DB FROM PUBLIC"
+  # pgvector is not a trusted extension, so the superuser adds it while it still owns the database
+  # and its public schema; only then does the control role take them over. The restore runs as the
+  # control role, which owns everything it creates. --no-comments skips COMMENT ON EXTENSION.
+  sql -d "$RESTORE_DB" -c 'CREATE EXTENSION vector'
+  sql -d postgres -c "ALTER DATABASE $RESTORE_DB OWNER TO mw_control" \
+    -c "GRANT CONNECT, TEMPORARY ON DATABASE $RESTORE_DB TO mw_control"
+  box cat -- "$set/control.dump" \
+    | pg pg_restore -U mw_control --no-owner --no-comments --exit-on-error --dbname="$RESTORE_DB" \
+    || die "pg_restore failed"
+  # Before the hold, so a resource the live database has off is never held and turned back on.
+  sync_revocations
+  # Sign everyone out, and hold model resources and vector resources on a priced managed search
+  # connection until reenable (docs/RECOVERY.md step 4).
+  HELD=$(ctl -d "$RESTORE_DB" <<'SQL'
+DELETE FROM sessions; DELETE FROM login_flows;
+DELETE FROM preview_tokens; DELETE FROM preview_access;
+WITH held AS (
+  UPDATE resources r SET enabled = false
+   WHERE r.enabled
+     AND (r.kind = 'model'
+      OR (r.kind = 'vector' AND EXISTS (
+            SELECT 1 FROM resource_revisions v
+              JOIN connections c ON c.id = v.config->>'connection'
+             WHERE v.resource_id = r.id AND v.revision = r.current_revision
+               AND c.protocol IN ('azure_ai_search', 'bedrock_kb', 'vertex_ai_search'))))
+  RETURNING r.id)
+SELECT id FROM held ORDER BY id;
+SQL
+  ) || die "holding paid resources failed"
+  CLEANUP_DIR=1
+  box sh -c 'mkdir -p -- "$2/artifacts" "$2/staging" && tar -xf "$1/artifacts.tar" -C "$2/artifacts"' \
+    sh "$set" "$RESTORE_DIR" || die "extracting artifacts.tar failed"
+
+  want=$(python3 -I -c 'import json, sys; print(json.load(sys.stdin)["migration_version"] or "")' <<<"$manifest")
+  version=$(ctl -d "$RESTORE_DB" -c 'SELECT max(version) FROM _sqlx_migrations WHERE success')
+  [[ $version == "$want" ]] || die "restored migration version $version, manifest says $want"
+  want=$(python3 -I -c '
+import json, sys
+for app, release in sorted(json.load(sys.stdin)["active"].items()):
+    print(app, release or "")' <<<"$manifest")
+  got=$(ctl -d "$RESTORE_DB" -c "SELECT id, coalesce(active_release, '') FROM apps ORDER BY id")
+  [[ $got == "$want" ]] || die "restored active releases differ from the manifest"
+  # Names are checked against the release id rules, so they cannot become options or paths.
+  mapfile -t want < <(python3 -I -c '
+import json, re, sys
+for app, release in json.load(sys.stdin)["releases"]:
+    if not (re.fullmatch(r"[a-z][a-z0-9-]{1,39}", app) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", release)):
+        sys.exit("manifest lists an invalid release")
+    print(app + "/" + release)' <<<"$manifest")
+  missing=$(box sh -c 'cd "$1/artifacts" && shift && for d; do test -d "$d" || echo "$d"; done' \
+    sh "$RESTORE_DIR" "${want[@]}")
+  [[ -z $missing ]] || die "restored artifacts lack: $missing"
+  log "checked: migration $version, $(grep -c . <<<"$got") app(s) on their recorded release, ${#want[@]} release(s) present"
+  # Last, once every check passed: the set the copy holds, which promote requires. It goes with the
+  # database, so no claim outlives the copy, and a failed restore never makes one.
+  ctl -d "$RESTORE_DB" -c "COMMENT ON DATABASE $RESTORE_DB IS 'recovery set $stamp'"
+}
+
+cleanup_copy() {
+  if [[ -n ${CLEANUP_DIR:-} ]]; then box rm -rf -- "$RESTORE_DIR" || true; fi
+  if [[ -n ${CLEANUP_DB:-} ]]; then sql -d postgres -c "DROP DATABASE IF EXISTS $RESTORE_DB" || true; fi
+}

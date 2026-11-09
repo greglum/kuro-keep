@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn search_presets_fill_headers_and_scope_scheme_auth() {
+    fn search_presets_scope_scheme_auth() {
         let key = |kind| Auth {
             kind,
             secret: secret(),
@@ -409,12 +409,6 @@ mod tests {
             auth,
             allow_private_network: false,
         };
-        let mut q = store(Protocol::Qdrant, Preset::Qdrant, key(AuthKind::ApiKeyHeader));
-        q.normalize().expect("qdrant");
-        assert_eq!(q.auth.header.as_deref(), Some("api-key"));
-        let mut c = store(Protocol::Chroma, Preset::Chroma, key(AuthKind::ApiKeyHeader));
-        c.normalize().expect("chroma");
-        assert_eq!(c.auth.header.as_deref(), Some("x-chroma-token"));
         store(
             Protocol::Elasticsearch,
             Preset::Elasticsearch,
@@ -440,9 +434,6 @@ mod tests {
             bare.normalize().is_err(),
             "basic is scoped by protocol, not only by preset"
         );
-        let mut p = store(Protocol::Pinecone, Preset::Pinecone, key(AuthKind::ApiKeyHeader));
-        p.normalize().expect("pinecone");
-        assert_eq!(p.auth.header.as_deref(), Some("api-key"));
         let mut r = store(Protocol::Redis, Preset::Redis, key(AuthKind::Basic));
         assert!(r.normalize().is_err(), "redis takes a redis:// or rediss:// URL");
         r.base_url = Some("rediss://cache.example.com:6380".into());

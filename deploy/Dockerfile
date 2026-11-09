@@ -53,7 +53,9 @@ COPY --from=console /console/dist /app/console
 COPY deploy/compose.yaml /app/deploy/runtime/compose.yaml
 COPY deploy/caddy/Caddyfile /app/deploy/runtime/caddy/Caddyfile
 COPY deploy/postgres/initdb/ /app/deploy/runtime/postgres/initdb/
-COPY deploy/host/backup.sh deploy/host/recovery.sh /app/deploy/runtime/host/
+COPY deploy/host/backup.sh deploy/host/recovery.sh deploy/host/recovery-copy.sh \
+     deploy/host/revocations-read.sql \
+     deploy/host/revocations-apply.sql /app/deploy/runtime/host/
 # Smoke check input (deploy/publish.sh build): must pass check-config with no network.
 COPY deploy/middleware.example.toml /app/share/middleware.example.toml
 WORKDIR /var/lib/middleware

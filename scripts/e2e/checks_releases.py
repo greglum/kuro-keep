@@ -275,7 +275,11 @@ def _compare(old: Path, new: Path) -> tuple[int, list[str]]:
         text=True,
     )
     lines = [ln for ln in p.stdout.splitlines() if ln.startswith(("DIFF ", "ACCEPTED "))]
-    return p.returncode, lines
+    # The saved October captures predate the tool's seo fields (#967), so a page read only in the
+    # new capture says nothing about the page. A changed seo value in both captures still counts.
+    kept = [ln for ln in lines if not ln.endswith("seo read only in the new capture")]
+    # A crash prints no DIFF lines: it keeps its own exit status.
+    return (0 if p.returncode == 0 or (lines and not kept) else p.returncode), kept
 
 
 def _category(line: str) -> str:

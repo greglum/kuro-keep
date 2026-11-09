@@ -1,5 +1,5 @@
 # AC11 check (deploy/compose.local.yaml profile e2e): a server over a restored recovery set,
-# per docs/RECOVERY.md step 5. Isolated database (mw_restore), isolated artifacts and staging
+# as docs/RECOVERY.md step 6 would after promotion. Isolated database (mw_restore), isolated artifacts and staging
 # on the same volume (releases move in by rename), non-production host names, port 8082.
 listen = "0.0.0.0:8082"
 database_url = "env:MIDDLEWARE_DATABASE_URL"

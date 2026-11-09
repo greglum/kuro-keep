@@ -15,8 +15,10 @@ three kinds of rollback are in [RECOVERY.md](RECOVERY.md); the contract is
 | Create or update an app without the console | on the host: `docker compose ... exec -T middleware middleware app-ensure <app> <name> <public\|protected>` | ARCHITECTURE.md, "Operations" |
 | Take a recovery set now | on the host: `bash /srv/middleware/current/host/backup.sh` | `deploy/host/backup.sh` |
 | Prove a recovery set restores (drill) | on the host: `bash /srv/middleware/current/host/recovery.sh drill <stamp>` | RECOVERY.md, "Database and artifact restore" |
+| Restore a recovery set and make it live (restore, then promote) | on the host: `bash /srv/middleware/current/host/recovery.sh recover <stamp>` | RECOVERY.md, "Database and artifact restore" |
 | Restore a recovery set into an isolated copy | on the host: `bash /srv/middleware/current/host/recovery.sh restore <stamp>` | RECOVERY.md, "Database and artifact restore" |
-| Promote that copy to live | on the host: `bash /srv/middleware/current/host/recovery.sh promote <stamp>` | RECOVERY.md, restore step 9 |
+| Promote that copy to live | on the host: `bash /srv/middleware/current/host/recovery.sh promote <stamp>` | RECOVERY.md, restore step 6 |
+| Turn held paid resources back on (promote schedules it) | on the host: `bash /srv/middleware/current/host/recovery.sh reenable <stamp>` | RECOVERY.md, restore step 8 |
 
 ## Host layout
 

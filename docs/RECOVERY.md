@@ -16,22 +16,13 @@ image cannot run on a newer schema: `promote.sh rollback` refuses a rollback acr
 change, and the way back is a restore (below). Grants, releases, sessions and accounting stay as they are. A promotion that changes
 the schema and then fails leaves the server and Caddy stopped instead of starting the previous
 image; its output names the recovery set it took first. It also renames `.env` to `.env.failed`,
-so neither a reboot nor another promotion starts the failed image. To recover:
-
-1. Put the previous files back: copy `config/middleware.toml.prev`, `site.env.prev` and
-   `.env.prev` over the live files (`.env.prev` holds the old site.env and the old
-   `MIDDLEWARE_IMAGE`), and point `current` at `releases/<hex digest>` of the image in
-   `state/current` (the directory name has no `sha256:` prefix).
-2. Start only PostgreSQL if it is not running (after a reboot it is not):
-   `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml up -d postgres`.
-3. Restore from the recovery set the promotion named (below: `recovery.sh restore <stamp>`; if
-   `current/host/` predates `recovery.sh`, run the failed release's copy in
-   `releases/<hex digest>/host/`). That builds the copy only; follow restore steps 5 to 9 below.
-   Step 9's `recovery.sh promote` restarts the server with `systemctl restart`. Use `restart`, not
-   `start`: the unit is a oneshot that stays active once it has run, and the failed promotion
-   stopped the containers with compose, not systemd, so `start` on an active unit does nothing.
-   (After a reboot the unit may be inactive, for example while `.env` is `.env.failed`; `restart`
-   covers both cases.)
+so neither a reboot nor another promotion starts the failed image. To recover, run
+`bash /srv/middleware/current/host/recovery.sh recover <stamp>` with the set the promotion named.
+Seeing `.env.failed`, it first puts the previous release back: `config/middleware.toml.prev`,
+`site.env.prev` and `.env.prev` over the live files, `current` pointed at the release of the image
+in `state/current`, and PostgreSQL started. It then restores and promotes as below, running its own
+copy of the script throughout; `.env.failed` is kept as `.env.failed.<stamp>`. If a `*.prev` file
+is missing it refuses and names it.
 
 ## Frontend rollback
 
@@ -81,73 +72,89 @@ the live database and artifacts: the database `mw_restore`, and `data/restore/ar
 | Task | Command |
 | --- | --- |
 | Prove a set restores (a drill: the copy is removed afterwards) | `bash /srv/middleware/current/host/recovery.sh drill <stamp>` |
-| Restore a set to promote it | `bash /srv/middleware/current/host/recovery.sh restore <stamp>` |
-| Point the live server at that copy (step 9) | `bash /srv/middleware/current/host/recovery.sh promote <stamp>` |
+| Restore a set and make it live, in one command (`restore`, then `promote`) | `bash /srv/middleware/current/host/recovery.sh recover <stamp>` |
+| Restore a set into the copy only | `bash /srv/middleware/current/host/recovery.sh restore <stamp>` |
+| Make that copy live | `bash /srv/middleware/current/host/recovery.sh promote <stamp>` |
+| Turn the held resources back on after the wait (`promote` schedules this) | `bash /srv/middleware/current/host/recovery.sh reenable <stamp>` |
 
 `<stamp>` is the set's UTC directory name, from `aws s3 ls s3://<bucket>/backups/` or
 `ls /srv/middleware/data/backups`. A set the host no longer keeps is copied in from S3 with the
-instance role. PostgreSQL must be running; the middleware server need not be. All three hold
-`state/promote.lock`. `drill` and `restore` refuse to start when `mw_restore` or `data/restore` exists or when the
+instance role. PostgreSQL must be running; the middleware server need not be. Every command holds
+`state/promote.lock`; a scheduled `reenable` waits up to 15 minutes for it, the others refuse. `recover`
+releases it between restore and promote: if a backup takes it in between, promote refuses; run
+`recovery.sh promote <stamp>` once the backup ends. `drill` and `restore` refuse to start when `mw_restore` or `data/restore` exists or when the
 live `secrets/control_db_url` names `mw_restore`. To remove a copy you no longer need:
 `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml exec -T postgres psql -U postgres -c 'DROP DATABASE mw_restore'`,
 then the same prefix with `run --rm --no-deps -T --entrypoint rm middleware -rf /var/lib/middleware/restore`.
 
-The command does steps 1 to 4 and then checks the copy against `recovery-manifest.json`: the
+`restore` does steps 1 to 5 and then checks the copy against `recovery-manifest.json`: the
 migration version, every app's active release, and a directory for every listed release. Any
 failure removes the copy; `drill` removes it after the checks pass too.
 
 1. Verify the set's digests with `middleware verify-backup`.
 2. Create `mw_restore` closed to other roles, add pgvector as the superuser while it still owns
-   the database (it is not a trusted extension), hand the database to the control role, and run `pg_restore --no-owner --no-comments --exit-on-error` in the
-   postgres container as the control role. `--no-comments` skips `COMMENT ON EXTENSION`, which
-   only the extension's owner may run.
-3. Remove every session and preview, and hold every resource that does paid work: model resources,
+   the database (it is not a trusted extension), hand the database to the control role, and run
+   `pg_restore --no-owner --no-comments --exit-on-error` in the postgres container as the control
+   role. `--no-comments` skips `COMMENT ON EXTENSION`, which only the extension's owner may run.
+3. Carry revocations over from the live database (next section): remove each grant it no longer
+   has, turn off each operator flag, app, resource and connection it has off, make protected each
+   app it protects, and deny private networks to each connection it denies them.
+4. Remove every session and preview, and hold every resource that does paid work: model resources,
    and vector resources on a managed search connection (Azure AI Search, Bedrock Knowledge Bases,
    Vertex AI Search), whose queries are priced and reserved on the vector resource itself. Only
-   resources enabled in the backup are held, so step 9 does not turn on one an operator had
-   disabled. The statement that re-enables exactly those is written to
-   `state/restore-<stamp>.reenable.sql`. Everyone signs in again. Those resources stay disabled
-   until `idempotency_window_secs` (24 hours by default) has passed since `snapshot_at`.
-   Idempotency keys used after the snapshot are missing from the dump, so a client retrying one
-   sooner would dispatch paid work a second time. Other vector resources need no hold: a pgvector
-   or store search pays only for its query embedding, which is reserved on the embedding model
-   resource.
-4. Extract the artifacts into `data/restore/artifacts`, on the same filesystem as
+   resources still enabled after step 3 are held, so `reenable` never turns on one an operator had
+   turned off by promotion time (with `--grants-as-of-snapshot` there is no step 3: check the held
+   list by hand). To keep one held after promotion, remove its line from the list before step 8. They are listed in `state/restore-<stamp>.held`. Everyone signs in again. The held
+   resources stay off until `idempotency_window_secs` plus `idempotency_future_skew_secs` (24 hours
+   and 60 seconds by default) have passed since `promote` stopped the old server: idempotency keys
+   the old server accepted after the snapshot are missing from the copy, and a client may retry
+   one for that long, so turning the resources on sooner could dispatch paid work a second time. Other vector resources need no
+   hold: a pgvector or store search pays only for its query embedding, which is reserved on the
+   embedding model resource.
+5. Extract the artifacts into `data/restore/artifacts`, on the same filesystem as
    `data/restore/staging` (releases are moved in by rename).
 
-The rest needs judgement, so it stays by hand:
+Then:
 
-5. Start a server on the copy: a separate config whose `database_url` names `mw_restore`, with
-   `artifacts_dir = "/var/lib/middleware/restore/artifacts"`,
-   `staging_dir = "/var/lib/middleware/restore/staging"` and non-production hosts. Startup applies
-   any newer migrations, closes uploads that were mid-flight, and marks every paid operation that
-   was `reserved` or `dispatched` as `unresolved`.
-6. Check the restored state in the console: grants and the unresolved operations list (the
-   command already compared the active releases with the manifest).
-7. Reconcile each `unresolved` operation against the provider's own usage records, with a
-   reason. Never rerun it: the provider may already have charged for it.
-8. Re-apply revocations (next section).
-9. Only then promote: `recovery.sh promote <stamp>`. It refuses unless `mw_restore` holds that set
-   (`restore` names it in the database's comment once every check passes). It changes the database name in `secrets/control_db_url` to `mw_restore`, sets
-   `artifacts_dir` and `staging_dir` in `config/middleware.toml` to the paths in step 5, keeps the
-   old files as `*.pre-restore`, and runs `systemctl restart middleware`. A later `promote.sh` run
-   with `--config` replaces `config/middleware.toml`, so that config must carry the restore
-   directories too, or the server would read the old artifacts against the restored database. Once the window has
-   passed, re-enable the held resources:
-   `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml exec -T postgres psql -U mw_control -d mw_restore < /srv/middleware/state/restore-<stamp>.reenable.sql`.
+6. `recovery.sh promote <stamp>`. It refuses unless `mw_restore` holds that set (`restore` names
+   it in the database's comment once every check passes). It stops the middleware server, carries
+   over revocations made since `restore`, drops from the held list any resource the live database
+   has turned off since, changes the database name in `secrets/control_db_url` to `mw_restore`,
+   points `artifacts_dir` and `staging_dir` in `config/middleware.toml` at the copy, keeps the old
+   files as `*.pre-restore`, runs `systemctl restart middleware`, and records when it stopped the
+   old server in `state/restore-<stamp>.promoted`. If any step fails before the restart, it puts
+   both files back and starts the old server again. It then schedules step 8 with `systemd-run`
+   for when the wait in step 4 ends (`systemctl list-timers 'mw-reenable-*'`). Startup applies any newer
+   migrations, closes uploads that were mid-flight, and marks every paid operation that was
+   `reserved` or `dispatched` as `unresolved`. A later `promote.sh` run with `--config` replaces
+   `config/middleware.toml`, so that config must carry the restore directories too, or the server
+   would read the old artifacts against the restored database.
+7. Reconcile each `unresolved` operation in the console against the provider's own usage records,
+   with a reason. Never rerun it: the provider may already have charged for it. The resources that
+   could dispatch paid work are held, and an unresolved operation keeps its reservation, so this
+   can follow promotion.
+8. `recovery.sh reenable <stamp>` runs on its own from that timer. A timer does not survive a
+   reboot: after one, or if `promote` could not schedule it, run it by hand. It refuses before the
+   wait in step 4 has passed, when `mw_restore` does not hold that set, and
+   unless `promote` finished (the live database is `mw_restore`); it turns the held resources back
+   on and renames the list to `*.held.done`.
 
 ### Restored grants are the backup's grants
 
-A restore brings back the grants, publishers, operator flags and app settings exactly as they
-were when the backup was taken. Any access revoked after that moment is granted again by the
-restore. Restore is therefore never an access rollback, and never a way to undo a grant change.
+A restore brings back the grants, publishers, operator flags and app settings as they were when
+the backup was taken, minus every revocation the live database shows (step 3, repeated in step 6).
+Grants added after the snapshot are not copied: restore is never an access rollback, and never a
+way to undo a grant change. Lowered app budgets and changed header policies are not carried over
+either: set them again in the console after promoting.
 
-After every restore, re-apply each revocation made at or after the backup's `snapshot_at`: removed
-user-app access, app-resource and user-resource grants, publisher grants, operator demotions and
-disabled apps or resources. Take the list from the live database's `audit_events` if it still
-exists, or from exported audit logs. Do this before promoting (step 9). A demoted operator who is
-still listed in the config's `bootstrap_operators` is made an operator again at the next start, so
-remove them from that list first.
+The comparison needs the live database. When it is lost or cannot be read, `drill`, `restore`,
+`promote` and `recover` refuse; rerun them with `--grants-as-of-snapshot` to keep the backup's grants unchanged, then
+re-apply each revocation made at or after `snapshot_at` by hand from exported audit logs: removed
+user-app access, app-resource, user-resource, corpus and document grants, publisher grants,
+operator demotions, disabled apps, resources or connections, apps made protected and connections
+denied private networks. A demoted operator who is still
+listed in the config's `bootstrap_operators` is made an operator again at the next start, so remove
+them from that list first.
 
 ### What a restore cannot recover
 

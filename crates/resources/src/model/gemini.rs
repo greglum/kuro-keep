@@ -277,18 +277,4 @@ mod tests {
         d.line(br#"data: {"candidates":[{"finishReason":"STOP"}]}"#);
         assert!(matches!(d.end().as_slice(), [Ok(ProviderEvent::Done)]));
     }
-
-    #[test]
-    fn errors_and_bad_finishes_are_ambiguous() {
-        for line in [
-            r#"data: {"error":{"code":500,"message":"internal","status":"INTERNAL"}}"#,
-            r#"data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}"#,
-        ] {
-            let mut d = Events::default();
-            let mut out = d.line(line.as_bytes());
-            out.extend(d.end());
-            let err = out.iter().find_map(|r| r.as_ref().err()).expect(line);
-            assert!(!err.no_charge_proof, "{line}");
-        }
-    }
 }

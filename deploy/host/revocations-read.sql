@@ -1,0 +1,26 @@
+-- Run on the live control database as mw_control by recovery.sh. Prints one INSERT per grant that
+-- still exists and per principal, app, resource or connection that is now off or tightened, for
+-- revocations-apply.sql to compare a restored copy against. Read only.
+SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
+  SELECT 'user_app_access' AS t, jsonb_build_object('p', principal_id, 'a', app_id)::text AS k
+    FROM user_app_access
+  UNION ALL SELECT 'app_publishers', jsonb_build_object('p', principal_id, 'a', app_id)::text
+    FROM app_publishers
+  UNION ALL SELECT 'app_resource_grants', jsonb_build_object('a', app_id, 'r', resource_id, 'o', operation)::text
+    FROM app_resource_grants
+  UNION ALL SELECT 'user_resource_grants', jsonb_build_object('p', principal_id, 'r', resource_id, 'o', operation)::text
+    FROM user_resource_grants
+  UNION ALL SELECT 'app_corpus_grants', jsonb_build_object('a', app_id, 'r', resource_id, 'c', corpus)::text
+    FROM app_corpus_grants
+  UNION ALL SELECT 'user_corpus_grants', jsonb_build_object('p', principal_id, 'r', resource_id, 'c', corpus)::text
+    FROM user_corpus_grants
+  UNION ALL SELECT 'document_grants',
+         jsonb_build_object('p', principal_id, 'r', resource_id, 'c', corpus, 'd', document_id)::text
+    FROM document_grants
+  UNION ALL SELECT 'principals.off', id::text FROM principals WHERE NOT is_operator
+  UNION ALL SELECT 'apps.off', id FROM apps WHERE NOT enabled
+  UNION ALL SELECT 'resources.off', id FROM resources WHERE NOT enabled
+  UNION ALL SELECT 'connections.off', id FROM connections WHERE NOT enabled
+  UNION ALL SELECT 'apps.protected', id FROM apps WHERE asset_visibility = 'protected'
+  UNION ALL SELECT 'connections.public_only', id FROM connections WHERE NOT allow_private_network
+) s;

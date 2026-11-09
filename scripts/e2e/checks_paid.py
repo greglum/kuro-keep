@@ -223,7 +223,13 @@ def ac11(st: State) -> dict[str, Any]:
     compose("--profile", "e2e", "rm", "-sf", "middleware-restore", check=False)
     _exec("rm", "-rf", BACKUP, "/var/lib/middleware/restore")
     psql("postgres", "DROP DATABASE IF EXISTS mw_restore")
-    out = _recovery("set", BACKUP).splitlines()
+    # The fixture app is public in the set, then off and protected on live: both must carry over.
+    visibility = psql("mw_control", "SELECT asset_visibility FROM apps WHERE id = 'fixture'")
+    psql("mw_control", "UPDATE apps SET asset_visibility = 'public' WHERE id = 'fixture'")
+    try:
+        out = _recovery("set", BACKUP).splitlines()
+    finally:
+        psql("mw_control", f"UPDATE apps SET asset_visibility = '{visibility}' WHERE id = 'fixture'")  # noqa: S608 - read from the local test database
     ev["backup"] = next((ln for ln in out if ln.startswith("recovery set /")), "FAILED").replace(BACKUP, "<set>")
     ev["verify"] = "verified" if any(ln.startswith("recovery set verified") for ln in out) else "FAILED"
     expect(ev["verify"] == "verified", "verify-backup did not verify")
@@ -231,15 +237,56 @@ def ac11(st: State) -> dict[str, Any]:
     ev["manifest"] = {k: manifest.get(k) for k in ("snapshot_at", "migration_version")}
     ev["manifest"]["active"] = manifest.get("active")
 
-    # docs/RECOVERY.md: one command restores into mw_restore and data/restore, holds paid
-    # resources, and checks the copy against the manifest.
-    out = _recovery("restore", STAMP).splitlines()
+    # After the snapshot, on the live database: revoke one grant, revoke and re-grant another, and
+    # turn a model off. A restore must not bring the first back, keep the second, and leave the
+    # model off rather than holding it for reenable (docs/RECOVERY.md).
+    key = "principal_id::text || ' ' || resource_id || ' ' || operation"
+    rows = psql("mw_control", f"SELECT {key} FROM user_resource_grants ORDER BY 1 LIMIT 2").splitlines()  # noqa: S608 - fixed SQL
+    expect(len(rows) == 2, f"need two user-resource grants to revoke, found {rows}")
+    # The live grants as they were, put back exactly on every path; later checks use them.
+    psql("mw_control", "DROP TABLE IF EXISTS e2e_saved_grants; CREATE TABLE e2e_saved_grants AS TABLE user_resource_grants")
+    try:
+        first = f"({key}) = (SELECT min({key}) FROM e2e_saved_grants)"  # noqa: S608 - fixed SQL
+        second = f"({key}) = (SELECT max(k) FROM (SELECT {key} AS k FROM e2e_saved_grants ORDER BY 1 LIMIT 2) s)"  # noqa: S608 - fixed SQL
+        psql("mw_control", f"DELETE FROM user_resource_grants WHERE {first}")  # noqa: S608 - fixed SQL
+        psql("mw_control", f"DELETE FROM user_resource_grants WHERE {second}")  # noqa: S608 - fixed SQL
+        psql(
+            "mw_control",
+            "INSERT INTO user_resource_grants (principal_id, resource_id, operation) "  # noqa: S608 - fixed SQL
+            f"SELECT principal_id, resource_id, operation FROM e2e_saved_grants WHERE {second}",
+        )
+        psql("mw_control", "UPDATE resources SET enabled = false WHERE id = 'fixture-model'")
+        psql("mw_control", "UPDATE apps SET enabled = false, asset_visibility = 'protected' WHERE id = 'fixture'")
+        # docs/RECOVERY.md: one command restores into mw_restore and data/restore, carries those
+        # revocations over, holds paid resources, and checks the copy against the manifest.
+        out = _recovery("restore", STAMP).splitlines()
+    finally:
+        psql("mw_control", "UPDATE resources SET enabled = true WHERE id = 'fixture-model'")
+        psql("mw_control", f"UPDATE apps SET enabled = true, asset_visibility = '{visibility}' WHERE id = 'fixture'")  # noqa: S608 - read from the local test database
+        psql(
+            "mw_control",
+            "BEGIN; DELETE FROM user_resource_grants; "
+            "INSERT INTO user_resource_grants SELECT * FROM e2e_saved_grants; DROP TABLE e2e_saved_grants; COMMIT;",
+        )
     state = dict(ln.removeprefix("state ").split("=", 1) for ln in out if ln.startswith("state "))
     expect(state.get("database") == "mw_restore", f"restore reported {state}")
+    copy = set(psql("mw_restore", f"SELECT {key} FROM user_resource_grants").splitlines())  # noqa: S608 - ids read from the local test database
+    held = Path(state["held"]).read_text().split()
+    model_on = psql("mw_restore", "SELECT enabled FROM resources WHERE id = 'fixture-model'")
+    fixture_app = psql("mw_restore", "SELECT enabled::text || ' ' || asset_visibility FROM apps WHERE id = 'fixture'")
     ev["restore"] = {
         "checked": next((ln.split("checked: ", 1)[1] for ln in out if "checked: " in ln), None),
-        "reenable": Path(state["reenable"]).read_text().strip(),
+        "revocations": next((ln.split("recovery: ", 1)[1] for ln in out if "revocations applied" in ln), None),
+        "held": held,
+        "revoked_grant_absent": rows[0] not in copy,
+        "regranted_grant_kept": rows[1] in copy,
+        "model_turned_off_after_snapshot": {"enabled_in_copy": model_on, "held": "fixture-model" in held},
+        "app_turned_off_and_protected_after_snapshot": fixture_app,
     }
+    expect(rows[0] not in copy, "a grant revoked after the snapshot came back in the restored copy")
+    expect(rows[1] in copy, "a grant revoked and re-granted after the snapshot is missing from the copy")
+    expect(model_on == "f" and "fixture-model" not in held, f"model off on live: copy enabled={model_on}, held={held}")
+    expect(fixture_app == "false protected", f"fixture app off and protected on live, in the copy: {fixture_app}")
     before = _total()
     compose("up", "-d", "--no-deps", "middleware-restore", profile=True)
     wait_http(f"{RESTORE_CONSOLE}/readyz", seconds=90)

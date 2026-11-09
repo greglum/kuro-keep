@@ -4,6 +4,11 @@
 #   recovery.sh drill <stamp>     restore the set into an isolated copy, check it, remove the copy
 #   recovery.sh restore <stamp>   the same, but keep the copy for docs/RECOVERY.md
 #   recovery.sh promote <stamp>   point the live server at that kept copy and restart it
+#   recovery.sh reenable <stamp>  after the idempotency window, turn the held resources back on
+#   recovery.sh recover <stamp>   restore, then promote; promote schedules reenable (systemd-run).
+#                                 After a failed schema-changing promotion it first puts the
+#                                 previous release's files back (docs/RECOVERY.md, Image rollback)
+#   drill, restore, promote and recover take --grants-as-of-snapshot when the live database cannot be read
 #   recovery.sh set <dir>         write and verify a set at <dir> in the container (backup.sh)
 #
 # <stamp> is a set under data/backups/<stamp>/ or, when the host no longer has it,
@@ -16,10 +21,12 @@
 # restore refuse to start when either exists, and when the live control_db_url names mw_restore. They
 # need PostgreSQL running, not the middleware server, and hold state/promote.lock.
 #
-# A restore holds every resource that does paid work (docs/RECOVERY.md step 3) and writes the
-# statement that re-enables exactly those to state/restore-<stamp>.reenable.sql, and names the set
-# in the copy's database comment, which promote checks. drill and restore
-# check the copy against recovery-manifest.json: migration version, the active release of every
+# A restore first removes from the copy every grant the live database no longer has and turns off
+# what the live database has off (revocations-read.sql, revocations-apply.sql), so access revoked
+# after the snapshot does not come back; promote repeats that with the server stopped. It then
+# holds every resource that does paid work (docs/RECOVERY.md step 4), lists them in
+# state/restore-<stamp>.held for reenable, and names the set in the copy's database comment, which
+# promote checks. drill and restore check the copy against recovery-manifest.json: migration version, the active release of every
 # app, and a directory for every release the set lists.
 #
 # MW_ROOT and MW_COMPOSE exist for scripts/e2e (the local stack); production sets neither.
@@ -50,6 +57,7 @@ sql() { pg psql -U postgres -v ON_ERROR_STOP=1 -qAt -F ' ' "$@"; }
 ctl() { pg psql -U mw_control -v ON_ERROR_STOP=1 -qAt -F ' ' "$@"; }
 
 RESTORE_DB=mw_restore
+HERE=$(cd "$(dirname "$0")" && pwd)
 SETS=/var/lib/middleware/backups
 RESTORE_DIR=/var/lib/middleware/restore
 
@@ -94,134 +102,130 @@ write_set() {
   mw middleware verify-backup "$dir"
 }
 
-# Copy a set from S3 into the container. Root never opens files on the data volume (the
-# container owns it): each file lands in a root-only directory and is written in by the container.
-fetch_set() {
-  local stamp=$1 bucket region copy f
-  setting() { sed -n "s/^$1=//p" "$ROOT/site.env" | tail -n1; }
-  bucket=$(setting BACKUP_BUCKET) region=$(setting BACKUP_REGION)
-  [[ -n $bucket && -n $region ]] || die "no set $stamp on the host, and no BACKUP_BUCKET/BACKUP_REGION in site.env"
-  copy=$(mktemp -d "$ROOT/state/restore-download.XXXXXX")
-  # shellcheck disable=SC2064 # expand $copy now
-  trap "rm -rf -- '$copy'" EXIT
-  for f in recovery-manifest.json control.dump artifacts.tar; do
-    aws s3api get-object --region "$region" --bucket "$bucket" --key "backups/$stamp/$f" \
-      --checksum-mode ENABLED "$copy/$f" >/dev/null || die "download of backups/$stamp/$f failed"
-    box sh -c 'mkdir -p -- "$1" && cat > "$1/$2"' sh "$SETS/$stamp" "$f" <"$copy/$f" \
-      || die "cannot write $f into the container"
-    rm -f -- "$copy/$f"
-  done
-  rmdir -- "$copy"
-  trap - EXIT
-  log "copied s3://$bucket/backups/$stamp into data/backups/$stamp"
-}
+# Fetching, restoring and checking the isolated copy.
+# shellcheck source-path=SCRIPTDIR source=recovery-copy.sh
+source "$HERE/recovery-copy.sh"
 
-# Restore a verified set into mw_restore and data/restore, hold paid resources, and check the
-# copy against the manifest. Prints the re-enable statement on its last line.
-restore_set() {
-  local set=$1 manifest want got missing version
-  manifest=$(box cat -- "$set/recovery-manifest.json")
-  sql -d postgres -c "CREATE DATABASE $RESTORE_DB"
-  CLEANUP_DB=1
-  # Closed to other roles like mw_control (initdb/10-roles.sh), since promote makes it live.
-  sql -d postgres -c "REVOKE ALL ON DATABASE $RESTORE_DB FROM PUBLIC"
-  # pgvector is not a trusted extension, so the superuser adds it while it still owns the database
-  # and its public schema; only then does the control role take them over. The restore runs as the
-  # control role, which owns everything it creates. --no-comments skips COMMENT ON EXTENSION.
-  sql -d "$RESTORE_DB" -c 'CREATE EXTENSION vector'
-  sql -d postgres -c "ALTER DATABASE $RESTORE_DB OWNER TO mw_control" \
-    -c "GRANT CONNECT, TEMPORARY ON DATABASE $RESTORE_DB TO mw_control"
-  box cat -- "$set/control.dump" \
-    | pg pg_restore -U mw_control --no-owner --no-comments --exit-on-error --dbname="$RESTORE_DB" \
-    || die "pg_restore failed"
-  # Sign everyone out, and hold model resources and vector resources on a priced managed search
-  # connection until the idempotency window has passed (docs/RECOVERY.md step 3).
-  REENABLE=$(ctl -d "$RESTORE_DB" <<'SQL'
-DELETE FROM sessions; DELETE FROM login_flows;
-DELETE FROM preview_tokens; DELETE FROM preview_access;
-WITH held AS (
-  UPDATE resources r SET enabled = false
-   WHERE r.enabled
-     AND (r.kind = 'model'
-      OR (r.kind = 'vector' AND EXISTS (
-            SELECT 1 FROM resource_revisions v
-              JOIN connections c ON c.id = v.config->>'connection'
-             WHERE v.resource_id = r.id AND v.revision = r.current_revision
-               AND c.protocol IN ('azure_ai_search', 'bedrock_kb', 'vertex_ai_search'))))
-  RETURNING r.id)
-SELECT coalesce('UPDATE resources SET enabled = true WHERE id IN ('
-       || string_agg(quote_literal(id), ', ' ORDER BY id) || ');', '-- no resource was held')
-  FROM held;
-SQL
-  ) || die "holding paid resources failed"
-  CLEANUP_DIR=1
-  box sh -c 'mkdir -p -- "$2/artifacts" "$2/staging" && tar -xf "$1/artifacts.tar" -C "$2/artifacts"' \
-    sh "$set" "$RESTORE_DIR" || die "extracting artifacts.tar failed"
-
-  want=$(python3 -I -c 'import json, sys; print(json.load(sys.stdin)["migration_version"] or "")' <<<"$manifest")
-  version=$(ctl -d "$RESTORE_DB" -c 'SELECT max(version) FROM _sqlx_migrations WHERE success')
-  [[ $version == "$want" ]] || die "restored migration version $version, manifest says $want"
-  want=$(python3 -I -c '
-import json, sys
-for app, release in sorted(json.load(sys.stdin)["active"].items()):
-    print(app, release or "")' <<<"$manifest")
-  got=$(ctl -d "$RESTORE_DB" -c "SELECT id, coalesce(active_release, '') FROM apps ORDER BY id")
-  [[ $got == "$want" ]] || die "restored active releases differ from the manifest"
-  # Names are checked against the release id rules, so they cannot become options or paths.
-  mapfile -t want < <(python3 -I -c '
-import json, re, sys
-for app, release in json.load(sys.stdin)["releases"]:
-    if not (re.fullmatch(r"[a-z][a-z0-9-]{1,39}", app) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", release)):
-        sys.exit("manifest lists an invalid release")
-    print(app + "/" + release)' <<<"$manifest")
-  missing=$(box sh -c 'cd "$1/artifacts" && shift && for d; do test -d "$d" || echo "$d"; done' \
-    sh "$RESTORE_DIR" "${want[@]}")
-  [[ -z $missing ]] || die "restored artifacts lack: $missing"
-  log "checked: migration $version, $(grep -c . <<<"$got") app(s) on their recorded release, ${#want[@]} release(s) present"
-  # Last, once every check passed: the set the copy holds, which promote requires. It goes with the
-  # database, so no claim outlives the copy, and a failed restore never makes one.
-  ctl -d "$RESTORE_DB" -c "COMMENT ON DATABASE $RESTORE_DB IS 'recovery set $stamp'"
-}
-
-cleanup_copy() {
-  if [[ -n ${CLEANUP_DIR:-} ]]; then box rm -rf -- "$RESTORE_DIR" || true; fi
-  if [[ -n ${CLEANUP_DB:-} ]]; then sql -d postgres -c "DROP DATABASE IF EXISTS $RESTORE_DB" || true; fi
-}
-
-mode=${1:-} arg=${2:-}
+mode=${1:-} arg=${2:-} AS_OF_SNAPSHOT=""
+if [[ $mode =~ ^(drill|restore|promote|recover)$ && $# -eq 3 && $3 == --grants-as-of-snapshot ]]; then
+  AS_OF_SNAPSHOT=1
+  set -- "$1" "$2"
+fi
 case $mode in
   set)
     [[ $# -eq 2 && $arg == "$SETS"/* ]] || die "usage: recovery.sh set $SETS/<name>"
     write_set "$arg"
     exit 0 ;;
-  drill|restore|promote)
+  drill|restore|promote|reenable|recover)
     [[ $# -eq 2 && $arg =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "usage: recovery.sh $mode <UTC stamp, e.g. 20261102T030000Z>" ;;
-  *) die "usage: recovery.sh drill|restore|promote <stamp> | set <dir>" ;;
+  *) die "usage: recovery.sh drill|restore|promote|reenable|recover <stamp> | set <dir>" ;;
 esac
+
+# Recover: the whole procedure as one command. Each half takes the lock itself, and both run this
+# same copy of the script, even when `current` is repointed below.
+if [[ $mode == recover ]]; then
+  self=$(cd -P "$(dirname "$0")" && pwd)/recovery.sh
+  # A schema-changing promotion that failed left .env as .env.failed and the files on its release:
+  # put the previous release's files back and start PostgreSQL, as apply-release.sh does for any
+  # other failure (the *.prev copies it kept).
+  if [[ -f $ROOT/.env.failed ]]; then
+    # Under the lock, released before the two halves take it again.
+    if [[ -z ${MW_LOCK_HELD:-} ]]; then
+      exec 9>"$ROOT/state/promote.lock"
+      flock -n 9 || die "a promotion, backup or publish holds the lock; not running concurrently"
+    fi
+    image=$(cat "$ROOT/state/current" 2>/dev/null || true) hex=${image##*@sha256:}
+    [[ $hex =~ ^[0-9a-f]{64}$ && -d $ROOT/releases/$hex ]] || die "state/current names no release on this host"
+    for f in config/middleware.toml site.env .env; do
+      [[ -f $ROOT/$f.prev ]] || die "$f.prev is missing; put the previous files back by hand (docs/RECOVERY.md)"
+    done
+    for f in config/middleware.toml site.env .env; do cp -p -- "$ROOT/$f.prev" "$ROOT/$f"; done
+    ln -sfn "$ROOT/releases/$hex" "$ROOT/current.next" && mv -T "$ROOT/current.next" "$ROOT/current"
+    "${compose[@]}" up -d --wait postgres
+    # Last, so a rerun after a failure above puts the files back again.
+    mv --backup=numbered -- "$ROOT/.env.failed" "$ROOT/.env.failed.$arg"
+    log "put back the files of $image after the failed promotion"
+    exec 9>&-
+  fi
+  flag=(); [[ -z $AS_OF_SNAPSHOT ]] || flag=(--grants-as-of-snapshot)
+  bash "$self" restore "$arg" "${flag[@]}" && exec bash "$self" promote "$arg" "${flag[@]}"
+  exit 1
+fi
 
 stamp=$arg
 if [[ -z ${MW_LOCK_HELD:-} ]]; then
   exec 9>"$ROOT/state/promote.lock"
-  flock -n 9 || die "a promotion, backup or publish holds the lock; not running concurrently"
+  # A scheduled reenable waits for a backup or publish to finish; the others refuse to queue.
+  wait=(-n); [[ $mode != reenable ]] || wait=(-w 900)
+  flock "${wait[@]}" 9 || die "a promotion, backup or publish holds the lock; not running concurrently"
 fi
+held=$ROOT/state/restore-$stamp.held promoted=$ROOT/state/restore-$stamp.promoted
+
+# Reenable: turn the held resources back on in the live database, which after promote is the
+# restored copy. Keys the old server accepted until promote stopped it are missing from the copy and
+# may be retried for the idempotency window plus the future skew after that (accounting.rs), so the
+# wait runs from promote, not from the snapshot. Run once; the list is then kept as *.done.
+if [[ $mode == reenable ]]; then
+  [[ -f $held ]] || die "no held list for $stamp (state/restore-$stamp.held)"
+  [[ -f $promoted ]] || die "set $stamp was not promoted (state/restore-$stamp.promoted); run recovery.sh promote $stamp first"
+  [[ $(live_db) == "$RESTORE_DB" ]] || die "the live database is not $RESTORE_DB; promote did not finish"
+  # A timer left from an earlier restore must not act on a later one.
+  copy_of=$(sql -d postgres -c "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = '$RESTORE_DB'")
+  [[ $copy_of == "recovery set $stamp" ]] || die "$RESTORE_DB holds ${copy_of:-no set}, not set $stamp"
+  setting() { sed -n "s/^$1 *= *\([0-9_]*\).*/\1/p" "$ROOT/config/middleware.toml" 2>/dev/null | tr -d _ | head -n1; }
+  window=$(setting idempotency_window_secs) skew=$(setting idempotency_future_skew_secs)
+  # Reenable SQL is built here from ids checked against the resource id rule, never from raw text.
+  stmt=$(python3 -I - "$held" "$(cat "$promoted")" "$(( ${window:-86400} + ${skew:-60} ))" <<'PY'
+import re, sys
+from datetime import datetime, timedelta, timezone
+held, stopped, wait = sys.argv[1], sys.argv[2], int(sys.argv[3])
+until = datetime.fromisoformat(stopped.replace("Z", "+00:00")) + timedelta(seconds=wait)
+if datetime.now(timezone.utc) < until:
+    sys.exit(f"recovery: the idempotency window ends at {until.isoformat()}; reenable after that")
+ids = [line.strip() for line in open(held) if line.strip()]
+if not all(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", i) for i in ids):
+    sys.exit("recovery: the held list has an invalid resource id")
+print("UPDATE resources SET enabled = true WHERE id IN (%s);" % ", ".join("'%s'" % i for i in ids) if ids else "")
+PY
+  ) || exit 1
+  live=$(live_db) || die "cannot read the live database name from secrets/control_db_url"
+  [[ -z $stmt ]] || ctl -d "$live" -c "$stmt"
+  mv -- "$held" "$held.done"
+  log "re-enabled $(grep -c . "$held.done" || true) held resource(s) in $live"
+  exit 0
+fi
+
 if [[ -r $ROOT/secrets/control_db_url ]] && grep -q "/$RESTORE_DB\([?]\|$\)" "$ROOT/secrets/control_db_url"; then
   die "the live control_db_url already names $RESTORE_DB (a promoted restore)"
 fi
 has_copy_db() { [[ -n $(sql -d postgres -c "SELECT 1 FROM pg_database WHERE datname = '$RESTORE_DB'") ]]; }
-reenable=$ROOT/state/restore-$stamp.reenable.sql
 
 # Promote: the live control_db_url names mw_restore and the config's artifact and staging
 # directories are the copy's; the files as they were stay beside them as *.pre-restore.
 if [[ $mode == promote ]]; then
-  [[ -f $reenable ]] || die "no kept restore of $stamp (state/restore-$stamp.reenable.sql); run recovery.sh restore $stamp first"
+  [[ -f $held ]] || die "no kept restore of $stamp (state/restore-$stamp.held); run recovery.sh restore $stamp first"
   copy_of=$(sql -d postgres -c "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = '$RESTORE_DB'")
   [[ $copy_of == "recovery set $stamp" ]] || die "$RESTORE_DB does not hold set $stamp (${copy_of:-no copy}); run recovery.sh restore $stamp"
   box test -d "$RESTORE_DIR/artifacts" || die "data/restore/artifacts does not exist"
+  # Stop the server so no revocation lands between the sync and the switch; if the sync fails,
+  # start it again unchanged.
+  "${compose[@]}" stop middleware
+  # Until the restart below, any failure starts the old server again on the old files.
+  trap 'echo "recovery: promote failed; starting the server again on the old files" >&2; "${compose[@]}" start middleware' EXIT
+  stopped=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  ( sync_revocations ) || exit 1
+  # A held resource the live database has turned off since restore must stay off: drop it.
+  if [[ -z $AS_OF_SNAPSHOT ]]; then
+    off=$(ctl -d "$(live_db)" -c "SELECT id FROM resources WHERE NOT enabled") \
+      || die "cannot read the live database"
+    grep -vFx -f <(printf '%s\n' "$off") "$held" >"$held.next" || true
+    mv -- "$held.next" "$held"
+  fi
   url=$ROOT/secrets/control_db_url conf=$ROOT/config/middleware.toml
   cp -p -- "$url" "$url.pre-restore"
   cp -p -- "$conf" "$conf.pre-restore"
   # Both files are worked out before either is written. The URL is a secret: never printed.
-  python3 -I - "$url" "$conf" "$RESTORE_DB" "$RESTORE_DIR" <<'PY' || die "promotion edits failed; the *.pre-restore copies hold both files as they were"
+  python3 -I - "$url" "$conf" "$RESTORE_DB" "$RESTORE_DIR" <<'PY' || { /bin/cp -p -- "$url.pre-restore" "$url"; /bin/cp -p -- "$conf.pre-restore" "$conf"; die "promotion edits failed; both files are back as they were"; }
 import re, sys
 from urllib.parse import urlsplit, urlunsplit
 url, conf, db, copy = sys.argv[1:]
@@ -238,9 +242,27 @@ with open(conf, "w") as f:
 with open(url, "w") as f:
     f.write(new_url)
 PY
+  trap - EXIT
   systemctl restart middleware
+  # When the old server stopped taking requests: reenable waits a full window after this.
+  printf '%s\n' "$stopped" >"$promoted"
+  # Schedule reenable for when that wait ends (plus a minute), so held resources never stay off by
+  # oversight. A transient timer does not survive a reboot: then run reenable by hand.
+  setting() { sed -n "s/^$1 *= *\([0-9_]*\).*/\1/p" "$conf" 2>/dev/null | tr -d _ | head -n1; }
+  delay=$(( $(setting idempotency_window_secs || true) + 0 ))
+  (( delay > 0 )) || delay=86400
+  skew=$(( $(setting idempotency_future_skew_secs || true) + 0 ))
+  (( skew > 0 )) || skew=60
+  delay=$(( delay + skew + 60 ))
+  if command -v systemd-run >/dev/null \
+    && systemd-run --quiet --unit "mw-reenable-$stamp" --on-active="${delay}s" \
+      /bin/bash "$HERE/recovery.sh" reenable "$stamp"; then
+    log "reenable is scheduled in ${delay}s (systemctl list-timers mw-reenable-$stamp)"
+  else
+    log "could not schedule reenable: run recovery.sh reenable $stamp after the window"
+  fi
   log "the server now runs on $RESTORE_DB and data/restore ($url.pre-restore and $conf.pre-restore hold the old files)"
-  log "once the idempotency window has passed, re-enable the held resources: docs/RECOVERY.md, restore step 9"
+  log "next: reconcile unresolved operations in the console (docs/RECOVERY.md step 7)"
   exit 0
 fi
 
@@ -259,9 +281,9 @@ if [[ $mode == drill ]]; then
   exit 0
 fi
 trap - EXIT
-printf '%s\n' "$REENABLE" >"$reenable"
+printf '%s\n' "$HELD" | grep . >"$held" || true
 echo "state database=$RESTORE_DB"
 echo "state artifacts_dir=$RESTORE_DIR/artifacts"
 echo "state staging_dir=$RESTORE_DIR/staging"
-echo "state reenable=$reenable"
-log "restored $stamp into $RESTORE_DB and data/restore; continue with docs/RECOVERY.md, restore step 5; step 9 is recovery.sh promote $stamp"
+echo "state held=$held"
+log "restored $stamp into $RESTORE_DB and data/restore; next: recovery.sh promote $stamp (docs/RECOVERY.md)"
