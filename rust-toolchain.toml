@@ -1,5 +1,4 @@
 [toolchain]
-# Matches the builder image in deploy/Dockerfile (rust:1.99.1). Change both together.
 channel = "1.99.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
