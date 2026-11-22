@@ -19,7 +19,6 @@ from stack import CONSOLE, NODE, PORTFOLIO, PREVIEW, WORKBENCH, Session, State, 
 
 # The external APIs the portfolio's CSP allows (connect-src); the preview must reach none of them.
 API_ORIGINS = [
-    "https://3hq1yzkvq9.execute-api.us-west-2.amazonaws.com",
     "https://d2ut4vaolj7a8r.cloudfront.net",
     "https://vhecp61zo5.execute-api.us-west-2.amazonaws.com",
 ]
