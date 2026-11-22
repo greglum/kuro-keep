@@ -20,8 +20,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    accounting::period_of,
     config::{ResourceConfig, try_load_revision},
+    ledger,
     requests::{self, Ask},
     sql,
     state::{Client, State},
@@ -366,48 +366,9 @@ pub async fn usage(
         return Err(ctx.err(Code::Forbidden));
     }
     drop(conn);
-    Ok(Json(usage_summary(&state.kernel.db, &app.app_id).await?))
-}
-
-/// Period usage for one app: limits, settled usage and open or unresolved holds.
-pub async fn usage_summary(db: &PgPool, app: &str) -> ApiResult<Value> {
-    usage_summaries(db, &[app.to_owned()])
+    let summary = ledger::usage_summaries(&state.kernel.db, &[app.app_id])
         .await?
         .pop()
-        .ok_or_else(|| ApiError::internal("usage summary returned no row"))
-}
-
-/// Period usage for each app, in the order given, in one query. Settled usage is the app's
-/// running total for this period (`paid_app_period_totals`, kept by `ledger` as rows settle), so
-/// the cost does not grow with the month's volume; only the open states from any period are read
-/// row by row (`paid_operations_open`).
-pub async fn usage_summaries(db: &PgPool, apps: &[String]) -> ApiResult<Vec<Value>> {
-    let period = period_of(time::OffsetDateTime::now_utc());
-    let v: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object(
-                  'app_id', a.app_id, 'period', $2::date,
-                  'token_limit', b.token_limit, 'cost_limit_micros', b.cost_limit_micros,
-                  'max_concurrent', b.max_concurrent,
-                  'settled_tokens', COALESCE(t.settled_tokens, 0),
-                  'settled_cost_micros', COALESCE(t.settled_cost_micros, 0),
-                  'open_tokens', COALESCE(o.open_tokens, 0),
-                  'unresolved_tokens', COALESCE(o.unresolved_tokens, 0),
-                  'unresolved_count', o.unresolved_count)
-           FROM unnest($1::text[]) WITH ORDINALITY AS a(app_id, ord)
-           LEFT JOIN app_budgets b ON b.app_id = a.app_id
-           LEFT JOIN paid_app_period_totals t ON t.app_id = a.app_id AND t.period = $2
-           CROSS JOIN LATERAL (
-                 SELECT SUM(est_tokens) FILTER (WHERE state IN ('reserved', 'dispatched')) AS open_tokens,
-                        SUM(est_tokens) FILTER (WHERE state = 'unresolved') AS unresolved_tokens,
-                        COUNT(*) FILTER (WHERE state = 'unresolved') AS unresolved_count
-                   FROM paid_operations
-                  WHERE app_id = a.app_id AND state IN ('reserved', 'dispatched', 'unresolved')
-           ) o
-          ORDER BY a.ord",
-    )
-    .bind(apps)
-    .bind(period)
-    .fetch_all(db)
-    .await?;
-    Ok(v)
+        .ok_or_else(|| ApiError::internal("usage summary returned no row"))?;
+    Ok(Json(summary))
 }

@@ -75,18 +75,6 @@ pub(crate) enum Source {
     File(PathBuf),
 }
 
-/// The upload route's `201` body and the CLI's output.
-pub(crate) fn staged_body(app: &str, release: &str, digest: &str, extracted: &Extracted) -> Value {
-    json!({
-        "app": app,
-        "release": release,
-        "state": "validated",
-        "file_count": extracted.files.len(),
-        "unpacked_bytes": extracted.unpacked_bytes,
-        "archive_sha256": digest,
-    })
-}
-
 #[utoipa::path(post, path = "/api/v1/admin/apps/{app}/releases", tag = "releases", params(("app" = String, Path)), request_body(content = String, content_type = "application/gzip", description = "A tar or gzip release archive"), responses((status = 201, description = "The validated release", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn upload(
     State(st): State<Arc<Shared>>,
@@ -247,7 +235,14 @@ async fn finish(
             let detail =
                 json!({"release": release, "archive_sha256": digest, "files": extracted.files.len()});
             audit::record(&k.db, actor.success(ACTION, ("app", app), detail)).await?;
-            Ok(staged_body(app, &release, &digest, &extracted))
+            Ok(json!({
+                "app": app,
+                "release": release,
+                "state": "validated",
+                "file_count": extracted.files.len(),
+                "unpacked_bytes": extracted.unpacked_bytes,
+                "archive_sha256": digest,
+            }))
         }
         Err(Failure::Internal(e)) => Err(e),
         Err(Failure::Rejected {

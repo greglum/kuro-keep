@@ -14,7 +14,6 @@ use uuid::Uuid;
 
 use crate::{
     accounting::cost_micros,
-    app_api::usage_summaries,
     config::{ResourceConfig, load_revision},
     ledger::{self, Reconcile},
     state::State,
@@ -87,7 +86,7 @@ pub async fn usage(
                 .await?
         }
     };
-    let items = usage_summaries(&state.kernel.db, &apps).await?;
+    let items = ledger::usage_summaries(&state.kernel.db, &apps).await?;
     Ok(Json(json!({ "items": items })))
 }
 
