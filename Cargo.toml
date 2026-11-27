@@ -44,7 +44,7 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
-unwrap_used = "warn"
+unwrap_used = "deny"
 
 [profile.release]
 lto = "thin"

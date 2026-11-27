@@ -17,7 +17,8 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
         axum::Json::<T>::from_request(req, s)
             .await
             .map(|axum::Json(v)| Self(v))
-            .map_err(|e| ApiError::validation(e.body_text()))
+            // JSON rejection text can include request values.
+            .map_err(|_| ApiError::validation("The JSON body is invalid."))
     }
 }
 
@@ -50,4 +51,22 @@ impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for PathArg
 /// List page size: default 50, clamped to 1..=200.
 pub fn page_limit(limit: Option<i64>) -> i64 {
     limit.unwrap_or(50).clamp(1, 200)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn body_rejection_does_not_echo_the_invalid_value() {
+        let request = axum::http::Request::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#""private-payload""#))
+            .expect("request");
+        let Err(error) = Body::<u32>::from_request(request, &()).await else {
+            panic!("expected JSON type mismatch");
+        };
+        assert_eq!(error.code, crate::error::Code::ValidationFailed);
+        assert_eq!(error.message.as_deref(), Some("The JSON body is invalid."));
+    }
 }

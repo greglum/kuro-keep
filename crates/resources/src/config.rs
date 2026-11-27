@@ -205,15 +205,16 @@ impl ResourceConfig {
         Ok(cfg)
     }
 
-    /// The config's shape only; `parse` also applies the save rules. A serde error can quote a
-    /// value, so callers that log must not log it.
+    /// The config's shape only; `parse` also applies the save rules. Serde error text can quote
+    /// configuration values.
     fn decode(kind: &str, value: Value) -> Result<Self, ApiError> {
-        Ok(match kind {
-            "sql" => Self::Sql(serde_json::from_value(value).map_err(|e| bad(e.to_string()))?),
-            "vector" => Self::Vector(serde_json::from_value(value).map_err(|e| bad(e.to_string()))?),
-            "model" => Self::Model(serde_json::from_value(value).map_err(|e| bad(e.to_string()))?),
+        match kind {
+            "sql" => serde_json::from_value(value).map(Self::Sql),
+            "vector" => serde_json::from_value(value).map(Self::Vector),
+            "model" => serde_json::from_value(value).map(Self::Model),
             _ => return Err(bad("kind must be sql, vector or model")),
-        })
+        }
+        .map_err(|_| bad(format!("invalid {kind} config")))
     }
 
     fn validate(&self) -> Result<(), ApiError> {
@@ -438,4 +439,16 @@ pub async fn try_load_revision(
 pub fn model_timeout(kernel: &Kernel, m: &ModelConfig) -> std::time::Duration {
     let cap = kernel.config.limits.model_timeout_secs;
     std::time::Duration::from_secs(m.timeout_secs.unwrap_or(cap).min(cap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_rejection_does_not_echo_the_invalid_value() {
+        let config = json!({"engine": "private-config-value"});
+        let error = ResourceConfig::parse("sql", config).expect_err("unknown engine");
+        assert_eq!(error.message.as_deref(), Some("invalid sql config"));
+    }
 }

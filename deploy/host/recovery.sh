@@ -31,7 +31,7 @@
 #
 # MW_ROOT and MW_COMPOSE exist for scripts/e2e (the local stack); production sets neither.
 # Single-quoted `sh -c` scripts expand their arguments inside the container, not here.
-# shellcheck disable=SC2016
+# shellcheck disable=SC2016 # Single-quoted scripts expand inside the container.
 set -euo pipefail
 exec </dev/null
 
