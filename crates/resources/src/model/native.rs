@@ -9,6 +9,14 @@ use serde_json::{Value, json};
 
 use super::sse;
 
+/// Specialized token counts that are subsets of the normalized `ProviderEvent::Usage` totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenBreakdown {
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Native {
     /// The provider's finish or stop reason, kept only when it is 1-64 ASCII letters, digits or
@@ -70,6 +78,26 @@ impl Native {
     pub fn normalized(&self) -> Option<&'static str> {
         self.finish_reason.as_deref().map(normalize)
     }
+
+    /// Cache-read, cache-write, and reasoning token subsets reported across supported providers.
+    /// Cohere's `cached_tokens` is excluded because Cohere's `billed_units.input_tokens` already
+    /// reflects Cohere's post-cache billing.
+    pub fn token_breakdown(&self) -> TokenBreakdown {
+        let get = |k: &str| self.usage.get(k).copied().unwrap_or(0).max(0);
+        let cache_read = get("prompt_tokens_details.cached_tokens")
+            .max(get("cache_read_input_tokens"))
+            .max(get("cachedContentTokenCount"))
+            .max(get("cacheReadInputTokens"));
+        let cache_write = get("cache_creation_input_tokens").max(get("cacheWriteInputTokens"));
+        let reasoning = get("completion_tokens_details.reasoning_tokens")
+            .max(get("output_tokens_details.thinking_tokens"))
+            .max(get("thoughtsTokenCount"));
+        TokenBreakdown {
+            cache_read,
+            cache_write,
+            reasoning,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -125,5 +153,53 @@ mod tests {
         assert_eq!(Native::default().to_json(), None);
         assert_eq!(normalize("MAX_TOKENS"), "length");
         assert_eq!(normalize("something_new"), "other");
+    }
+
+    #[test]
+    fn extracts_provider_cache_and_reasoning_breakdowns_without_cohere_double_discount() {
+        let openai = Native::counts(
+            &json!({
+                "prompt_tokens_details": { "cached_tokens": 120 },
+                "completion_tokens_details": { "reasoning_tokens": 45 },
+            }),
+            &[
+                "prompt_tokens_details.cached_tokens",
+                "completion_tokens_details.reasoning_tokens",
+            ],
+        )
+        .expect("openai");
+        assert_eq!(
+            openai.token_breakdown(),
+            TokenBreakdown {
+                cache_read: 120,
+                cache_write: 0,
+                reasoning: 45,
+            }
+        );
+
+        let anthropic = Native::counts(
+            &json!({
+                "cache_creation_input_tokens": 300,
+                "cache_read_input_tokens": 500,
+                "output_tokens_details": { "thinking_tokens": 80 },
+            }),
+            &[
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+                "output_tokens_details.thinking_tokens",
+            ],
+        )
+        .expect("anthropic");
+        assert_eq!(
+            anthropic.token_breakdown(),
+            TokenBreakdown {
+                cache_read: 500,
+                cache_write: 300,
+                reasoning: 80,
+            }
+        );
+
+        let cohere = Native::counts(&json!({ "cached_tokens": 250 }), &["cached_tokens"]).expect("cohere");
+        assert_eq!(cohere.token_breakdown(), TokenBreakdown::default());
     }
 }

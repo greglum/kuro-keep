@@ -76,6 +76,7 @@ pub async fn handler(
         op: Operation::ModelDecide,
         api_key_id: None,
         key_monthly_budget_micros: None,
+        key_tpm_limit: None,
     };
     match decide(&state, &ask, &headers, &body).await {
         Ok(r) => r,
@@ -170,7 +171,14 @@ async fn own(
     let (usage, end, text, native) = drive(&state, &t, req).await;
     let native_finish = native.finish_reason.as_deref();
     let nothing_streamed = text.as_ref().is_some_and(String::is_empty);
-    let terminal = end.terminal(usage, nothing_streamed, end, bound, t.model.pricing);
+    let terminal = end.terminal(
+        usage,
+        nothing_streamed,
+        end,
+        bound,
+        t.model.pricing,
+        native.token_breakdown(),
+    );
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
     }

@@ -86,17 +86,6 @@ fn body(req: &GenerateRequest) -> Value {
     body
 }
 
-/// Input tokens, counting cache writes and reads when present (none are requested, so they are
-/// normally absent; counting them never undercharges).
-fn input_tokens(usage: &Value) -> Option<i64> {
-    let base = sse::count(&usage["input_tokens"])?;
-    let extra = ["cache_creation_input_tokens", "cache_read_input_tokens"]
-        .iter()
-        .map(|k| sse::count(&usage[*k]).unwrap_or(0))
-        .sum::<i64>();
-    Some(base.saturating_add(extra))
-}
-
 /// Anthropic usage details kept as native values.
 fn native_usage(usage: &Value) -> Option<Item> {
     let paths = &[
@@ -109,8 +98,33 @@ fn native_usage(usage: &Value) -> Option<Item> {
 
 #[derive(Default)]
 struct Events {
-    input: Option<i64>,
+    base_input: Option<i64>,
+    cache_creation_input: i64,
+    cache_read_input: i64,
     output: Option<i64>,
+}
+
+impl Events {
+    /// Update each input component only when present so a trailing `message_delta` that repeats
+    /// `input_tokens` without cache counts never erases cache tokens reported in `message_start`.
+    fn record_input(&mut self, usage: &Value) {
+        if let Some(base) = sse::count(&usage["input_tokens"]) {
+            self.base_input = Some(base);
+        }
+        if let Some(write) = sse::count(&usage["cache_creation_input_tokens"]) {
+            self.cache_creation_input = write;
+        }
+        if let Some(read) = sse::count(&usage["cache_read_input_tokens"]) {
+            self.cache_read_input = read;
+        }
+    }
+
+    fn total_input(&self) -> Option<i64> {
+        self.base_input.map(|base| {
+            base.saturating_add(self.cache_creation_input)
+                .saturating_add(self.cache_read_input)
+        })
+    }
 }
 
 impl Dialect for Events {
@@ -123,7 +137,7 @@ impl Dialect for Events {
         match v["type"].as_str().unwrap_or_default() {
             "message_start" => {
                 let usage = &v["message"]["usage"];
-                self.input = input_tokens(usage);
+                self.record_input(usage);
                 native_usage(usage).into_iter().collect()
             }
             "content_block_delta" if v["delta"]["type"] == "text_delta" => {
@@ -145,14 +159,12 @@ impl Dialect for Events {
                 if let Some(out) = sse::count(&usage["output_tokens"]) {
                     self.output = Some(out);
                 }
-                if let Some(input) = input_tokens(usage) {
-                    self.input = Some(input);
-                }
+                self.record_input(usage);
                 out
             }
             "message_stop" => {
                 let mut out = Vec::new();
-                if let (Some(input), Some(output)) = (self.input, self.output) {
+                if let (Some(input), Some(output)) = (self.total_input(), self.output) {
                     out.push(Ok(ProviderEvent::Usage { input, output }));
                 }
                 out.push(Ok(ProviderEvent::Done));
@@ -218,5 +230,20 @@ mod tests {
             let err = out.iter().find_map(|r| r.as_ref().err()).expect(line);
             assert!(!err.no_charge_proof, "{line}");
         }
+    }
+
+    #[test]
+    fn message_delta_input_tokens_without_cache_fields_preserves_message_start_cache_counts() {
+        let out = run(&[
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":500,"output_tokens":1}}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":100,"output_tokens":50}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ]);
+        let usage = out.iter().find_map(|r| match r {
+            Ok(ProviderEvent::Usage { input, output }) => Some((*input, *output)),
+            _ => None,
+        });
+        assert_eq!(usage, Some((800, 50)));
     }
 }

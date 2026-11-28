@@ -26,6 +26,7 @@ function ownerLabel(key: ApiKey, options: Options, many: boolean): string {
 function limitsLabel(key: ApiKey): string {
   const parts: string[] = [];
   if (key.rpm_limit != null) parts.push(`${key.rpm_limit} rpm`);
+  if (key.tpm_limit != null) parts.push(`${key.tpm_limit} tpm`);
   if (key.monthly_budget_micros != null) parts.push(`${dollars(key.monthly_budget_micros)}/mo`);
   return parts.length > 0 ? parts.join(' · ') : 'App budget';
 }
@@ -40,6 +41,7 @@ export function ApiKeysView({ options }: { options: Options }) {
   const [searchQuery, setSearchQuery] = useState(false);
   const [vectorSearch, setVectorSearch] = useState(false);
   const [rpm, setRpm] = useState('');
+  const [tpm, setTpm] = useState('');
   const [monthlyUsd, setMonthlyUsd] = useState('');
   const [expiresDays, setExpiresDays] = useState('');
   const [revealed, setRevealed] = useState<CreatedApiKey | null>(null);
@@ -56,6 +58,7 @@ export function ApiKeysView({ options }: { options: Options }) {
     searchQuery,
     vectorSearch,
     rpm,
+    tpm,
     monthlyUsd,
     expiresDays,
   });
@@ -182,6 +185,17 @@ export function ApiKeysView({ options }: { options: Options }) {
                 placeholder="Unbounded"
                 value={rpm}
                 onInput={(e) => setRpm(e.currentTarget.value)}
+              />
+            </label>
+            <label class="field">
+              <span>TPM limit (optional)</span>
+              <input
+                type="number"
+                min={1}
+                max={100000000}
+                placeholder="Unbounded"
+                value={tpm}
+                onInput={(e) => setTpm(e.currentTarget.value)}
               />
             </label>
             <label class="field">

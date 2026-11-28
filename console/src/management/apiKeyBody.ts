@@ -14,6 +14,7 @@ export interface ApiKeyDraft {
   searchQuery?: boolean;
   vectorSearch?: boolean;
   rpm: string;
+  tpm?: string;
   monthlyUsd: string;
   expiresDays: string;
 }
@@ -51,6 +52,16 @@ export function buildApiKeyBody(
       return { ok: false, error: 'RPM limit must be from 1 to 100000.' };
     }
     body['rpm_limit'] = rpm;
+  }
+
+  const tpmText = (draft.tpm ?? '').trim();
+  if (tpmText !== '') {
+    if (!/^\d+$/.test(tpmText)) return { ok: false, error: 'TPM limit must be a whole number from 1 to 100000000.' };
+    const tpm = Number(tpmText);
+    if (!Number.isSafeInteger(tpm) || tpm < 1 || tpm > 100_000_000) {
+      return { ok: false, error: 'TPM limit must be from 1 to 100000000.' };
+    }
+    body['tpm_limit'] = tpm;
   }
 
   const usdText = draft.monthlyUsd.trim();

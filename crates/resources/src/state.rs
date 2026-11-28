@@ -7,10 +7,41 @@ use std::{
     time::Duration,
 };
 
-use kernel::{ApiError, Kernel};
+use kernel::{
+    ApiError, ApiResult, Code, Kernel,
+    ratelimit::{BucketErr, TokenBuckets},
+};
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use uuid::Uuid;
+
+const MAX_KEY_TPM_BUCKETS: usize = 10_000;
+
+/// Refunds a provisional per-key TPM debit if the enclosing reservation transaction fails to
+/// commit or is cancelled before `commit()` is called.
+pub struct TpmDebit {
+    state: State,
+    key_id: Uuid,
+    cost: f64,
+    committed: bool,
+}
+
+impl TpmDebit {
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for TpmDebit {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.state
+                .key_tpm
+                .refund(self.key_id, self.cost, std::time::Instant::now());
+        }
+    }
+}
 
 use crate::{
     config::ResourceConfig,
@@ -139,6 +170,8 @@ pub struct Shared {
     pub shutdown: CancellationToken,
     /// How long one SSE event may wait on a full client buffer before the stream is cancelled.
     pub stall: Duration,
+    /// Per-API-key sliding token-per-minute buckets checked at paid admission.
+    pub key_tpm: TokenBuckets<Uuid>,
 }
 
 pub type State = Arc<Shared>;
@@ -155,8 +188,43 @@ impl Shared {
             tracker: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             stall: l.stream_stall,
+            key_tpm: TokenBuckets::new(MAX_KEY_TPM_BUCKETS),
             kernel,
         })
+    }
+
+    /// Debit an API key's token-per-minute bucket provisionally; callers must call `commit()`
+    /// after the enclosing reservation transaction commits so failed commits refund capacity.
+    pub fn debit_key_tpm(
+        self: &Arc<Self>,
+        key_id: Uuid,
+        tpm: i32,
+        est_tokens: i64,
+    ) -> ApiResult<Option<TpmDebit>> {
+        let cap = f64::from(tpm.max(1));
+        let cost = est_tokens.max(0) as f64;
+        match self
+            .key_tpm
+            .take_n(key_id, cost, cap, cap / 60.0, std::time::Instant::now())
+        {
+            Ok(()) => Ok((cost > 0.0).then(|| TpmDebit {
+                state: self.clone(),
+                key_id,
+                cost,
+                committed: false,
+            })),
+            Err(BucketErr::ExceedsCap) => Err(ApiError::validation(
+                "Request token estimate exceeds this API key's tpm_limit.",
+            )
+            .field("max_tokens")
+            .fix("Lower max_tokens or input length, or raise this API key's tpm_limit.")),
+            Err(BucketErr::RetryAfter(secs)) => Err(ApiError::with_message(
+                Code::AllowanceExhausted,
+                "Tokens-per-minute limit exceeded for this API key.",
+            )
+            .retry_after(secs)
+            .fix("Wait for the Retry-After window or raise this API key's tpm_limit.")),
+        }
     }
 
     /// Pool for one SQL or vector revision. Built lazily; pools connect on first use. A pool is

@@ -8,6 +8,7 @@ mod accounting;
 mod admin_connections;
 mod admin_corpus;
 mod admin_ledger;
+mod admin_principal_budgets;
 mod admin_resources;
 mod admin_sql;
 mod app_api;
@@ -42,7 +43,7 @@ use std::{
 
 use axum::{
     Router,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use kernel::Kernel;
 
@@ -134,6 +135,14 @@ fn router(state: state::State) -> Router<Kernel> {
         .route(
             &format!("{admin}/budgets/{{app}}"),
             get(admin_ledger::get_budget).put(admin_ledger::put_budget),
+        )
+        .route(
+            &format!("{admin}/budgets/{{app}}/principals"),
+            get(admin_principal_budgets::list),
+        )
+        .route(
+            &format!("{admin}/budgets/{{app}}/principals/{{principal_id}}"),
+            put(admin_principal_budgets::put).delete(admin_principal_budgets::remove),
         )
         .route(&format!("{admin}/operations"), get(admin_ledger::operations))
         .route(

@@ -52,9 +52,22 @@ export function modelConfig(f: FormData, c: ModelChoices): { config: Record<stri
   }
   const input = text(f, 'price_in');
   const output = text(f, 'price_out');
-  if (input || output) {
+  const cacheRead = text(f, 'price_cache_read');
+  const cacheWrite = text(f, 'price_cache_write');
+  const reasoning = text(f, 'price_reasoning');
+  if (input || output || cacheRead || cacheWrite || reasoning) {
     if (!input || !output) return { problem: 'Pricing needs both the input and the output price.' };
-    config['pricing'] = { input_micros_per_mtok: micros(input), output_micros_per_mtok: micros(output) };
+    const pricing: Record<string, number> = {
+      input_micros_per_mtok: micros(input),
+      output_micros_per_mtok: micros(output),
+    };
+    if (cacheRead) pricing['cache_read_micros_per_mtok'] = micros(cacheRead);
+    if (cacheWrite) pricing['cache_write_micros_per_mtok'] = micros(cacheWrite);
+    if (reasoning) pricing['reasoning_micros_per_mtok'] = micros(reasoning);
+    if (Object.values(pricing).some((v) => !Number.isFinite(v) || v < 0)) {
+      return { problem: 'Pricing values must be zero or positive numbers.' };
+    }
+    config['pricing'] = pricing;
   } else if (c.needsPricing)
     return {
       problem:

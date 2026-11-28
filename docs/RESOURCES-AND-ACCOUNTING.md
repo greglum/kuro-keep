@@ -75,9 +75,16 @@ Known limits, by design for now:
   overrun and refuses. The deployment ceiling has the same overrun, bounded by
   `model_max_concurrency + model_queue_depth` reserved calls (20 by default): each one reserves
   while it holds a queue permit, before it waits for a run slot.
-- Allowances are per app, not per user. One user of an app can use the whole allowance, and
-  unresolved holds count until an operator reconciles them, so one user's unresolved calls can
-  block every user of that app for the period.
+- App allowances apply to every caller in an app, and operators can add optional per-user
+  monthly caps (`principal_budgets`, managed at `/api/v1/admin/budgets/{app}/principals`) to
+  isolate one user inside the shared app budget. Virtual API keys also accept optional
+  token-bucket per-minute request (`rpm_limit`) and token (`tpm_limit`) limits plus monthly spend
+  ceilings. Unresolved holds still count against both the user and app allowances until an
+  operator reconciles them.
+- Model pricing supports optional `cache_read_micros_per_mtok`, `cache_write_micros_per_mtok`, and
+  `reasoning_micros_per_mtok` overrides on top of base input/output rates. Reservations and
+  unresolved holds price conservatively at the highest applicable input/output rate, while settled
+  calls bill each provider-reported cache and reasoning subset at its configured rate.
 
 When a generate client disconnects or stops reading, the owner stops sending but keeps reading
 the provider until it ends or the model deadline passes, and settles with the provider's

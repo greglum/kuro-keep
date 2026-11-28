@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { modelConfig } from '../src/management/modelConfig.ts';
 import { pricingRule } from '../src/management/pricingRule.ts';
 
 const conn = (base_url: string, patch: Record<string, unknown> = {}) =>
@@ -46,4 +47,44 @@ test('pricingRule reads IPv4 and IPv6 literals as the server does', () => {
     ['http://[64:ff9b::8.8.8.8]', 'required'],
   ];
   for (const [url, rule] of cases) assert.equal(pricingRule(conn(url)), rule, `${url} (${new URL(url).hostname})`);
+});
+
+test('modelConfig includes optional cache and reasoning rates only when set and rejects partial pricing', () => {
+  const mkForm = (fields: Record<string, string>) => {
+    const fd = new FormData();
+    for (const [k, v] of Object.entries(fields)) fd.set(k, v);
+    return fd;
+  };
+  const choices = {
+    caps: ['model.generate' as const],
+    connection: 'openai-main',
+    provider: null,
+    decide: { kind: 'score' as const, labels: [], fields: [], prompt: '' },
+    needsPricing: true,
+  };
+  const full = modelConfig(
+    mkForm({
+      generate_model: 'gpt-4.1',
+      price_in: '3',
+      price_out: '15',
+      price_cache_read: '0.3',
+      price_cache_write: '3.75',
+      price_reasoning: '20',
+    }),
+    choices,
+  );
+  assert.ok('config' in full);
+  assert.deepEqual(full.config['pricing'], {
+    input_micros_per_mtok: 3_000_000,
+    output_micros_per_mtok: 15_000_000,
+    cache_read_micros_per_mtok: 300_000,
+    cache_write_micros_per_mtok: 3_750_000,
+    reasoning_micros_per_mtok: 20_000_000,
+  });
+
+  const partial = modelConfig(
+    mkForm({ generate_model: 'gpt-4.1', price_cache_read: '0.3' }),
+    { ...choices, needsPricing: false },
+  );
+  assert.ok('problem' in partial);
 });

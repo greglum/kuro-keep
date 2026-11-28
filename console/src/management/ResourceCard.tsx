@@ -199,7 +199,21 @@ function Facts({
           <dt>Pricing</dt>
           <dd>
             {m.pricing ? (
-              `${perMillion(m.pricing.input_micros_per_mtok)} in, ${perMillion(m.pricing.output_micros_per_mtok)} out per million tokens`
+              [
+                `${perMillion(m.pricing.input_micros_per_mtok)} in`,
+                `${perMillion(m.pricing.output_micros_per_mtok)} out`,
+                m.pricing.cache_read_micros_per_mtok != null
+                  ? `${perMillion(m.pricing.cache_read_micros_per_mtok)} cache read`
+                  : null,
+                m.pricing.cache_write_micros_per_mtok != null
+                  ? `${perMillion(m.pricing.cache_write_micros_per_mtok)} cache write`
+                  : null,
+                m.pricing.reasoning_micros_per_mtok != null
+                  ? `${perMillion(m.pricing.reasoning_micros_per_mtok)} reasoning`
+                  : null,
+              ]
+                .filter((p): p is string => p != null)
+                .join(', ') + ' per million tokens'
             ) : (
               <span class="badge badge-bad">Not set</span>
             )}

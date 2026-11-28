@@ -159,11 +159,33 @@ pub struct EmbedModel {
 }
 
 /// Micro-dollars per million tokens.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// Optional cache read, cache write, and reasoning rates default to the base input/output rates
+/// when omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pricing {
     pub input_micros_per_mtok: i64,
     pub output_micros_per_mtok: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_micros_per_mtok: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_micros_per_mtok: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_micros_per_mtok: Option<i64>,
+}
+
+impl Pricing {
+    /// True when any cache or reasoning rate differs from its base input or output rate.
+    pub fn has_specialized_rates(&self) -> bool {
+        self.cache_read_micros_per_mtok
+            .is_some_and(|r| r != self.input_micros_per_mtok)
+            || self
+                .cache_write_micros_per_mtok
+                .is_some_and(|r| r != self.input_micros_per_mtok)
+            || self
+                .reasoning_micros_per_mtok
+                .is_some_and(|r| r != self.output_micros_per_mtok)
+    }
 }
 
 impl ModelConfig {
@@ -373,9 +395,13 @@ fn validate_model(c: &ModelConfig) -> Result<(), ApiError> {
             "generate.provider_options needs a connection; inline providers take none",
         ));
     }
-    if c.pricing
-        .is_some_and(|p| p.input_micros_per_mtok < 0 || p.output_micros_per_mtok < 0)
-    {
+    if c.pricing.is_some_and(|p| {
+        p.input_micros_per_mtok < 0
+            || p.output_micros_per_mtok < 0
+            || p.cache_read_micros_per_mtok.is_some_and(|v| v < 0)
+            || p.cache_write_micros_per_mtok.is_some_and(|v| v < 0)
+            || p.reasoning_micros_per_mtok.is_some_and(|v| v < 0)
+    }) {
         return Err(bad("pricing must not be negative"));
     }
     if c.timeout_secs == Some(0) {

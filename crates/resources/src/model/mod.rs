@@ -15,7 +15,7 @@ pub mod openai;
 mod sse;
 
 pub use auth::AuthHeader;
-pub use native::Native;
+pub use native::{Native, TokenBreakdown};
 
 use std::{pin::Pin, time::Duration};
 

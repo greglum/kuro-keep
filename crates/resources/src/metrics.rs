@@ -13,7 +13,7 @@ use kernel::{ApiResult, Params, context::Operator, id::invalid_id, id::is_valid_
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::state::State;
+use crate::{accounting::period_of, state::State};
 
 #[derive(Deserialize)]
 pub struct BreakdownQuery {
@@ -138,6 +138,15 @@ struct GuardrailMetricRow {
     cnt: i64,
 }
 
+#[derive(sqlx::FromRow)]
+struct BudgetUtilRow {
+    app_id: String,
+    token_limit: i64,
+    cost_limit_micros: Option<i64>,
+    used_tokens: i64,
+    used_cost_micros: i64,
+}
+
 pub(crate) fn escape_label(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -198,6 +207,28 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
     let enabled_prompts: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM prompts WHERE enabled")
         .fetch_one(db)
         .await?;
+    let period = period_of(time::OffsetDateTime::now_utc());
+    let budgets: Vec<BudgetUtilRow> = sqlx::query_as(
+        "SELECT b.app_id,
+                b.token_limit,
+                b.cost_limit_micros,
+                (COALESCE(t.settled_tokens, 0) + COALESCE(h.tokens, 0))::bigint AS used_tokens,
+                (COALESCE(t.settled_cost_micros, 0) + COALESCE(h.cost, 0))::bigint AS used_cost_micros
+           FROM app_budgets b
+           LEFT JOIN paid_app_period_totals t ON t.app_id = b.app_id AND t.period = $1
+           LEFT JOIN (
+                SELECT app_id,
+                       COALESCE(SUM(est_tokens), 0) AS tokens,
+                       COALESCE(SUM(COALESCE(est_cost_micros, 0)), 0) AS cost
+                  FROM paid_operations
+                 WHERE state IN ('reserved', 'dispatched', 'unresolved')
+                 GROUP BY app_id
+           ) h ON h.app_id = b.app_id
+          ORDER BY b.app_id",
+    )
+    .bind(period)
+    .fetch_all(db)
+    .await?;
 
     let mut out = String::with_capacity(2048);
     let _ = writeln!(
@@ -288,6 +319,31 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
     );
     let _ = writeln!(out, "# TYPE kurogate_enabled_prompts gauge");
     let _ = writeln!(out, "kurogate_enabled_prompts {enabled_prompts}");
+
+    let _ = writeln!(
+        out,
+        "# HELP kurogate_budget_utilization_ratio Current UTC month utilization ratio (settled plus open/unresolved holds divided by app allowance)."
+    );
+    let _ = writeln!(out, "# TYPE kurogate_budget_utilization_ratio gauge");
+    for b in budgets {
+        let app = escape_label(&b.app_id);
+        if b.token_limit > 0 {
+            let ratio = b.used_tokens as f64 / b.token_limit as f64;
+            let _ = writeln!(
+                out,
+                "kurogate_budget_utilization_ratio{{app_id=\"{app}\",metric=\"tokens\"}} {ratio:.6}"
+            );
+        }
+        if let Some(cost_limit) = b.cost_limit_micros
+            && cost_limit > 0
+        {
+            let ratio = b.used_cost_micros as f64 / cost_limit as f64;
+            let _ = writeln!(
+                out,
+                "kurogate_budget_utilization_ratio{{app_id=\"{app}\",metric=\"cost\"}} {ratio:.6}"
+            );
+        }
+    }
 
     Ok((
         StatusCode::OK,

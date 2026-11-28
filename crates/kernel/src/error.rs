@@ -124,6 +124,8 @@ pub struct ApiError {
     pub field: Option<String>,
     /// One short sentence of what to do. Fixed text: never secrets, SQL values or model text.
     pub fix: Option<String>,
+    /// Optional `Retry-After` seconds for rate-limited or throttled responses.
+    pub retry_after_secs: Option<u64>,
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -145,6 +147,7 @@ impl ApiError {
             request_id: None,
             field: None,
             fix: None,
+            retry_after_secs: None,
         }
     }
 
@@ -187,6 +190,12 @@ impl ApiError {
         self.request_id = Some(id);
         self
     }
+
+    /// Attach a `Retry-After` header (in seconds) when the response is rendered.
+    pub fn retry_after(mut self, secs: u64) -> Self {
+        self.retry_after_secs = Some(secs.max(1));
+        self
+    }
 }
 
 impl From<sqlx::Error> for ApiError {
@@ -220,6 +229,11 @@ impl IntoResponse for ApiError {
         response
             .headers_mut()
             .insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
+        if let Some(secs) = self.retry_after_secs
+            && let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string())
+        {
+            response.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+        }
         response
     }
 }

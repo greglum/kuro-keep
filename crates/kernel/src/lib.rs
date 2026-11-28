@@ -10,6 +10,7 @@ pub mod error;
 pub mod extract;
 pub mod id;
 pub mod openapi;
+pub mod ratelimit;
 pub mod secret;
 #[cfg(feature = "test-support")]
 pub mod test_db;

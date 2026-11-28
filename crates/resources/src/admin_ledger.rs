@@ -263,9 +263,27 @@ pub async fn reconcile(
         if let Some((resource, revision, estimate)) = row {
             let (input, output) = (b.input_tokens.unwrap_or(0), b.output_tokens.unwrap_or(0));
             cost = match load_revision(&mut tx, &resource, revision).await?.1 {
-                ResourceConfig::Model(m) if m.pricing.is_some() => {
-                    m.pricing.map(|p| cost_micros(&p, input, output))
-                }
+                ResourceConfig::Model(m) => match m.pricing {
+                    Some(p) if p.has_specialized_rates() => {
+                        drop(tx);
+                        audit::refused(
+                            db,
+                            actor,
+                            ctx.id,
+                            action,
+                            target,
+                            json!({ "code": "validation_failed" }),
+                        )
+                        .await;
+                        return Err(ApiError::validation(
+                            "cost_micros is required to reconcile a model with specialized cache or reasoning rates",
+                        )
+                        .field("/cost_micros")
+                        .fix("Provide cost_micros from the provider bill for this operation."));
+                    }
+                    Some(p) => Some(cost_micros(&p, input, output)),
+                    None => estimate,
+                },
                 ResourceConfig::Vector(v) if v.micros_per_query.is_some() => v.micros_per_query,
                 _ => estimate,
             };

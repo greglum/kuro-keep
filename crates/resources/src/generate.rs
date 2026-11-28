@@ -27,12 +27,12 @@ use serde_json::json;
 use tokio::{sync::mpsc, time::sleep_until};
 
 use crate::{
-    accounting::{chat_tokens, cost_micros, request_input_bound},
+    accounting::{chat_tokens, request_input_bound, settled_cost_micros},
     capabilities::{self, ProviderOptions},
     config::ResourceConfig,
     guardrails::{engine::EvalStage, runtime::load_policies, stream::guarded_app_sse},
     ledger::{self, Terminal},
-    model::{GenerateRequest, Message, Native, ProviderEvent},
+    model::{GenerateRequest, Message, Native, ProviderEvent, TokenBreakdown},
     paid::{self, Spec, Ticket},
     requests::{self, Ask},
     state::State,
@@ -93,6 +93,7 @@ pub async fn handler(
         op: Operation::ModelGenerate,
         api_key_id: None,
         key_monthly_budget_micros: None,
+        key_tpm_limit: None,
     };
     let output_policies = match load_policies(&state.kernel.db, Some(&app.app_id), EvalStage::Output).await {
         Ok(p) => p,
@@ -266,12 +267,13 @@ impl End {
         reason: Self,
         bound: (i64, i64),
         pricing: Option<crate::config::Pricing>,
+        breakdown: TokenBreakdown,
     ) -> Terminal {
         match (usage, self) {
             (Some((input, output)), Self::Done) => Terminal::Settled {
                 input,
                 output,
-                cost: pricing.map(|p| cost_micros(&p, input, output)),
+                cost: pricing.map(|p| settled_cost_micros(&p, input, output, breakdown)),
             },
             (None, Self::Failed { no_charge: true }) if nothing_streamed => Terminal::NoCharge,
             (usage, _) => Terminal::unresolved(reason.reason(), usage, bound, pricing),
@@ -364,7 +366,14 @@ pub(crate) async fn own_stream(
         native,
     } = drive(&state, &t, req, &tx).await;
     drop(slot);
-    let terminal = end.terminal(usage, deltas == 0, client.unwrap_or(end), bound, t.model.pricing);
+    let terminal = end.terminal(
+        usage,
+        deltas == 0,
+        client.unwrap_or(end),
+        bound,
+        t.model.pricing,
+        native.token_breakdown(),
+    );
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
     }

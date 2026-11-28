@@ -13,6 +13,7 @@ import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { SubmitButton } from '../components/Controls.tsx';
 import { budgetBody } from './accountingBody.ts';
+import { PrincipalBudgets } from './PrincipalBudgets.tsx';
 
 const tokensUsed = (r: UsageRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
 
@@ -131,6 +132,8 @@ export function UsagePanel() {
           </section>
         )}
       </Section>
+
+      <PrincipalBudgets apps={usage.status === 'ok' ? usage.data.items.map((r) => r.app_id) : []} />
 
       <Section title="Usage by model (30 days)" panel={false}>
         <p class="small">

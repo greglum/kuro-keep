@@ -28,6 +28,7 @@ pub struct Ask<'a> {
     pub op: Operation,
     pub api_key_id: Option<Uuid>,
     pub key_monthly_budget_micros: Option<i64>,
+    pub key_tpm_limit: Option<i32>,
 }
 
 /// Authorize, check the revision's capabilities and record the request row, inside `conn`'s

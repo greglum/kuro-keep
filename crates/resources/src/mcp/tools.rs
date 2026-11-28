@@ -251,6 +251,7 @@ async fn call_sql_tool(
         op: Operation::SqlQuery,
         api_key_id: Some(key.id),
         key_monthly_budget_micros: key.monthly_budget_micros,
+        key_tpm_limit: key.tpm_limit,
     };
     let admitted = match requests::admit(&state.kernel.db, &ask).await {
         Ok(a) => a,
@@ -345,6 +346,7 @@ async fn call_search_tool(
         op,
         api_key_id: Some(key.id),
         key_monthly_budget_micros: key.monthly_budget_micros,
+        key_tpm_limit: key.tpm_limit,
     };
     match search::run_mcp_query(state, &ask, corpus, query, k, Vec::new()).await {
         Ok(structured) => {

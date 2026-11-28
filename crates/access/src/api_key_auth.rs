@@ -16,13 +16,14 @@ use kernel::{
     authz::Operation,
     config::OriginKind,
     context::{Principal, RequestCtx},
+    ratelimit::TokenBuckets,
     sha256_hex,
 };
 use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{ratelimit::TokenBuckets, session::constant_time_eq};
+use crate::session::constant_time_eq;
 
 const MAX_KEY_BUCKETS: usize = 10_000;
 
@@ -57,6 +58,7 @@ struct KeyRow {
     app_enabled: bool,
     scopes: Vec<String>,
     rpm_limit: Option<i32>,
+    tpm_limit: Option<i32>,
     monthly_budget_micros: Option<i64>,
     expires_at: Option<OffsetDateTime>,
     revoked_at: Option<OffsetDateTime>,
@@ -133,7 +135,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
 
     let row: Option<KeyRow> = match sqlx::query_as(
         "SELECT k.id, k.name, k.key_prefix, k.secret_hash, k.app_id, a.enabled AS app_enabled,
-                k.scopes, k.rpm_limit, k.monthly_budget_micros, k.expires_at, k.revoked_at,
+                k.scopes, k.rpm_limit, k.tpm_limit, k.monthly_budget_micros, k.expires_at, k.revoked_at,
                 (k.last_used_at IS NULL OR k.last_used_at < now() - interval '60 seconds') AS last_used_stale,
                 p.id AS principal_id, p.issuer, p.subject, p.display_name, p.is_operator
            FROM api_keys k
@@ -310,6 +312,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         app_id: row.app_id,
         scopes,
         rpm_limit: row.rpm_limit,
+        tpm_limit: row.tpm_limit,
         monthly_budget_micros: row.monthly_budget_micros,
     };
     req.extensions_mut().insert(Some(auth));

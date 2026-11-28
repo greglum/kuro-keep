@@ -10,7 +10,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::State as AxState,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 pub use chat::chat_completions;
@@ -42,6 +42,9 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
         | Code::KeyExpired
         | Code::DecisionInvalid => (StatusCode::BAD_REQUEST, "invalid_request_error"),
         Code::Conflict | Code::IdempotencyConflict => (StatusCode::CONFLICT, "invalid_request_error"),
+        Code::AllowanceExhausted if err.retry_after_secs.is_some() => {
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error")
+        }
         Code::AllowanceExhausted => (StatusCode::TOO_MANY_REQUESTS, "insufficient_quota"),
         Code::Overloaded => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
         Code::UpstreamFailed => (StatusCode::BAD_GATEWAY, "upstream_error"),
@@ -60,10 +63,11 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
     let code_str = match (&err.code, err.field.as_deref()) {
         (Code::ValidationFailed, Some("guardrail")) => "content_filter",
         (Code::Forbidden, Some("guardrail_lock")) => "guardrail_locked",
+        (Code::AllowanceExhausted, _) if err.retry_after_secs.is_some() => "rate_limit_exceeded",
         _ => err.code.as_str(),
     };
     let msg = err.message.unwrap_or_else(|| fallback.to_owned());
-    (
+    let mut resp = (
         status,
         Json(json!({
             "error": {
@@ -74,7 +78,13 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
             }
         })),
     )
-        .into_response()
+        .into_response();
+    if let Some(secs) = err.retry_after_secs
+        && let Ok(v) = HeaderValue::from_str(&secs.to_string())
+    {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
 }
 
 /// `GET /v1/models`: list enabled model resources accessible by this API key.
@@ -227,6 +237,7 @@ pub async fn embeddings(
         op: Operation::ModelEmbed,
         api_key_id: Some(key.id),
         key_monthly_budget_micros: key.monthly_budget_micros,
+        key_tpm_limit: key.tpm_limit,
     };
     let input_bytes = match serde_json::to_vec(&(&parsed.model, &inputs)) {
         Ok(b) => b,

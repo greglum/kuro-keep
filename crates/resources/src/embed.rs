@@ -142,6 +142,7 @@ pub async fn handler(
         op: Operation::ModelEmbed,
         api_key_id: None,
         key_monthly_budget_micros: None,
+        key_tpm_limit: None,
     };
     match embed(&state, &ask, &headers, &body).await {
         Ok(r) => r,

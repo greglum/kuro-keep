@@ -20,7 +20,7 @@ import { draftOf } from './decideContract.ts';
 import { CAPS, modelConfig, text, type Cap } from './modelConfig.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 
-const usd = (m: number | undefined) => (m == null ? '' : String(m / 1_000_000));
+const usd = (m: number | null | undefined) => (m == null ? '' : String(m / 1_000_000));
 
 /** Why pricing is required or not, shown above the price fields. */
 const PRICING_NOTE: Record<PricingRule, string> = {
@@ -273,6 +273,44 @@ export function ModelResourceForm({
               inputMode="decimal"
               required={needsPricing}
               defaultValue={usd(m.pricing?.output_micros_per_mtok)}
+            />
+          </label>
+        </div>
+        <div class="form-row">
+          <label class="field">
+            <span>Cache read (optional)</span>
+            <input
+              name="price_cache_read"
+              type="number"
+              min={0}
+              step="any"
+              inputMode="decimal"
+              placeholder="Same as input"
+              defaultValue={usd(m.pricing?.cache_read_micros_per_mtok)}
+            />
+          </label>
+          <label class="field">
+            <span>Cache write (optional)</span>
+            <input
+              name="price_cache_write"
+              type="number"
+              min={0}
+              step="any"
+              inputMode="decimal"
+              placeholder="Same as input"
+              defaultValue={usd(m.pricing?.cache_write_micros_per_mtok)}
+            />
+          </label>
+          <label class="field">
+            <span>Reasoning (optional)</span>
+            <input
+              name="price_reasoning"
+              type="number"
+              min={0}
+              step="any"
+              inputMode="decimal"
+              placeholder="Same as output"
+              defaultValue={usd(m.pricing?.reasoning_micros_per_mtok)}
             />
           </label>
         </div>

@@ -176,6 +176,7 @@ export interface ApiKey {
   app_id: string;
   scopes: string[];
   rpm_limit?: number | null;
+  tpm_limit?: number | null;
   monthly_budget_micros?: number | null;
   expires_at?: string | null;
   revoked_at?: string | null;
@@ -224,6 +225,21 @@ export interface Budget {
   cost_limit_micros: number | null;
   max_concurrent: number;
   period?: string;
+  updated_at?: string;
+}
+
+export interface PrincipalBudgetRow {
+  app_id: string;
+  principal_id: string;
+  principal_subject?: string;
+  principal_display_name?: string | null;
+  token_limit: number;
+  cost_limit_micros: number | null;
+  period: string;
+  settled_tokens: number;
+  settled_cost_micros: number;
+  open_tokens: number;
+  unresolved_tokens: number;
   updated_at?: string;
 }
 

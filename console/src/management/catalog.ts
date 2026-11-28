@@ -91,7 +91,13 @@ export interface ModelSettings {
   generate?: { model: string } | null;
   embed?: { model: string; version: string; dimensions: number } | null;
   decide?: { model: string; max_tokens?: number | null; output: DecideOutput } | null;
-  pricing?: { input_micros_per_mtok: number; output_micros_per_mtok: number } | null;
+  pricing?: {
+    input_micros_per_mtok: number;
+    output_micros_per_mtok: number;
+    cache_read_micros_per_mtok?: number | null;
+    cache_write_micros_per_mtok?: number | null;
+    reasoning_micros_per_mtok?: number | null;
+  } | null;
   timeout_secs?: number | null;
 }
 

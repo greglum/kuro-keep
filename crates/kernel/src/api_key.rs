@@ -20,6 +20,7 @@ pub struct ApiKeyAuth {
     pub app_id: String,
     pub scopes: Vec<Operation>,
     pub rpm_limit: Option<i32>,
+    pub tpm_limit: Option<i32>,
     pub monthly_budget_micros: Option<i64>,
 }
 

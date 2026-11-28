@@ -137,6 +137,7 @@ pub async fn query(
         op: Operation::SearchQuery,
         api_key_id: None,
         key_monthly_budget_micros: None,
+        key_tpm_limit: None,
     };
     let parsed = crate::body::parse::<QueryBody>(&body, "search").map(|b| Request {
         corpus: b.corpus,
@@ -212,6 +213,7 @@ pub async fn handler(
         op: Operation::VectorSearch,
         api_key_id: None,
         key_monthly_budget_micros: None,
+        key_tpm_limit: None,
     };
     let parsed = crate::body::parse_plain::<SearchBody>(&body, "search").map(|b| Request {
         corpus: b.corpus,

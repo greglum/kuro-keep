@@ -130,9 +130,22 @@ impl Bedrock {
                     }
                     Ok(Some(ConverseStreamOutput::Metadata(m))) => {
                         if let Some(u) = m.usage {
+                            let cache_read = u
+                                .cache_read_input_tokens
+                                .filter(|v| *v >= 0)
+                                .map(i64::from)
+                                .unwrap_or(0);
+                            let cache_write = u
+                                .cache_write_input_tokens
+                                .filter(|v| *v >= 0)
+                                .map(i64::from)
+                                .unwrap_or(0);
                             let ev = ProviderEvent::Usage {
-                                input: i64::from(u.input_tokens),
-                                output: i64::from(u.output_tokens),
+                                input: i64::from(u.input_tokens)
+                                    .max(0)
+                                    .saturating_add(cache_read)
+                                    .saturating_add(cache_write),
+                                output: i64::from(u.output_tokens).max(0),
                             };
                             let counts = [
                                 ("cacheReadInputTokens", u.cache_read_input_tokens),

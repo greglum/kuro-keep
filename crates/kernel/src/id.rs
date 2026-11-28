@@ -2,8 +2,6 @@
 //! The migrations' `CHECK` constraints hold the same rule in SQL. The display names those
 //! records carry share one rule too ([`check_display_name`]).
 
-use sqlx::PgPool;
-
 use crate::{ApiError, ApiResult, Code};
 
 /// The refusal text for an id that breaks the rule.
@@ -47,7 +45,7 @@ pub fn is_valid_display_name(name: &str) -> bool {
 }
 
 /// Validate `app_id` and confirm a matching row exists in `apps`.
-pub async fn require_existing_app(db: &PgPool, app_id: &str) -> ApiResult<()> {
+pub async fn require_existing_app<'e, E: sqlx::PgExecutor<'e>>(db: E, app_id: &str) -> ApiResult<()> {
     if !is_valid_id(app_id) {
         return Err(invalid_id().field("/app_id"));
     }

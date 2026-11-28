@@ -50,6 +50,7 @@ pub async fn sql(
         op: Operation::SqlQuery,
         api_key_id: None,
         key_monthly_budget_micros: None,
+        key_tpm_limit: None,
     };
     let parsed: SqlBody = match crate::body::parse_plain(&body, "sql") {
         Ok(b) => b,

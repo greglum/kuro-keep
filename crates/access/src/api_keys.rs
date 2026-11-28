@@ -19,6 +19,7 @@ use crate::AccessState;
 
 const MAX_KEY_NAME_CHARS: usize = 80;
 const MAX_RPM_LIMIT: i32 = 100_000;
+const MAX_TPM_LIMIT: i32 = 100_000_000;
 const MAX_EXPIRY_DAYS: i32 = 3650;
 
 #[derive(Deserialize)]
@@ -62,6 +63,7 @@ pub(crate) async fn list(
                 'app_id', k.app_id,
                 'scopes', k.scopes,
                 'rpm_limit', k.rpm_limit,
+                'tpm_limit', k.tpm_limit,
                 'monthly_budget_micros', k.monthly_budget_micros,
                 'expires_at', k.expires_at,
                 'revoked_at', k.revoked_at,
@@ -96,6 +98,8 @@ pub(crate) struct NewApiKey {
     #[serde(default)]
     rpm_limit: Option<i32>,
     #[serde(default)]
+    tpm_limit: Option<i32>,
+    #[serde(default)]
     monthly_budget_micros: Option<i64>,
     #[serde(default)]
     expires_in_days: Option<i32>,
@@ -115,6 +119,11 @@ fn validate_create(body: &NewApiKey) -> ApiResult<(String, Vec<String>, Option<O
         && !(1..=MAX_RPM_LIMIT).contains(&rpm)
     {
         return Err(ApiError::validation("rpm_limit must be between 1 and 100000").field("/rpm_limit"));
+    }
+    if let Some(tpm) = body.tpm_limit
+        && !(1..=MAX_TPM_LIMIT).contains(&tpm)
+    {
+        return Err(ApiError::validation("tpm_limit must be between 1 and 100000000").field("/tpm_limit"));
     }
     if let Some(budget) = body.monthly_budget_micros
         && budget < 0
@@ -201,8 +210,8 @@ pub(crate) async fn create(
     let mut created: Value = sqlx::query_scalar(
         "INSERT INTO api_keys
             (id, name, key_prefix, secret_hash, principal_id, app_id, scopes,
-             rpm_limit, monthly_budget_micros, expires_at, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             rpm_limit, tpm_limit, monthly_budget_micros, expires_at, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          RETURNING jsonb_build_object(
              'id', id,
              'name', name,
@@ -211,6 +220,7 @@ pub(crate) async fn create(
              'app_id', app_id,
              'scopes', scopes,
              'rpm_limit', rpm_limit,
+             'tpm_limit', tpm_limit,
              'monthly_budget_micros', monthly_budget_micros,
              'expires_at', expires_at,
              'revoked_at', revoked_at,
@@ -226,6 +236,7 @@ pub(crate) async fn create(
     .bind(&body.app_id)
     .bind(&scopes)
     .bind(body.rpm_limit)
+    .bind(body.tpm_limit)
     .bind(body.monthly_budget_micros)
     .bind(expires_at)
     .bind(actor.principal.id)
@@ -245,6 +256,7 @@ pub(crate) async fn create(
                 "principal_id": body.principal_id,
                 "scopes": scopes,
                 "rpm_limit": body.rpm_limit,
+                "tpm_limit": body.tpm_limit,
                 "monthly_budget_micros": body.monthly_budget_micros,
                 "expires_at": created["expires_at"],
             }),
@@ -296,6 +308,7 @@ pub(crate) async fn revoke(
              'app_id', app_id,
              'scopes', scopes,
              'rpm_limit', rpm_limit,
+             'tpm_limit', tpm_limit,
              'monthly_budget_micros', monthly_budget_micros,
              'expires_at', expires_at,
              'revoked_at', revoked_at,

@@ -25,6 +25,7 @@ test('buildApiKeyBody builds valid payload with model and MCP scopes and convert
     searchQuery: true,
     vectorSearch: true,
     rpm: '120',
+    tpm: '250000',
     monthlyUsd: '12.50',
     expiresDays: '90',
   });
@@ -36,6 +37,7 @@ test('buildApiKeyBody builds valid payload with model and MCP scopes and convert
       principal_id: 'u1',
       scopes: ['model.generate', 'model.embed', 'sql.query', 'search.query', 'vector.search'],
       rpm_limit: 120,
+      tpm_limit: 250000,
       monthly_budget_micros: 12_500_000,
       expires_in_days: 90,
     });
@@ -50,6 +52,9 @@ test('buildApiKeyBody rejects missing fields, control characters, empty scopes, 
   assert.equal(buildApiKeyBody({ ...baseDraft, generate: false, embed: false }).ok, false);
   assert.equal(buildApiKeyBody({ ...baseDraft, rpm: '0' }).ok, false);
   assert.equal(buildApiKeyBody({ ...baseDraft, rpm: '100001' }).ok, false);
+  assert.equal(buildApiKeyBody({ ...baseDraft, tpm: '0' }).ok, false);
+  assert.equal(buildApiKeyBody({ ...baseDraft, tpm: '100000001' }).ok, false);
+  assert.equal(buildApiKeyBody({ ...baseDraft, tpm: '12.5' }).ok, false);
   assert.equal(buildApiKeyBody({ ...baseDraft, monthlyUsd: '-1' }).ok, false);
   assert.equal(buildApiKeyBody({ ...baseDraft, expiresDays: '0' }).ok, false);
   assert.equal(buildApiKeyBody({ ...baseDraft, expiresDays: '3651' }).ok, false);

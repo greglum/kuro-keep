@@ -34,7 +34,7 @@ use crate::{
     ledger::{self, Terminal},
     model::Provider,
     requests::{self, Admitted, Ask},
-    state::State,
+    state::{State, TpmDebit},
 };
 
 /// Refuse new paid work when shutting down, when the bounded queue is full, or when the
@@ -207,7 +207,8 @@ async fn authorized(
 
 /// Inside the caller's transaction: authorize `spec.op` on its resource for this app and
 /// user, confirm `route` was resolved for the same revision, then reserve. The caller resolves
-/// `route` before opening the transaction and commits only when this returns `Ok`.
+/// `route` before opening the transaction and commits only when this returns `Ok`, then calls
+/// `TpmDebit::commit` on any returned provisional debit.
 pub async fn reserve_in(
     conn: &mut PgConnection,
     state: &State,
@@ -216,7 +217,7 @@ pub async fn reserve_in(
     spec: Spec<'_>,
     route: Route,
     queue: OwnedSemaphorePermit,
-) -> ApiResult<Paid> {
+) -> ApiResult<(Paid, Option<TpmDebit>)> {
     reserve_with(conn, state, ask, None, key, spec, route, queue).await
 }
 
@@ -234,7 +235,7 @@ async fn reserve_with(
     spec: Spec<'_>,
     route: Route,
     queue: OwnedSemaphorePermit,
-) -> ApiResult<Paid> {
+) -> ApiResult<(Paid, Option<TpmDebit>)> {
     let same = |_: &&Admitted| ask.resource == spec.resource && ask.op == spec.op;
     let loaded;
     let (revision, cfg) = match admitted.filter(same) {
@@ -271,6 +272,8 @@ async fn reserve_with(
         Some(scope) => request_hash(key, spec.op.as_str(), &spec.input_hash, scope, 0),
         None => request_hash(key, spec.op.as_str(), &spec.input_hash, spec.resource, revision),
     };
+    let est_tokens = estimate_tokens(input_tokens, max_tokens);
+    let failover_from = spec.failover_from;
     let r = Reserve {
         request_id: ask.ctx.id,
         app: ask.app,
@@ -280,25 +283,37 @@ async fn reserve_with(
         operation: spec.op.as_str(),
         key,
         request_hash: hash.clone(),
-        est_tokens: estimate_tokens(input_tokens, max_tokens),
+        est_tokens,
         est_output: i64::from(max_tokens),
         pricing: model.pricing,
         flat_cost_micros: None,
         api_key_id: ask.api_key_id,
         key_monthly_budget_micros: ask.key_monthly_budget_micros,
-        failover_from: spec.failover_from,
+        failover_from,
     };
     Ok(match reserve(conn, r, &state.kernel).await? {
-        Reservation::Duplicate { request_id, state } => Paid::Duplicate { request_id, state },
-        Reservation::New => Paid::Go(Box::new(Ticket {
-            request_id: ask.ctx.id,
-            revision,
-            model: model.clone(),
-            provider: route.provider,
-            request_hash: hash,
-            deadline: Instant::now() + model_timeout(&state.kernel, model),
-            _queue: queue,
-        })),
+        Reservation::Duplicate { request_id, state } => (Paid::Duplicate { request_id, state }, None),
+        Reservation::New => {
+            let tpm_debit = if failover_from.is_none()
+                && let (Some(key_id), Some(tpm)) = (ask.api_key_id, ask.key_tpm_limit)
+            {
+                state.debit_key_tpm(key_id, tpm, est_tokens)?
+            } else {
+                None
+            };
+            (
+                Paid::Go(Box::new(Ticket {
+                    request_id: ask.ctx.id,
+                    revision,
+                    model: model.clone(),
+                    provider: route.provider,
+                    request_hash: hash,
+                    deadline: Instant::now() + model_timeout(&state.kernel, model),
+                    _queue: queue,
+                })),
+                tpm_debit,
+            )
+        }
     })
 }
 
@@ -347,8 +362,12 @@ async fn admit_with_key(
     let route = route(state, ask, &spec, check).await?;
     let mut tx = state.kernel.db.begin().await?;
     let admitted = requests::admit_in(&mut tx, ask).await?;
-    let paid = reserve_with(&mut tx, state, ask, Some(&admitted), key, spec, route, queue).await?;
+    let (paid, tpm_debit) =
+        reserve_with(&mut tx, state, ask, Some(&admitted), key, spec, route, queue).await?;
     tx.commit().await?;
+    if let Some(debit) = tpm_debit {
+        debit.commit();
+    }
     Ok((paid, admitted))
 }
 

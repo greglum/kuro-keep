@@ -11,7 +11,7 @@ use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    accounting::{cost_micros, period_of},
+    accounting::{period_of, reservation_cost_micros},
     config::Pricing,
 };
 
@@ -55,7 +55,7 @@ impl Terminal {
         };
         let floor = Floor {
             tokens: input.saturating_add(output),
-            cost: pricing.map(|p| cost_micros(&p, input, output)),
+            cost: pricing.map(|p| reservation_cost_micros(&p, input, output)),
         };
         Self::Unresolved { reason, floor }
     }

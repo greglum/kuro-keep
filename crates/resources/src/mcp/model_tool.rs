@@ -98,6 +98,7 @@ pub(crate) async fn call_model_tool(
         op: Operation::ModelGenerate,
         api_key_id: Some(key.id),
         key_monthly_budget_micros: key.monthly_budget_micros,
+        key_tpm_limit: key.tpm_limit,
     };
     let spec = Spec {
         resource,

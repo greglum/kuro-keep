@@ -1,6 +1,6 @@
-//! Shared test harness for `guardrails_and_prompts` integration tests.
+//! Shared test harness for `guardrails_and_prompts` and `usage_quotas` integration tests.
+#![allow(dead_code)]
 
-#[allow(dead_code)]
 #[path = "../../../fixtures/src/model.rs"]
 pub mod model_fixture;
 #[path = "../../../fixtures/src/serve.rs"]
@@ -31,6 +31,8 @@ pub struct Harness {
     pub app_host: String,
     pub op_cookie: String,
     pub app_cookie: String,
+    #[allow(dead_code)]
+    pub user_id: Uuid,
     pub model_id: String,
     pub key_id: String,
     pub token: String,
@@ -138,6 +140,7 @@ pub async fn setup() -> Harness {
         app_host,
         op_cookie: format!("mw_session={op_tok}"),
         app_cookie: format!("mw_session={app_tok}"),
+        user_id,
         model_id: model_id.clone(),
         key_id: String::new(),
         token: String::new(),

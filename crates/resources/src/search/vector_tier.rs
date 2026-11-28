@@ -85,8 +85,11 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     };
     let route = paid::route(state, ask, &spec, |m, _| compatible(&r.meta, m)).await?;
     let mut tx = db.begin().await?;
-    let paid = paid::reserve_in(&mut tx, state, ask, &r.key, spec, route, r.queue).await?;
+    let (paid, tpm_debit) = paid::reserve_in(&mut tx, state, ask, &r.key, spec, route, r.queue).await?;
     tx.commit().await?;
+    if let Some(debit) = tpm_debit {
+        debit.commit();
+    }
     let ticket = match paid.ticket(db, ask.ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return Ok(Err(*duplicate)),
