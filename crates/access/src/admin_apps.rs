@@ -38,6 +38,7 @@ pub(crate) async fn list(
     let items: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id', id, 'display_name', display_name, 'enabled', enabled,
                 'asset_visibility', asset_visibility, 'header_policy', header_policy,
+                'store_threads', store_threads,
                 'active_release', active_release, 'release_version', release_version,
                 'updated_at', updated_at)
            FROM apps WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2",
@@ -61,6 +62,8 @@ pub(crate) struct NewApp {
     asset_visibility: String,
     #[serde(default = "default_enabled")]
     enabled: bool,
+    #[serde(default)]
+    store_threads: bool,
     #[serde(default)]
     header_policy: Map<String, Value>,
 }
@@ -111,14 +114,15 @@ async fn create_app(k: &Kernel, actor: Actor, app: &NewApp) -> ApiResult<()> {
     }
     let mut tx = k.db.begin().await?;
     let inserted = sqlx::query(
-        "INSERT INTO apps (id, display_name, enabled, asset_visibility, header_policy)
-         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO apps (id, display_name, enabled, asset_visibility, header_policy, store_threads)
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
     )
     .bind(&app.id)
     .bind(app.display_name.trim())
     .bind(app.enabled)
     .bind(&app.asset_visibility)
     .bind(Value::Object(app.header_policy.clone()))
+    .bind(app.store_threads)
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -127,7 +131,11 @@ async fn create_app(k: &Kernel, actor: Actor, app: &NewApp) -> ApiResult<()> {
         audit::refused_by(&k.db, actor, "app.create", ("app", &app.id), detail).await;
         return Err(id_taken("An app", &app.id));
     }
-    let detail = json!({ "enabled": app.enabled, "asset_visibility": app.asset_visibility });
+    let detail = json!({
+        "enabled": app.enabled,
+        "asset_visibility": app.asset_visibility,
+        "store_threads": app.store_threads,
+    });
     audit::record(&mut *tx, actor.success("app.create", ("app", &app.id), detail)).await?;
     tx.commit().await?;
     Ok(())
@@ -139,6 +147,7 @@ pub(crate) struct AppPatch {
     display_name: Option<String>,
     enabled: Option<bool>,
     asset_visibility: Option<String>,
+    store_threads: Option<bool>,
     header_policy: Option<Map<String, Value>>,
 }
 
@@ -183,6 +192,11 @@ async fn update_app(k: &Kernel, actor: Actor, app: &str, patch: &AppPatch) -> Ap
                          enabled = COALESCE($3, enabled),
                          asset_visibility = COALESCE($4, asset_visibility),
                          header_policy = COALESCE($5, header_policy),
+                         store_threads = COALESCE($6, store_threads),
+                         threads_generation = CASE
+                             WHEN store_threads AND $6 IS FALSE THEN threads_generation + 1
+                             ELSE threads_generation
+                         END,
                          updated_at = now()
           WHERE id = $1",
     )
@@ -191,6 +205,7 @@ async fn update_app(k: &Kernel, actor: Actor, app: &str, patch: &AppPatch) -> Ap
     .bind(patch.enabled)
     .bind(&patch.asset_visibility)
     .bind(patch.header_policy.clone().map(Value::Object))
+    .bind(patch.store_threads)
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
@@ -200,12 +215,17 @@ async fn update_app(k: &Kernel, actor: Actor, app: &str, patch: &AppPatch) -> Ap
         patch.display_name.is_some().then_some("display_name"),
         patch.enabled.is_some().then_some("enabled"),
         patch.asset_visibility.is_some().then_some("asset_visibility"),
+        patch.store_threads.is_some().then_some("store_threads"),
         patch.header_policy.is_some().then_some("header_policy"),
     ]
     .into_iter()
     .flatten()
     .collect();
-    let detail = json!({ "changed": changed, "enabled": patch.enabled });
+    let detail = json!({
+        "changed": changed,
+        "enabled": patch.enabled,
+        "store_threads": patch.store_threads,
+    });
     audit::record(&mut *tx, actor.success("app.update", ("app", app), detail)).await?;
     tx.commit().await?;
     Ok(())
@@ -231,6 +251,7 @@ pub async fn ensure_app(
             display_name: display_name.to_owned(),
             asset_visibility: asset_visibility.to_owned(),
             enabled: default_enabled(),
+            store_threads: false,
             header_policy: header_policy.unwrap_or_default(),
         };
         create_app(k, Actor::Cli, &app).await?;
@@ -240,6 +261,7 @@ pub async fn ensure_app(
         display_name: Some(display_name.to_owned()),
         enabled: None,
         asset_visibility: Some(asset_visibility.to_owned()),
+        store_threads: None,
         header_policy,
     };
     update_app(k, Actor::Cli, id, &patch).await?;

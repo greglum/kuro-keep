@@ -314,6 +314,20 @@ mod tests {
                 ),
                 ("validation_failed", "/zz"),
             ),
+            (
+                refusal::<crate::threads::turn::TurnBody>(
+                    false,
+                    serde_json::json!({ "resource": "m", "content": "hi", "max_tokens": 16, "zz": 1 }),
+                ),
+                ("unsupported_option", "/zz"),
+            ),
+            (
+                refusal::<crate::threads::CreateThreadBody>(
+                    true,
+                    serde_json::json!({ "title": "t", "zz": 1 }),
+                ),
+                ("validation_failed", "/zz"),
+            ),
         ];
         for ((code, field), (want_code, want_field)) in cases {
             assert_eq!((code.as_str(), field.as_deref()), (want_code, Some(want_field)));

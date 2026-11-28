@@ -101,6 +101,41 @@ pub enum Reservation {
     },
 }
 
+/// Check whether an `Idempotency-Key` already exists for `(app, principal)` before running
+/// mutable preflight checks. Returns `Ok(Some((original_request_id, billing_state)))` on an
+/// exact hash match, `Err(IdempotencyConflict)` on hash mismatch, or `Ok(None)` for a new key.
+pub async fn lookup_duplicate(
+    conn: &mut PgConnection,
+    app: &str,
+    principal: Uuid,
+    key: &IdemKey,
+    expected_hash: &str,
+) -> ApiResult<Option<(Uuid, String)>> {
+    let existing: Option<(String, Uuid)> = sqlx::query_as(
+        "SELECT request_hash, request_id FROM idempotency_keys
+          WHERE app_id = $1 AND principal_id = $2 AND key_hash = $3",
+    )
+    .bind(app)
+    .bind(principal)
+    .bind(sha256_hex(&key.raw))
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((hash, original)) = existing else {
+        return Ok(None);
+    };
+    if hash != expected_hash {
+        return Err(ApiError::new(Code::IdempotencyConflict).fix(
+            "This key was used for a different request; send a new Idempotency-Key, or resend the original body unchanged.",
+        ));
+    }
+    let state = sqlx::query_scalar::<_, String>("SELECT state FROM paid_operations WHERE request_id = $1")
+        .bind(original)
+        .fetch_optional(&mut *conn)
+        .await?
+        .unwrap_or_else(|| "unknown".into());
+    Ok(Some((original, state)))
+}
+
 /// Inside the caller's transaction: lock the app's budget row, check the key, add the period's
 /// settled usage (the app's running total) to every open or unresolved hold, and insert the
 /// reservation only if the estimate fits.

@@ -118,9 +118,15 @@ pub async fn app_info(
     if !kernel::authz::has_app_access(&mut conn, principal.id, &app.app_id).await? {
         return Err(ctx.err(Code::Forbidden));
     }
-    let (name, release): (String, Option<String>) =
-        sqlx::query_as("SELECT display_name, active_release FROM apps WHERE id = $1")
+    let (name, release, store_threads): (String, Option<String>, bool) =
+        sqlx::query_as("SELECT display_name, active_release, store_threads FROM apps WHERE id = $1")
             .bind(&app.app_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let stored_thread_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM threads WHERE app_id = $1 AND principal_id = $2")
+            .bind(&app.app_id)
+            .bind(principal.id)
             .fetch_one(&mut *conn)
             .await?;
     // Every granted resource with its stored revision and corpora, decoded once each; then every
@@ -216,10 +222,16 @@ pub async fn app_info(
     Ok((
         no_store,
         Json(json!({
-            "app": { "id": app.app_id, "display_name": name, "active_release": release },
+            "app": {
+                "id": app.app_id,
+                "display_name": name,
+                "active_release": release,
+                "store_threads": store_threads,
+            },
             "release": release,
             "principal": { "id": principal.id, "display_name": principal.display_name },
             "csrf_token": app.session.csrf_token,
+            "stored_thread_count": stored_thread_count,
             "resources": resources,
         })),
     ))

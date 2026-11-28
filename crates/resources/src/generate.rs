@@ -4,16 +4,13 @@
 //! Only the response headers fall under the server's request timeout; the stream is bounded
 //! by the model deadline.
 
-use std::{collections::VecDeque, convert::Infallible, time::Duration};
+use std::{collections::VecDeque, convert::Infallible};
 
 use axum::{
     body::Bytes,
     extract::State as AxState,
     http::HeaderMap,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    response::{IntoResponse, Response},
 };
 use futures::StreamExt;
 use kernel::{
@@ -25,6 +22,7 @@ use kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::sleep_until};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     accounting::{chat_tokens, request_input_bound, settled_cost_micros},
@@ -32,7 +30,7 @@ use crate::{
     config::ResourceConfig,
     guardrails::{
         engine::EvalStage,
-        output::{GuardedEvent, OutputGuardCtx, guard_stream},
+        output::{OutputGuardCtx, guard_stream},
         runtime::load_policies,
     },
     ledger::{self, Terminal},
@@ -61,7 +59,7 @@ pub struct GenerateBody {
 /// client; the provider stream is still read to its end so usage settles.
 pub(crate) const BUFFER: usize = 16;
 
-/// Extract the upstream model identifier from a model resource config, falling back to `fallback`.
+/// Upstream model identifier from a model resource config, falling back to `fallback`.
 pub(crate) fn upstream_model_name(config: &ResourceConfig, fallback: &str) -> String {
     match config {
         ResourceConfig::Model(m) => m.generate.as_ref().map(|g| g.model.clone()).unwrap_or_default(),
@@ -69,7 +67,7 @@ pub(crate) fn upstream_model_name(config: &ResourceConfig, fallback: &str) -> St
     }
 }
 
-/// Launch a tracked `own_stream` task for a paid model ticket and return the receiving channel.
+/// Launch a tracked `own_stream` task for a paid model ticket.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_model_stream(
     state: &State,
@@ -83,6 +81,37 @@ pub(crate) fn spawn_model_stream(
     tool_params: ToolParams,
     start: Value,
     buffer: usize,
+) -> (String, mpsc::Receiver<StreamMsg>) {
+    spawn_model_stream_with_cancel(
+        state,
+        ticket,
+        config,
+        fallback_model,
+        system,
+        messages,
+        max_tokens,
+        provider_options,
+        tool_params,
+        start,
+        buffer,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_model_stream_with_cancel(
+    state: &State,
+    ticket: Ticket,
+    config: &ResourceConfig,
+    fallback_model: &str,
+    system: Option<String>,
+    messages: Vec<Message>,
+    max_tokens: u32,
+    provider_options: Option<ProviderOptions>,
+    tool_params: ToolParams,
+    start: Value,
+    buffer: usize,
+    pre_dispatch_cancel: Option<CancellationToken>,
 ) -> (String, mpsc::Receiver<StreamMsg>) {
     let model = upstream_model_name(config, fallback_model);
     let req = GenerateRequest {
@@ -98,9 +127,14 @@ pub(crate) fn spawn_model_stream(
         parallel_tool_calls: tool_params.parallel_tool_calls,
     };
     let (tx, rx) = mpsc::channel::<StreamMsg>(buffer);
-    state
-        .tracker
-        .spawn(own_stream(state.clone(), ticket, req, start, tx));
+    state.tracker.spawn(own_stream(
+        state.clone(),
+        ticket,
+        req,
+        start,
+        tx,
+        pre_dispatch_cancel,
+    ));
     (model, rx)
 }
 
@@ -168,53 +202,8 @@ pub async fn handler(
             policies: output_policies,
         },
     )
-    .filter_map(|ev| async move { guarded_to_sse(ev).map(Ok::<_, Infallible>) });
-    let mut resp = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response();
-    resp.headers_mut()
-        .insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
-    resp
-}
-
-fn guarded_to_sse(ev: GuardedEvent) -> Option<Event> {
-    Some(match ev {
-        GuardedEvent::Start(v) => event("start", v),
-        GuardedEvent::Delta(text) => event("delta", json!({ "text": text })),
-        GuardedEvent::ToolCallDelta(_) => return None,
-        GuardedEvent::Usage { usage_json, .. } => event("usage", usage_json),
-        GuardedEvent::Done {
-            finish_reason,
-            native,
-        } => {
-            let mut done = json!({});
-            if let Some(r) = finish_reason {
-                done["finish_reason"] = json!(r);
-            }
-            if let Some(n) = native {
-                done["native"] = n;
-            }
-            event("done", done)
-        }
-        GuardedEvent::Blocked(message) => {
-            event("error", json!({ "code": "content_filter", "message": message }))
-        }
-        GuardedEvent::BufferLimitExceeded => event(
-            "error",
-            json!({
-                "code": "content_filter",
-                "message": "Response exceeded guardrail buffer limit.",
-            }),
-        ),
-        GuardedEvent::GuardrailError => event(
-            "error",
-            json!({
-                "code": "upstream_failed",
-                "message": "Output guardrail check failed.",
-            }),
-        ),
-        GuardedEvent::StreamError(code) => event("error", json!({ "code": code })),
-    })
+    .filter_map(|ev| async move { crate::sse::guarded_to_sse(ev).map(Ok::<_, Infallible>) });
+    crate::sse::response(stream)
 }
 
 async fn admit(
@@ -354,10 +343,6 @@ impl End {
     }
 }
 
-fn event(name: &str, data: serde_json::Value) -> Event {
-    Event::default().event(name).data(data.to_string())
-}
-
 enum SendErr {
     Closed,
     Stalled,
@@ -378,14 +363,25 @@ pub(crate) async fn own_stream(
     req: GenerateRequest,
     start: serde_json::Value,
     tx: mpsc::Sender<StreamMsg>,
+    pre_dispatch_cancel: Option<CancellationToken>,
 ) {
     let db = &state.kernel.db;
     let id = t.request_id;
-    let _ = send(&state, &tx, StreamMsg::Start(start)).await;
-    // A client already gone (or leaving while queued) releases before dispatch intent.
-    let slot = match paid::dispatch(&state, &t, tx.closed()).await {
+    // A client already gone (or leaving while queued or while dispatch intent commits) releases
+    // without charge before `start` is emitted or the provider is called.
+    let gone = async {
+        match pre_dispatch_cancel.as_ref() {
+            Some(tok) => tokio::select! {
+                _ = tx.closed() => {}
+                _ = tok.cancelled() => {}
+            },
+            None => tx.closed().await,
+        }
+    };
+    let slot = match paid::dispatch(&state, &t, gone).await {
         Ok(slot) => slot,
         Err(code) => {
+            let _ = send(&state, &tx, StreamMsg::Start(start)).await;
             let _ = send(
                 &state,
                 &tx,
@@ -408,6 +404,20 @@ pub(crate) async fn own_stream(
             return;
         }
     };
+    let start_err = send(&state, &tx, StreamMsg::Start(start)).await.err();
+    if start_err.is_some()
+        || pre_dispatch_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    {
+        drop(slot);
+        let outcome = match start_err {
+            Some(SendErr::Stalled) => "slow_client",
+            _ => "client_disconnect",
+        };
+        let _ = paid::release(db, id, Code::Unavailable, outcome).await;
+        return;
+    }
     let bound = (request_input_bound(&req), i64::from(req.max_tokens));
     let Driven {
         usage,

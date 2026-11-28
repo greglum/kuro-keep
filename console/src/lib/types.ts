@@ -17,6 +17,7 @@ export interface App {
   display_name: string;
   enabled: boolean;
   asset_visibility: 'public' | 'protected';
+  store_threads?: boolean;
   active_release: string | null;
   release_version: number;
   public_url?: string;
@@ -346,11 +347,48 @@ export interface AppCorpus {
 }
 
 export interface AppInfo {
-  app: { id: string; display_name: string };
+  app: { id: string; display_name: string; store_threads?: boolean };
   release: string | null;
   principal: { id: string; display_name?: string | null } | null;
   csrf_token?: string;
+  stored_thread_count?: number;
   resources: AppResource[];
+}
+
+export interface ThreadSummary {
+  id: string;
+  title: string;
+  default_model: string | null;
+  has_system_prompt?: boolean;
+  message_count: number;
+  active_turn?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ThreadMessage {
+  id: string;
+  parent_id: string | null;
+  seq: number;
+  role: 'user' | 'assistant';
+  content: string;
+  request_id: string | null;
+  resource_id: string | null;
+  finish_reason: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  created_at: string;
+}
+
+export interface ThreadDetail {
+  id: string;
+  title: string;
+  system_prompt: string | null;
+  default_model: string | null;
+  active_turn?: boolean;
+  created_at: string;
+  updated_at: string;
+  messages: ThreadMessage[];
 }
 
 export interface SqlResult {

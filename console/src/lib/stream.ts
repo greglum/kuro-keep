@@ -23,6 +23,7 @@ export interface StreamState {
   usage: StreamUsage | null;
   error: { code: string; message: string } | null;
   idempotencyKey: string;
+  persisted?: boolean | null;
 }
 
 export const idleStream: StreamState = {
@@ -34,6 +35,7 @@ export const idleStream: StreamState = {
   usage: null,
   error: null,
   idempotencyKey: '',
+  persisted: null,
 };
 
 export interface SseEvent {
@@ -80,9 +82,35 @@ export interface GenerateBody {
   max_tokens: number;
 }
 
+/** `POST /threads/{id}/turns`. */
+export interface ThreadTurnBody {
+  resource: string;
+  content: string;
+  max_tokens: number;
+  parent_id?: string;
+}
+
 export async function streamGenerate(
   resource: string,
   body: GenerateBody,
+  signal: AbortSignal,
+  onUpdate: (s: StreamState) => void,
+): Promise<StreamState> {
+  return streamSse(`/models/${encodeURIComponent(resource)}/generate`, body, signal, onUpdate);
+}
+
+export async function streamThreadTurn(
+  threadId: string,
+  body: ThreadTurnBody,
+  signal: AbortSignal,
+  onUpdate: (s: StreamState) => void,
+): Promise<StreamState> {
+  return streamSse(`/threads/${encodeURIComponent(threadId)}/turns`, body, signal, onUpdate);
+}
+
+async function streamSse(
+  path: string,
+  body: unknown,
   signal: AbortSignal,
   onUpdate: (s: StreamState) => void,
 ): Promise<StreamState> {
@@ -94,7 +122,7 @@ export async function streamGenerate(
   };
   emit({});
   try {
-    const res = await fetch(apiUrl(`/models/${encodeURIComponent(resource)}/generate`), {
+    const res = await fetch(apiUrl(path), {
       method: 'POST',
       credentials: 'same-origin',
       headers: mutationHeaders({
@@ -124,7 +152,11 @@ export async function streamGenerate(
           emit({ requestId: str(d['request_id']) || s.requestId, model: str(d['model']), release: str(d['release']) });
         else if (ev.event === 'delta') emit({ text: s.text + str(d['text']) });
         else if (ev.event === 'usage') emit({ usage: d as StreamUsage });
-        else if (ev.event === 'done') emit({ phase: 'done' });
+        else if (ev.event === 'done')
+          emit({
+            phase: 'done',
+            persisted: typeof d['persisted'] === 'boolean' ? d['persisted'] : null,
+          });
         else if (ev.event === 'error')
           emit({
             phase: 'error',

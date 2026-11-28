@@ -96,7 +96,7 @@ function AppList() {
 function RegisterApp({ onDone }: { onDone: () => void }) {
   const formRef = useRef<HTMLFormElement>(null);
   const [state, run] = useAction(
-    (body: { id: string; display_name: string; asset_visibility: string }) =>
+    (body: { id: string; display_name: string; asset_visibility: string; store_threads: boolean }) =>
       request<App>('/admin/apps', { method: 'POST', body }),
     () => {
       formRef.current?.reset();
@@ -116,6 +116,7 @@ function RegisterApp({ onDone }: { onDone: () => void }) {
             id: String(f.get('id') ?? ''),
             display_name: String(f.get('display_name') ?? ''),
             asset_visibility: String(f.get('asset_visibility') ?? 'protected'),
+            store_threads: f.get('store_threads') === 'on',
           });
         }}
       >
@@ -145,6 +146,10 @@ function RegisterApp({ onDone }: { onDone: () => void }) {
             <option value="public">Anyone (public website)</option>
           </select>
         </label>
+        <label class="check">
+          <input type="checkbox" name="store_threads" />
+          <span>Allow persistent conversation threads (guardrail-redacted, pruned by retention)</span>
+        </label>
         <div class="form-actions">
           <SubmitButton busy={state.status === 'pending'}>Register app</SubmitButton>
         </div>
@@ -161,7 +166,8 @@ function AppDetail({ me, appId }: { me: Me; appId: string }) {
     return { data: page.data.items.find((a) => a.id === appId) ?? null, requestId: page.requestId };
   });
   const [toggle, runToggle] = useAction(
-    (enabled: boolean) => request<App>(`/admin/apps/${encodeURIComponent(appId)}`, { method: 'PATCH', body: { enabled } }),
+    (body: { enabled?: boolean; store_threads?: boolean }) =>
+      request<App>(`/admin/apps/${encodeURIComponent(appId)}`, { method: 'PATCH', body }),
     reload,
   );
   const a = app.status === 'ok' ? app.data : null;
@@ -174,31 +180,55 @@ function AppDetail({ me, appId }: { me: Me; appId: string }) {
         a ? (
           <p>
             <code>{a.id}</code> · {visibility(a)} ·{' '}
-            <span class={`badge ${a.enabled ? 'badge-ok' : 'badge-bad'}`}>{a.enabled ? 'Enabled' : 'Disabled'}</span>
+            <span class={`badge ${a.enabled ? 'badge-ok' : 'badge-bad'}`}>{a.enabled ? 'Enabled' : 'Disabled'}</span>{' '}
+            <span class={`badge ${a.store_threads ? 'badge-ok' : 'badge-off'}`}>
+              {a.store_threads ? 'Threads stored' : 'Threads off'}
+            </span>
           </p>
         ) : null
       }
       actions={
         a ? (
-          a.enabled ? (
-            <InlineConfirm
-              label="Disable app"
-              confirm="Disable"
-              busy={toggle.status === 'pending'}
-              onConfirm={() => void runToggle(false)}
-            >
-              Its origin will refuse every request.
-            </InlineConfirm>
-          ) : (
-            <button
-              type="button"
-              class="button button-small"
-              disabled={toggle.status === 'pending'}
-              onClick={() => void runToggle(true)}
-            >
-              Enable app
-            </button>
-          )
+          <span class="actions">
+            {a.store_threads ? (
+              <InlineConfirm
+                label="Disable threads"
+                confirm="Disable threads"
+                busy={toggle.status === 'pending'}
+                onConfirm={() => void runToggle({ store_threads: false })}
+              >
+                New turns stop saving; callers can still delete existing threads.
+              </InlineConfirm>
+            ) : (
+              <button
+                type="button"
+                class="button button-small"
+                disabled={toggle.status === 'pending'}
+                onClick={() => void runToggle({ store_threads: true })}
+              >
+                Enable threads
+              </button>
+            )}
+            {a.enabled ? (
+              <InlineConfirm
+                label="Disable app"
+                confirm="Disable"
+                busy={toggle.status === 'pending'}
+                onConfirm={() => void runToggle({ enabled: false })}
+              >
+                Its origin will refuse every request.
+              </InlineConfirm>
+            ) : (
+              <button
+                type="button"
+                class="button button-small"
+                disabled={toggle.status === 'pending'}
+                onClick={() => void runToggle({ enabled: true })}
+              >
+                Enable app
+              </button>
+            )}
+          </span>
         ) : null
       }
     >

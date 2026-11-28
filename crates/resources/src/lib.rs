@@ -35,7 +35,9 @@ mod requests;
 mod routing;
 mod search;
 mod sql;
+mod sse;
 mod state;
+mod threads;
 
 use std::time::{Duration, Instant};
 
@@ -108,6 +110,15 @@ pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
     .await
     {
         tracing::warn!(kind = %state::db_kind(&e), "could not close request rows left open by a restart");
+    }
+    if let Err(e) = sqlx::query(
+        "UPDATE threads SET active_turn_id = NULL, active_turn_expires_at = NULL
+          WHERE active_turn_id IS NOT NULL",
+    )
+    .execute(&kernel.db)
+    .await
+    {
+        tracing::warn!(kind = %state::db_kind(&e), "could not release thread turn leases left open by a restart");
     }
     let state = state::Shared::new(kernel);
     let handle = Handle { state: state.clone() };
@@ -257,6 +268,17 @@ fn router(state: state::State) -> Router<Kernel> {
             &format!("{app}/models/{{resource}}/decide"),
             post(decide::handler),
         )
+        .route(
+            &format!("{app}/threads"),
+            get(threads::list)
+                .post(threads::create)
+                .delete(threads::remove_all),
+        )
+        .route(
+            &format!("{app}/threads/{{id}}"),
+            get(threads::get).patch(threads::update).delete(threads::remove),
+        )
+        .route(&format!("{app}/threads/{{id}}/turns"), post(threads::turn))
         .route(&format!("{app}/requests/{{id}}"), get(app_api::request_status))
         .route(&format!("{app}/usage"), get(app_api::usage))
         .route("/v1/models", get(openai_gateway::models))
@@ -298,7 +320,7 @@ pub async fn prune(kernel: &Kernel) {
         "WITH p AS (SELECT $1::bigint AS batch, $2::int AS days, $3::date AS period, $4::float8 AS margin) ";
     // `ctid = ANY(ARRAY(...))` runs the bounded select once and deletes only its rows (a TID
     // scan); `key IN (subquery)` planned a hash join over a scan of the whole table per batch.
-    let statements: [(&str, &str); 6] = [
+    let statements: [(&str, &str); 7] = [
         (
             "idempotency_keys",
             "DELETE FROM idempotency_keys WHERE ctid = ANY(ARRAY(
@@ -348,6 +370,14 @@ pub async fn prune(kernel: &Kernel) {
             "DELETE FROM guardrail_locks WHERE ctid = ANY(ARRAY(
                SELECT ctid FROM guardrail_locks, p
                  WHERE COALESCE(cleared_at, locked_until) < now() - make_interval(days => p.days)
+                 LIMIT (SELECT batch FROM p)))",
+        ),
+        (
+            "threads",
+            "DELETE FROM threads WHERE ctid = ANY(ARRAY(
+               SELECT ctid FROM threads, p
+                 WHERE updated_at < now() - make_interval(days => p.days)
+                   AND (active_turn_id IS NULL OR active_turn_expires_at < now())
                  LIMIT (SELECT batch FROM p)))",
         ),
     ];

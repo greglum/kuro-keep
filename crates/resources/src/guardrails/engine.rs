@@ -108,6 +108,15 @@ pub enum PiiKind {
 }
 
 impl PiiKind {
+    /// All built-in PII and credential detectors applied to persisted conversation storage.
+    pub const ALL: [Self; 5] = [
+        Self::Ssn,
+        Self::CreditCard,
+        Self::Email,
+        Self::Phone,
+        Self::SecretKey,
+    ];
+
     fn rule_kind(self) -> &'static str {
         match self {
             Self::Ssn => "pii:ssn",

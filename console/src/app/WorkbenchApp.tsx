@@ -5,26 +5,33 @@
 import { useRef, useState } from 'preact/hooks';
 import { ApiError, rememberSession, request, runtime, setCsrfToken, signOut, takeEndedSession } from '../lib/api.ts';
 import { href } from '../lib/router.ts';
-import { useLoad } from '../lib/hooks.ts';
+import { useAction, useLoad } from '../lib/hooks.ts';
 import type { AppInfo, AppResource } from '../lib/types.ts';
-import { SkipLink } from '../components/State.tsx';
+import { InlineConfirm } from '../components/Controls.tsx';
+import { ActionStatus, SkipLink } from '../components/State.tsx';
 import { Checking, LoadFailed, NoAccess, Resuming, SignedOut } from '../components/AuthStates.tsx';
 import { sqlChoices, SqlPanel } from './SqlPanel.tsx';
 import { corpusChoices, SearchPanel } from './SearchPanel.tsx';
 import { GeneratePanel, modelChoices } from './GeneratePanel.tsx';
 import { AnswerPanel } from './AnswerPanel.tsx';
 import { DecidePanel, decideChoices } from './DecidePanel.tsx';
+import { ThreadsPanel } from './ThreadsPanel.tsx';
 
 const TABS = [
   {
     id: 'answer',
     label: 'Answer with sources',
-    has: (r: AppResource[]) => corpusChoices(r).length > 0 && modelChoices(r).length > 0,
+    has: (r: AppResource[], _storeThreads: boolean) => corpusChoices(r).length > 0 && modelChoices(r).length > 0,
   },
-  { id: 'sql', label: 'SQL', has: (r: AppResource[]) => sqlChoices(r).length > 0 },
-  { id: 'search', label: 'Search', has: (r: AppResource[]) => corpusChoices(r).length > 0 },
-  { id: 'generate', label: 'Generate', has: (r: AppResource[]) => modelChoices(r).length > 0 },
-  { id: 'decide', label: 'Decide', has: (r: AppResource[]) => decideChoices(r).length > 0 },
+  {
+    id: 'threads',
+    label: 'Threads',
+    has: (r: AppResource[], storeThreads: boolean) => storeThreads && modelChoices(r).length > 0,
+  },
+  { id: 'sql', label: 'SQL', has: (r: AppResource[], _storeThreads: boolean) => sqlChoices(r).length > 0 },
+  { id: 'search', label: 'Search', has: (r: AppResource[], _storeThreads: boolean) => corpusChoices(r).length > 0 },
+  { id: 'generate', label: 'Generate', has: (r: AppResource[], _storeThreads: boolean) => modelChoices(r).length > 0 },
+  { id: 'decide', label: 'Decide', has: (r: AppResource[], _storeThreads: boolean) => decideChoices(r).length > 0 },
 ] as const;
 type TabId = (typeof TABS)[number]['id'];
 
@@ -55,6 +62,10 @@ export function WorkbenchApp() {
   });
   const [chosen, setChosen] = useState<string>(savedTab);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [eraseState, eraseThreads] = useAction(
+    () => request<{ deleted: number }>('/threads', { method: 'DELETE' }),
+    reload,
+  );
 
   if (info.status === 'loading') return <Checking product={'Workbench'} />;
   if (info.status === 'error') {
@@ -73,8 +84,31 @@ export function WorkbenchApp() {
   const app = info.data;
   const { managementOrigin, managementBasePath } = runtime();
   const management = managementOrigin ? `${managementOrigin}${managementBasePath}` : '';
-  const tabs = TABS.filter((t) => t.has(app.resources));
-  if (tabs.length === 0 && app.principal)
+  const storeThreads = Boolean(app.app.store_threads);
+  const storedThreadCount = app.stored_thread_count ?? 0;
+  const tabs = TABS.filter((t) => t.has(app.resources, storeThreads));
+  const hasThreadsTab = tabs.some((t) => t.id === 'threads');
+  const storedThreadsNotice =
+    !hasThreadsTab && storedThreadCount > 0 ? (
+      <div class="notice notice-row" role="region" aria-label="Stored conversation threads">
+        <p>
+          You have {storedThreadCount} stored conversation {storedThreadCount === 1 ? 'thread' : 'threads'} in{' '}
+          {app.app.display_name}
+          {storeThreads
+            ? ' (no language model is currently granted to open them).'
+            : ' from before thread storage was disabled on this app.'}
+        </p>
+        <InlineConfirm
+          label="Delete my stored threads"
+          confirm="Delete all stored threads"
+          busy={eraseState.status === 'pending'}
+          onConfirm={() => void eraseThreads()}
+        >
+          Permanently deletes all of your stored threads in {app.app.display_name}.
+        </InlineConfirm>
+      </div>
+    ) : null;
+  if (tabs.length === 0 && app.principal && storedThreadCount === 0)
     return (
       <NoAccess
         product={app.app.display_name}
@@ -137,6 +171,15 @@ export function WorkbenchApp() {
             Every run is checked against your grants and the app’s allowance. Results show their request ID.
           </p>
         </header>
+        {storedThreadsNotice}
+        <ActionStatus
+          state={eraseState}
+          pending="Deleting stored threads"
+          success={(r) => <p>Deleted {r.deleted} stored {r.deleted === 1 ? 'thread' : 'threads'}.</p>}
+        />
+        {tabs.length === 0 && (
+          <p class="state">No data or model operations are currently granted to you through this app.</p>
+        )}
         {tabs.length > 1 && (
           <div>
             <div class="tabs" role="tablist" aria-label="Workbench tools">
@@ -174,6 +217,7 @@ export function WorkbenchApp() {
             {t.id === 'sql' && <SqlPanel resources={app.resources} />}
             {t.id === 'search' && <SearchPanel resources={app.resources} />}
             {t.id === 'generate' && <GeneratePanel resources={app.resources} />}
+            {t.id === 'threads' && <ThreadsPanel resources={app.resources} />}
             {t.id === 'decide' && <DecidePanel resources={app.resources} />}
             {t.id === 'answer' && <AnswerPanel resources={app.resources} />}
           </section>

@@ -351,7 +351,7 @@ pub async fn admit_with_optional_key(
     admit_with_key(state, ask, &key, spec, check).await
 }
 
-async fn admit_with_key(
+pub(crate) async fn admit_with_key(
     state: &State,
     ask: &Ask<'_>,
     key: &IdemKey,
@@ -380,16 +380,32 @@ pub async fn dispatch(
     gone: impl Future<Output = ()>,
 ) -> Result<OwnedSemaphorePermit, Code> {
     let (db, id) = (&state.kernel.db, t.request_id);
+    tokio::pin!(gone);
     let slot = tokio::select! {
         biased;
-        _ = gone => return Err(release(db, id, Code::Unavailable, "client_disconnect").await),
+        _ = &mut gone => return Err(release(db, id, Code::Unavailable, "client_disconnect").await),
         _ = state.shutdown.cancelled() => return Err(release(db, id, Code::Unavailable, "unavailable").await),
         r = timeout_at(t.deadline, state.slots.clone().acquire_owned()) => match r {
             Ok(Ok(p)) => p,
             _ => return Err(release(db, id, Code::Overloaded, "overloaded").await),
         },
     };
-    intend(db, id).await.map(|()| slot)
+    intend(db, id).await?;
+    // Re-check cancellation and shutdown once dispatch intent commits: nothing has been sent to
+    // the provider yet, so a client that left while waiting on the DB row lock still releases
+    // without charge (`dispatched -> released_no_charge`).
+    tokio::select! {
+        biased;
+        _ = &mut gone => {
+            drop(slot);
+            Err(release(db, id, Code::Unavailable, "client_disconnect").await)
+        }
+        _ = state.shutdown.cancelled() => {
+            drop(slot);
+            Err(release(db, id, Code::Unavailable, "unavailable").await)
+        }
+        () = std::future::ready(()) => Ok(slot),
+    }
 }
 
 /// Persist dispatch intent, or release without charge (nothing has been sent).

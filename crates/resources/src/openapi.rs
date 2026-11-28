@@ -66,6 +66,13 @@ struct Operator;
     crate::generate::handler,
     crate::embed::handler,
     crate::decide::handler,
+    crate::threads::list,
+    crate::threads::create,
+    crate::threads::remove_all,
+    crate::threads::get,
+    crate::threads::update,
+    crate::threads::remove,
+    crate::threads::turn::turn,
     crate::app_api::request_status,
     crate::app_api::usage,
 ))]

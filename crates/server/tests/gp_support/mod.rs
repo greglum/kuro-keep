@@ -23,6 +23,7 @@ const DEFAULT_DB: &str = "postgres://postgres:dev@127.0.0.1:55432/mw_guardrails_
 pub const CSRF: &str = "test-csrf-token";
 
 pub struct Harness {
+    pub kernel: Kernel,
     pub db: PgPool,
     pub router: Router,
     pub rec: Arc<model_fixture::Recorder>,
@@ -101,7 +102,7 @@ pub async fn setup() -> Harness {
         ))
         .layer(from_fn_with_state(kernel.clone(), access::session_layer))
         .layer(from_fn_with_state(kernel.clone(), resolve_origin))
-        .with_state(kernel);
+        .with_state(kernel.clone());
 
     let (fixture_addr, rec) = model_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
@@ -132,6 +133,7 @@ pub async fn setup() -> Harness {
 
     let model_id = format!("gpt-gp-{tag}");
     let mut h = Harness {
+        kernel,
         db,
         router,
         rec,

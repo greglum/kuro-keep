@@ -212,6 +212,46 @@
   overflow-wrap: anywhere;
 }
 
+/* Conversation threads. */
+.thread-row-btn {
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.thread-row-btn[aria-pressed='true'] .row-title {
+  color: var(--primary);
+}
+.thread-transcript {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.thread-msg {
+  padding: 0.875rem 1rem;
+  border-radius: 1rem;
+  background: var(--background);
+  border: 1px solid var(--border);
+}
+.thread-msg-assistant {
+  border-left: 3px solid var(--primary);
+}
+.thread-msg-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.375rem;
+}
+.thread-msg-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
 /* Forced colors for every view: this file loads last, so these win. */
 @media (forced-colors: active) {
   .gauge span {
