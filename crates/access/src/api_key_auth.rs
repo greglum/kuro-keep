@@ -149,10 +149,11 @@ fn parse_bearer_token(headers: &HeaderMap) -> Option<(&str, &str)> {
     (prefix_ok && secret_ok).then_some((token, prefix))
 }
 
-/// Authenticate `Authorization: Bearer kgk_...` on `/v1/*` requests and enforce origin binding
-/// and per-key RPM caps. Other paths pass straight through untouched.
+/// Authenticate `Authorization: Bearer kgk_...` on `/v1/*` and `/mcp` requests and enforce origin
+/// binding and per-key RPM caps. Other paths pass straight through untouched.
 pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Request, next: Next) -> Response {
-    if !req.uri().path().starts_with("/v1/") {
+    let path = req.uri().path();
+    if !path.starts_with("/v1/") && path != "/mcp" {
         return next.run(req).await;
     }
     let Some(ctx) = req.extensions().get::<RequestCtx>().cloned() else {

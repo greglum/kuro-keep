@@ -59,15 +59,18 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `GET /admin/resources/{id}/corpora` | operator | pgvector: `{items: [{id, title, embedding_resource, embedding_model, model_version, dimension, documents, chunks}]}`. Store and managed resources: `{items: [{id, title, embedding_resource, embedding_model, model_version, dimension, collection, filters}]}`, with no counts (the store owns its documents) |
 | `GET /admin/corpus-grants?resource=`; `POST, DELETE` `{type, resource, corpus, app?, principal?, document?}` | operator | `type` `app` needs `app`; `user` needs `principal`; `document` needs `principal` and `document`. Paged in (resource, corpus, type, grantee, document) order; list items carry the same fields plus `granted_at`; changes answer `{type, app, principal, document, changed}` |
 | `GET /admin/principals`; `PATCH /admin/principals/{id}` `{is_operator}` | operator | Items `{id, issuer, subject, display_name, is_operator, last_login_at}`; the last operator cannot be removed |
-| `GET, POST /admin/api-keys`; `POST /admin/api-keys/{id}/revoke` | operator | Virtual API keys (`kgk_...`) bound to a principal and app (`rpm_limit?`, `monthly_budget_micros?`, `expires_in_days?`); create returns plaintext `token` once |
+| `GET, POST /admin/api-keys`; `POST /admin/api-keys/{id}/revoke` | operator | Virtual API keys (`kgk_...`) bound to a principal and app (`model.generate`, `model.embed`, `sql.query`, `search.query`, `vector.search`, optional `rpm_limit`, `monthly_budget_micros`, `expires_in_days`); create returns plaintext `token` once |
 | `GET, POST /admin/guardrails`; `PATCH, DELETE /admin/guardrails/{id}` | operator | Input/output guardrail policies (`pii`, `prompt_injection`, `regex` rules with `block`/`redact`/`audit` and optional `hit_limit` lockouts) |
 | `POST /admin/guardrails/evaluate` `{app_id?, stage, text}` | operator | Dry-run evaluation against enabled policies without writing hits or locks |
 | `GET /admin/guardrails/hits`; `GET /admin/guardrails/locks`; `DELETE /admin/guardrails/locks/{id}` | operator | Metadata-only guardrail hit log (`app_id?`, `policy_id?`) and active lockout listing / manual clearing |
 | `GET, POST /admin/prompts`; `GET, PUT, PATCH, DELETE /admin/prompts/{id}` | operator | Versioned prompt registry (`PUT` appends immutable `v+1`; `PATCH` updates metadata/enablement) |
 | `POST /admin/prompts/{id}/render` `{version?, variables?}` | operator | Preview-render a stored prompt version with scalar variables and defaults |
+| `GET, POST /admin/routes`; `PATCH, DELETE /admin/routes/{id}` | operator | Model routing aliases (`failover` priority list or `weighted` distribution across granted model resources) |
 | `GET /admin/grants?type=&principal_id=&app_id=&resource_id=`; `POST, DELETE` `{type, principal_id?, app_id?, resource_id?, operation?}` | operator | `type`: `user_app` and `publisher` take `principal_id, app_id`; `app_resource` takes `app_id, resource_id, operation`; `user_resource` takes `principal_id, resource_id, operation`. Create answers `201 {created: true}` or `200 {created: false}`; delete answers `204` or `404` |
 | `GET /admin/requests?app=` | operator | Items `{id, app_id, release, principal_id, api_key_id, api_key_prefix, resource_id, resource_revision, operation, outcome, started_at, duration_ms, billing_state, native_finish_reason}`, newest first |
 | `GET /admin/usage?app=` | operator | `{items}`, one usage summary per app |
+| `GET /admin/usage/breakdown?days=&app_id=` | operator | `{window_days, by_model, by_key, guardrail_hits}` aggregated over `days` (1 to 90) |
+| `GET /admin/metrics` | operator | Prometheus text exposition (`text/plain; version=0.0.4`) of request, token, cost, guardrail, key, route, and prompt metrics |
 | `GET /admin/budgets/{app}`; `PUT` `{token_limit, cost_limit_micros?, max_concurrent}` | operator | Allowances (`max_concurrent` at least 1). PUT answers `{app_id, budget: {token_limit, cost_limit_micros, max_concurrent}}` |
 | `GET /admin/operations?state=` (default `unresolved`) | operator | Paid operations in that state, newest first |
 | `POST /admin/operations/{id}/reconcile` `{to, reason, input_tokens?, output_tokens?, cost_micros?}` | operator | `to` is `settled` (with both token counts) or `released_no_charge` (with none); `reason` is 1-500 characters. Answers `{request_id, state}`; a row that is not `unresolved` is `409` |
@@ -101,9 +104,10 @@ never browser cookies; `404` on preview origins; errors use OpenAI JSON format):
 
 | Route | Scope | Purpose |
 | --- | --- | --- |
-| `GET /v1/models` | `model.generate` or `model.embed` | List enabled model resources granted to the key's principal and app |
-| `POST /v1/chat/completions` | `model.generate` | OpenAI chat completions (`stream: false` JSON or `stream: true` SSE with `stream_options.include_usage`), attributed to the API key with optional RPM, monthly budget, guardrails (`content_filter` / `guardrail_locked`), and `kurogate` / `x-kurogate-prompt` prompt rendering |
+| `GET /v1/models` | `model.generate` or `model.embed` | List enabled model resources and `model.generate` routing aliases granted to the key's principal and app |
+| `POST /v1/chat/completions` | `model.generate` | OpenAI chat completions (`stream: false` JSON or `stream: true` SSE with `stream_options.include_usage`), route alias resolution (`x-kurogate-route` / `x-kurogate-model`), automatic failover on retryable saturation or pre-delta upstream failure, guardrails, and prompt rendering |
 | `POST /v1/embeddings` | `model.embed` | OpenAI embeddings (`input` string or array), attributed to the API key |
+| `POST /mcp` | key scopes + grants | Governed Streamable HTTP MCP server (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` for `sql__*`, `search__*`, and `model__*`, `prompts/list`, `prompts/get`, `resources/list`, and `resources/read`) |
 
 Preview origin: `GET /_preview/{token}` exchanges a one-time token (60 s, single use, bound to the
 operator principal, app and release) for a preview session, then serves only that release's files.

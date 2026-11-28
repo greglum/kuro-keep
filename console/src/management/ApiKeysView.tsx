@@ -36,6 +36,9 @@ export function ApiKeysView({ options }: { options: Options }) {
   const [principalId, setPrincipalId] = useState(options.principals[0]?.id ?? '');
   const [generate, setGenerate] = useState(true);
   const [embed, setEmbed] = useState(true);
+  const [sqlQuery, setSqlQuery] = useState(false);
+  const [searchQuery, setSearchQuery] = useState(false);
+  const [vectorSearch, setVectorSearch] = useState(false);
   const [rpm, setRpm] = useState('');
   const [monthlyUsd, setMonthlyUsd] = useState('');
   const [expiresDays, setExpiresDays] = useState('');
@@ -49,6 +52,9 @@ export function ApiKeysView({ options }: { options: Options }) {
     principal_id: principalId,
     generate,
     embed,
+    sqlQuery,
+    searchQuery,
+    vectorSearch,
     rpm,
     monthlyUsd,
     expiresDays,
@@ -79,6 +85,9 @@ export function ApiKeysView({ options }: { options: Options }) {
   const sampleCurl = revealed
     ? `curl ${location.origin}/v1/chat/completions \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"fixture-model","messages":[{"role":"user","content":"Hello"}]}'`
     : '';
+  const sampleMcpCurl = revealed
+    ? `curl ${location.origin}/mcp \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`
+    : '';
 
   return (
     <>
@@ -94,8 +103,8 @@ export function ApiKeysView({ options }: { options: Options }) {
           }}
         >
           <p class="small">
-            Keys authenticate OpenAI-compatible <code>/v1/*</code> requests for the chosen person and app. Three-way grants still
-            apply on top of the key scopes.
+            Keys authenticate OpenAI-compatible <code>/v1/*</code> and MCP <code>/mcp</code> requests for the chosen person and
+            app. Three-way grants still apply on top of the key scopes.
           </p>
           <div class="form-grid">
             <label class="field">
@@ -140,6 +149,18 @@ export function ApiKeysView({ options }: { options: Options }) {
               <label>
                 <input type="checkbox" checked={embed} onChange={(e) => setEmbed(e.currentTarget.checked)} />
                 <span> model.embed</span>
+              </label>{' '}
+              <label>
+                <input type="checkbox" checked={sqlQuery} onChange={(e) => setSqlQuery(e.currentTarget.checked)} />
+                <span> sql.query</span>
+              </label>{' '}
+              <label>
+                <input type="checkbox" checked={searchQuery} onChange={(e) => setSearchQuery(e.currentTarget.checked)} />
+                <span> search.query</span>
+              </label>{' '}
+              <label>
+                <input type="checkbox" checked={vectorSearch} onChange={(e) => setVectorSearch(e.currentTarget.checked)} />
+                <span> vector.search</span>
               </label>
             </fieldset>
             <label class="field">
@@ -195,6 +216,10 @@ export function ApiKeysView({ options }: { options: Options }) {
               </button>
             </p>
             <pre>{sampleCurl}</pre>
+            <p class="small">
+              MCP endpoint: <CopyButton text={sampleMcpCurl} label="Copy MCP command" />
+            </p>
+            <pre>{sampleMcpCurl}</pre>
           </div>
         )}
       </Section>

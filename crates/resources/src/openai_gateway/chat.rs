@@ -1,4 +1,6 @@
-//! OpenAI-compatible `/v1/chat/completions` handler (JSON, prompt rendering, and guardrails).
+//! OpenAI-compatible `/v1/chat/completions` handler (JSON, prompt rendering, guardrails, and failover routing).
+
+use std::collections::VecDeque;
 
 use axum::{
     Json,
@@ -14,14 +16,18 @@ use kernel::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use super::{
     openai_error,
-    stream::{StreamParams, error_from_stream_code, map_finish_reason, stream_chat_response},
+    stream::{
+        StreamParams, attach_routing_headers, error_from_stream_code, map_finish_reason, stream_chat_response,
+    },
 };
 use crate::{
     accounting::chat_tokens,
     capabilities,
+    config::ResourceConfig,
     generate::{self, StreamMsg},
     guardrails::{
         engine::EvalStage,
@@ -31,6 +37,7 @@ use crate::{
     paid::{self, Spec},
     prompts::runtime::{RenderedPrompt, load_and_render, parse_prompt_header},
     requests::{self, Ask},
+    routing,
     state::State,
 };
 
@@ -237,6 +244,124 @@ async fn parse_and_prepare(
     })
 }
 
+fn attempt_headers(original: &HeaderMap, attempt_idx: usize) -> HeaderMap {
+    if attempt_idx == 0 {
+        return original.clone();
+    }
+    let mut next = original.clone();
+    next.remove("idempotency-key");
+    next
+}
+
+enum DispatchOutcome {
+    Ready {
+        rx: mpsc::Receiver<StreamMsg>,
+        pending: VecDeque<StreamMsg>,
+        req_id: Uuid,
+    },
+    Retry(Response),
+    Duplicate(Response),
+}
+
+async fn try_target(
+    state: &State,
+    ctx: &RequestCtx,
+    key: &ApiKeyAuth,
+    headers: &HeaderMap,
+    parsed: &ParsedChat,
+    target_model: &str,
+) -> DispatchOutcome {
+    let ask = Ask {
+        ctx,
+        app: &key.app_id,
+        principal: key.principal.id,
+        resource: target_model,
+        op: Operation::ModelGenerate,
+        api_key_id: Some(key.id),
+        key_monthly_budget_micros: key.monthly_budget_micros,
+    };
+    let input_hash_bytes =
+        match serde_json::to_vec(&(target_model, &parsed.system, &parsed.messages, parsed.max_tokens)) {
+            Ok(b) => b,
+            Err(e) => {
+                return DispatchOutcome::Duplicate(openai_error(
+                    requests::refused(&state.kernel.db, &ask, ApiError::internal(e)).await,
+                ));
+            }
+        };
+    let spec = Spec {
+        resource: target_model,
+        op: Operation::ModelGenerate,
+        input_hash: sha256_hex(input_hash_bytes),
+        input_tokens: chat_tokens(
+            parsed
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .chain(parsed.system.as_deref()),
+        ),
+        max_tokens: parsed.max_tokens,
+    };
+    let max_tokens = parsed.max_tokens;
+    let check =
+        |m: &crate::config::ModelConfig, shape| capabilities::check_generate(m, shape, None, max_tokens);
+    let (paid, admitted) = match paid::admit_with_optional_key(state, &ask, headers, spec, check).await {
+        Ok(v) => v,
+        Err(e) => {
+            let retryable = matches!(e.code, Code::Unavailable | Code::Overloaded);
+            let resp = openai_error(requests::refused(&state.kernel.db, &ask, e).await);
+            return if retryable {
+                DispatchOutcome::Retry(resp)
+            } else {
+                DispatchOutcome::Duplicate(resp)
+            };
+        }
+    };
+    let ticket = match paid.ticket(&state.kernel.db, ctx.id).await {
+        Ok(t) => t,
+        Err(duplicate) => return DispatchOutcome::Duplicate(*duplicate),
+    };
+    let upstream_model = match &admitted.config {
+        ResourceConfig::Model(m) => m.generate.as_ref().map(|g| g.model.clone()).unwrap_or_default(),
+        _ => target_model.to_owned(),
+    };
+    let req = GenerateRequest {
+        model: upstream_model,
+        system: parsed.system.clone(),
+        messages: parsed.messages.clone(),
+        max_tokens: parsed.max_tokens,
+        request_hash: ticket.request_hash.clone(),
+        response_schema: None,
+        provider_options: None,
+    };
+    let req_id = ticket.request_id;
+    let (tx, mut rx) = mpsc::channel::<StreamMsg>(if parsed.stream { generate::BUFFER } else { 64 });
+    state
+        .tracker
+        .spawn(generate::own_stream(state.clone(), ticket, req, json!({}), tx));
+
+    let mut pending = VecDeque::new();
+    while let Some(msg) = rx.recv().await {
+        match &msg {
+            StreamMsg::Start(_) => {}
+            StreamMsg::Usage { .. } => pending.push_back(msg),
+            StreamMsg::Delta(_) | StreamMsg::Done { .. } => {
+                pending.push_back(msg);
+                return DispatchOutcome::Ready { rx, pending, req_id };
+            }
+            StreamMsg::Error { code } => {
+                let resp = openai_error(error_from_stream_code(code));
+                return if matches!(*code, "upstream_failed" | "overloaded" | "unavailable") {
+                    DispatchOutcome::Retry(resp)
+                } else {
+                    DispatchOutcome::Duplicate(resp)
+                };
+            }
+        }
+    }
+    DispatchOutcome::Retry(openai_error(ApiError::new(Code::UpstreamFailed)))
+}
+
 /// `POST /v1/chat/completions`: OpenAI-compatible chat completions (streaming SSE or JSON).
 pub async fn chat_completions(
     AxState(state): AxState<State>,
@@ -269,96 +394,108 @@ pub async fn chat_completions(
         return openai_error(e);
     }
 
-    let ask = Ask {
-        ctx: &ctx,
-        app: &key.app_id,
-        principal: key.principal.id,
-        resource: &parsed.model,
-        op: Operation::ModelGenerate,
-        api_key_id: Some(key.id),
-        key_monthly_budget_micros: key.monthly_budget_micros,
+    let plan = match routing::runtime::resolve_candidates(&state.kernel.db, &key.app_id, &parsed.model).await
+    {
+        Ok(p) => p,
+        Err(e) => return openai_error(e),
     };
-    let input_hash_bytes =
-        match serde_json::to_vec(&(&parsed.model, &parsed.system, &parsed.messages, parsed.max_tokens)) {
-            Ok(b) => b,
-            Err(e) => {
-                return openai_error(requests::refused(&state.kernel.db, &ask, ApiError::internal(e)).await);
+
+    let mut last_err: Option<Response> = None;
+    for (idx, target_model) in plan.targets.iter().enumerate() {
+        let attempt_ctx = if idx == 0 {
+            ctx.clone()
+        } else {
+            RequestCtx {
+                id: Uuid::now_v7(),
+                origin: ctx.origin.clone(),
+                client_ip: ctx.client_ip,
             }
         };
-    let spec = Spec {
-        resource: ask.resource,
-        op: Operation::ModelGenerate,
-        input_hash: sha256_hex(input_hash_bytes),
-        input_tokens: chat_tokens(
-            parsed
-                .messages
-                .iter()
-                .map(|m| m.content.as_str())
-                .chain(parsed.system.as_deref()),
-        ),
-        max_tokens: parsed.max_tokens,
-    };
-    let max_tokens = parsed.max_tokens;
-    let check =
-        |m: &crate::config::ModelConfig, shape| capabilities::check_generate(m, shape, None, max_tokens);
-    let (paid, _) = match paid::admit_with_optional_key(&state, &ask, &headers, spec, check).await {
-        Ok(v) => v,
-        Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
-    };
-    let ticket = match paid.ticket(&state.kernel.db, ctx.id).await {
-        Ok(t) => t,
-        Err(duplicate) => return *duplicate,
-    };
-    let req = GenerateRequest {
-        model: parsed.model.clone(),
-        system: parsed.system,
-        messages: parsed.messages,
-        max_tokens: parsed.max_tokens,
-        request_hash: ticket.request_hash.clone(),
-        response_schema: None,
-        provider_options: None,
-    };
-    let req_id = ticket.request_id;
-    let cmpl_id = format!("chatcmpl-{}", req_id.simple());
-    let created = time::OffsetDateTime::now_utc().unix_timestamp();
+        let hdrs = attempt_headers(&headers, idx);
+        match try_target(&state, &attempt_ctx, &key, &hdrs, &parsed, target_model).await {
+            DispatchOutcome::Ready {
+                mut rx,
+                mut pending,
+                req_id,
+            } => {
+                let cmpl_id = format!("chatcmpl-{}", req_id.simple());
+                let created = time::OffsetDateTime::now_utc().unix_timestamp();
+                let output_policies = if parsed.stream {
+                    match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            paid::release(&state.kernel.db, req_id, e.code, e.code.as_str()).await;
+                            return openai_error(e);
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
 
-    let output_policies = if parsed.stream {
-        match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
-            Ok(p) => p,
-            Err(e) => {
-                paid::release(&state.kernel.db, req_id, e.code, e.code.as_str()).await;
-                return openai_error(e);
+                if parsed.stream {
+                    return stream_chat_response(StreamParams {
+                        rx,
+                        pending,
+                        id: cmpl_id,
+                        model: parsed.model,
+                        created,
+                        include_usage: parsed.include_usage,
+                        db: state.kernel.db.clone(),
+                        request_id: req_id,
+                        app_id: key.app_id,
+                        principal_id: key.principal.id,
+                        api_key_id: Some(key.id),
+                        output_policies,
+                        route_id: plan.route_id,
+                        target_model: target_model.clone(),
+                    });
+                }
+
+                return collect_json_response(
+                    &state,
+                    &key,
+                    &parsed.model,
+                    plan.route_id.as_deref(),
+                    target_model,
+                    req_id,
+                    cmpl_id,
+                    created,
+                    &mut rx,
+                    &mut pending,
+                )
+                .await;
             }
+            DispatchOutcome::Duplicate(resp) => return resp,
+            DispatchOutcome::Retry(resp) => last_err = Some(resp),
         }
-    } else {
-        Vec::new()
-    };
-
-    let (tx, mut rx) = mpsc::channel::<StreamMsg>(if parsed.stream { generate::BUFFER } else { 64 });
-    state
-        .tracker
-        .spawn(generate::own_stream(state.clone(), ticket, req, json!({}), tx));
-
-    if parsed.stream {
-        return stream_chat_response(StreamParams {
-            rx,
-            id: cmpl_id,
-            model: parsed.model,
-            created,
-            include_usage: parsed.include_usage,
-            db: state.kernel.db.clone(),
-            request_id: req_id,
-            app_id: key.app_id,
-            principal_id: key.principal.id,
-            api_key_id: Some(key.id),
-            output_policies,
-        });
     }
+    last_err.unwrap_or_else(|| openai_error(ApiError::new(Code::UpstreamFailed)))
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn collect_json_response(
+    state: &State,
+    key: &ApiKeyAuth,
+    public_model: &str,
+    route_id: Option<&str>,
+    target_model: &str,
+    req_id: Uuid,
+    cmpl_id: String,
+    created: i64,
+    rx: &mut mpsc::Receiver<StreamMsg>,
+    pending: &mut VecDeque<StreamMsg>,
+) -> Response {
     let mut content = String::new();
     let mut input_tokens = 0i64;
     let mut output_tokens = 0i64;
-    while let Some(msg) = rx.recv().await {
+    loop {
+        let next_msg = match pending.pop_front() {
+            Some(m) => Some(m),
+            None => rx.recv().await,
+        };
+        let Some(msg) = next_msg else {
+            return openai_error(ApiError::new(Code::UpstreamFailed));
+        };
         match msg {
             StreamMsg::Start(_) => {}
             StreamMsg::Delta(text) => content.push_str(&text),
@@ -391,16 +528,15 @@ pub async fn chat_completions(
                     }
                     Err(e) => return openai_error(e),
                 };
-                let finish_reason = map_finish_reason(fr);
-                return Json(json!({
+                let mut resp = Json(json!({
                     "id": cmpl_id,
                     "object": "chat.completion",
                     "created": created,
-                    "model": parsed.model,
+                    "model": public_model,
                     "choices": [{
                         "index": 0,
                         "message": { "role": "assistant", "content": checked },
-                        "finish_reason": finish_reason,
+                        "finish_reason": map_finish_reason(fr),
                     }],
                     "usage": {
                         "prompt_tokens": input_tokens,
@@ -409,9 +545,10 @@ pub async fn chat_completions(
                     }
                 }))
                 .into_response();
+                attach_routing_headers(&mut resp, route_id, target_model);
+                return resp;
             }
             StreamMsg::Error { code } => return openai_error(error_from_stream_code(code)),
         }
     }
-    openai_error(ApiError::new(Code::UpstreamFailed))
 }

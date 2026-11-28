@@ -41,6 +41,7 @@ pub(super) fn error_from_stream_code(code: &str) -> ApiError {
 
 pub(super) struct StreamParams {
     pub rx: mpsc::Receiver<StreamMsg>,
+    pub pending: VecDeque<StreamMsg>,
     pub id: String,
     pub model: String,
     pub created: i64,
@@ -51,10 +52,13 @@ pub(super) struct StreamParams {
     pub principal_id: Uuid,
     pub api_key_id: Option<Uuid>,
     pub output_policies: Vec<PolicySpec>,
+    pub route_id: Option<String>,
+    pub target_model: String,
 }
 
 struct StreamFold {
     rx: Option<mpsc::Receiver<StreamMsg>>,
+    pending: VecDeque<StreamMsg>,
     queue: VecDeque<Event>,
     id: String,
     model: String,
@@ -132,9 +136,24 @@ fn push_role(st: &mut StreamFold) {
     }
 }
 
+pub(super) fn attach_routing_headers(resp: &mut Response, route_id: Option<&str>, target_model: &str) {
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(target_model) {
+        h.insert("x-kurogate-model", v);
+    }
+    if let Some(r) = route_id
+        && let Ok(v) = HeaderValue::from_str(r)
+    {
+        h.insert("x-kurogate-route", v);
+    }
+}
+
 pub(super) fn stream_chat_response(p: StreamParams) -> Response {
+    let route_id = p.route_id;
+    let target_model = p.target_model;
     let init = StreamFold {
         rx: Some(p.rx),
+        pending: p.pending,
         queue: VecDeque::new(),
         id: p.id,
         model: p.model,
@@ -160,7 +179,10 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
             if st.finished {
                 return None;
             }
-            let msg = st.rx.as_mut()?.recv().await?;
+            let msg = match st.pending.pop_front() {
+                Some(m) => m,
+                None => st.rx.as_mut()?.recv().await?,
+            };
             match msg {
                 StreamMsg::Start(_) => {}
                 StreamMsg::Delta(text) => {
@@ -266,5 +288,6 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
     let h = resp.headers_mut();
     h.insert("cache-control", HeaderValue::from_static("no-store"));
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    attach_routing_headers(&mut resp, route_id.as_deref(), &target_model);
     resp
 }

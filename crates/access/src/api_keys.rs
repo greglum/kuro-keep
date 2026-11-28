@@ -142,9 +142,16 @@ fn validate_create(body: &NewApiKey) -> ApiResult<(String, Vec<String>, Option<O
     }
     let mut scopes = Vec::new();
     for op in ops {
-        if op.kind() != "model" {
+        if !matches!(
+            op,
+            Operation::ModelGenerate
+                | Operation::ModelEmbed
+                | Operation::SqlQuery
+                | Operation::SearchQuery
+                | Operation::VectorSearch
+        ) {
             return Err(ApiError::validation(
-                "API keys support model scopes only (model.generate, model.embed)",
+                "API keys support model.generate, model.embed, sql.query, search.query, or vector.search scopes",
             )
             .field("/scopes"));
         }

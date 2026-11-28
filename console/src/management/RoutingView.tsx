@@ -1,0 +1,279 @@
+/**
+ * Resources -> Routing: model routing aliases supporting ordered failover and weighted distribution.
+ */
+import type { JSX } from 'preact';
+import { useState } from 'preact/hooks';
+import { request, requestAll } from '../lib/api.ts';
+import { useAction, useLoad } from '../lib/hooks.ts';
+import type { App, ModelRoute, Resource, RouteStrategy } from '../lib/types.ts';
+import { Page, Section } from '../components/Page.tsx';
+import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
+import { DataTable } from '../components/Table.tsx';
+import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { buildRouteBody, type TargetDraft } from './routeBody.ts';
+
+export function RoutingView({ nav }: { nav: JSX.Element }) {
+  const [id, setId] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [appId, setAppId] = useState('');
+  const [strategy, setStrategy] = useState<RouteStrategy>('failover');
+  const [targets, setTargets] = useState<TargetDraft[]>([{ resource_id: '', weight: '100' }]);
+  const [enabled, setEnabled] = useState(true);
+
+  const [routesLoad, reload] = useLoad('model-routes', (signal) =>
+    request<{ items: ModelRoute[] }>('/admin/routes', { signal, query: { limit: 200 } }),
+  );
+  const [modelsLoad] = useLoad('route-models', (signal) => requestAll<Resource>('/admin/resources', { signal }));
+  const [appsLoad] = useLoad('route-apps', (signal) => requestAll<App>('/admin/apps', { signal }));
+
+  const modelChoices = modelsLoad.status === 'ok' ? modelsLoad.data.items.filter((r) => r.kind === 'model' && r.enabled) : [];
+  const apps = appsLoad.status === 'ok' ? appsLoad.data.items : [];
+
+  const built = buildRouteBody({
+    id,
+    display_name: displayName,
+    app_id: appId,
+    strategy,
+    targets,
+    enabled,
+  });
+
+  const [createState, createRoute, resetCreate] = useAction(
+    (body: Record<string, unknown>) =>
+      request<ModelRoute>('/admin/routes', { method: 'POST', body }).then((r) => {
+        setId('');
+        setDisplayName('');
+        setAppId('');
+        setStrategy('failover');
+        setTargets([{ resource_id: '', weight: '100' }]);
+        setEnabled(true);
+        return r;
+      }),
+    reload,
+  );
+
+  const [toggleState, toggleRoute] = useAction(
+    (route: ModelRoute) =>
+      request<ModelRoute>(`/admin/routes/${encodeURIComponent(route.id)}`, {
+        method: 'PATCH',
+        body: { enabled: !route.enabled },
+      }),
+    reload,
+  );
+
+  const [deleteState, deleteRoute] = useAction(
+    (routeId: string) => request<{ deleted: boolean }>(`/admin/routes/${encodeURIComponent(routeId)}`, { method: 'DELETE' }),
+    reload,
+  );
+
+  function updateTarget(idx: number, patch: Partial<TargetDraft>) {
+    setTargets((prev) => prev.map((t, i) => (i === idx ? { ...t, ...patch } : t)));
+  }
+
+  return (
+    <Page
+      title="Model routing"
+      intro={
+        <p>
+          Configure virtual model aliases for OpenAI-compatible clients. Failover aliases retry backups on upstream outage or
+          saturation; weighted aliases balance load across granted model resources.
+        </p>
+      }
+    >
+      {nav}
+      <Section title="Configured routes" panel={false}>
+        <ActionStatus state={toggleState} pending="Updating route" />
+        <ActionStatus state={deleteState} pending="Deleting route" />
+        <Show load={routesLoad} label="Loading model routes" retry={reload}>
+          {(page) =>
+            page.items.length === 0 ? (
+              <Empty>
+                <p>No model routes configured yet.</p>
+              </Empty>
+            ) : (
+              <DataTable
+                label="Model routes table"
+                rows={page.items}
+                rowKey={(r) => r.id}
+                columns={[
+                  {
+                    label: 'Alias',
+                    head: true,
+                    cell: (r) => (
+                      <>
+                        <code>{r.id}</code> <span class="dim">({r.display_name})</span>
+                      </>
+                    ),
+                  },
+                  { label: 'App scope', cell: (r) => r.app_id ?? <span class="dim">All apps</span> },
+                  { label: 'Strategy', cell: (r) => r.strategy },
+                  {
+                    label: 'Targets',
+                    wrap: true,
+                    cell: (r) =>
+                      r.targets
+                        .map((t) => (r.strategy === 'weighted' ? `${t.resource_id} (${t.weight})` : t.resource_id))
+                        .join(' -> '),
+                  },
+                  {
+                    label: 'Status',
+                    cell: (r) => <span class={r.enabled ? 'badge badge-ok' : 'badge'}>{r.enabled ? 'Enabled' : 'Disabled'}</span>,
+                  },
+                  {
+                    label: 'Actions',
+                    actions: true,
+                    hiddenLabel: true,
+                    cell: (r) => (
+                      <span class="actions">
+                        <button
+                          type="button"
+                          class="button button-small"
+                          disabled={toggleState.status === 'pending'}
+                          onClick={() => void toggleRoute(r)}
+                        >
+                          {r.enabled ? 'Disable' : 'Enable'}
+                        </button>{' '}
+                        <InlineConfirm
+                          label="Delete"
+                          confirm="Delete route"
+                          busy={deleteState.status === 'pending'}
+                          onConfirm={() => void deleteRoute(r.id)}
+                        >
+                          Clients targeting model <code>{r.id}</code> will stop resolving to this alias.
+                        </InlineConfirm>
+                      </span>
+                    ),
+                  },
+                ]}
+              />
+            )
+          }
+        </Show>
+      </Section>
+
+      <details class="disclosure">
+        <summary>Create model route</summary>
+        <form
+          class="form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (built.ok) void createRoute(built.body);
+          }}
+          onChange={() => {
+            if (createState.status !== 'pending') resetCreate();
+          }}
+        >
+          <div class="form-grid">
+            <label class="field">
+              <span>Route alias ID</span>
+              <input
+                type="text"
+                maxLength={64}
+                placeholder="chat-prod"
+                value={id}
+                onInput={(e) => setId(e.currentTarget.value)}
+                required
+              />
+            </label>
+            <label class="field">
+              <span>Display name</span>
+              <input
+                type="text"
+                maxLength={80}
+                placeholder="Production Chat Failover"
+                value={displayName}
+                onInput={(e) => setDisplayName(e.currentTarget.value)}
+                required
+              />
+            </label>
+            <label class="field">
+              <span>App scope (optional)</span>
+              <select value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
+                <option value="">All apps (global)</option>
+                {apps.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.display_name} ({a.id})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label class="field">
+              <span>Strategy</span>
+              <select value={strategy} onChange={(e) => setStrategy(e.currentTarget.value as RouteStrategy)}>
+                <option value="failover">failover (ordered retry)</option>
+                <option value="weighted">weighted (random primary + fallback)</option>
+              </select>
+            </label>
+          </div>
+
+          <fieldset class="field">
+            <legend>Ordered target models</legend>
+            {targets.map((target, idx) => (
+              <div class="form-grid" key={idx}>
+                <label class="field">
+                  <span>Target #{idx + 1}</span>
+                  <select
+                    value={target.resource_id}
+                    onChange={(e) => updateTarget(idx, { resource_id: e.currentTarget.value })}
+                    required
+                  >
+                    <option value="">Choose a model resource</option>
+                    {modelChoices.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.display_name} ({m.id})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Weight</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10000}
+                    value={target.weight}
+                    onInput={(e) => updateTarget(idx, { weight: e.currentTarget.value })}
+                  />
+                </label>
+                {targets.length > 1 && (
+                  <div class="field">
+                    <button
+                      type="button"
+                      class="button button-small button-quiet"
+                      onClick={() => setTargets((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      Remove target
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+            {targets.length < 16 && (
+              <p>
+                <button
+                  type="button"
+                  class="button button-small"
+                  onClick={() => setTargets((prev) => [...prev, { resource_id: '', weight: '100' }])}
+                >
+                  Add target model
+                </button>
+              </p>
+            )}
+          </fieldset>
+
+          <label class="field">
+            <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.currentTarget.checked)} />
+            <span> Enable route immediately</span>
+          </label>
+          {!built.ok && id.trim() !== '' && <p class="small">{built.error}</p>}
+          <div class="form-actions">
+            <SubmitButton busy={createState.status === 'pending'} disabled={!built.ok}>
+              Create route
+            </SubmitButton>
+          </div>
+          <ActionStatus state={createState} pending="Creating route" success={() => <p>Created model route.</p>} />
+        </form>
+      </details>
+    </Page>
+  );
+}

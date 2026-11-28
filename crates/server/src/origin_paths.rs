@@ -12,7 +12,7 @@ pub async fn guard(req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let management_only = path.starts_with("/api/") || path.starts_with("/auth/");
     let app_only = releases::is_platform(path);
-    let gateway_only = path.starts_with("/v1/");
+    let gateway_only = path.starts_with("/v1/") || path == "/mcp";
     let allowed = match ctx.origin.kind {
         OriginKind::Management => !app_only,
         OriginKind::App => !management_only,

@@ -1,0 +1,79 @@
+//! Model routing aliases with priority failover and weighted distribution.
+
+pub mod admin;
+pub mod runtime;
+
+use std::collections::HashSet;
+
+use kernel::{ApiError, ApiResult, id::is_valid_id};
+use serde::{Deserialize, Serialize};
+
+const MAX_TARGETS_PER_ROUTE: usize = 10;
+const MAX_TARGET_WEIGHT: i32 = 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteStrategy {
+    Failover,
+    Weighted,
+}
+
+impl RouteStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Failover => "failover",
+            Self::Weighted => "weighted",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "failover" => Some(Self::Failover),
+            "weighted" => Some(Self::Weighted),
+            _ => None,
+        }
+    }
+}
+
+fn default_weight() -> i32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteTarget {
+    pub resource_id: String,
+    #[serde(default = "default_weight")]
+    pub weight: i32,
+}
+
+pub fn validate_targets(targets: &[RouteTarget]) -> ApiResult<()> {
+    if targets.is_empty() || targets.len() > MAX_TARGETS_PER_ROUTE {
+        return Err(ApiError::validation(format!(
+            "targets must list 1 to {MAX_TARGETS_PER_ROUTE} model resources"
+        ))
+        .field("/targets"));
+    }
+    let mut seen = HashSet::new();
+    for (i, target) in targets.iter().enumerate() {
+        if !is_valid_id(&target.resource_id) {
+            return Err(
+                ApiError::validation("Each target resource_id must be a valid resource ID.")
+                    .field(format!("/targets/{i}/resource_id")),
+            );
+        }
+        if !seen.insert(target.resource_id.as_str()) {
+            return Err(
+                ApiError::validation(format!("Duplicate target resource '{}'.", target.resource_id))
+                    .field(format!("/targets/{i}/resource_id")),
+            );
+        }
+        if !(1..=MAX_TARGET_WEIGHT).contains(&target.weight) {
+            return Err(ApiError::validation(format!(
+                "Target weight must be between 1 and {MAX_TARGET_WEIGHT}."
+            ))
+            .field(format!("/targets/{i}/weight")));
+        }
+    }
+    Ok(())
+}

@@ -8,16 +8,22 @@ const baseDraft = {
   principal_id: 'u1',
   generate: true,
   embed: false,
+  sqlQuery: false,
+  searchQuery: false,
+  vectorSearch: false,
   rpm: '',
   monthlyUsd: '',
   expiresDays: '',
 };
 
-test('buildApiKeyBody builds valid payload and converts USD to microdollars', () => {
+test('buildApiKeyBody builds valid payload with model and MCP scopes and converts USD to microdollars', () => {
   const res = buildApiKeyBody({
     ...baseDraft,
     name: '  Production Bot  ',
     embed: true,
+    sqlQuery: true,
+    searchQuery: true,
+    vectorSearch: true,
     rpm: '120',
     monthlyUsd: '12.50',
     expiresDays: '90',
@@ -28,7 +34,7 @@ test('buildApiKeyBody builds valid payload and converts USD to microdollars', ()
       name: 'Production Bot',
       app_id: 'workbench',
       principal_id: 'u1',
-      scopes: ['model.generate', 'model.embed'],
+      scopes: ['model.generate', 'model.embed', 'sql.query', 'search.query', 'vector.search'],
       rpm_limit: 120,
       monthly_budget_micros: 12_500_000,
       expires_in_days: 90,

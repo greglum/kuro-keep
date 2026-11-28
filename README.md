@@ -89,6 +89,13 @@ Individual targets:
 - **Helm / Kubernetes**: Single-replica `Recreate` deployment with NetworkPolicy and PostgreSQL StatefulSet under `deploy/helm/kurogate` or Kustomize at `deploy/kustomization.yaml`. See [deploy/kubernetes/README.md](deploy/kubernetes/README.md).
 - **Backup and restore**: Digest-verified snapshot backups (`kurogate backup`, `kurogate verify-backup`) and isolated restore drills via `deploy/host/recovery.sh`. See [docs/RECOVERY.md](docs/RECOVERY.md).
 
+## Capabilities
+
+- **OpenAI-compatible & MCP gateway**: Virtual API keys (`kgk_...`) with `model.generate`, `model.embed`, `sql.query`, `search.query`, and `vector.search` scopes for `/v1/*` OpenAI routes and `/mcp` Streamable HTTP JSON-RPC 2.0 tool, prompt, and resource access.
+- **Model routing & failover**: Priority `failover` and `weighted` routing aliases (`/api/v1/admin/routes*`) across granted model resources with automatic pre-delta fallback and `x-kurogate-model` attribution.
+- **Guardrails & prompt registry**: Linear-time PII, prompt-injection, and regex policies with metadata-only hit logs and lockouts, plus versioned `{{variable}}` templates bound via header or request body.
+- **Observability**: Operator per-model and per-key usage breakdowns (`/api/v1/admin/usage/breakdown`) and Prometheus text metrics (`/api/v1/admin/metrics`).
+
 ## Documentation
 
 - [Architecture and contracts](docs/ARCHITECTURE.md)

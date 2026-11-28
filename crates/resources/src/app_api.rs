@@ -76,7 +76,7 @@ pub async fn sql(
     }
 }
 
-async fn run_sql(
+pub(crate) async fn run_sql(
     state: &State,
     admitted: &requests::Admitted,
     operation: &str,
@@ -228,17 +228,17 @@ pub async fn app_info(
 /// grants are inner-joined), the stored config of
 /// its current revision (`None` when that row is missing), and the corpora granted to both.
 #[derive(sqlx::FromRow)]
-struct GrantedResource {
-    id: String,
-    kind: String,
-    display_name: String,
-    revision: i32,
-    operations: Vec<String>,
+pub(crate) struct GrantedResource {
+    pub id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub revision: i32,
+    pub operations: Vec<String>,
     config: Option<Value>,
-    corpora: Vec<String>,
+    pub corpora: Vec<String>,
 }
 
-async fn granted_resources(
+pub(crate) async fn granted_resources(
     conn: &mut sqlx::PgConnection,
     app: &str,
     principal: Uuid,
@@ -268,7 +268,7 @@ async fn granted_resources(
 /// The row's stored config, decoded and checked once. A missing revision row is a database
 /// error, as in `try_load_revision`. A config that fails is read again through
 /// `try_load_revision`, which logs the failed rule without the value and answers `None`.
-async fn decode_revision(
+pub(crate) async fn decode_revision(
     conn: &mut sqlx::PgConnection,
     row: &mut GrantedResource,
 ) -> ApiResult<Option<ResourceConfig>> {

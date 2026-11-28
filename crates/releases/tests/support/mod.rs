@@ -83,6 +83,7 @@ pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> 
         origins.push(origin(&app_host(app), OriginKind::App, Some(app)));
     }
     let mut limits = Limits {
+        upload_compressed_bytes: 512 * 1024,
         upload_unpacked_bytes: 128 * 1024,
         upload_max_files: 50,
         min_free_disk_bytes: 1,

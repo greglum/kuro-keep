@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Governed Streamable HTTP MCP server (`POST /mcp`, MCP `2025-03-26`) exposing scoped `sql__*`, `search__*`, and `model__*` tools, prompt registry templates, and sanitized `kurogate://` metadata resources under virtual API key authentication (`sql.query`, `search.query`, `vector.search`, `model.generate`, `model.embed`).
+- Model routing aliases (`migrations/2016_model_routes.sql`, `/api/v1/admin/routes*`) with ordered `failover` and `weighted` strategies, automatic pre-delta failover on `/v1/chat/completions`, `x-kurogate-route` / `x-kurogate-model` headers, and Console UI under `Resources -> Routing`.
+- Operator per-model / per-key usage breakdowns (`GET /api/v1/admin/usage/breakdown`) rendered in Console Usage, plus Prometheus exposition metrics (`GET /api/v1/admin/metrics`).
 - Guardrails pipeline (`migrations/2014_guardrails.sql`, `/api/v1/admin/guardrails*`, linear-time PII/Luhn/prompt-injection/regex engine, dry-run evaluation, metadata-only hit logging, and rolling caller lockouts enforced across `/v1/chat/completions` and `/_mw/api/v1/models/*/generate`, including SSE `content_filter` termination).
 - Versioned prompt registry (`migrations/2015_prompts.sql`, `/api/v1/admin/prompts*`, `/_mw/api/v1/prompts*`, immutable revisions, `{{var}}` defaults/validation, and `/v1/chat/completions` binding via `kurogate` body field or `x-kurogate-prompt` header).
 - Console UI views for Guardrails (`Operations -> Guardrails`) and Prompts (`Resources -> Prompts`), plus API key prefix badges on `Operations -> Requests`.

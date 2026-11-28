@@ -22,12 +22,15 @@ mod generate;
 mod guardrails;
 mod ledger;
 mod loader;
+mod mcp;
+mod metrics;
 mod model;
 mod openai_gateway;
 pub mod openapi;
 mod paid;
 mod prompts;
 mod requests;
+mod routing;
 mod search;
 mod sql;
 mod state;
@@ -173,6 +176,16 @@ fn router(state: state::State) -> Router<Kernel> {
             &format!("{admin}/prompts/{{id}}/render"),
             post(prompts::admin::render),
         )
+        .route(
+            &format!("{admin}/routes"),
+            get(routing::admin::list).post(routing::admin::create),
+        )
+        .route(
+            &format!("{admin}/routes/{{id}}"),
+            patch(routing::admin::update).delete(routing::admin::remove),
+        )
+        .route(&format!("{admin}/usage/breakdown"), get(metrics::breakdown))
+        .route(&format!("{admin}/metrics"), get(metrics::prometheus))
         .route(&format!("{app}/app"), get(app_api::app_info))
         .route(&format!("{app}/prompts"), get(prompts::runtime::list_app))
         .route(
@@ -202,6 +215,7 @@ fn router(state: state::State) -> Router<Kernel> {
         .route("/v1/models", get(openai_gateway::models))
         .route("/v1/chat/completions", post(openai_gateway::chat_completions))
         .route("/v1/embeddings", post(openai_gateway::embeddings))
+        .route("/mcp", post(mcp::handle))
         .with_state(state)
 }
 

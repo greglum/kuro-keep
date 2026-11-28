@@ -107,7 +107,14 @@ pub async fn models(AxState(state): AxState<State>, _ctx: RequestCtx, key: ApiKe
 
     match rows {
         Ok(items) => {
-            let data: Vec<_> = items
+            let mut seen: std::collections::HashSet<String> =
+                items.iter().map(|(id, _, _)| id.clone()).collect();
+            let gen_ids: Vec<String> = items
+                .iter()
+                .filter(|(_, caps, _)| caps.iter().any(|c| c == Operation::ModelGenerate.as_str()))
+                .map(|(id, _, _)| id.clone())
+                .collect();
+            let mut data: Vec<_> = items
                 .into_iter()
                 .map(|(id, capabilities, created)| {
                     json!({
@@ -119,6 +126,22 @@ pub async fn models(AxState(state): AxState<State>, _ctx: RequestCtx, key: ApiKe
                     })
                 })
                 .collect();
+            if key.allows(Operation::ModelGenerate) && !gen_ids.is_empty() {
+                match crate::routing::runtime::list_authorized_routes(&state.kernel.db, &key.app_id, &gen_ids)
+                    .await
+                {
+                    Ok(routes) => {
+                        for r in routes {
+                            if let Some(id) = r.get("id").and_then(|v| v.as_str())
+                                && seen.insert(id.to_owned())
+                            {
+                                data.push(r);
+                            }
+                        }
+                    }
+                    Err(e) => return openai_error(e),
+                }
+            }
             Json(json!({ "object": "list", "data": data })).into_response()
         }
         Err(e) => openai_error(ApiError::from(e)),

@@ -40,6 +40,12 @@ use utoipa::OpenApi;
     crate::prompts::admin::update,
     crate::prompts::admin::remove,
     crate::prompts::admin::render,
+    crate::routing::admin::list,
+    crate::routing::admin::create,
+    crate::routing::admin::update,
+    crate::routing::admin::remove,
+    crate::metrics::breakdown,
+    crate::metrics::prometheus,
 ))]
 struct Operator;
 

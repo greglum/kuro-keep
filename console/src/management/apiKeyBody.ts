@@ -9,6 +9,9 @@ export interface ApiKeyDraft {
   principal_id: string;
   generate: boolean;
   embed: boolean;
+  sqlQuery?: boolean;
+  searchQuery?: boolean;
+  vectorSearch?: boolean;
   rpm: string;
   monthlyUsd: string;
   expiresDays: string;
@@ -35,7 +38,10 @@ export function buildApiKeyBody(
   const scopes: string[] = [];
   if (draft.generate) scopes.push('model.generate');
   if (draft.embed) scopes.push('model.embed');
-  if (scopes.length === 0) return { ok: false, error: 'Select at least one model scope.' };
+  if (draft.sqlQuery) scopes.push('sql.query');
+  if (draft.searchQuery) scopes.push('search.query');
+  if (draft.vectorSearch) scopes.push('vector.search');
+  if (scopes.length === 0) return { ok: false, error: 'Select at least one scope.' };
 
   const body: Record<string, unknown> = {
     name,

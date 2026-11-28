@@ -145,3 +145,7 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 ## HTTP routes
 
 The route table and request and response shapes are in [HTTP-ROUTES.md](HTTP-ROUTES.md).
+
+- Model routing aliases (`model_routes`, `/api/v1/admin/routes*`) resolve ordered `failover` or `weighted` candidates on `/v1/chat/completions`. When an admission gate returns `503`/`429` or an upstream stream fails before sending output, the gateway automatically releases any reservation and tries the next granted target model, reporting `x-kurogate-route` and `x-kurogate-model` headers.
+- Streamable HTTP MCP (`POST /mcp`) authenticates virtual API keys (`Bearer kgk_...`) on management and app origins and reuses the middleware's SQL (`app_api`), search (`search`), model/guardrails (`generate`, `guardrails`), and prompt (`prompts`) pipelines so three-way grants, corpus/document filters, and budgets apply identically.
+- Operator observability endpoints (`/api/v1/admin/usage/breakdown` and `/api/v1/admin/metrics`) export aggregate counts, token totals, microdollar costs, and guardrail hit metrics without exposing prompt, response, or SQL row content.

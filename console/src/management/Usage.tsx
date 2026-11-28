@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { request, type Page as ListPage } from '../lib/api.ts';
 import { count, dollars } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
-import type { Budget, UsageRow } from '../lib/types.ts';
+import type { Budget, UsageBreakdown, UsageRow } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
@@ -31,100 +31,170 @@ export function loadUsage(signal: AbortSignal) {
   return request<ListPage<UsageRow>>('/admin/usage', { signal });
 }
 
+export function loadBreakdown(signal: AbortSignal) {
+  return request<UsageBreakdown>('/admin/usage/breakdown', { signal, query: { days: 30 } });
+}
+
 export function UsagePanel() {
   const [usage, reload] = useLoad('usage', loadUsage);
+  const [breakdown, reloadBreakdown] = useLoad('usage-breakdown', loadBreakdown);
   const [editing, setEditing] = useState<UsageRow | null>(null);
   const [saved, setSaved] = useState('');
   return (
-    <Section title="Usage and allowances" panel={false}>
-      <Announce text={saved} />
-      <Show load={usage} label="Loading usage" retry={reload}>
-        {(page) => (
-          <>
-            <p class="small">
-              Monthly periods, in UTC. Open and unresolved estimates count against the token limit until they settle.
-            </p>
-            {page.items.length === 0 ? (
+    <>
+      <Section title="Usage and allowances" panel={false}>
+        <Announce text={saved} />
+        <Show load={usage} label="Loading usage" retry={reload}>
+          {(page) => (
+            <>
+              <p class="small">
+                Monthly periods, in UTC. Open and unresolved estimates count against the token limit until they settle.
+              </p>
+              {page.items.length === 0 ? (
+                <Empty>
+                  <p>No apps to show.</p>
+                </Empty>
+              ) : (
+                <DataTable
+                  label="Usage by app table"
+                  rows={page.items}
+                  rowKey={(r) => r.app_id}
+                  columns={[
+                    { label: 'App', head: true, cell: (r) => r.app_id },
+                    {
+                      label: 'Charged',
+                      cell: (r) =>
+                        of(dollars(r.settled_cost_micros), r.cost_limit_micros == null ? null : dollars(r.cost_limit_micros)),
+                    },
+                    {
+                      label: 'Tokens',
+                      cell: (r) => (
+                        <>
+                          {of(count(tokensUsed(r)), r.token_limit == null ? null : count(r.token_limit))}
+                          {(r.open_tokens > 0 || r.unresolved_tokens > 0) && (
+                            <span class="dim">
+                              {' '}
+                              ({count(r.settled_tokens)} settled, {count(r.open_tokens)} open, {count(r.unresolved_tokens)}{' '}
+                              unresolved)
+                            </span>
+                          )}
+                        </>
+                      ),
+                    },
+                    {
+                      label: 'Unresolved',
+                      cell: (r) =>
+                        r.unresolved_count > 0 ? <strong>{count(r.unresolved_count)}</strong> : <span class="dim">None</span>,
+                    },
+                    {
+                      label: 'At once',
+                      cell: (r) => (r.max_concurrent == null ? <span class="dim">No limit</span> : count(r.max_concurrent)),
+                    },
+                    {
+                      label: 'Edit',
+                      actions: true,
+                      hiddenLabel: true,
+                      cell: (r) => (
+                        <button
+                          type="button"
+                          class="button button-small"
+                          aria-expanded={editing?.app_id === r.app_id}
+                          aria-controls="allowance-form"
+                          onClick={() => {
+                            setSaved('');
+                            setEditing(editing?.app_id === r.app_id ? null : r);
+                          }}
+                        >
+                          Edit allowance<span class="visually-hidden"> for {r.app_id}</span>
+                        </button>
+                      ),
+                    },
+                  ]}
+                />
+              )}
+            </>
+          )}
+        </Show>
+        {editing && (
+          <section class="panel" id="allowance-form" aria-labelledby="allowance-title">
+            <h3 id="allowance-title">Allowance for {editing.app_id}</h3>
+            <BudgetForm
+              key={editing.app_id}
+              row={editing}
+              onDone={() => {
+                setSaved(`Saved the allowance for ${editing.app_id}. It applies to new requests.`);
+                setEditing(null);
+                reload();
+              }}
+              onCancel={() => setEditing(null)}
+            />
+          </section>
+        )}
+      </Section>
+
+      <Section title="Usage by model (30 days)" panel={false}>
+        <p class="small">
+          Prometheus text metrics for scraping are available at <code>/api/v1/admin/metrics</code> for operator sessions.
+        </p>
+        <Show load={breakdown} label="Loading model breakdown" retry={reloadBreakdown}>
+          {(data) =>
+            data.by_model.length === 0 ? (
               <Empty>
-                <p>No apps to show.</p>
+                <p>No governed resource calls recorded in the last {data.window_days} days.</p>
               </Empty>
             ) : (
               <DataTable
-                label="Usage by app table"
-                rows={page.items}
-                rowKey={(r) => r.app_id}
+                label="Usage by model table"
+                rows={data.by_model}
+                rowKey={(r) => `${r.resource_id}:${r.operation}`}
                 columns={[
-                  { label: 'App', head: true, cell: (r) => r.app_id },
+                  { label: 'Resource', head: true, cell: (r) => r.resource_id },
+                  { label: 'Operation', cell: (r) => r.operation },
+                  { label: 'Requests', cell: (r) => count(r.requests) },
+                  { label: 'Errors', cell: (r) => (r.errors > 0 ? count(r.errors) : <span class="dim">0</span>) },
+                  { label: 'Settled tokens', cell: (r) => count(r.settled_tokens) },
+                  { label: 'Charged', cell: (r) => dollars(r.cost_micros) },
+                ]}
+              />
+            )
+          }
+        </Show>
+      </Section>
+
+      <Section title="Usage by API key (30 days)" panel={false}>
+        <Show load={breakdown} label="Loading API key breakdown" retry={reloadBreakdown}>
+          {(data) =>
+            data.by_key.length === 0 ? (
+              <Empty>
+                <p>No virtual API keys issued.</p>
+              </Empty>
+            ) : (
+              <DataTable
+                label="Usage by API key table"
+                rows={data.by_key}
+                rowKey={(r) => r.key_id}
+                columns={[
                   {
-                    label: 'Charged',
-                    cell: (r) =>
-                      of(dollars(r.settled_cost_micros), r.cost_limit_micros == null ? null : dollars(r.cost_limit_micros)),
-                  },
-                  {
-                    label: 'Tokens',
+                    label: 'Key',
+                    head: true,
                     cell: (r) => (
                       <>
-                        {of(count(tokensUsed(r)), r.token_limit == null ? null : count(r.token_limit))}
-                        {(r.open_tokens > 0 || r.unresolved_tokens > 0) && (
-                          <span class="dim">
-                            {' '}
-                            ({count(r.settled_tokens)} settled, {count(r.open_tokens)} open, {count(r.unresolved_tokens)}{' '}
-                            unresolved)
-                          </span>
-                        )}
+                        {r.name} <code>{r.key_prefix}</code>
                       </>
                     ),
                   },
-                  {
-                    label: 'Unresolved',
-                    cell: (r) =>
-                      r.unresolved_count > 0 ? <strong>{count(r.unresolved_count)}</strong> : <span class="dim">None</span>,
-                  },
-                  {
-                    label: 'At once',
-                    cell: (r) => (r.max_concurrent == null ? <span class="dim">No limit</span> : count(r.max_concurrent)),
-                  },
-                  {
-                    label: 'Edit',
-                    actions: true,
-                    hiddenLabel: true,
-                    cell: (r) => (
-                      <button
-                        type="button"
-                        class="button button-small"
-                        aria-expanded={editing?.app_id === r.app_id}
-                        aria-controls="allowance-form"
-                        onClick={() => {
-                          setSaved('');
-                          setEditing(editing?.app_id === r.app_id ? null : r);
-                        }}
-                      >
-                        Edit allowance<span class="visually-hidden"> for {r.app_id}</span>
-                      </button>
-                    ),
-                  },
+                  { label: 'App', cell: (r) => r.app_id },
+                  { label: 'Requests', cell: (r) => count(r.requests) },
+                  { label: 'Errors', cell: (r) => (r.errors > 0 ? count(r.errors) : <span class="dim">0</span>) },
+                  { label: 'Settled tokens', cell: (r) => count(r.settled_tokens) },
+                  { label: 'Charged', cell: (r) => dollars(r.cost_micros) },
                 ]}
               />
-            )}
-          </>
-        )}
-      </Show>
-      {editing && (
-        <section class="panel" id="allowance-form" aria-labelledby="allowance-title">
-          <h3 id="allowance-title">Allowance for {editing.app_id}</h3>
-          <BudgetForm
-            key={editing.app_id}
-            row={editing}
-            onDone={() => {
-              setSaved(`Saved the allowance for ${editing.app_id}. It applies to new requests.`);
-              setEditing(null);
-              reload();
-            }}
-            onCancel={() => setEditing(null)}
-          />
-        </section>
-      )}
-    </Section>
+            )
+          }
+        </Show>
+      </Section>
+    </>
   );
 }
 

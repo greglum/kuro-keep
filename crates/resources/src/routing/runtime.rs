@@ -1,0 +1,149 @@
+//! Runtime resolution and weighted/failover ordering for model routing aliases.
+
+use std::collections::HashSet;
+
+use kernel::ApiResult;
+use serde_json::{Value, json};
+use sqlx::{PgPool, types::Json};
+
+use super::{RouteStrategy, RouteTarget};
+
+#[derive(Debug, Clone)]
+pub struct CandidatePlan {
+    pub route_id: Option<String>,
+    pub targets: Vec<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct RouteRow {
+    id: String,
+    strategy: String,
+    targets: Json<Vec<RouteTarget>>,
+    created: i64,
+}
+
+pub(crate) async fn resolve_candidates(
+    db: &PgPool,
+    app_id: &str,
+    requested: &str,
+) -> ApiResult<CandidatePlan> {
+    let row: Option<(String, Json<Vec<RouteTarget>>)> = sqlx::query_as(
+        "SELECT strategy, targets
+           FROM model_routes
+          WHERE id = $1
+            AND enabled
+            AND (app_id IS NULL OR app_id = $2)",
+    )
+    .bind(requested)
+    .bind(app_id)
+    .fetch_optional(db)
+    .await?;
+
+    let Some((strategy_str, Json(targets))) = row else {
+        return Ok(CandidatePlan {
+            route_id: None,
+            targets: vec![requested.to_owned()],
+        });
+    };
+    if targets.is_empty() {
+        return Ok(CandidatePlan {
+            route_id: None,
+            targets: vec![requested.to_owned()],
+        });
+    }
+
+    let ordered = match RouteStrategy::parse(&strategy_str).unwrap_or(RouteStrategy::Failover) {
+        RouteStrategy::Failover => targets.into_iter().map(|t| t.resource_id).collect(),
+        RouteStrategy::Weighted => order_weighted(&targets, rand::random::<u64>()),
+    };
+
+    Ok(CandidatePlan {
+        route_id: Some(requested.to_owned()),
+        targets: ordered,
+    })
+}
+
+fn order_weighted(targets: &[RouteTarget], roll: u64) -> Vec<String> {
+    let total: u64 = targets
+        .iter()
+        .map(|t| u64::from(u32::try_from(t.weight.max(1)).unwrap_or(1)))
+        .sum();
+    let mut rem = roll % total.max(1);
+    let mut primary = 0usize;
+    for (i, t) in targets.iter().enumerate() {
+        let w = u64::from(u32::try_from(t.weight.max(1)).unwrap_or(1));
+        if rem < w {
+            primary = i;
+            break;
+        }
+        rem -= w;
+    }
+    let mut out = Vec::with_capacity(targets.len());
+    out.push(targets[primary].resource_id.clone());
+    for (i, t) in targets.iter().enumerate() {
+        if i != primary {
+            out.push(t.resource_id.clone());
+        }
+    }
+    out
+}
+
+pub(crate) async fn list_authorized_routes(
+    db: &PgPool,
+    app_id: &str,
+    authorized_models: &[String],
+) -> ApiResult<Vec<Value>> {
+    if authorized_models.is_empty() {
+        return Ok(Vec::new());
+    }
+    let allowed: HashSet<&str> = authorized_models.iter().map(String::as_str).collect();
+    let rows: Vec<RouteRow> = sqlx::query_as(
+        "SELECT id, strategy, targets, extract(epoch FROM created_at)::bigint AS created
+           FROM model_routes
+          WHERE enabled AND (app_id IS NULL OR app_id = $1)
+          ORDER BY id ASC",
+    )
+    .bind(app_id)
+    .fetch_all(db)
+    .await?;
+
+    let mut items = Vec::new();
+    for r in rows {
+        if r.targets
+            .0
+            .iter()
+            .any(|t| allowed.contains(t.resource_id.as_str()))
+        {
+            items.push(json!({
+                "id": r.id,
+                "object": "model",
+                "created": r.created,
+                "owned_by": "kurogate-route",
+                "route_strategy": r.strategy,
+                "capabilities": ["model.generate"],
+            }));
+        }
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weighted_pick_puts_selected_target_first_with_fallbacks() {
+        let targets = vec![
+            RouteTarget {
+                resource_id: "m1".into(),
+                weight: 10,
+            },
+            RouteTarget {
+                resource_id: "m2".into(),
+                weight: 30,
+            },
+        ];
+        assert_eq!(order_weighted(&targets, 5), vec!["m1", "m2"]);
+        assert_eq!(order_weighted(&targets, 25), vec!["m2", "m1"]);
+    }
+}

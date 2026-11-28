@@ -145,24 +145,54 @@ pub async fn query(
         filter: b.filter,
         documents: None,
     });
-    respond(&state, &ask, &headers, parsed, |f| {
-        let results: Vec<Value> = f.hits.iter().map(result_view).collect();
-        json!({
-            "request_id": f.request_id,
-            "corpus": f.corpus,
-            "results": results,
-            "trace": {
-                "tier": f.tier,
-                "adapter": f.adapter,
-                "score_order": f.score_order,
-                "visibility": if f.all_corpus { "all_corpus" } else { "filtered_before_ranking" },
-                "k_requested": f.k,
-                "k_returned": f.hits.len(),
-            },
-            "usage": f.usage,
-        })
+    respond(&state, &ask, &headers, parsed, found_view).await
+}
+
+fn found_view(f: Found) -> Value {
+    let results: Vec<Value> = f.hits.iter().map(result_view).collect();
+    json!({
+        "request_id": f.request_id,
+        "corpus": f.corpus,
+        "results": results,
+        "trace": {
+            "tier": f.tier,
+            "adapter": f.adapter,
+            "score_order": f.score_order,
+            "visibility": if f.all_corpus { "all_corpus" } else { "filtered_before_ranking" },
+            "k_requested": f.k,
+            "k_returned": f.hits.len(),
+        },
+        "usage": f.usage,
     })
-    .await
+}
+
+/// Execute a governed search query on behalf of an MCP `tools/call` invocation.
+pub(crate) async fn run_mcp_query(
+    state: &State,
+    ask: &Ask<'_>,
+    corpus: String,
+    query: String,
+    k: u32,
+    filter: Vec<Term>,
+) -> ApiResult<Value> {
+    let mut headers = HeaderMap::new();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let idem = format!("v1.{now}.{}", ask.ctx.id.simple());
+    if let Ok(val) = idem.parse() {
+        headers.insert("idempotency-key", val);
+    }
+    let req = Request {
+        corpus,
+        query,
+        k,
+        filter,
+        documents: None,
+    };
+    match search(state, ask, &headers, req).await {
+        Ok(Ok(found)) => Ok(found_view(found)),
+        Ok(Err(_duplicate)) => Err(ApiError::new(Code::Conflict)),
+        Err(e) => Err(requests::refused(&state.kernel.db, ask, e).await),
+    }
 }
 
 #[utoipa::path(post, path = "/_mw/api/v1/vector/{resource}/search", tag = "vector", params(("resource" = String, Path), ("Idempotency-Key" = String, Header, description = "v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = SearchBody, responses((status = 200, description = "Matches with usage (pgvector; the original answer)", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]

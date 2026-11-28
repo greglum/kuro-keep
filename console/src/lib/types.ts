@@ -464,3 +464,56 @@ export interface PromptRenderResult {
   default_model: string | null;
   default_max_tokens: number | null;
 }
+
+export type RouteStrategy = 'failover' | 'weighted';
+
+export interface RouteTarget {
+  resource_id: string;
+  weight: number;
+}
+
+export interface ModelRoute {
+  id: string;
+  display_name: string;
+  app_id: string | null;
+  strategy: RouteStrategy;
+  targets: RouteTarget[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ModelUsageRow {
+  resource_id: string;
+  operation: string;
+  requests: number;
+  errors: number;
+  settled_tokens: number;
+  cost_micros: number;
+}
+
+export interface KeyUsageRow {
+  key_id: string;
+  name: string;
+  key_prefix: string;
+  app_id: string;
+  requests: number;
+  errors: number;
+  settled_tokens: number;
+  cost_micros: number;
+}
+
+export interface GuardrailHitRow {
+  policy_id: string;
+  stage: string;
+  action: string;
+  events: number;
+  matches: number;
+}
+
+export interface UsageBreakdown {
+  window_days: number;
+  by_model: ModelUsageRow[];
+  by_key: KeyUsageRow[];
+  guardrail_hits: GuardrailHitRow[];
+}
