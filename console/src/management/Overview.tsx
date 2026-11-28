@@ -5,14 +5,28 @@
  */
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
-import { requestAll, type AllItems, type Page as ListPage } from '../lib/api.ts';
-import { countOf, heldCost } from '../lib/format.ts';
+import { request, requestAll, type AllItems, type Page as ListPage } from '../lib/api.ts';
+import { count, countOf, dollars, heldCost } from '../lib/format.ts';
 import { useLoad, type Load } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
-import { credentialsOf, type App, type PaidOperation, type Resource, type UsageRow } from '../lib/types.ts';
+import {
+  credentialsOf,
+  type ApiKey,
+  type App,
+  type GuardrailLock,
+  type GuardrailPolicy,
+  type ModelRoute,
+  type PaidOperation,
+  type PromptSummary,
+  type Resource,
+  type UsageBreakdown,
+  type UsageRow,
+} from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
-import { Announce, ErrorNotice, Loading } from '../components/State.tsx';
+import { Announce, ErrorNotice, Loading, Show } from '../components/State.tsx';
+import { DataTable } from '../components/Table.tsx';
 import { ActivateButton } from './ActivateButton.tsx';
+import { summarizeGateway, type GatewayOverviewSummary } from './overviewSummary.ts';
 import { loadReleases, readyRelease, type ReleaseList } from './releaseStatus.ts';
 import { loadUsage, share } from './Usage.tsx';
 import { resourceHref } from './catalog.ts';
@@ -48,6 +62,27 @@ export function OverviewView() {
     requestAll<PaidOperation>('/admin/operations', { signal, query: { state: 'unresolved' } }),
   );
   const [spend, reloadSpend] = useLoad('ov-spend', loadUsage);
+  const [gateway, reloadGateway] = useLoad('ov-gateway', async (signal) => {
+    const [keys, routes, prompts, policies, locks, breakdown] = await Promise.all([
+      request<{ items: ApiKey[] }>('/admin/api-keys', { signal, query: { include_revoked: 'false', limit: 200 } }),
+      request<{ items: ModelRoute[] }>('/admin/routes', { signal, query: { limit: 200 } }),
+      request<{ items: PromptSummary[] }>('/admin/prompts', { signal, query: { limit: 200 } }),
+      request<{ items: GuardrailPolicy[] }>('/admin/guardrails', { signal, query: { limit: 200 } }),
+      request<{ items: GuardrailLock[] }>('/admin/guardrails/locks', { signal, query: { limit: 200 } }),
+      request<UsageBreakdown>('/admin/usage/breakdown', { signal, query: { days: 30 } }),
+    ]);
+    return {
+      data: summarizeGateway({
+        keys: keys.data.items,
+        routes: routes.data.items,
+        prompts: prompts.data.items,
+        policies: policies.data.items,
+        locks: locks.data.items,
+        breakdown: breakdown.data,
+      }),
+      requestId: breakdown.requestId,
+    };
+  });
 
   // Usage rows carry only the app ID; name them once the fleet is in.
   const appNames = new Map(fleet.status === 'ok' ? fleet.data.apps.map((a) => [a.id, a.display_name]) : []);
@@ -57,6 +92,7 @@ export function OverviewView() {
     reloadFleet();
     reloadUnresolved();
     reloadSpend();
+    reloadGateway();
   };
 
   return (
@@ -73,6 +109,7 @@ export function OverviewView() {
         fleet={fleet}
         unresolved={unresolved}
         spend={spend}
+        gateway={gateway}
         retries={[reloadFleet, reloadUnresolved, reloadSpend]}
         appName={appName}
         onActivated={(rel) => {
@@ -80,6 +117,7 @@ export function OverviewView() {
           reloadFleet();
         }}
       />
+      <GatewaySummary gateway={gateway} reload={reloadGateway} />
     </Page>
   );
 }
@@ -88,6 +126,7 @@ function NeedsYou({
   fleet,
   unresolved,
   spend,
+  gateway,
   retries,
   appName,
   onActivated,
@@ -95,6 +134,7 @@ function NeedsYou({
   fleet: Load<Fleet>;
   unresolved: Load<AllItems<PaidOperation>>;
   spend: Load<ListPage<UsageRow>>;
+  gateway: Load<GatewayOverviewSummary>;
   /** Reloads for fleet, unresolved and spend, in that order. */
   retries: [() => void, () => void, () => void];
   appName: (id: string) => string;
@@ -183,6 +223,22 @@ function NeedsYou({
         );
     }
   }
+  if (gateway.status === 'ok' && gateway.data.activeLocks > 0) {
+    const n = gateway.data.activeLocks;
+    items.push(
+      <li key="guardrail-locks" class="attention-alert">
+        <span>
+          <strong>
+            {count(n)} active guardrail {n === 1 ? 'lockout' : 'lockouts'}
+          </strong>{' '}
+          blocking model calls after repeated policy hits.
+        </span>
+        <a class="button button-small button-primary" href={href('operations', 'guardrails')}>
+          Review lockouts
+        </a>
+      </li>,
+    );
+  }
   const loads = [fleet, unresolved, spend];
   const [retryFleet, retryUnresolved, retrySpend] = retries;
   const failures = [
@@ -202,6 +258,76 @@ function NeedsYou({
         <p class="all-clear">Nothing needs you. No unresolved charges, no releases waiting, every app enabled and serving.</p>
       )}
       {failures.map(([l, retry], i) => (l.status === 'error' ? <ErrorNotice key={i} error={l.error} retry={retry} /> : null))}
+    </Section>
+  );
+}
+
+function GatewaySummary({ gateway, reload }: { gateway: Load<GatewayOverviewSummary>; reload: () => void }) {
+  return (
+    <Section title="Gateway and governance" panel={false}>
+      <p class="small">
+        Gateway endpoints: <code>/v1/*</code> (OpenAI-compatible) and <code>/mcp</code> (Streamable HTTP). Prometheus scrape
+        endpoint: <code>/api/v1/admin/metrics</code>.
+      </p>
+      <Show load={gateway} label="Loading gateway summary" retry={reload}>
+        {(s) => (
+          <DataTable
+            label="Gateway and governance summary"
+            rows={[
+              {
+                id: 'keys',
+                area: 'Virtual API keys',
+                detail: `${count(s.activeKeys)} active (${count(s.totalKeys)} shown)`,
+                to: href('access', 'keys'),
+                linkLabel: 'Manage keys',
+              },
+              {
+                id: 'routing',
+                area: 'Model routing aliases',
+                detail: `${count(s.enabledRoutes)} enabled (${count(s.totalRoutes)} total)`,
+                to: href('resources', 'routing'),
+                linkLabel: 'Configure routes',
+              },
+              {
+                id: 'prompts',
+                area: 'Prompt registry',
+                detail: `${count(s.enabledPrompts)} enabled (${count(s.totalPrompts)} total)`,
+                to: href('resources', 'prompts'),
+                linkLabel: 'Manage prompts',
+              },
+              {
+                id: 'guardrails',
+                area: 'Guardrails and lockouts',
+                detail: `${count(s.enabledGuardrails)} enabled · ${count(s.activeLocks)} active lock(s)`,
+                to: href('operations', 'guardrails'),
+                linkLabel: 'Inspect guardrails',
+              },
+              {
+                id: 'usage',
+                area: '30-day governed traffic',
+                detail: `${count(s.requests30d)} requests · ${dollars(s.costMicros30d)} charged · ${count(s.guardrailEvents30d)} guardrail hit(s)`,
+                to: href('operations', 'usage'),
+                linkLabel: 'Usage breakdown',
+              },
+            ]}
+            rowKey={(r) => r.id}
+            columns={[
+              { label: 'Area', head: true, cell: (r) => r.area },
+              { label: 'State', cell: (r) => r.detail },
+              {
+                label: 'Open',
+                actions: true,
+                hiddenLabel: true,
+                cell: (r) => (
+                  <a class="button button-small" href={r.to}>
+                    {r.linkLabel}
+                  </a>
+                ),
+              },
+            ]}
+          />
+        )}
+      </Show>
     </Section>
   );
 }

@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Operator Overview gateway and governance summary card (`console/src/management/Overview.tsx`, `console/src/management/overviewSummary.ts`) highlighting active virtual API keys, model routes, prompts, active guardrail lockouts, and 30-day request/spend totals.
+- Workbench Prompt Registry template picker (`console/src/app/PromptPicker.tsx`) integrated into `console/src/app/GeneratePanel.tsx` with variable inputs and optional system instruction binding.
+- Idempotent demo guardrail policy (`pii-redact-demo`), prompt (`handbook-brief`), and route (`chat-demo`) seeded in `deploy/local/seed/04_workbench_demo.sql`, plus `docs/MCP-AND-GATEWAY.md`.
 - Governed Streamable HTTP MCP server (`POST /mcp`, MCP `2025-03-26`) exposing scoped `sql__*`, `search__*`, and `model__*` tools, prompt registry templates, and sanitized `kurogate://` metadata resources under virtual API key authentication (`sql.query`, `search.query`, `vector.search`, `model.generate`, `model.embed`).
 - Model routing aliases (`migrations/2016_model_routes.sql`, `/api/v1/admin/routes*`) with ordered `failover` and `weighted` strategies, automatic pre-delta failover on `/v1/chat/completions`, `x-kurogate-route` / `x-kurogate-model` headers, and Console UI under `Resources -> Routing`.
 - Operator per-model / per-key usage breakdowns (`GET /api/v1/admin/usage/breakdown`) rendered in Console Usage, plus Prometheus exposition metrics (`GET /api/v1/admin/metrics`).

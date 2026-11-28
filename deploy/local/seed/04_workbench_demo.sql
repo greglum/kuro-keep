@@ -35,3 +35,53 @@ ON CONFLICT DO NOTHING;
 INSERT INTO user_corpus_grants (principal_id, resource_id, corpus)
 SELECT p.id, 'docs-vector', 'handbook' FROM principals p WHERE p.issuer = :'op_issuer' AND p.subject = :'op_subject'
 ON CONFLICT DO NOTHING;
+
+INSERT INTO guardrail_policies (id, display_name, app_id, stage, action, priority, enabled, rules)
+VALUES (
+  'pii-redact-demo',
+  'Demo PII Redaction',
+  'workbench',
+  'input',
+  'redact',
+  100,
+  true,
+  '[{"kind":"pii","kinds":["email","phone","ssn"]}]'::jsonb
+)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO prompts (id, display_name, description, app_id, tags, current_version, enabled)
+VALUES (
+  'handbook-brief',
+  'Handbook Brief',
+  'Summarize synthetic handbook policy topics with structured defaults.',
+  'workbench',
+  ARRAY['demo', 'handbook'],
+  1,
+  true
+)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO prompt_revisions (
+  prompt_id, version, system_template, user_template, variables, default_model, default_max_tokens
+)
+VALUES (
+  'handbook-brief',
+  1,
+  'Answer concisely using verified facts only.',
+  'Summarize key points about {{topic}}.',
+  '[{"name":"topic","required":true,"default":"remote work","description":"Handbook subject"}]'::jsonb,
+  'fixture-model',
+  256
+)
+ON CONFLICT (prompt_id, version) DO NOTHING;
+
+INSERT INTO model_routes (id, display_name, app_id, strategy, targets, enabled)
+VALUES (
+  'chat-demo',
+  'Demo Chat Alias',
+  'workbench',
+  'failover',
+  '[{"resource_id":"fixture-model","weight":100}]'::jsonb,
+  true
+)
+ON CONFLICT (id) DO NOTHING;

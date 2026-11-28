@@ -98,6 +98,7 @@ Individual targets:
 
 ## Documentation
 
+- [MCP and gateway guide](docs/MCP-AND-GATEWAY.md)
 - [Architecture and contracts](docs/ARCHITECTURE.md)
 - [HTTP routes](docs/HTTP-ROUTES.md)
 - [Resources and accounting](docs/RESOURCES-AND-ACCOUNTING.md)
