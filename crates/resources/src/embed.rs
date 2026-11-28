@@ -171,6 +171,8 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         input_hash: input_hash(&parsed)?,
         input_tokens: text_tokens(parsed.inputs.iter().map(String::as_str)),
         max_tokens: 0,
+        idempotency_scope: None,
+        failover_from: None,
     };
     let dims = parsed.dimensions;
     let (paid, _) = paid::admit(state, ask, headers, spec, |m, _| {

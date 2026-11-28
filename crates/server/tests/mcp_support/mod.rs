@@ -27,6 +27,7 @@ const CSRF: &str = "test-csrf-token";
 pub struct Harness {
     pub db: PgPool,
     pub router: Router,
+    pub rec: Arc<model_fixture::Recorder>,
     pub mgmt_host: String,
     pub app_host: String,
     pub preview_host: String,
@@ -134,7 +135,7 @@ pub async fn setup() -> Harness {
         .layer(from_fn_with_state(kernel.clone(), resolve_origin))
         .with_state(kernel);
 
-    let (good_addr, _rec) = model_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
+    let (good_addr, rec) = model_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
         .expect("spawn model fixture");
     let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
@@ -182,6 +183,7 @@ pub async fn setup() -> Harness {
     let h = Harness {
         db,
         router,
+        rec,
         mgmt_host,
         app_host,
         preview_host,
@@ -309,12 +311,13 @@ impl Harness {
         self.send(req).await
     }
 
-    pub async fn bearer(
+    pub async fn bearer_with_headers(
         &self,
         method: Method,
         host: &str,
         path: &str,
         token: Option<&str>,
+        extra: &[(&str, &str)],
         body: Option<Value>,
     ) -> (StatusCode, HeaderMap, Vec<u8>) {
         let mut b = Request::builder()
@@ -328,6 +331,9 @@ impl Harness {
         if let Some(t) = token {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
         let req = match body {
             Some(v) => b
                 .header(header::CONTENT_TYPE, "application/json")
@@ -336,6 +342,18 @@ impl Harness {
         }
         .expect("bearer req");
         self.send(req).await
+    }
+
+    pub async fn bearer(
+        &self,
+        method: Method,
+        host: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        self.bearer_with_headers(method, host, path, token, &[], body)
+            .await
     }
 
     pub async fn create_key(&self, name: &str, scopes: &[&str]) -> (String, String) {

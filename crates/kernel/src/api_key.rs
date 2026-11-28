@@ -24,9 +24,9 @@ pub struct ApiKeyAuth {
 }
 
 impl ApiKeyAuth {
-    /// True when the key permits `op` (an empty scope list permits all supported operations).
+    /// True only when the key explicitly includes `op` (fail closed on empty scopes).
     pub fn allows(&self, op: Operation) -> bool {
-        self.scopes.is_empty() || self.scopes.contains(&op)
+        self.scopes.contains(&op)
     }
 }
 

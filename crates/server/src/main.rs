@@ -241,13 +241,17 @@ async fn migrate(db: &PgPool, migrator: &Migrator, bound: Option<Duration>) -> R
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
-    let run = migrator.run(&mut *conn);
+    let run = async {
+        kernel::reconcile_legacy_checksums(&mut conn, migrator)
+            .await
+            .map_err(|e| e.to_string())?;
+        migrator.run(&mut *conn).await.map_err(|e| e.to_string())
+    };
     let result = match bound {
-        None => run.await.map_err(|e| e.to_string()),
+        None => run.await,
         Some(bound) => tokio::time::timeout(bound, run)
             .await
-            .map_err(|_| format!("migrations did not finish within {bound:?}"))?
-            .map_err(|e| e.to_string()),
+            .map_err(|_| format!("migrations did not finish within {bound:?}"))?,
     };
     sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout; RESET client_connection_check_interval")
         .execute(&mut *conn)

@@ -80,6 +80,8 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
         input_hash: r.input_hash.clone(),
         input_tokens: text_tokens([r.query.as_str()]),
         max_tokens: 0,
+        idempotency_scope: None,
+        failover_from: None,
     };
     let route = paid::route(state, ask, &spec, |m, _| compatible(&r.meta, m)).await?;
     let mut tx = db.begin().await?;

@@ -11,7 +11,13 @@ use crate::{
     capabilities,
     config::ResourceConfig,
     generate::{self, StreamMsg},
-    guardrails::runtime::{OutputVerdict, evaluate_input, evaluate_output},
+    guardrails::{
+        engine::EvalStage,
+        runtime::{
+            MAX_BUFFERED_OUTPUT_BYTES, OutputVerdict, evaluate_input, evaluate_output_with_policies,
+            load_policies,
+        },
+    },
     model::{GenerateRequest, Message, Role},
     paid::{self, Spec},
     requests::{self, Ask},
@@ -63,6 +69,8 @@ pub(crate) async fn call_model_tool(
             limits.model_max_input_chars
         )));
     }
+    let hash_bytes = serde_json::to_vec(&(resource, &system, &messages, max_tokens))
+        .map_err(|e| RpcErr::internal(format!("hash serialization failed: {e}")))?;
     if let Err(e) = evaluate_input(
         &state.kernel.db,
         ctx.id,
@@ -77,6 +85,11 @@ pub(crate) async fn call_model_tool(
         return api_err_to_tool_or_rpc(e);
     }
 
+    let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
+        Ok(p) => p,
+        Err(e) => return api_err_to_tool_or_rpc(e),
+    };
+
     let ask = Ask {
         ctx,
         app: &key.app_id,
@@ -86,8 +99,6 @@ pub(crate) async fn call_model_tool(
         api_key_id: Some(key.id),
         key_monthly_budget_micros: key.monthly_budget_micros,
     };
-    let hash_bytes = serde_json::to_vec(&(resource, &system, &messages, max_tokens))
-        .map_err(|e| RpcErr::internal(format!("hash serialization failed: {e}")))?;
     let spec = Spec {
         resource,
         op: Operation::ModelGenerate,
@@ -99,6 +110,8 @@ pub(crate) async fn call_model_tool(
                 .chain(system.as_deref()),
         ),
         max_tokens,
+        idempotency_scope: None,
+        failover_from: None,
     };
     let check =
         |m: &crate::config::ModelConfig, shape| capabilities::check_generate(m, shape, None, max_tokens);
@@ -136,7 +149,19 @@ pub(crate) async fn call_model_tool(
     while let Some(msg) = rx.recv().await {
         match msg {
             StreamMsg::Start(_) => {}
-            StreamMsg::Delta(chunk) => content.push_str(&chunk),
+            StreamMsg::Delta(chunk) => {
+                if !output_policies.is_empty()
+                    && content.len().saturating_add(chunk.len()) > MAX_BUFFERED_OUTPUT_BYTES
+                {
+                    let msg = "Response exceeded guardrail buffer limit.".to_owned();
+                    return Ok(tool_result(
+                        msg.clone(),
+                        json!({ "error": { "code": "content_filter", "message": msg } }),
+                        true,
+                    ));
+                }
+                content.push_str(&chunk);
+            }
             StreamMsg::Usage {
                 input_tokens: i,
                 output_tokens: o,
@@ -146,12 +171,13 @@ pub(crate) async fn call_model_tool(
                 output_tokens = o.unwrap_or(0);
             }
             StreamMsg::Done { .. } => {
-                return match evaluate_output(
+                return match evaluate_output_with_policies(
                     &state.kernel.db,
                     req_id,
                     &key.app_id,
                     key.principal.id,
                     Some(key.id),
+                    &output_policies,
                     &content,
                 )
                 .await
@@ -176,7 +202,7 @@ pub(crate) async fn call_model_tool(
                     Err(e) => api_err_to_tool_or_rpc(e),
                 };
             }
-            StreamMsg::Error { code } => {
+            StreamMsg::Error { code, .. } => {
                 let msg = format!("upstream model failed: {code}");
                 return Ok(tool_result(
                     msg.clone(),

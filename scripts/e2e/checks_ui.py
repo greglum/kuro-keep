@@ -17,10 +17,10 @@ from checks_access import generate
 from checks_releases import PORTFOLIO_RELEASE, op
 from stack import CONSOLE, NODE, PORTFOLIO, PREVIEW, WORKBENCH, Session, State, compose, expect, request, sign_in, wait_http
 
-# The external APIs the portfolio's CSP allows (connect-src); the preview must reach none of them.
+# Synthetic external origins used to verify preview CSP (connect-src 'none') blocks outbound fetches.
 API_ORIGINS = [
-    "https://d2ut4vaolj7a8r.cloudfront.net",
-    "https://vhecp61zo5.execute-api.us-west-2.amazonaws.com",
+    "https://cdn.example.test",
+    "https://api.example.test",
 ]
 PORTFOLIO_APP = "portfolio"
 SUB_CONSOLE = "http://console-sub.localhost:8081"

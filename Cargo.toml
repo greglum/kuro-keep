@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/kernel", "crates/access", "crates/releases", "crates/resources", "crates/server", "crates/fixtures"]
 
 [workspace.package]
-version = "1.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -39,7 +39,7 @@ ipnet = { version = "2", features = ["serde"] }
 futures = "0.3.34"
 url = "2.5.8"
 regex-lite = "=0.1.9"
-# OpenAPI documents generated from route annotations (docs/infrastructure/middleware.md).
+# OpenAPI documents generated from route annotations (docs/HTTP-ROUTES.md).
 utoipa = { version = "6.0.0", default-features = false, features = ["macros"] }
 
 [workspace.lints.rust]

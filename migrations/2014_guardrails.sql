@@ -1,4 +1,4 @@
--- SEMOSS-inspired guardrail policies, metadata-only hit log, and rolling lockouts.
+-- Guardrail policies, metadata-only hit log, and rolling lockouts.
 -- Policies never store raw prompt/output text in hits; locks block compromised or abusive callers.
 
 CREATE TABLE guardrail_policies (

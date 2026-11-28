@@ -10,7 +10,8 @@ use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 use super::engine::{
-    EvalStage, GuardrailAction, GuardrailRule, GuardrailStage, HitLimit, PolicySpec, RuleHit, evaluate_text,
+    EvalStage, GuardrailAction, GuardrailRule, GuardrailStage, HitLimit, MAX_EVAL_BYTES, PolicySpec, RuleHit,
+    evaluate_text, evaluate_text_bounded,
 };
 use crate::model::Message;
 
@@ -38,6 +39,9 @@ impl PolicyRow {
         })
     }
 }
+
+/// Maximum bytes buffered when output guardrails inspect a model stream before emitting content.
+pub(crate) const MAX_BUFFERED_OUTPUT_BYTES: usize = MAX_EVAL_BYTES;
 
 pub enum OutputVerdict {
     Allow(String),
@@ -126,13 +130,22 @@ pub(crate) async fn record_hits_and_enforce_locks(
         touched_policies.insert(hit.policy_id.as_str());
     }
 
-    for policy_id in touched_policies {
+    let mut ordered_policies: Vec<&str> = touched_policies.into_iter().collect();
+    ordered_policies.sort_unstable();
+
+    for policy_id in ordered_policies {
         let Some(policy) = policy_map.get(policy_id).copied() else {
             continue;
         };
         let Some(limit) = &policy.hit_limit else {
             continue;
         };
+        // Serialize concurrent threshold checks for the same (policy, app, principal) inside the tx.
+        let lock_key = format!("guardrail_lock:{policy_id}:{}:{}", hctx.app_id, hctx.principal_id);
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&lock_key)
+            .execute(&mut *tx)
+            .await?;
         let hit_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*)
                FROM guardrail_hits
@@ -229,9 +242,11 @@ pub(crate) async fn evaluate_input(
 
     let mut all_hits = Vec::new();
     let mut blocked_msg: Option<String> = None;
+    let mut remaining = MAX_EVAL_BYTES;
 
     if let Some(sys) = system.as_mut() {
-        let out = evaluate_text(&policies, EvalStage::Input, sys);
+        let out = evaluate_text_bounded(&policies, EvalStage::Input, sys, remaining);
+        remaining = remaining.saturating_sub(out.text.len());
         *sys = out.text;
         all_hits.extend(out.hits);
         if out.blocked {
@@ -241,7 +256,8 @@ pub(crate) async fn evaluate_input(
 
     if blocked_msg.is_none() {
         for msg in messages.iter_mut() {
-            let out = evaluate_text(&policies, EvalStage::Input, &msg.content);
+            let out = evaluate_text_bounded(&policies, EvalStage::Input, &msg.content, remaining);
+            remaining = remaining.saturating_sub(out.text.len());
             msg.content = out.text;
             all_hits.extend(out.hits);
             if out.blocked {
@@ -273,20 +289,20 @@ pub(crate) async fn evaluate_input(
     Ok(())
 }
 
-/// Evaluate output policies on a non-streaming assistant completion.
-pub(crate) async fn evaluate_output(
+/// Evaluate pre-loaded output policies on a completed model response and persist hits/locks.
+pub(crate) async fn evaluate_output_with_policies(
     db: &PgPool,
     request_id: Uuid,
     app_id: &str,
     principal_id: Uuid,
     api_key_id: Option<Uuid>,
+    policies: &[PolicySpec],
     text: &str,
 ) -> ApiResult<OutputVerdict> {
-    let policies = load_policies(db, Some(app_id), EvalStage::Output).await?;
     if policies.is_empty() {
         return Ok(OutputVerdict::Allow(text.to_owned()));
     }
-    let out = evaluate_text(&policies, EvalStage::Output, text);
+    let out = evaluate_text(policies, EvalStage::Output, text);
     if !out.hits.is_empty() {
         record_hits_and_enforce_locks(
             db,
@@ -297,7 +313,7 @@ pub(crate) async fn evaluate_output(
                 api_key_id,
                 stage: EvalStage::Output,
             },
-            &policies,
+            policies,
             &out.hits,
         )
         .await?;

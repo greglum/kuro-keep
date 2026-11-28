@@ -28,8 +28,6 @@ make check
 When changing dependencies in `Cargo.toml` or `Cargo.lock`, run `make audit`.
 When changing deployment scripts, compose files, Dockerfile, or Helm templates, validate scripts with `make check-shell`, run `bash deploy/host/tests/apply-release-probe.sh`, `bash deploy/host/tests/pull-update-probe.sh`, and build the container (`make docker-build`).
 
-## Porting features from SEMOSS
+## Feature design
 
-SEMOSS serves as a behavioral reference for gateway capabilities (virtual API keys, model rate/token limits, engine abstraction, team budgets), never as a 1:1 translation target.
-
-Before implementing a SEMOSS-inspired feature, read `.claude/skills/semoss-feature-port/SKILL.md` and follow its 4-stage workflow.
+KuroGate draws inspiration from established enterprise LLM and MCP gateways (virtual API keys, model rate and token limits, provider abstraction, guardrails, team budgets) while staying small, strongly typed, and Safe Rust native. Translate external gateway patterns into clean PostgreSQL migrations (`migrations/`), typed errors (`crates/kernel/src/error.rs`), and deterministic fixture tests (`crates/fixtures`).

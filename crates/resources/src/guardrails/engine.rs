@@ -1,10 +1,15 @@
 //! Pure guardrail rules engine using linear-time `regex-lite` patterns and Luhn checks.
 
-use std::sync::OnceLock;
-
 use kernel::{ApiError, ApiResult};
-use regex_lite::{NoExpand, Regex, RegexBuilder};
+use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
+
+use super::patterns::{
+    card_re, compile_custom, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re,
+};
+
+/// Maximum bytes allowed for buffered guardrail evaluation and redaction expansion.
+pub const MAX_EVAL_BYTES: usize = 2 * 1024 * 1024;
 
 const MAX_RULES_PER_POLICY: usize = 20;
 const MAX_REGEX_NAME_CHARS: usize = 64;
@@ -13,7 +18,6 @@ const MAX_REPLACEMENT_CHARS: usize = 128;
 const MAX_LIMIT_VALUE: i32 = 10_000;
 const MAX_WINDOW_MINUTES: i32 = 43_200;
 const MAX_LOCK_MESSAGE_CHARS: usize = 240;
-const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -259,95 +263,41 @@ pub fn validate_hit_limit(limit: &HitLimit) -> ApiResult<()> {
     Ok(())
 }
 
-fn compile_custom(pattern: &str) -> Result<Regex, String> {
-    RegexBuilder::new(pattern)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .build()
-        .map_err(|e| format!("Invalid regex pattern: {e}"))
-}
-
-fn builtin_regex(pattern: &str, case_insensitive: bool) -> Regex {
-    RegexBuilder::new(pattern)
-        .case_insensitive(case_insensitive)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .build()
-        .expect("builtin guardrail pattern must compile")
-}
-
-fn ssn_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| builtin_regex(r"\b\d{3}-\d{2}-\d{4}\b", false))
-}
-
-fn card_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| builtin_regex(r"(?:\d[ -]?){12,18}\d", false))
-}
-
-fn email_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| builtin_regex(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", false))
-}
-
-fn phone_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        builtin_regex(
-            r"(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\b\d{3})[-.\s]\d{3}[-.\s]\d{4}\b",
-            false,
-        )
-    })
-}
-
-fn secret_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        builtin_regex(
-            r"(?:kgk_[A-Za-z0-9_-]{8}\.[A-Za-z0-9_-]{16,128}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,})",
-            false,
-        )
-    })
-}
-
-fn injection_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        builtin_regex(
-            r"(?:ignore (?:all )?(?:previous|prior|above) instructions|disregard (?:all )?(?:previous|prior|above) (?:instructions|rules)|reveal (?:your|the) system prompt|you are now (?:in )?developer mode|<\|im_start\|>|<\|system\|>)",
-            true,
-        )
-    })
-}
-
-pub fn luhn_valid(digits: &[u8]) -> bool {
-    if !(13..=19).contains(&digits.len()) || digits.iter().all(|&d| d == 0) {
-        return false;
+fn push_chunk(out: &mut String, chunk: &str, max_bytes: usize) -> Result<(), ()> {
+    if out.len().saturating_add(chunk.len()) > max_bytes {
+        return Err(());
     }
-    let mut sum = 0u32;
-    let mut double = false;
-    for &d in digits.iter().rev() {
-        let mut val = u32::from(d);
-        if double {
-            val *= 2;
-            if val > 9 {
-                val -= 9;
-            }
-        }
-        sum += val;
-        double = !double;
-    }
-    sum.is_multiple_of(10)
+    out.push_str(chunk);
+    Ok(())
 }
 
-fn apply_regex(re: &Regex, text: &mut String, redact: bool, repl: &str) -> usize {
-    let count = re.find_iter(text).count();
-    if count > 0 && redact {
-        *text = re.replace_all(text, NoExpand(repl)).into_owned();
+fn apply_regex(
+    re: &Regex,
+    text: &mut String,
+    redact: bool,
+    repl: &str,
+    max_bytes: usize,
+) -> Result<usize, ()> {
+    if !redact {
+        return Ok(re.find_iter(text).count());
     }
-    count
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    for m in re.find_iter(text) {
+        count += 1;
+        push_chunk(&mut out, &text[cursor..m.start()], max_bytes)?;
+        push_chunk(&mut out, repl, max_bytes)?;
+        cursor = m.end();
+    }
+    if count > 0 {
+        push_chunk(&mut out, &text[cursor..], max_bytes)?;
+        *text = out;
+    }
+    Ok(count)
 }
 
-fn apply_credit_card(text: &mut String, redact: bool) -> usize {
+fn apply_credit_card(text: &mut String, redact: bool, max_bytes: usize) -> Result<usize, ()> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
     for m in card_re().find_iter(text) {
@@ -367,23 +317,48 @@ fn apply_credit_card(text: &mut String, redact: bool) -> usize {
         }
     }
     if !spans.is_empty() && redact {
-        let mut out = String::with_capacity(text.len());
+        let mut out = String::new();
         let mut cursor = 0;
         for (start, end) in &spans {
-            out.push_str(&text[cursor..*start]);
-            out.push_str(PiiKind::CreditCard.tag());
+            push_chunk(&mut out, &text[cursor..*start], max_bytes)?;
+            push_chunk(&mut out, PiiKind::CreditCard.tag(), max_bytes)?;
             cursor = *end;
         }
-        out.push_str(&text[cursor..]);
+        push_chunk(&mut out, &text[cursor..], max_bytes)?;
         *text = out;
     }
-    spans.len()
+    Ok(spans.len())
 }
 
 pub fn evaluate_text(policies: &[PolicySpec], stage: EvalStage, input: &str) -> EvalOutcome {
+    evaluate_text_bounded(policies, stage, input, MAX_EVAL_BYTES)
+}
+
+pub fn evaluate_text_bounded(
+    policies: &[PolicySpec],
+    stage: EvalStage,
+    input: &str,
+    max_bytes: usize,
+) -> EvalOutcome {
+    if input.len() > max_bytes {
+        return EvalOutcome {
+            text: String::new(),
+            blocked: true,
+            block_message: Some("Content exceeded guardrail size limit.".to_owned()),
+            redacted: false,
+            hits: Vec::new(),
+        };
+    }
     let mut text = input.to_owned();
     let mut hits = Vec::new();
     let mut redacted = false;
+    let overflow = |redacted: bool, hits: Vec<RuleHit>| EvalOutcome {
+        text: String::new(),
+        blocked: true,
+        block_message: Some("Content exceeded guardrail expansion limit.".to_owned()),
+        redacted,
+        hits,
+    };
 
     for policy in policies {
         if !policy.enabled || !policy.stage.matches(stage) {
@@ -396,12 +371,21 @@ pub fn evaluate_text(policies: &[PolicySpec], stage: EvalStage, input: &str) -> 
             match rule {
                 GuardrailRule::Pii { kinds } => {
                     for &kind in kinds {
-                        let count = match kind {
-                            PiiKind::Ssn => apply_regex(ssn_re(), &mut text, redact, kind.tag()),
-                            PiiKind::CreditCard => apply_credit_card(&mut text, redact),
-                            PiiKind::Email => apply_regex(email_re(), &mut text, redact, kind.tag()),
-                            PiiKind::Phone => apply_regex(phone_re(), &mut text, redact, kind.tag()),
-                            PiiKind::SecretKey => apply_regex(secret_re(), &mut text, redact, kind.tag()),
+                        let res = match kind {
+                            PiiKind::Ssn => apply_regex(ssn_re(), &mut text, redact, kind.tag(), max_bytes),
+                            PiiKind::CreditCard => apply_credit_card(&mut text, redact, max_bytes),
+                            PiiKind::Email => {
+                                apply_regex(email_re(), &mut text, redact, kind.tag(), max_bytes)
+                            }
+                            PiiKind::Phone => {
+                                apply_regex(phone_re(), &mut text, redact, kind.tag(), max_bytes)
+                            }
+                            PiiKind::SecretKey => {
+                                apply_regex(secret_re(), &mut text, redact, kind.tag(), max_bytes)
+                            }
+                        };
+                        let Ok(count) = res else {
+                            return overflow(redacted, hits);
                         };
                         if count > 0 {
                             policy_matched = true;
@@ -424,7 +408,9 @@ pub fn evaluate_text(policies: &[PolicySpec], stage: EvalStage, input: &str) -> 
                 } => {
                     if let Ok(re) = compile_custom(pattern) {
                         let repl = replacement.as_deref().unwrap_or("[REDACTED]");
-                        let count = apply_regex(&re, &mut text, redact, repl);
+                        let Ok(count) = apply_regex(&re, &mut text, redact, repl, max_bytes) else {
+                            return overflow(redacted, hits);
+                        };
                         if count > 0 {
                             policy_matched = true;
                             if redact {
@@ -440,13 +426,18 @@ pub fn evaluate_text(policies: &[PolicySpec], stage: EvalStage, input: &str) -> 
                     }
                 }
                 GuardrailRule::PromptInjection => {
-                    let count = injection_re().find_iter(&text).count();
+                    let Ok(count) = apply_regex(
+                        injection_re(),
+                        &mut text,
+                        redact,
+                        "[REDACTED:INJECTION]",
+                        max_bytes,
+                    ) else {
+                        return overflow(redacted, hits);
+                    };
                     if count > 0 {
                         policy_matched = true;
                         if redact {
-                            text = injection_re()
-                                .replace_all(&text, NoExpand("[REDACTED:INJECTION]"))
-                                .into_owned();
                             redacted = true;
                         }
                         hits.push(RuleHit {
@@ -562,5 +553,21 @@ mod tests {
             replacement: None,
         }];
         assert!(validate_rules(&bad).is_err());
+    }
+
+    #[test]
+    fn redaction_expansion_fails_closed_at_byte_budget() {
+        let expand = policy(
+            "expand",
+            GuardrailAction::Redact,
+            vec![GuardrailRule::Regex {
+                name: "dot".into(),
+                pattern: "a".into(),
+                replacement: Some("X".repeat(64)),
+            }],
+        );
+        let out = evaluate_text_bounded(&[expand], EvalStage::Output, "aaaaaaaaaa", 256);
+        assert!(out.blocked);
+        assert!(out.text.is_empty());
     }
 }

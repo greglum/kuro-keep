@@ -30,8 +30,11 @@ use crate::{
     config::ResourceConfig,
     generate::{self, StreamMsg},
     guardrails::{
-        engine::EvalStage,
-        runtime::{OutputVerdict, evaluate_input, evaluate_output, load_policies},
+        engine::{EvalStage, PolicySpec},
+        runtime::{
+            MAX_BUFFERED_OUTPUT_BYTES, OutputVerdict, evaluate_input, evaluate_output_with_policies,
+            load_policies,
+        },
     },
     model::{GenerateRequest, Message, Role},
     paid::{self, Spec},
@@ -244,32 +247,30 @@ async fn parse_and_prepare(
     })
 }
 
-fn attempt_headers(original: &HeaderMap, attempt_idx: usize) -> HeaderMap {
-    if attempt_idx == 0 {
-        return original.clone();
-    }
-    let mut next = original.clone();
-    next.remove("idempotency-key");
-    next
-}
-
 enum DispatchOutcome {
     Ready {
         rx: mpsc::Receiver<StreamMsg>,
         pending: VecDeque<StreamMsg>,
         req_id: Uuid,
     },
-    Retry(Response),
+    Retry {
+        resp: Response,
+        released_req_id: Option<Uuid>,
+    },
     Duplicate(Response),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_target(
     state: &State,
     ctx: &RequestCtx,
     key: &ApiKeyAuth,
     headers: &HeaderMap,
     parsed: &ParsedChat,
+    raw_input_hash: &str,
     target_model: &str,
+    route_scope: Option<&str>,
+    failover_from: Option<Uuid>,
 ) -> DispatchOutcome {
     let ask = Ask {
         ctx,
@@ -280,19 +281,10 @@ async fn try_target(
         api_key_id: Some(key.id),
         key_monthly_budget_micros: key.monthly_budget_micros,
     };
-    let input_hash_bytes =
-        match serde_json::to_vec(&(target_model, &parsed.system, &parsed.messages, parsed.max_tokens)) {
-            Ok(b) => b,
-            Err(e) => {
-                return DispatchOutcome::Duplicate(openai_error(
-                    requests::refused(&state.kernel.db, &ask, ApiError::internal(e)).await,
-                ));
-            }
-        };
     let spec = Spec {
         resource: target_model,
         op: Operation::ModelGenerate,
-        input_hash: sha256_hex(input_hash_bytes),
+        input_hash: raw_input_hash.to_owned(),
         input_tokens: chat_tokens(
             parsed
                 .messages
@@ -301,6 +293,8 @@ async fn try_target(
                 .chain(parsed.system.as_deref()),
         ),
         max_tokens: parsed.max_tokens,
+        idempotency_scope: route_scope,
+        failover_from,
     };
     let max_tokens = parsed.max_tokens;
     let check =
@@ -311,7 +305,10 @@ async fn try_target(
             let retryable = matches!(e.code, Code::Unavailable | Code::Overloaded);
             let resp = openai_error(requests::refused(&state.kernel.db, &ask, e).await);
             return if retryable {
-                DispatchOutcome::Retry(resp)
+                DispatchOutcome::Retry {
+                    resp,
+                    released_req_id: None,
+                }
             } else {
                 DispatchOutcome::Duplicate(resp)
             };
@@ -349,17 +346,20 @@ async fn try_target(
                 pending.push_back(msg);
                 return DispatchOutcome::Ready { rx, pending, req_id };
             }
-            StreamMsg::Error { code } => {
+            StreamMsg::Error { code, no_charge } => {
                 let resp = openai_error(error_from_stream_code(code));
-                return if matches!(*code, "upstream_failed" | "overloaded" | "unavailable") {
-                    DispatchOutcome::Retry(resp)
+                return if *no_charge && matches!(*code, "upstream_failed" | "overloaded" | "unavailable") {
+                    DispatchOutcome::Retry {
+                        resp,
+                        released_req_id: Some(req_id),
+                    }
                 } else {
                     DispatchOutcome::Duplicate(resp)
                 };
             }
         }
     }
-    DispatchOutcome::Retry(openai_error(ApiError::new(Code::UpstreamFailed)))
+    DispatchOutcome::Duplicate(openai_error(ApiError::new(Code::UpstreamFailed)))
 }
 
 /// `POST /v1/chat/completions`: OpenAI-compatible chat completions (streaming SSE or JSON).
@@ -380,6 +380,13 @@ pub async fn chat_completions(
         Ok(p) => p,
         Err(e) => return openai_error(e),
     };
+    // Fingerprint the original request before input guardrails redact fields, so two distinct
+    // bodies that redact to the same placeholder still trigger 409 idempotency conflict.
+    let raw_input_hash =
+        match serde_json::to_vec(&(&parsed.model, &parsed.system, &parsed.messages, parsed.max_tokens)) {
+            Ok(b) => sha256_hex(b),
+            Err(e) => return openai_error(ApiError::internal(e)),
+        };
     if let Err(e) = evaluate_input(
         &state.kernel.db,
         ctx.id,
@@ -399,8 +406,14 @@ pub async fn chat_completions(
         Ok(p) => p,
         Err(e) => return openai_error(e),
     };
+    let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
+        Ok(p) => p,
+        Err(e) => return openai_error(e),
+    };
+    let route_scope = plan.route_id.as_deref().map(|r| format!("route:{r}"));
 
     let mut last_err: Option<Response> = None;
+    let mut failover_from: Option<Uuid> = None;
     for (idx, target_model) in plan.targets.iter().enumerate() {
         let attempt_ctx = if idx == 0 {
             ctx.clone()
@@ -411,8 +424,19 @@ pub async fn chat_completions(
                 client_ip: ctx.client_ip,
             }
         };
-        let hdrs = attempt_headers(&headers, idx);
-        match try_target(&state, &attempt_ctx, &key, &hdrs, &parsed, target_model).await {
+        match try_target(
+            &state,
+            &attempt_ctx,
+            &key,
+            &headers,
+            &parsed,
+            &raw_input_hash,
+            target_model,
+            route_scope.as_deref(),
+            failover_from,
+        )
+        .await
+        {
             DispatchOutcome::Ready {
                 mut rx,
                 mut pending,
@@ -420,17 +444,6 @@ pub async fn chat_completions(
             } => {
                 let cmpl_id = format!("chatcmpl-{}", req_id.simple());
                 let created = time::OffsetDateTime::now_utc().unix_timestamp();
-                let output_policies = if parsed.stream {
-                    match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
-                        Ok(p) => p,
-                        Err(e) => {
-                            paid::release(&state.kernel.db, req_id, e.code, e.code.as_str()).await;
-                            return openai_error(e);
-                        }
-                    }
-                } else {
-                    Vec::new()
-                };
 
                 if parsed.stream {
                     return stream_chat_response(StreamParams {
@@ -460,13 +473,22 @@ pub async fn chat_completions(
                     req_id,
                     cmpl_id,
                     created,
+                    &output_policies,
                     &mut rx,
                     &mut pending,
                 )
                 .await;
             }
             DispatchOutcome::Duplicate(resp) => return resp,
-            DispatchOutcome::Retry(resp) => last_err = Some(resp),
+            DispatchOutcome::Retry {
+                resp,
+                released_req_id,
+            } => {
+                if let Some(id) = released_req_id {
+                    failover_from = Some(id);
+                }
+                last_err = Some(resp);
+            }
         }
     }
     last_err.unwrap_or_else(|| openai_error(ApiError::new(Code::UpstreamFailed)))
@@ -482,6 +504,7 @@ async fn collect_json_response(
     req_id: Uuid,
     cmpl_id: String,
     created: i64,
+    output_policies: &[PolicySpec],
     rx: &mut mpsc::Receiver<StreamMsg>,
     pending: &mut VecDeque<StreamMsg>,
 ) -> Response {
@@ -498,7 +521,20 @@ async fn collect_json_response(
         };
         match msg {
             StreamMsg::Start(_) => {}
-            StreamMsg::Delta(text) => content.push_str(&text),
+            StreamMsg::Delta(text) => {
+                if !output_policies.is_empty()
+                    && content.len().saturating_add(text.len()) > MAX_BUFFERED_OUTPUT_BYTES
+                {
+                    return openai_error(
+                        ApiError::with_message(
+                            Code::ValidationFailed,
+                            "Response exceeded guardrail buffer limit.",
+                        )
+                        .field("guardrail"),
+                    );
+                }
+                content.push_str(&text);
+            }
             StreamMsg::Usage {
                 input_tokens: i,
                 output_tokens: o,
@@ -510,12 +546,13 @@ async fn collect_json_response(
             StreamMsg::Done {
                 finish_reason: fr, ..
             } => {
-                let checked = match evaluate_output(
+                let checked = match evaluate_output_with_policies(
                     &state.kernel.db,
                     req_id,
                     &key.app_id,
                     key.principal.id,
                     Some(key.id),
+                    output_policies,
                     &content,
                 )
                 .await
@@ -548,7 +585,7 @@ async fn collect_json_response(
                 attach_routing_headers(&mut resp, route_id, target_model);
                 return resp;
             }
-            StreamMsg::Error { code } => return openai_error(error_from_stream_code(code)),
+            StreamMsg::Error { code, .. } => return openai_error(error_from_stream_code(code)),
         }
     }
 }

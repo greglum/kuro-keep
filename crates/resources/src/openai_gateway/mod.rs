@@ -235,6 +235,8 @@ pub async fn embeddings(
         input_hash: sha256_hex(input_bytes),
         input_tokens: text_tokens(inputs.iter().map(String::as_str)),
         max_tokens: 0,
+        idempotency_scope: None,
+        failover_from: None,
     };
     let dims = parsed.dimensions;
     let (paid, _) = match paid::admit_with_optional_key(&state, &ask, &headers, spec, |m, _| {

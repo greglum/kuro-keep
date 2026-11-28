@@ -128,18 +128,17 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
   on the console.
 - Admission refuses new paid work when free disk is below `min_free_disk_bytes`; uploads reserve
   more ([RELEASES.md](RELEASES.md)).
-- Operator CLI: `middleware <command>` inside the host's middleware container. `app-ensure <app>
+- Operator CLI: `kurogate <command>` inside the host's gateway container. `app-ensure <app>
   <display_name> <public|protected> [--header-policy file.json]` creates or updates an app,
   `release-stage <app> <archive>` stages a local archive, `release-status <app>` reads the active
   release and `release_version`, and `release-activate <app> <release> --expected-version N`
   activates. Each calls the same function as the matching admin route, with no session and no
-  authorization check. Trust boundary: only root on the host can exec into the container, and the
-  remote paths to root go through SSM and IAM (Run Command through the `middleware-deployer` role,
-  limited to this instance and assumable only by the named admin principals, or a Session Manager
-  shell whose callers IAM sets outside this environment). Every action is audited with
-  `actor_principal` NULL and `"source": "cli"` in the detail, and staged releases record
-  `uploaded_by` NULL. `deploy/publish-frontend.sh` is the non-interactive release path that uses
-  it (docs/OPERATIONS.md).
+  authorization check. Trust boundary: only a privileged host administrator who can exec into the
+  container can invoke the CLI directly (for example via restricted remote shell or deployment
+  automation configured outside KuroGate). Every action is audited with `actor_principal` NULL and
+  `"source": "cli"` in the detail, and staged releases record `uploaded_by` NULL.
+  `deploy/publish-frontend.sh` is the non-interactive release path that uses it
+  ([OPERATIONS.md](OPERATIONS.md)).
 - Backup and restore: [OPERATIONS.md](OPERATIONS.md) and [RECOVERY.md](RECOVERY.md).
 
 ## HTTP routes

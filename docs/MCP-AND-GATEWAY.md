@@ -12,7 +12,7 @@ Issue a key under Console -> **Access -> API keys** with `model.generate` and/or
 
 ```bash
 curl https://app.example.test/v1/chat/completions \
-  -H "Authorization: Bearer kgk_your_prefix.your_secret" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "fixture-model",
@@ -69,12 +69,12 @@ Quick handshake and tool discovery:
 
 ```bash
 curl https://app.example.test/mcp \
-  -H "Authorization: Bearer kgk_your_prefix.your_secret" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-Prompt templates are exposed via `prompts/list` and `prompts/get`, and sanitized resource metadata (`kurogate://<kind>/<id>` and `kurogate://corpus/<resource>/<corpus>`) via `resources/list` and `resources/read`.
+Prompt templates are exposed via `prompts/list` and `prompts/get` (readable by any valid app-bound API key for enabled global or app-scoped prompts), and sanitized resource metadata (`kurogate://<kind>/<id>` and `kurogate://corpus/<resource>/<corpus>`) via `resources/list` and `resources/read`.
 
 ---
 

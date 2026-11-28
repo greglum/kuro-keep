@@ -107,6 +107,8 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         ),
         // Set from the resource's decide configuration at reservation.
         max_tokens: 0,
+        idempotency_scope: None,
+        failover_from: None,
     };
     let (paid, _) = paid::admit(state, ask, headers, spec, |_, _| Ok(())).await?;
     let ticket = match paid.ticket(&state.kernel.db, ask.ctx.id).await {

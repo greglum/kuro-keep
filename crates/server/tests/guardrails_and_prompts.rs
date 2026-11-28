@@ -1,272 +1,11 @@
 //! Full-stack integration tests for Guardrails Pipeline (PII redaction, block + rolling lockouts,
-//! streaming content_filter, dry-run evaluate) and Versioned Prompt Registry + Request key prefix.
+//! cross-chunk output redaction/blocking across OpenAI, App generate, and MCP) and Prompt Registry.
 
-#[allow(dead_code)]
-#[path = "../../fixtures/src/model.rs"]
-mod model_fixture;
-#[path = "../../fixtures/src/serve.rs"]
-mod serve;
+mod gp_support;
 
-use std::{net::SocketAddr, sync::Arc};
-
-use axum::{
-    Router,
-    body::{Body, to_bytes},
-    http::{Method, Request, StatusCode, header},
-    middleware::from_fn_with_state,
-};
-use kernel::{Kernel, config::Config, context::resolve_origin, sha256_hex};
+use axum::http::{Method, StatusCode};
+use gp_support::{CSRF, json_of, setup};
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions, types::Uuid};
-use tower::ServiceExt;
-
-const DEFAULT_DB: &str = "postgres://postgres:dev@127.0.0.1:55432/mw_guardrails_prompts";
-const CSRF: &str = "test-csrf-token";
-
-struct Harness {
-    db: PgPool,
-    router: Router,
-    rec: Arc<model_fixture::Recorder>,
-    mgmt_host: String,
-    app_id: String,
-    app_host: String,
-    op_cookie: String,
-    app_cookie: String,
-    model_id: String,
-    key_id: String,
-    token: String,
-}
-
-async fn setup() -> Harness {
-    let url = std::env::var("MW_TEST_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.into());
-    kernel::test_db::create_database(&url, false).await;
-    let db = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&url)
-        .await
-        .expect("db");
-    kernel::MIGRATOR.run(&db).await.expect("migrations");
-
-    let tag = &Uuid::new_v4().simple().to_string()[..10];
-    let dir = std::env::temp_dir().join(format!("kg-gp-test-{tag}"));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let secret = dir.join("control-url");
-    std::fs::write(&secret, &url).expect("secret");
-
-    let mgmt_host = format!("console-{tag}.localhost");
-    let app_id = format!("gpapp-{tag}");
-    let app_host = format!("{app_id}.localhost");
-
-    let mut cfg: Config = serde_json::from_value(json!({
-        "listen": "127.0.0.1:0",
-        "database_url": format!("file:{}", secret.display()),
-        "artifacts_dir": dir,
-        "staging_dir": dir,
-        "console_dir": dir,
-        "connection_secrets_dir": dir,
-        "dev_insecure_cookies": true,
-        "dev_fixture_providers": true,
-        "oidc": { "issuer": "http://localhost:9090", "client_id": "test" },
-        "origins": [
-            { "host": mgmt_host, "kind": "management", "public_url": format!("http://{mgmt_host}") },
-            { "host": app_host, "kind": "app", "app": app_id, "public_url": format!("http://{app_host}") }
-        ]
-    }))
-    .expect("config");
-    cfg.limits.min_free_disk_bytes = 1;
-    cfg.validate().expect("valid config");
-
-    let kernel = Kernel {
-        config: Arc::new(cfg),
-        db: db.clone(),
-    };
-    let access_routes = access::init(kernel.clone()).await.expect("access");
-    let resource_routes = resources::init(kernel.clone()).await.expect("resources");
-    let (releases_routes, _handle) = releases::init(kernel.clone()).await.expect("releases");
-    let router = Router::new()
-        .merge(access_routes)
-        .merge(resource_routes)
-        .merge(releases_routes.bounded)
-        .layer(from_fn_with_state(
-            access::ApiKeyAuthState::new(kernel.clone()),
-            access::api_key_layer,
-        ))
-        .layer(from_fn_with_state(kernel.clone(), access::session_layer))
-        .layer(from_fn_with_state(kernel.clone(), resolve_origin))
-        .with_state(kernel);
-
-    let (fixture_addr, rec) = model_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
-        .await
-        .expect("fixture");
-    let (op_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
-    for (id, is_op) in [(op_id, true), (user_id, false)] {
-        sqlx::query("INSERT INTO principals (id, issuer, subject, is_operator) VALUES ($1, 'http://localhost:9090', $2, $3)")
-            .bind(id).bind(format!("sub-{id}")).bind(is_op).execute(&db).await.expect("principal");
-    }
-    sqlx::query("INSERT INTO apps (id, display_name, enabled) VALUES ($1, $1, true)")
-        .bind(&app_id)
-        .execute(&db)
-        .await
-        .expect("app");
-    sqlx::query("INSERT INTO user_app_access (principal_id, app_id) VALUES ($1, $2)")
-        .bind(user_id)
-        .bind(&app_id)
-        .execute(&db)
-        .await
-        .expect("user_app_access");
-
-    let op_tok = format!("op-{tag}");
-    let app_tok = format!("app-{tag}");
-    sqlx::query("INSERT INTO sessions (id, token_hash, principal_id, kind, host, csrf_token, expires_at) VALUES ($1,$2,$3,'management',$4,$5,now() + interval '1 hour')")
-        .bind(Uuid::new_v4()).bind(sha256_hex(&op_tok)).bind(op_id).bind(&mgmt_host).bind(CSRF).execute(&db).await.expect("op sess");
-    sqlx::query("INSERT INTO sessions (id, token_hash, principal_id, kind, app_id, host, csrf_token, expires_at) VALUES ($1,$2,$3,'app',$4,$5,$6,now() + interval '1 hour')")
-        .bind(Uuid::new_v4()).bind(sha256_hex(&app_tok)).bind(user_id).bind(&app_id).bind(&app_host).bind(CSRF).execute(&db).await.expect("app sess");
-
-    let model_id = format!("gpt-gp-{tag}");
-    let mut h = Harness {
-        db,
-        router,
-        rec,
-        mgmt_host,
-        app_id: app_id.clone(),
-        app_host,
-        op_cookie: format!("mw_session={op_tok}"),
-        app_cookie: format!("mw_session={app_tok}"),
-        model_id: model_id.clone(),
-        key_id: String::new(),
-        token: String::new(),
-    };
-
-    let model_cfg = json!({
-        "provider": "http_fixture",
-        "endpoint": format!("http://{fixture_addr}"),
-        "generate": { "model": "fixture-gen" },
-        "pricing": { "input_micros_per_mtok": 1_000_000, "output_micros_per_mtok": 2_000_000 }
-    });
-    let (rs, rv) = h
-        .admin(
-            Method::POST,
-            "/api/v1/admin/resources",
-            json!({ "id": model_id, "kind": "model", "display_name": "GP Model", "config": model_cfg }),
-        )
-        .await;
-    assert_eq!(rs, StatusCode::OK, "resource: {rv}");
-
-    sqlx::query(
-        "INSERT INTO app_resource_grants (app_id, resource_id, operation) VALUES ($1,$2,'model.generate')",
-    )
-    .bind(&app_id)
-    .bind(&model_id)
-    .execute(&h.db)
-    .await
-    .expect("app grant");
-    sqlx::query("INSERT INTO user_resource_grants (principal_id, resource_id, operation) VALUES ($1,$2,'model.generate')")
-        .bind(user_id).bind(&model_id).execute(&h.db).await.expect("user grant");
-
-    let (bs, bv) = h
-        .admin(
-            Method::PUT,
-            &format!("/api/v1/admin/budgets/{app_id}"),
-            json!({ "token_limit": 100_000, "cost_limit_micros": 1_000_000, "max_concurrent": 4 }),
-        )
-        .await;
-    assert_eq!(bs, StatusCode::OK, "budget: {bv}");
-
-    let (ks, kv) = h
-        .admin(
-            Method::POST,
-            "/api/v1/admin/api-keys",
-            json!({ "name": "gp-key", "app_id": app_id, "principal_id": user_id }),
-        )
-        .await;
-    assert_eq!(ks, StatusCode::CREATED, "key: {kv}");
-    h.key_id = kv["id"].as_str().expect("id").to_owned();
-    h.token = kv["token"].as_str().expect("token").to_owned();
-    h
-}
-
-impl Harness {
-    async fn send(&self, req: Request<Body>) -> (StatusCode, Vec<u8>) {
-        let resp = self.router.clone().oneshot(req).await.expect("infallible");
-        let s = resp.status();
-        let bytes = to_bytes(resp.into_body(), 1 << 22).await.expect("body");
-        (s, bytes.to_vec())
-    }
-
-    fn req(
-        &self,
-        method: Method,
-        host: &str,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: Option<Value>,
-    ) -> Request<Body> {
-        let mut b = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, host)
-            .extension(axum::extract::ConnectInfo(SocketAddr::from((
-                [127, 0, 0, 1],
-                40000,
-            ))));
-        for (k, v) in headers {
-            b = b.header(*k, *v);
-        }
-        match body {
-            Some(v) => b
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(v.to_string())),
-            None => b.body(Body::empty()),
-        }
-        .expect("request")
-    }
-
-    async fn session_call(
-        &self,
-        host: &str,
-        cookie: &str,
-        method: Method,
-        path: &str,
-        body: Value,
-    ) -> (StatusCode, Value) {
-        let origin = format!("http://{host}");
-        let hdrs = [
-            ("cookie", cookie),
-            ("x-csrf-token", CSRF),
-            ("origin", origin.as_str()),
-        ];
-        let (s, bytes) = self
-            .send(self.req(method, host, path, &hdrs, (!body.is_null()).then_some(body)))
-            .await;
-        (s, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
-    }
-
-    async fn admin(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
-        self.session_call(&self.mgmt_host, &self.op_cookie, method, path, body)
-            .await
-    }
-
-    async fn app_api(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
-        self.session_call(&self.app_host, &self.app_cookie, method, path, body)
-            .await
-    }
-
-    async fn chat(&self, body: Value) -> (StatusCode, Vec<u8>) {
-        let auth = format!("Bearer {}", self.token);
-        self.send(self.req(
-            Method::POST,
-            &self.app_host,
-            "/v1/chat/completions",
-            &[("authorization", &auth)],
-            Some(body),
-        ))
-        .await
-    }
-}
-
-fn json_of(b: &[u8]) -> Value {
-    serde_json::from_slice(b).unwrap_or_else(|_| panic!("bad JSON: {}", String::from_utf8_lossy(b)))
-}
 
 #[tokio::test]
 async fn guardrails_and_prompts_end_to_end() {
@@ -374,12 +113,23 @@ async fn guardrails_and_prompts_end_to_end() {
         .await;
     assert_eq!(ok_after_clear, StatusCode::OK);
 
-    // 4. Output redact (non-streaming) and output block (SSE stream content_filter).
-    let (ors, _) = h.admin(Method::POST, "/api/v1/admin/guardrails", json!({
-        "id": "out-mask", "display_name": "Output Mask", "app_id": h.app_id,
-        "stage": "output", "action": "redact", "priority": 30,
-        "rules": [{ "kind": "regex", "name": "tag", "pattern": "SECRET-\\d+", "replacement": "[MASKED]" }]
-    })).await;
+    // 4. Output redact and block across chunk boundaries on OpenAI (JSON + SSE), App generate SSE, and MCP.
+    // Note: model_fixture emits one word per delta, so "4532 0151 1283 0366" spans 4 deltas and
+    // "FORBIDDEN SECRET" spans 2 deltas.
+    let (ors, _) = h
+        .admin(
+            Method::POST,
+            "/api/v1/admin/guardrails",
+            json!({
+                "id": "out-mask", "display_name": "Output Mask", "app_id": h.app_id,
+                "stage": "output", "action": "redact", "priority": 30,
+                "rules": [
+                    { "kind": "regex", "name": "tag", "pattern": "SECRET-\\d+", "replacement": "[MASKED]" },
+                    { "kind": "pii", "kinds": ["credit_card"] }
+                ]
+            }),
+        )
+        .await;
     assert_eq!(ors, StatusCode::CREATED);
     let (obs, _) = h
         .admin(
@@ -388,7 +138,7 @@ async fn guardrails_and_prompts_end_to_end() {
             json!({
                 "id": "out-block", "display_name": "Output Block", "app_id": h.app_id,
                 "stage": "output", "action": "block", "priority": 40,
-                "rules": [{ "kind": "regex", "name": "forbidden", "pattern": "FORBIDDEN_SECRET" }]
+                "rules": [{ "kind": "regex", "name": "forbidden", "pattern": "FORBIDDEN[ _]SECRET" }]
             }),
         )
         .await;
@@ -405,10 +155,33 @@ async fn guardrails_and_prompts_end_to_end() {
         "got {ntext}"
     );
 
+    // Cross-chunk PII redaction on OpenAI SSE (disable input PII first so raw digits reach fixture echo).
+    let (dps, _) = h
+        .admin(
+            Method::PATCH,
+            "/api/v1/admin/guardrails/pii-redact",
+            json!({ "enabled": false }),
+        )
+        .await;
+    assert_eq!(dps, StatusCode::OK);
+    let (rsse_s, rsse_b) = h
+        .chat(json!({
+            "model": h.model_id, "stream": true,
+            "messages": [{ "role": "user", "content": "Card 4532 0151 1283 0366 end" }]
+        }))
+        .await;
+    assert_eq!(rsse_s, StatusCode::OK);
+    let rsse = String::from_utf8(rsse_b).expect("utf8");
+    assert!(
+        rsse.contains("[REDACTED:CREDIT_CARD]") && !rsse.contains("4532") && !rsse.contains("0366"),
+        "cross-chunk OpenAI SSE redaction leaked raw digits: {rsse}"
+    );
+
+    // Cross-chunk block on OpenAI SSE emits zero prefix fragment before content_filter.
     let (ss, sb) = h
         .chat(json!({
             "model": h.model_id, "stream": true,
-            "messages": [{ "role": "user", "content": "Before FORBIDDEN_SECRET tail" }]
+            "messages": [{ "role": "user", "content": "Before FORBIDDEN SECRET tail" }]
         }))
         .await;
     assert_eq!(ss, StatusCode::OK);
@@ -417,7 +190,115 @@ async fn guardrails_and_prompts_end_to_end() {
         sse.contains("\"finish_reason\":\"content_filter\"") && sse.contains("data: [DONE]"),
         "sse: {sse}"
     );
-    assert!(!sse.contains("FORBIDDEN_SECRET"));
+    assert!(
+        !sse.contains("FORBIDDEN") && !sse.contains("SECRET"),
+        "leaked fragment: {sse}"
+    );
+
+    // Cross-chunk redaction and blocking on App /_mw/api/v1/models/{resource}/generate SSE.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix time")
+        .as_secs();
+    let app_origin = format!("http://{}", h.app_host);
+    let (ags, agb) = h
+        .send(h.req(
+            Method::POST,
+            &h.app_host,
+            &format!("/_mw/api/v1/models/{}/generate", h.model_id),
+            &[
+                ("cookie", &h.app_cookie),
+                ("x-csrf-token", CSRF),
+                ("origin", &app_origin),
+                ("idempotency-key", &format!("v1.{now}.appredact00000001")),
+            ],
+            Some(json!({
+                "messages": [{ "role": "user", "content": "Card 4532 0151 1283 0366 end" }],
+                "max_tokens": 64
+            })),
+        ))
+        .await;
+    assert_eq!(ags, StatusCode::OK);
+    let ag_sse = String::from_utf8(agb).expect("utf8");
+    assert!(
+        ag_sse.contains("[REDACTED:CREDIT_CARD]")
+            && !ag_sse.contains("4532")
+            && ag_sse.contains("event: done"),
+        "app generate cross-chunk redaction failed: {ag_sse}"
+    );
+
+    let (abs, abb) = h
+        .send(h.req(
+            Method::POST,
+            &h.app_host,
+            &format!("/_mw/api/v1/models/{}/generate", h.model_id),
+            &[
+                ("cookie", &h.app_cookie),
+                ("x-csrf-token", CSRF),
+                ("origin", &app_origin),
+                ("idempotency-key", &format!("v1.{now}.appblock000000002")),
+            ],
+            Some(json!({
+                "messages": [{ "role": "user", "content": "Before FORBIDDEN SECRET tail" }],
+                "max_tokens": 64
+            })),
+        ))
+        .await;
+    assert_eq!(abs, StatusCode::OK);
+    let ab_sse = String::from_utf8(abb).expect("utf8");
+    assert!(
+        ab_sse.contains("event: error") && ab_sse.contains("\"code\":\"content_filter\""),
+        "app generate cross-chunk block failed: {ab_sse}"
+    );
+    assert!(
+        !ab_sse.contains("FORBIDDEN") && !ab_sse.contains("SECRET"),
+        "app leaked fragment: {ab_sse}"
+    );
+
+    // Cross-chunk redaction and blocking on MCP model__* tool.
+    let auth = format!("Bearer {}", h.token);
+    let model_tool = format!("model__{}", h.model_id);
+    let (ms, mb) = h
+        .send(h.req(
+            Method::POST,
+            &h.app_host,
+            "/mcp",
+            &[("authorization", &auth)],
+            Some(json!({
+                "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                "params": { "name": model_tool, "arguments": { "prompt": "Card 4532 0151 1283 0366 end" } }
+            })),
+        ))
+        .await;
+    assert_eq!(ms, StatusCode::OK);
+    let mtxt = json_of(&mb)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        mtxt.contains("[REDACTED:CREDIT_CARD]") && !mtxt.contains("4532"),
+        "mcp redact: {mtxt}"
+    );
+
+    let (mbs, mbb) = h
+        .send(h.req(
+            Method::POST,
+            &h.app_host,
+            "/mcp",
+            &[("authorization", &auth)],
+            Some(json!({
+                "jsonrpc": "2.0", "id": 102, "method": "tools/call",
+                "params": { "name": model_tool, "arguments": { "prompt": "Before FORBIDDEN SECRET tail" } }
+            })),
+        ))
+        .await;
+    assert_eq!(mbs, StatusCode::OK);
+    let mbj = json_of(&mbb);
+    assert_eq!(mbj["result"]["isError"], true, "mcp block: {mbj}");
+    assert_eq!(
+        mbj["result"]["structuredContent"]["error"]["code"],
+        "content_filter"
+    );
 
     // 5. Prompt Registry CRUD (v1 -> v2), app runtime list/render, and gateway kurogate extension.
     let (ps, pv) = h.admin(Method::POST, "/api/v1/admin/prompts", json!({

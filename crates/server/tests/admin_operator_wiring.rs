@@ -288,3 +288,58 @@ async fn admin_routes_refuse_non_operators_except_publisher_release_routes() {
         wrong.join("\n")
     );
 }
+
+#[tokio::test]
+async fn legacy_migration_2014_checksum_upgrades_cleanly_while_tampering_fails() {
+    let url = std::env::var("MW_TEST_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.into());
+    let db = database(&url).await;
+
+    // Decode exact historical SHA-384 checksum of migration 2014 before its comment edit.
+    let hex_str =
+        "6e6849a57b0e6445225082824b6afc71fa4b53bba9a2717870e8d98da24367c205e319e5397fc648690bb7183656b48e";
+    let legacy_2014: Vec<u8> = (0..hex_str.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16).expect("hex byte"))
+        .collect();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 2014")
+        .bind(legacy_2014.as_slice())
+        .execute(&db)
+        .await
+        .expect("seed legacy checksum");
+
+    let mut conn = db.acquire().await.expect("conn");
+    kernel::reconcile_legacy_checksums(&mut conn, &kernel::MIGRATOR)
+        .await
+        .expect("reconcile legacy checksum");
+    kernel::MIGRATOR
+        .run(&mut *conn)
+        .await
+        .expect("migrator accepts reconciled 2014");
+
+    let tampered = vec![0xAAu8; 48];
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 2014")
+        .bind(tampered.as_slice())
+        .execute(&mut *conn)
+        .await
+        .expect("seed tampered checksum");
+    kernel::reconcile_legacy_checksums(&mut conn, &kernel::MIGRATOR)
+        .await
+        .expect("reconcile leaves tampered checksum alone");
+    assert!(
+        kernel::MIGRATOR.run(&mut *conn).await.is_err(),
+        "tampered checksum must fail validation"
+    );
+
+    let valid = kernel::MIGRATOR
+        .iter()
+        .find(|m| m.version == 2014)
+        .expect("2014")
+        .checksum
+        .as_ref()
+        .to_vec();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 2014")
+        .bind(valid.as_slice())
+        .execute(&mut *conn)
+        .await
+        .expect("restore checksum");
+}

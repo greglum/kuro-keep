@@ -163,6 +163,18 @@ pub fn resolve_variables(
     }
 }
 
+fn push_bounded(out: &mut String, written_chars: &mut usize, seg: &str, max_chars: usize) -> ApiResult<()> {
+    let seg_chars = seg.chars().count();
+    if written_chars.saturating_add(seg_chars) > max_chars {
+        return Err(ApiError::validation(format!(
+            "Rendered prompt exceeds {max_chars} characters."
+        )));
+    }
+    out.push_str(seg);
+    *written_chars += seg_chars;
+    Ok(())
+}
+
 pub fn render_template(
     template: &str,
     vars: &[PromptVariable],
@@ -170,19 +182,23 @@ pub fn render_template(
     max_chars: usize,
 ) -> ApiResult<String> {
     let var_map: HashMap<&str, &PromptVariable> = vars.iter().map(|v| (v.name.as_str(), v)).collect();
-    let mut out = String::with_capacity(template.len());
+    let mut out = String::with_capacity(template.len().min(max_chars.saturating_mul(4)));
+    let mut written_chars = 0usize;
     let mut cursor = 0usize;
 
     while cursor < template.len() {
         let rest = &template[cursor..];
         let Some(open) = rest.find("{{") else {
-            out.push_str(rest);
+            if rest.contains("}}") {
+                return Err(ApiError::validation("Unmatched '}}' in prompt template."));
+            }
+            push_bounded(&mut out, &mut written_chars, rest, max_chars)?;
             break;
         };
         if rest[..open].contains("}}") {
             return Err(ApiError::validation("Unmatched '}}' in prompt template."));
         }
-        out.push_str(&rest[..open]);
+        push_bounded(&mut out, &mut written_chars, &rest[..open], max_chars)?;
         let after = &rest[open + 2..];
         let Some(close) = after.find("}}") else {
             return Err(ApiError::validation("Unclosed '{{' in prompt template."));
@@ -192,10 +208,17 @@ pub fn render_template(
             return Err(ApiError::validation(format!("Invalid placeholder '{name}'.")));
         }
 
-        let val_str = match values.get(name) {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Bool(b)) => b.to_string(),
-            Some(Value::Number(n)) => n.to_string(),
+        let owned: String;
+        let val_str: &str = match values.get(name) {
+            Some(Value::String(s)) => s.as_str(),
+            Some(Value::Bool(b)) => {
+                owned = b.to_string();
+                &owned
+            }
+            Some(Value::Number(n)) => {
+                owned = n.to_string();
+                &owned
+            }
             Some(Value::Array(_)) | Some(Value::Object(_)) => {
                 return Err(ApiError::validation(format!(
                     "Prompt variable '{name}' must be a string, number, or boolean."
@@ -203,14 +226,14 @@ pub fn render_template(
                 .field(name));
             }
             None | Some(Value::Null) => match var_map.get(name) {
-                Some(def) if def.default.is_some() => def.default.clone().unwrap_or_default(),
+                Some(def) if def.default.is_some() => def.default.as_deref().unwrap_or_default(),
                 Some(def) if def.required => {
                     return Err(
                         ApiError::validation(format!("Missing required prompt variable '{name}'."))
                             .field(name),
                     );
                 }
-                Some(_) => String::new(),
+                Some(_) => "",
                 None => {
                     return Err(
                         ApiError::validation(format!("Missing value for prompt variable '{name}'."))
@@ -220,15 +243,10 @@ pub fn render_template(
             },
         };
 
-        out.push_str(&val_str);
+        push_bounded(&mut out, &mut written_chars, val_str, max_chars)?;
         cursor += open + 2 + close + 2;
     }
 
-    if out.chars().count() > max_chars {
-        return Err(ApiError::validation(format!(
-            "Rendered prompt exceeds {max_chars} characters."
-        )));
-    }
     Ok(out)
 }
 
@@ -293,5 +311,12 @@ mod tests {
         let mut big = Map::new();
         big.insert("name".into(), json!("abcdefgh"));
         assert!(render_template("Hi {{ name }}", &vars, &big, 5).is_err());
+
+        // Repeated substitutions and long literals fail before over-allocating.
+        let repeated = "{{ name }}".repeat(500);
+        let mut chunk = Map::new();
+        chunk.insert("name".into(), json!("x".repeat(500)));
+        assert!(render_template(&repeated, &vars, &chunk, 64).is_err());
+        assert!(render_template(&"a".repeat(128), &[], &Map::new(), 64).is_err());
     }
 }

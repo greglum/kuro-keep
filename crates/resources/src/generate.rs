@@ -30,6 +30,7 @@ use crate::{
     accounting::{chat_tokens, cost_micros, request_input_bound},
     capabilities::{self, ProviderOptions},
     config::ResourceConfig,
+    guardrails::{engine::EvalStage, runtime::load_policies, stream::guarded_app_sse},
     ledger::{self, Terminal},
     model::{GenerateRequest, Message, Native, ProviderEvent},
     paid::{self, Spec, Ticket},
@@ -67,6 +68,7 @@ pub(crate) enum StreamMsg {
     },
     Error {
         code: &'static str,
+        no_charge: bool,
     },
 }
 
@@ -92,6 +94,10 @@ pub async fn handler(
         api_key_id: None,
         key_monthly_budget_micros: None,
     };
+    let output_policies = match load_policies(&state.kernel.db, Some(&app.app_id), EvalStage::Output).await {
+        Ok(p) => p,
+        Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
+    };
     let (paid, parsed, admitted) = match admit(&state, &ask, &headers, &body).await {
         Ok(v) => v,
         Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
@@ -100,6 +106,7 @@ pub async fn handler(
         Ok(t) => t,
         Err(duplicate) => return *duplicate,
     };
+    let request_id = ticket.request_id;
     let model = match &admitted.config {
         ResourceConfig::Model(m) => m.generate.as_ref().map(|g| g.model.clone()).unwrap_or_default(),
         _ => String::new(),
@@ -115,7 +122,7 @@ pub async fn handler(
     };
     let (tx, rx) = mpsc::channel::<StreamMsg>(BUFFER);
     let start = json!({
-        "request_id": ticket.request_id,
+        "request_id": request_id,
         "model": model,
         "release": admitted.release,
         "resource_revision": ticket.revision,
@@ -123,18 +130,29 @@ pub async fn handler(
     state
         .tracker
         .spawn(own_stream(state.clone(), ticket, req, start, tx));
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|msg| (Ok::<_, Infallible>(to_sse(msg)), rx))
-    });
-    let mut resp = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response();
+    let mut resp = if output_policies.is_empty() {
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|msg| (Ok::<_, Infallible>(to_sse(msg)), rx))
+        });
+        Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+            .into_response()
+    } else {
+        guarded_app_sse(
+            rx,
+            state.kernel.db.clone(),
+            request_id,
+            app.app_id,
+            app.session.principal.id,
+            output_policies,
+        )
+    };
     resp.headers_mut()
         .insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
     resp
 }
 
-fn to_sse(msg: StreamMsg) -> Event {
+pub(crate) fn to_sse(msg: StreamMsg) -> Event {
     match msg {
         StreamMsg::Start(v) => event("start", v),
         StreamMsg::Delta(text) => event("delta", json!({ "text": text })),
@@ -152,7 +170,7 @@ fn to_sse(msg: StreamMsg) -> Event {
             }
             event("done", done)
         }
-        StreamMsg::Error { code } => event("error", json!({ "code": code })),
+        StreamMsg::Error { code, .. } => event("error", json!({ "code": code })),
     }
 }
 
@@ -191,6 +209,7 @@ async fn admit(
                 limits.model_max_output_tokens
             )));
     }
+    let raw_input_hash = sha256_hex(serde_json::to_vec(&parsed).map_err(ApiError::internal)?);
     crate::guardrails::runtime::evaluate_input(
         &state.kernel.db,
         ask.ctx.id,
@@ -204,7 +223,7 @@ async fn admit(
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelGenerate,
-        input_hash: sha256_hex(serde_json::to_vec(&parsed).map_err(ApiError::internal)?),
+        input_hash: raw_input_hash,
         input_tokens: chat_tokens(
             parsed
                 .messages
@@ -213,6 +232,8 @@ async fn admit(
                 .chain(parsed.system.as_deref()),
         ),
         max_tokens: parsed.max_tokens,
+        idempotency_scope: None,
+        failover_from: None,
     };
     let (options, max_tokens) = (parsed.provider_options.as_ref(), parsed.max_tokens);
     let check =
@@ -322,7 +343,15 @@ pub(crate) async fn own_stream(
                 },
             )
             .await;
-            let _ = send(&state, &tx, StreamMsg::Error { code: code.as_str() }).await;
+            let _ = send(
+                &state,
+                &tx,
+                StreamMsg::Error {
+                    code: code.as_str(),
+                    no_charge: true,
+                },
+            )
+            .await;
             return;
         }
     };
@@ -372,6 +401,7 @@ pub(crate) async fn own_stream(
             },
             other => StreamMsg::Error {
                 code: other.outcome(),
+                no_charge: matches!(terminal, Terminal::NoCharge),
             },
         };
         let _ = send(&state, &tx, last).await;

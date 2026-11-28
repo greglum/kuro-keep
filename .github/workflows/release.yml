@@ -3,7 +3,8 @@ name: Release OCI & Helm
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
   workflow_dispatch:
     inputs:
       push:
@@ -25,6 +26,42 @@ jobs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate release version alignment
+        run: |
+          cargo_ver=$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)
+          console_ver=$(node -p "require('./console/package.json').version")
+          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
+          app_ver=$(awk -F'"' '/^appVersion:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
+          echo "versions: cargo=$cargo_ver console=$console_ver chart=$chart_ver app=$app_ver ref=${GITHUB_REF_NAME}"
+          if ! [[ "$cargo_ver" == "$console_ver" && "$cargo_ver" == "$chart_ver" && "$cargo_ver" == "$app_ver" ]]; then
+            echo "Version mismatch across Cargo.toml, console/package.json, and Chart.yaml" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Tag ${GITHUB_REF_NAME} is not valid SemVer (vX.Y.Z)" >&2
+              exit 1
+            fi
+            tag_ver=${GITHUB_REF_NAME#v}
+            if [[ "$tag_ver" != "$cargo_ver" ]]; then
+              echo "Tag version $tag_ver does not match package version $cargo_ver" >&2
+              exit 1
+            fi
+          fi
+
+      - uses: azure/setup-helm@v4
+
+      - name: Lint, package, and render Helm chart
+        run: |
+          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
+          ver=${chart_ver}
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver=${GITHUB_REF_NAME#v}
+          fi
+          helm lint deploy/helm/kurogate
+          helm template kurogate deploy/helm/kurogate >/dev/null
+          helm package deploy/helm/kurogate --version "$ver" --app-version "$ver"
 
       - name: Compute image metadata inputs
         id: info
@@ -122,16 +159,12 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
-      - uses: azure/setup-helm@v4
-
-      - name: Package and publish Helm chart
+      - name: Publish Helm chart
         if: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.push) }}
         env:
           HELM_EXPERIMENTAL_OCI: "1"
           OWNER: ${{ steps.info.outputs.owner_lc }}
         run: |
           ver=${GITHUB_REF_NAME#v}
-          helm lint deploy/helm/kurogate
-          helm package deploy/helm/kurogate --version "$ver" --app-version "$ver"
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm push "kurogate-${ver}.tgz" "oci://ghcr.io/${OWNER}/charts"

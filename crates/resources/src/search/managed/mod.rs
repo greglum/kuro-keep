@@ -245,6 +245,7 @@ pub(super) async fn run(
         flat_cost_micros: Some(r.price),
         api_key_id: ask.api_key_id,
         key_monthly_budget_micros: ask.key_monthly_budget_micros,
+        failover_from: None,
     };
     let reserved = reserve(&mut tx, reservation, &state.kernel).await?;
     tx.commit().await?;

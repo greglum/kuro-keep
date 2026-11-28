@@ -185,6 +185,9 @@ pub struct Reserve<'a> {
     pub flat_cost_micros: Option<i64>,
     pub api_key_id: Option<Uuid>,
     pub key_monthly_budget_micros: Option<i64>,
+    /// Prior failed-no-charge request id in the same failover loop whose idempotency binding may
+    /// atomically transfer to `request_id` inside this reservation transaction.
+    pub failover_from: Option<Uuid>,
 }
 
 pub enum Reservation {
@@ -245,15 +248,38 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
                 "This key was used for a different request; send a new Idempotency-Key, or resend the original body unchanged.",
             ));
         }
-        let state: Option<String> =
-            sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1")
+        let state =
+            sqlx::query_scalar::<_, String>("SELECT state FROM paid_operations WHERE request_id = $1")
                 .bind(original)
                 .fetch_optional(&mut *conn)
-                .await?;
-        return Ok(Reservation::Duplicate {
-            request_id: original,
-            state: state.unwrap_or_else(|| "unknown".into()),
-        });
+                .await?
+                .unwrap_or_else(|| "unknown".into());
+        if r.failover_from == Some(original) && state == "released_no_charge" {
+            let moved = sqlx::query(
+                "UPDATE idempotency_keys
+                    SET request_id = $1
+                  WHERE app_id = $2 AND principal_id = $3 AND key_hash = $4 AND request_id = $5",
+            )
+            .bind(r.request_id)
+            .bind(r.app)
+            .bind(r.principal)
+            .bind(sha256_hex(&r.key.raw))
+            .bind(original)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+            if moved != 1 {
+                return Ok(Reservation::Duplicate {
+                    request_id: original,
+                    state,
+                });
+            }
+        } else {
+            return Ok(Reservation::Duplicate {
+                request_id: original,
+                state,
+            });
+        }
     }
 
     let est_cost = match (cost_limit, r.pricing) {

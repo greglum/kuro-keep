@@ -121,6 +121,10 @@ pub struct Spec<'a> {
     /// The request's input estimate (`accounting::chat_tokens` or `text_tokens`).
     pub input_tokens: i64,
     pub max_tokens: u32,
+    /// Optional stable scope (e.g. a model route alias) for idempotency hashing across failover targets.
+    pub idempotency_scope: Option<&'a str>,
+    /// Prior failed-no-charge request id whose idempotency row may transfer atomically to this attempt.
+    pub failover_from: Option<Uuid>,
 }
 
 /// The provider side of one paid admission, resolved before its transaction opens, so the
@@ -263,7 +267,10 @@ async fn reserve_with(
         (Operation::ModelDecide, None) => return Err(ApiError::new(Code::UnsupportedCapability)),
         _ => (spec.max_tokens, spec.input_tokens),
     };
-    let hash = request_hash(key, spec.op.as_str(), &spec.input_hash, spec.resource, revision);
+    let hash = match spec.idempotency_scope {
+        Some(scope) => request_hash(key, spec.op.as_str(), &spec.input_hash, scope, 0),
+        None => request_hash(key, spec.op.as_str(), &spec.input_hash, spec.resource, revision),
+    };
     let r = Reserve {
         request_id: ask.ctx.id,
         app: ask.app,
@@ -279,6 +286,7 @@ async fn reserve_with(
         flat_cost_micros: None,
         api_key_id: ask.api_key_id,
         key_monthly_budget_micros: ask.key_monthly_budget_micros,
+        failover_from: spec.failover_from,
     };
     Ok(match reserve(conn, r, &state.kernel).await? {
         Reservation::Duplicate { request_id, state } => Paid::Duplicate { request_id, state },

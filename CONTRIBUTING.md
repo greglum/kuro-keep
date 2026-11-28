@@ -39,4 +39,4 @@ bash deploy/host/tests/pull-update-probe.sh
 - Keep functions short and cohesive. Put source files under `crates/*/src/` according to behavior ownership (`docs/ARCHITECTURE.md`).
 - Document non-obvious invariants and update matching `docs/*.md` files in the same change.
 - Add or extend deterministic integration tests in `crates/*/tests/` using `crates/fixtures` rather than live paid APIs.
-- Porting patterns from SEMOSS? Follow `.claude/skills/semoss-feature-port/SKILL.md`: translate contracts and edge cases into clean Rust without copying Java OOP layers or string-based DSLs.
+- Keep new gateway features idiomatic to KuroGate: clean PostgreSQL schemas, typed kernel errors, fail-closed capability checks, and bounded resource usage.
