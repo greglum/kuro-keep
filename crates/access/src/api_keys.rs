@@ -181,13 +181,7 @@ pub(crate) async fn create(
     Body(body): Body<NewApiKey>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let (name, scopes, expires_at) = validate_create(&body)?;
-    let app_exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM apps WHERE id = $1)")
-        .bind(&body.app_id)
-        .fetch_one(&st.kernel.db)
-        .await?;
-    if !app_exists {
-        return Err(ApiError::new(Code::NotFound).fix("Choose an existing app_id."));
-    }
+    kernel::id::require_existing_app(&st.kernel.db, &body.app_id).await?;
     let principal_exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM principals WHERE id = $1)")
         .bind(body.principal_id)
         .fetch_one(&st.kernel.db)

@@ -113,7 +113,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                     cell: (r) =>
                       r.targets
                         .map((t) => (r.strategy === 'weighted' ? `${t.resource_id} (${t.weight})` : t.resource_id))
-                        .join(' -> '),
+                        .join(' → '),
                   },
                   {
                     label: 'Status',
@@ -168,7 +168,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
               <span>Route alias ID</span>
               <input
                 type="text"
-                maxLength={64}
+                maxLength={40}
                 placeholder="chat-prod"
                 value={id}
                 onInput={(e) => setId(e.currentTarget.value)}
@@ -230,7 +230,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                   <input
                     type="number"
                     min={1}
-                    max={10000}
+                    max={1000}
                     value={target.weight}
                     onInput={(e) => updateTarget(idx, { weight: e.currentTarget.value })}
                   />
@@ -248,7 +248,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                 )}
               </div>
             ))}
-            {targets.length < 16 && (
+            {targets.length < 10 && (
               <p>
                 <button
                   type="button"
@@ -261,9 +261,9 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
             )}
           </fieldset>
 
-          <label class="field">
+          <label class="check">
             <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.currentTarget.checked)} />
-            <span> Enable route immediately</span>
+            <span>Enable route immediately</span>
           </label>
           {!built.ok && id.trim() !== '' && <p class="small">{built.error}</p>}
           <div class="form-actions">

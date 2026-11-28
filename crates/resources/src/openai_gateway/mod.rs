@@ -132,10 +132,15 @@ pub async fn models(AxState(state): AxState<State>, _ctx: RequestCtx, key: ApiKe
                 {
                     Ok(routes) => {
                         for r in routes {
-                            if let Some(id) = r.get("id").and_then(|v| v.as_str())
-                                && seen.insert(id.to_owned())
-                            {
-                                data.push(r);
+                            if seen.insert(r.id.clone()) {
+                                data.push(json!({
+                                    "id": r.id,
+                                    "object": "model",
+                                    "created": r.created,
+                                    "owned_by": "kurogate-route",
+                                    "route_strategy": r.strategy,
+                                    "capabilities": ["model.generate"],
+                                }));
                             }
                         }
                     }

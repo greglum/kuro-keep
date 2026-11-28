@@ -1,4 +1,4 @@
-//! `middleware` binary: `serve`, `migrate` and operator commands.
+//! `kurogate` binary: `serve`, `migrate`, and operator commands.
 
 mod admission;
 mod cli;

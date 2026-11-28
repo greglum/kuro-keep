@@ -1,4 +1,4 @@
-# Middleware resources and accounting
+# KuroGate resources and accounting
 
 Part of [ARCHITECTURE.md](ARCHITECTURE.md).
 

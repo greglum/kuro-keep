@@ -2,7 +2,9 @@
 //! The migrations' `CHECK` constraints hold the same rule in SQL. The display names those
 //! records carry share one rule too ([`check_display_name`]).
 
-use crate::{ApiError, Code};
+use sqlx::PgPool;
+
+use crate::{ApiError, ApiResult, Code};
 
 /// The refusal text for an id that breaks the rule.
 pub const ID_RULE: &str = "id must match ^[a-z][a-z0-9-]{1,39}$";
@@ -42,6 +44,23 @@ pub fn is_valid_display_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.chars().count() <= MAX_DISPLAY_NAME_CHARS
         && !name.chars().any(char::is_control)
+}
+
+/// Validate `app_id` and confirm a matching row exists in `apps`.
+pub async fn require_existing_app(db: &PgPool, app_id: &str) -> ApiResult<()> {
+    if !is_valid_id(app_id) {
+        return Err(invalid_id().field("/app_id"));
+    }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM apps WHERE id = $1)")
+        .bind(app_id)
+        .fetch_one(db)
+        .await?;
+    if !exists {
+        return Err(ApiError::new(Code::NotFound)
+            .field("/app_id")
+            .fix("Choose an existing app_id."));
+    }
+    Ok(())
 }
 
 /// `Ok` for a valid display name, else a refusal pointing at the body's `/display_name`.

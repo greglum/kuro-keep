@@ -4,6 +4,7 @@
 
 use std::{
     collections::HashMap,
+    hash::Hash,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Mutex,
     time::Instant,
@@ -13,10 +14,80 @@ use kernel::{ApiError, ApiResult, Code, context::RequestCtx};
 
 const MAX_CLIENTS: usize = 10_000;
 
+#[derive(Clone, Copy)]
+struct Bucket {
+    tokens: f64,
+    cap: f64,
+    refill_per_sec: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn refilled(&self, now: Instant) -> f64 {
+        (self.tokens + now.duration_since(self.at).as_secs_f64() * self.refill_per_sec).min(self.cap)
+    }
+}
+
+/// Bounded in-memory per-key token buckets with refilled-first, then least-recently-seen eviction.
+pub(crate) struct TokenBuckets<K> {
+    max_entries: usize,
+    map: Mutex<HashMap<K, Bucket>>,
+}
+
+impl<K: Eq + Hash + Copy> TokenBuckets<K> {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            map: Mutex::default(),
+        }
+    }
+
+    /// Take one token under `(cap, refill_per_sec)` at `now`, returning `Err(retry_after_secs)` when empty.
+    pub(crate) fn take(&self, key: K, cap: f64, refill_per_sec: f64, now: Instant) -> Result<(), u64> {
+        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= self.max_entries && !map.contains_key(&key) {
+            map.retain(|_, b| b.refilled(now) < b.cap);
+            if map.len() >= self.max_entries
+                && let Some(oldest) = map.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k)
+            {
+                map.remove(&oldest);
+            }
+        }
+        match map.get_mut(&key) {
+            Some(b) => {
+                b.cap = cap;
+                b.refill_per_sec = refill_per_sec;
+                b.tokens = b.refilled(now);
+                b.at = now;
+                if b.tokens >= 1.0 {
+                    b.tokens -= 1.0;
+                    Ok(())
+                } else if refill_per_sec > 0.0 {
+                    Err(((1.0 - b.tokens) / refill_per_sec).ceil().max(1.0) as u64)
+                } else {
+                    Err(1)
+                }
+            }
+            None => {
+                map.insert(
+                    key,
+                    Bucket {
+                        tokens: cap - 1.0,
+                        cap,
+                        refill_per_sec,
+                        at: now,
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(crate) struct RateLimiter {
     burst: f64,
     refill_per_sec: f64,
-    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+    buckets: TokenBuckets<IpAddr>,
 }
 
 /// All sign-in routes: a burst of 10, then one per second.
@@ -41,12 +112,8 @@ impl RateLimiter {
         Self {
             burst,
             refill_per_sec,
-            buckets: Mutex::default(),
+            buckets: TokenBuckets::new(MAX_CLIENTS),
         }
-    }
-
-    fn refilled(&self, tokens: f64, at: Instant, now: Instant) -> f64 {
-        (tokens + now.duration_since(at).as_secs_f64() * self.refill_per_sec).min(self.burst)
     }
 
     /// Take one token for this client, or refuse with `overloaded`. Requests without a known
@@ -63,38 +130,10 @@ impl RateLimiter {
         }
     }
 
-    /// The bucket logic for one client key at `now`.
-    ///
-    /// A full map first forgets clients whose bucket has refilled (they hold no state worth
-    /// keeping), then, if still full, the least recently seen client. Newcomers are never refused
-    /// for lack of room, so filling the map cannot lock an operator out of sign-in. The cost: a
-    /// flood from many addresses can reset other clients' buckets early.
     fn take(&self, ip: IpAddr, now: Instant) -> bool {
-        let mut map = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
-        if map.len() >= MAX_CLIENTS && !map.contains_key(&ip) {
-            map.retain(|_, (t, at)| self.refilled(*t, *at, now) < self.burst);
-            if map.len() >= MAX_CLIENTS
-                && let Some(oldest) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k)
-            {
-                map.remove(&oldest);
-            }
-        }
-        match map.get_mut(&ip) {
-            Some((tokens, at)) => {
-                *tokens = self.refilled(*tokens, *at, now);
-                *at = now;
-                if *tokens >= 1.0 {
-                    *tokens -= 1.0;
-                    true
-                } else {
-                    false
-                }
-            }
-            None => {
-                map.insert(ip, (self.burst - 1.0, now));
-                true
-            }
-        }
+        self.buckets
+            .take(ip, self.burst, self.refill_per_sec, now)
+            .is_ok()
     }
 }
 
@@ -121,7 +160,7 @@ mod tests {
             "a newcomer gets in while the map is full"
         );
         assert!(!limiter.take(operator, later), "and keeps its own bucket");
-        let map = limiter.buckets.lock().expect("lock");
+        let map = limiter.buckets.map.lock().expect("lock");
         assert_eq!(map.len(), MAX_CLIENTS);
         assert!(!map.contains_key(&oldest), "the least recently seen client went");
     }

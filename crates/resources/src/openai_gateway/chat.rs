@@ -38,7 +38,7 @@ use crate::{
     },
     model::{GenerateRequest, Message, Role},
     paid::{self, Spec},
-    prompts::runtime::{RenderedPrompt, load_and_render, parse_prompt_header},
+    prompts::runtime::{RenderedPrompt, load_and_render},
     requests::{self, Ask},
     routing,
     state::State,
@@ -131,6 +131,28 @@ struct ParsedChat {
     max_tokens: u32,
     stream: bool,
     include_usage: bool,
+}
+
+/// Parse optional `x-kurogate-prompt: <id>[@<version>]` gateway header.
+fn parse_prompt_header(headers: &HeaderMap) -> ApiResult<Option<(String, Option<i32>)>> {
+    let Some(raw) = headers.get("x-kurogate-prompt") else {
+        return Ok(None);
+    };
+    let s = raw
+        .to_str()
+        .map_err(|_| ApiError::validation("x-kurogate-prompt must be ASCII.").field("x-kurogate-prompt"))?
+        .trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if let Some((id, ver)) = s.split_once('@') {
+        let parsed_ver: i32 = ver.parse().map_err(|_| {
+            ApiError::validation("Invalid version in x-kurogate-prompt.").field("x-kurogate-prompt")
+        })?;
+        Ok(Some((id.to_owned(), Some(parsed_ver))))
+    } else {
+        Ok(Some((s.to_owned(), None)))
+    }
 }
 
 async fn resolve_prompt(

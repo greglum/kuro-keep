@@ -1,10 +1,6 @@
-//! Virtual API key bearer verification, origin binding, and per-key RPM rate limiting for `/v1/*`.
+//! Virtual API key bearer verification, origin binding, and per-key RPM rate limiting for `/v1/*` and `/mcp`.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     Json,
@@ -26,74 +22,28 @@ use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::session::constant_time_eq;
+use crate::{ratelimit::TokenBuckets, session::constant_time_eq};
 
 const MAX_KEY_BUCKETS: usize = 10_000;
 
-#[derive(Clone, Copy)]
-struct RpmBucket {
-    tokens: f64,
-    cap: f64,
-    at: Instant,
-}
-
-type BucketMap = HashMap<Uuid, RpmBucket>;
-
-/// Shared state for `/v1/*` API key verification and per-key RPM limiting.
+/// Shared state for `/v1/*` and `/mcp` API key verification and per-key RPM limiting.
 #[derive(Clone)]
 pub struct ApiKeyAuthState {
     kernel: Kernel,
-    buckets: Arc<Mutex<BucketMap>>,
+    buckets: Arc<TokenBuckets<Uuid>>,
 }
 
 impl ApiKeyAuthState {
     pub fn new(kernel: Kernel) -> Self {
         Self {
             kernel,
-            buckets: Arc::default(),
+            buckets: Arc::new(TokenBuckets::new(MAX_KEY_BUCKETS)),
         }
     }
 
     fn take_rpm(&self, key_id: Uuid, rpm: i32, now: Instant) -> Result<(), u64> {
         let cap = f64::from(rpm.max(1));
-        let refill_per_sec = cap / 60.0;
-        let mut map = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
-        if map.len() >= MAX_KEY_BUCKETS && !map.contains_key(&key_id) {
-            map.retain(|_, b| {
-                let rate = b.cap / 60.0;
-                (b.tokens + now.duration_since(b.at).as_secs_f64() * rate).min(b.cap) < b.cap
-            });
-            if map.len() >= MAX_KEY_BUCKETS
-                && let Some(oldest) = map.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k)
-            {
-                map.remove(&oldest);
-            }
-        }
-        match map.get_mut(&key_id) {
-            Some(b) => {
-                b.cap = cap;
-                b.tokens = (b.tokens + now.duration_since(b.at).as_secs_f64() * refill_per_sec).min(cap);
-                b.at = now;
-                if b.tokens >= 1.0 {
-                    b.tokens -= 1.0;
-                    Ok(())
-                } else {
-                    let wait = ((1.0 - b.tokens) / refill_per_sec).ceil().max(1.0);
-                    Err(wait as u64)
-                }
-            }
-            None => {
-                map.insert(
-                    key_id,
-                    RpmBucket {
-                        tokens: cap - 1.0,
-                        cap,
-                        at: now,
-                    },
-                );
-                Ok(())
-            }
-        }
+        self.buckets.take(key_id, cap, cap / 60.0, now)
     }
 }
 

@@ -169,7 +169,7 @@ function AppDetail({ me, appId }: { me: Me; appId: string }) {
   return (
     <Page
       title={a?.display_name ?? appId}
-      back={{ href: href(me.is_operator ? 'apps' : 'apps'), label: me.is_operator ? 'Apps' : 'Your apps' }}
+      back={{ href: href('apps'), label: me.is_operator ? 'Apps' : 'Your apps' }}
       intro={
         a ? (
           <p>

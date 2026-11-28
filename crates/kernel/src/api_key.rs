@@ -1,4 +1,4 @@
-//! Virtual API key context attached by `access::api_key_layer` for `/v1/*` gateway routes.
+//! Virtual API key context attached by `access::api_key_layer` for `/v1/*` and `/mcp` routes.
 
 use axum::{extract::FromRequestParts, http::request::Parts};
 

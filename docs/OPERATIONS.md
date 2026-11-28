@@ -102,8 +102,8 @@ After each successful run `promote.sh` tags the current digest `keep-current-<di
 previous one `keep-prev-<digest12>`, and removes older `keep-current-`/`keep-prev-` tags. So the
 two digests a host can be asked to run always survive the lifecycle, however many images are
 published in between, and a replacement host can pull them cold by digest. To protect another
-image (for a longer rollback), add a `keep-<reason>` tag by hand. Proof of a cold pull after
-retention is a pending check (#832).
+image (for a longer rollback), add a `keep-<reason>` tag by hand. Verify cold pulls after
+retention runs as part of host maintenance.
 
 ## Frontend releases
 

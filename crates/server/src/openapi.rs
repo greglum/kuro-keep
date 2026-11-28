@@ -34,7 +34,7 @@ fn info(title: &str) -> openapi::Info {
         .title(title)
         .version(env!("CARGO_PKG_VERSION"))
         .description(Some(
-            "Generated from the middleware's route annotations. Errors share one body: \
+            "Generated from KuroGate's route annotations. Errors share one body: \
              {error: {code, message, request_id, field?, fix?}}.",
         ))
         .build()

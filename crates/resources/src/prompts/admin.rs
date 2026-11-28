@@ -187,18 +187,7 @@ pub async fn create(
         b.default_max_tokens,
     )?;
     if let Some(app_id) = &b.app_id {
-        if !is_valid_id(app_id) {
-            return Err(invalid_id().field("/app_id"));
-        }
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM apps WHERE id = $1)")
-            .bind(app_id)
-            .fetch_one(&state.kernel.db)
-            .await?;
-        if !exists {
-            return Err(ApiError::new(Code::NotFound)
-                .field("/app_id")
-                .fix("Choose an existing app_id."));
-        }
+        kernel::id::require_existing_app(&state.kernel.db, app_id).await?;
     }
 
     let vars_json = serde_json::to_value(&vars).map_err(ApiError::internal)?;

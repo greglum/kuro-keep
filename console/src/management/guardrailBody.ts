@@ -2,6 +2,7 @@
  * Validation, request builders, and summaries for guardrail policies.
  */
 import type { GuardrailAction, GuardrailRule, GuardrailStage, PiiKind } from '../lib/types.ts';
+import { hasControlChar, ID_RULE_TEXT, VALID_ID } from '../lib/validate.ts';
 
 export interface GuardrailDraft {
   id: string;
@@ -22,16 +23,6 @@ export interface GuardrailDraft {
   lockMessage: string;
 }
 
-const VALID_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-
-function hasControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const c = value.charCodeAt(i);
-    if (c <= 0x1f || c === 0x7f) return true;
-  }
-  return false;
-}
-
 function positiveInt(text: string, label: string, max: number): number | string {
   if (!/^\d+$/.test(text.trim())) return `${label} must be a whole number from 1 to ${max}.`;
   const n = Number(text.trim());
@@ -44,7 +35,7 @@ export function buildGuardrailBody(
 ): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
   const id = draft.id.trim();
   if (!VALID_ID.test(id)) {
-    return { ok: false, error: 'ID must start with a-z or 0-9 and use 1 to 64 lowercase letters, digits, _ or -.' };
+    return { ok: false, error: ID_RULE_TEXT };
   }
   const name = draft.display_name.trim();
   if (!name || name.length > 80 || hasControlChar(name)) {

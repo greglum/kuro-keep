@@ -71,7 +71,7 @@ be read is `503 unavailable`.
 score}], usage, request_id}`) and its `vector.search` grants, on pgvector resources only. It runs
 the same code as `search.query`, and `filters.documents` takes the filter language's caps (at most
 64 ids of at most 256 characters each). A store resource answers it with
-`422 unsupported_capability`. A request first sent before round 5a and retried after it with the
+`422 unsupported_capability`. A legacy `vector.search` request retried across the migration with the
 same `Idempotency-Key` answers `409 idempotency_conflict`; retry it with a new key. Migration
 `2005_search_query.sql` added a `search.query` grant beside every `vector.search` grant made
 before it; later grants are separate.

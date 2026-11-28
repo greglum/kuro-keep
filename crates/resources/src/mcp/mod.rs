@@ -15,13 +15,11 @@ use axum::{
 use kernel::{ApiError, ApiResult, api_key::ApiKeyAuth, context::RequestCtx, id::is_valid_id};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sqlx::types::Json as SqlJson;
 use tools::RpcErr;
 
 use crate::{
     app_api::{decode_revision, granted_resources},
-    prompts::{self, template::PromptVariable},
-    search,
+    prompts, search,
     state::State,
 };
 
@@ -36,14 +34,6 @@ struct RpcRequest {
     method: String,
     #[serde(default)]
     params: Value,
-}
-
-#[derive(sqlx::FromRow)]
-struct PromptListRow {
-    id: String,
-    display_name: String,
-    description: String,
-    variables: SqlJson<Vec<PromptVariable>>,
 }
 
 fn rpc_ok(id: Value, result: Value) -> Response {
@@ -178,16 +168,7 @@ pub async fn handle(
 }
 
 async fn list_prompts(state: &State, app_id: &str) -> ApiResult<Vec<Value>> {
-    let rows: Vec<PromptListRow> = sqlx::query_as(
-        "SELECT p.id, p.display_name, p.description, r.variables
-           FROM prompts p
-           JOIN prompt_revisions r ON r.prompt_id = p.id AND r.version = p.current_version
-          WHERE p.enabled AND (p.app_id IS NULL OR p.app_id = $1)
-          ORDER BY p.id ASC",
-    )
-    .bind(app_id)
-    .fetch_all(&state.kernel.db)
-    .await?;
+    let rows = prompts::runtime::list_enabled_prompts(&state.kernel.db, app_id, None).await?;
 
     Ok(rows
         .into_iter()

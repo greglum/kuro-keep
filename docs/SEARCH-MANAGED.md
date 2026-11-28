@@ -1,8 +1,8 @@
 # Managed search connections
 
-Round 5c (#883) added Azure AI Search, Amazon Bedrock Knowledge Bases and Vertex AI Search to
-`search.query`. The service receives the query text and ranks its own index. The middleware
-checks app, user, corpus and document grants, builds filters, and checks returned visibility.
+Azure AI Search, Amazon Bedrock Knowledge Bases, and Vertex AI Search integrate with
+`search.query`. The service receives the query text and ranks its own index. KuroGate
+checks app, user, corpus, and document grants, builds filters, and checks returned visibility.
 It does not call a separate embedding resource. These adapters retrieve text, not generated answers.
 
 These adapters have fixture-server and local database coverage only. No paid service query or hosted

@@ -1,4 +1,4 @@
-# Middleware releases
+# KuroGate releases
 
 Part of [ARCHITECTURE.md](ARCHITECTURE.md).
 

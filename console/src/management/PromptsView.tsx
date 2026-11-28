@@ -2,9 +2,10 @@
  * Resources -> Prompts: versioned prompt templates, immutable revisions, and variable render preview.
  */
 import type { JSX } from 'preact';
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { useAction, useLoad, type ActionState } from '../lib/hooks.ts';
+import { asApiError } from '../lib/loadState.ts';
 import type { App, PromptDetail, PromptRenderResult, PromptSummary } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
@@ -23,6 +24,11 @@ function detectAllVars(system: string, user: string): string[] {
 
 export function PromptsView({ nav }: { nav: JSX.Element }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  const renderSeqRef = useRef(0);
+  const renderAbortRef = useRef<AbortController | null>(null);
+  const [renderState, setRenderState] = useState<ActionState<PromptRenderResult>>({ status: 'idle' });
+  useEffect(() => () => renderAbortRef.current?.abort(), []);
   const [id, setId] = useState('');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -82,6 +88,44 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
     default_max_tokens: revMaxTokens,
   });
 
+  const runRender = async (pid: string) => {
+    if (renderAbortRef.current) return;
+    const ctrl = new AbortController();
+    renderAbortRef.current = ctrl;
+    const seq = ++renderSeqRef.current;
+    setRenderState({ status: 'pending' });
+    try {
+      const r = await request<PromptRenderResult>(`/admin/prompts/${encodeURIComponent(pid)}/render`, {
+        method: 'POST',
+        signal: ctrl.signal,
+        body: {
+          version: renderVer.trim() ? Number(renderVer.trim()) : null,
+          variables: renderVars,
+        },
+      });
+      if (ctrl.signal.aborted || selectedIdRef.current !== pid || renderSeqRef.current !== seq) return;
+      setRendered(r.data);
+      setRenderState({ status: 'ok', data: r.data, requestId: r.requestId });
+    } catch (err) {
+      if (ctrl.signal.aborted || selectedIdRef.current !== pid || renderSeqRef.current !== seq) return;
+      setRenderState({ status: 'error', error: asApiError(err) });
+    } finally {
+      if (renderAbortRef.current === ctrl) renderAbortRef.current = null;
+    }
+  };
+
+  const selectPrompt = (nextId: string | null) => {
+    renderAbortRef.current?.abort();
+    renderAbortRef.current = null;
+    selectedIdRef.current = nextId;
+    renderSeqRef.current += 1;
+    setSelectedId(nextId);
+    setRendered(null);
+    setRenderVer('');
+    setRenderVars({});
+    setRenderState({ status: 'idle' });
+  };
+
   const [createState, createPrompt, resetCreate] = useAction(
     (body: Record<string, unknown>) =>
       request<PromptDetail>('/admin/prompts', { method: 'POST', body }).then((r) => {
@@ -91,7 +135,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
         setTags('');
         setSysTpl('');
         setUsrTpl('');
-        setSelectedId(r.data.id);
+        selectPrompt(r.data.id);
         return r;
       }),
     reloadList,
@@ -112,24 +156,10 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
   const [deleteState, deletePrompt] = useAction(
     (pid: string) =>
       request(`/admin/prompts/${encodeURIComponent(pid)}`, { method: 'DELETE' }).then((r) => {
-        if (selectedId === pid) setSelectedId(null);
+        if (selectedIdRef.current === pid) selectPrompt(null);
         return r;
       }),
     reloadList,
-  );
-  const [renderState, runRender] = useAction(
-    (pid: string) =>
-      request<PromptRenderResult>(`/admin/prompts/${encodeURIComponent(pid)}/render`, {
-        method: 'POST',
-        body: {
-          version: renderVer.trim() ? Number(renderVer.trim()) : null,
-          variables: renderVars,
-        },
-      }).then((r) => {
-        setRendered(r.data);
-        return r;
-      }),
-    () => {},
   );
 
   const detectedCreateVars = detectAllVars(sysTpl, usrTpl);
@@ -190,11 +220,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                         <button
                           type="button"
                           class="button button-small"
-                          onClick={() => {
-                            setSelectedId(p.id);
-                            setRendered(null);
-                            setRenderVer('');
-                          }}
+                          onClick={() => selectPrompt(p.id)}
                         >
                           Inspect / Edit
                         </button>
@@ -272,7 +298,6 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                     </div>
                   </form>
 
-                  <hr />
                   <form
                     class="form"
                     onSubmit={(e) => {
@@ -310,12 +335,26 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                     </div>
                   </form>
                   {rendered && (
-                    <div class="panel">
+                    <div class="group">
                       <p class="small">
                         Rendered version <code>v{rendered.version}</code>
                       </p>
-                      {rendered.system && <pre>System: {rendered.system}</pre>}
-                      {rendered.user && <pre>User: {rendered.user}</pre>}
+                      {rendered.system && (
+                        <dl class="kv">
+                          <dt>System</dt>
+                          <dd>
+                            <pre class="code-block">{rendered.system}</pre>
+                          </dd>
+                        </dl>
+                      )}
+                      {rendered.user && (
+                        <dl class="kv">
+                          <dt>User</dt>
+                          <dd>
+                            <pre class="code-block">{rendered.user}</pre>
+                          </dd>
+                        </dl>
+                      )}
                     </div>
                   )}
 
@@ -339,7 +378,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
       <details class="disclosure">
         <summary>Create prompt</summary>
         <form
-          class="form panel"
+          class="form"
           onSubmit={(e) => {
             e.preventDefault();
             if (builtCreate.ok) void createPrompt(builtCreate.body);
@@ -410,7 +449,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
           {detectedCreateVars.length > 0 && (
             <p class="small">Detected variables: {detectedCreateVars.join(', ')}</p>
           )}
-          {!builtCreate.ok && <p class="small">{builtCreate.error}</p>}
+          {!builtCreate.ok && (id.trim() !== '' || name.trim() !== '') && <p class="small">{builtCreate.error}</p>}
           <ActionStatus state={createState} pending="Creating prompt" />
           <div class="form-actions">
             <SubmitButton busy={createState.status === 'pending'} disabled={!builtCreate.ok}>

@@ -2,8 +2,7 @@
  * Validation and request-body builder for model routing aliases.
  */
 import type { RouteStrategy, RouteTarget } from '../lib/types.ts';
-
-const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+import { hasControlChar, ID_RULE_TEXT, MAX_ROUTE_TARGETS, MAX_ROUTE_WEIGHT, VALID_ID } from '../lib/validate.ts';
 
 export interface TargetDraft {
   resource_id: string;
@@ -19,37 +18,26 @@ export interface RouteDraft {
   enabled: boolean;
 }
 
-function hasControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
-
 export function buildRouteBody(
   draft: RouteDraft,
 ): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
   const id = draft.id.trim();
-  if (!ID_RE.test(id)) {
-    return {
-      ok: false,
-      error: 'ID must start with lowercase alphanumeric and use lowercase letters, digits, hyphens, or underscores.',
-    };
+  if (!VALID_ID.test(id)) {
+    return { ok: false, error: ID_RULE_TEXT };
   }
   const displayName = draft.display_name.trim();
   if (!displayName || displayName.length > 80 || hasControlChar(displayName)) {
     return { ok: false, error: 'Display name must be 1 to 80 characters with no control characters.' };
   }
-  if (draft.targets.length === 0 || draft.targets.length > 16) {
-    return { ok: false, error: 'Add 1 to 16 model targets.' };
+  if (draft.targets.length === 0 || draft.targets.length > MAX_ROUTE_TARGETS) {
+    return { ok: false, error: `Add 1 to ${MAX_ROUTE_TARGETS} model targets.` };
   }
 
   const seen = new Set<string>();
   const targets: RouteTarget[] = [];
   for (const row of draft.targets) {
     const resourceId = row.resource_id.trim();
-    if (!ID_RE.test(resourceId)) {
+    if (!VALID_ID.test(resourceId)) {
       return { ok: false, error: `Invalid target model ID: ${row.resource_id}` };
     }
     if (seen.has(resourceId)) {
@@ -59,8 +47,13 @@ export function buildRouteBody(
 
     const wRaw = row.weight.trim();
     const weight = wRaw === '' ? 100 : Number(wRaw);
-    if (!/^\d+$/.test(wRaw === '' ? '100' : wRaw) || !Number.isSafeInteger(weight) || weight < 1 || weight > 10000) {
-      return { ok: false, error: `Weight for ${resourceId} must be an integer from 1 to 10000.` };
+    if (
+      !/^\d+$/.test(wRaw === '' ? '100' : wRaw) ||
+      !Number.isSafeInteger(weight) ||
+      weight < 1 ||
+      weight > MAX_ROUTE_WEIGHT
+    ) {
+      return { ok: false, error: `Weight for ${resourceId} must be an integer from 1 to ${MAX_ROUTE_WEIGHT}.` };
     }
     targets.push({ resource_id: resourceId, weight });
   }

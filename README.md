@@ -1,14 +1,14 @@
 # KuroGate
 
-KuroGate is a Safe Rust middleware and AI/data gateway with an integrated Preact operator console. It unifies OIDC authentication, capability-based authorization, microdollar budget accounting, read-only SQL brokering, vector and managed search adapters, multi-provider LLM adapters, and immutable static frontend releases in one self-contained runtime.
+KuroGate is a Safe Rust AI and data gateway with an integrated Preact operator console. It combines OIDC sign-in, capability-based authorization, microdollar budget accounting, read-only SQL brokering, vector and managed search adapters, multi-provider LLM adapters, a Streamable HTTP MCP server, and immutable static frontend releases.
 
 ## Core capabilities
 
-- **Capability-based access control (`crates/kernel`, `crates/access`)**: OIDC sign-in with PKCE and encrypted sessions, CSRF protection, per-app and per-user grants, and fail-closed `authorize` checks on every route and resource call.
-- **LLM & data gateway (`crates/resources`)**: OpenAI-compatible `/v1/models`, `/v1/chat/completions` (JSON + SSE streaming), and `/v1/embeddings` backed by virtual `kgk_...` API keys, alongside multi-provider model adapters (OpenAI, Anthropic, Google Gemini, AWS Bedrock, Cohere), vector stores (`pgvector`, Qdrant, Chroma, Milvus, Pinecone, Weaviate, Elasticsearch, Redis), managed search (Azure AI Search, Bedrock Knowledge Bases, Vertex AI Search), and a read-only SQL broker with lexical `SELECT`/`WITH` validation across Postgres, MySQL, and MSSQL.
-- **Ledger, guardrails & safety rails (`crates/resources`)**: Idempotent microdollar reservations, per-key RPM and monthly spend ceilings, per-app and global monthly spend ceilings, input/output guardrails (PII redaction, Luhn credit card checks, prompt-injection detection, custom regexes, metadata-only hit tracking, rolling user lockouts), versioned prompt templates (`{{var}}`), private-network egress guards, and crash-safe startup reconciliation.
+- **Capability-based access control (`crates/kernel`, `crates/access`)**: OIDC sign-in with PKCE and encrypted sessions, CSRF protection, per-app and per-user grants, virtual API keys (`kgk_...`) with operation scopes, and fail-closed `authorize` checks on every route and resource call.
+- **OpenAI-compatible and MCP gateway (`crates/resources`)**: `/v1/models`, `/v1/chat/completions` (JSON and SSE streaming with `stream_options.include_usage`), `/v1/embeddings`, and `POST /mcp` (MCP `2025-03-26` Streamable HTTP tools, prompts, and sanitized `kurogate://` metadata resources), backed by multi-provider model adapters (OpenAI, Anthropic, Google Gemini, AWS Bedrock, Cohere), vector stores (`pgvector`, Qdrant, Chroma, Milvus, Pinecone, Weaviate, Elasticsearch, Redis), managed search (Azure AI Search, Bedrock Knowledge Bases, Vertex AI Search), and a read-only SQL broker (`SELECT`/`WITH` across Postgres, MySQL, and MSSQL).
+- **Routing, guardrails, prompts, and ledger (`crates/resources`)**: Failover and weighted model routing aliases (`x-kurogate-route` / `x-kurogate-model`), idempotent microdollar reservations, per-key RPM and monthly spend ceilings, linear-time input/output guardrails (PII redaction, Luhn credit card checks, prompt-injection detection, custom regexes, metadata-only hit logs, rolling lockouts), versioned `{{var}}` prompt templates, private-network egress guards, and crash-safe startup reconciliation.
+- **Observability and console (`crates/resources`, `console/`)**: Operator per-model and per-key usage breakdowns (`/api/v1/admin/usage/breakdown`), Prometheus metrics (`/api/v1/admin/metrics`), and a built-in Vite + Preact operator console and Workbench.
 - **Frontend release hosting (`crates/releases`)**: Content-addressed archive staging (`kurogate pack`), atomic activation via compare-and-set, instant rollback, and immutable asset headers.
-- **Operator console & workbench (`console/`)**: Built-in Vite + Preact web console for managing apps, grants, connections, resources, unresolved operations, usage, and live resource testing.
 - **Memory safe by policy**: Workspace `unsafe_code = "forbid"`, Clippy denies `unwrap_used`, `todo`, and `dbg_macro`.
 
 ## 60-second quickstart
@@ -88,13 +88,6 @@ Individual targets:
 - **Compose / VM pull-to-deploy**: Build multi-arch images via GitHub Actions (GHCR/Quay compatible), pin by digest, and poll safely on hosts with `deploy/host/pull-update.sh` and systemd timers (`deploy/host/kurogate-update.timer`). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 - **Helm / Kubernetes**: Single-replica `Recreate` deployment with NetworkPolicy and PostgreSQL StatefulSet under `deploy/helm/kurogate` or Kustomize at `deploy/kustomization.yaml`. See [deploy/kubernetes/README.md](deploy/kubernetes/README.md).
 - **Backup and restore**: Digest-verified snapshot backups (`kurogate backup`, `kurogate verify-backup`) and isolated restore drills via `deploy/host/recovery.sh`. See [docs/RECOVERY.md](docs/RECOVERY.md).
-
-## Capabilities
-
-- **OpenAI-compatible & MCP gateway**: Virtual API keys (`kgk_...`) with `model.generate`, `model.embed`, `sql.query`, `search.query`, and `vector.search` scopes for `/v1/*` OpenAI routes and `/mcp` Streamable HTTP JSON-RPC 2.0 tool, prompt, and resource access.
-- **Model routing & failover**: Priority `failover` and `weighted` routing aliases (`/api/v1/admin/routes*`) across granted model resources with automatic pre-delta fallback and `x-kurogate-model` attribution.
-- **Guardrails & prompt registry**: Linear-time PII, prompt-injection, and regex policies with metadata-only hit logs and lockouts, plus versioned `{{variable}}` templates bound via header or request body.
-- **Observability**: Operator per-model and per-key usage breakdowns (`/api/v1/admin/usage/breakdown`) and Prometheus text metrics (`/api/v1/admin/metrics`).
 
 ## Documentation
 

@@ -176,7 +176,7 @@ export function GuardrailsView() {
                     label: 'Lockout',
                     cell: (p) =>
                       p.hit_limit ? (
-                        `${p.hit_limit.max_hits} / ${p.hit_limit.window_minutes}m -> ${p.hit_limit.lock_minutes}m`
+                        `${p.hit_limit.max_hits} / ${p.hit_limit.window_minutes}m → ${p.hit_limit.lock_minutes}m`
                       ) : (
                         <span class="dim">None</span>
                       ),
@@ -221,7 +221,7 @@ export function GuardrailsView() {
       <details class="disclosure">
         <summary>Create guardrail policy</summary>
         <form
-          class="form panel"
+          class="form"
           onSubmit={(e) => {
             e.preventDefault();
             if (built.ok) void createPolicy(built.body);
@@ -281,22 +281,22 @@ export function GuardrailsView() {
             <legend>Built-in detectors</legend>
             <div class="actions">
               {ALL_PII.map((k) => (
-                <label key={k.id}>
+                <label class="check" key={k.id}>
                   <input
                     type="checkbox"
                     checked={piiKinds.includes(k.id)}
                     onChange={(e) => togglePii(k.id, e.currentTarget.checked)}
                   />
-                  <span> {k.label}</span>
+                  <span>{k.label}</span>
                 </label>
               ))}
-              <label>
+              <label class="check">
                 <input
                   type="checkbox"
                   checked={promptInjection}
                   onChange={(e) => setPromptInjection(e.currentTarget.checked)}
                 />
-                <span> Prompt injection</span>
+                <span>Prompt injection</span>
               </label>
             </div>
           </fieldset>
@@ -324,13 +324,13 @@ export function GuardrailsView() {
             </label>
           </div>
 
-          <label>
+          <label class="check">
             <input
               type="checkbox"
               checked={enableHitLimit}
               onChange={(e) => setEnableHitLimit(e.currentTarget.checked)}
             />
-            <span> Lock caller out after repeated hits</span>
+            <span>Lock caller out after repeated hits</span>
           </label>
           {enableHitLimit && (
             <div class="form-grid">
@@ -361,7 +361,7 @@ export function GuardrailsView() {
             </div>
           )}
 
-          {!built.ok && <p class="small">{built.error}</p>}
+          {!built.ok && (id.trim() !== '' || name.trim() !== '') && <p class="small">{built.error}</p>}
           <ActionStatus state={createState} pending="Creating policy" />
           <div class="form-actions">
             <SubmitButton busy={createState.status === 'pending'} disabled={!built.ok}>

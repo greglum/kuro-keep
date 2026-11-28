@@ -142,26 +142,36 @@ export function ApiKeysView({ options }: { options: Options }) {
             </label>
             <fieldset class="field">
               <legend>Scopes</legend>
-              <label>
-                <input type="checkbox" checked={generate} onChange={(e) => setGenerate(e.currentTarget.checked)} />
-                <span> model.generate</span>
-              </label>{' '}
-              <label>
-                <input type="checkbox" checked={embed} onChange={(e) => setEmbed(e.currentTarget.checked)} />
-                <span> model.embed</span>
-              </label>{' '}
-              <label>
-                <input type="checkbox" checked={sqlQuery} onChange={(e) => setSqlQuery(e.currentTarget.checked)} />
-                <span> sql.query</span>
-              </label>{' '}
-              <label>
-                <input type="checkbox" checked={searchQuery} onChange={(e) => setSearchQuery(e.currentTarget.checked)} />
-                <span> search.query</span>
-              </label>{' '}
-              <label>
-                <input type="checkbox" checked={vectorSearch} onChange={(e) => setVectorSearch(e.currentTarget.checked)} />
-                <span> vector.search</span>
-              </label>
+              <div class="actions">
+                <label class="check">
+                  <input type="checkbox" checked={generate} onChange={(e) => setGenerate(e.currentTarget.checked)} />
+                  <span>model.generate</span>
+                </label>
+                <label class="check">
+                  <input type="checkbox" checked={embed} onChange={(e) => setEmbed(e.currentTarget.checked)} />
+                  <span>model.embed</span>
+                </label>
+                <label class="check">
+                  <input type="checkbox" checked={sqlQuery} onChange={(e) => setSqlQuery(e.currentTarget.checked)} />
+                  <span>sql.query</span>
+                </label>
+                <label class="check">
+                  <input
+                    type="checkbox"
+                    checked={searchQuery}
+                    onChange={(e) => setSearchQuery(e.currentTarget.checked)}
+                  />
+                  <span>search.query</span>
+                </label>
+                <label class="check">
+                  <input
+                    type="checkbox"
+                    checked={vectorSearch}
+                    onChange={(e) => setVectorSearch(e.currentTarget.checked)}
+                  />
+                  <span>vector.search</span>
+                </label>
+              </div>
             </fieldset>
             <label class="field">
               <span>RPM limit (optional)</span>

@@ -28,7 +28,7 @@ Supported routes:
 - `POST /v1/chat/completions`: synchronous JSON or SSE streaming (`stream: true`, `stream_options.include_usage`), enforcing per-key RPM limits and optional monthly USD ceilings.
 - `POST /v1/embeddings`: embeddings (`input` string or array), attributed to `api_key_id`.
 
-### Prompt Registry Binding
+### Prompt registry binding
 
 Bind a stored prompt template (`POST /api/v1/admin/prompts`) to a `/v1/chat/completions` call using either the `x-kurogate-prompt` header (`handbook-brief` or `handbook-brief@1`) or the request body field:
 
@@ -51,7 +51,7 @@ Create virtual aliases under Console -> **Resources -> Routing** (or `POST /api/
 - `failover`: attempts targets in declared order. When an admission gate returns `503`/`429` or an upstream fails before emitting output tokens, the failed hold is released without charge and the gateway falls through to the next granted target.
 - `weighted`: selects a primary target proportional to its weight and falls back through remaining targets in order.
 
-Responses include `x-kurogate-model` (the resource that actually served the completion) and `x-kurogate-route` (when resolved via a route alias).
+Responses include `x-kurogate-model` (the resource that served the completion) and `x-kurogate-route` (when resolved via a route alias).
 
 ---
 
@@ -101,7 +101,7 @@ Configure policies under Console -> **Operations -> Guardrails** (`POST /api/v1/
 To try everything locally with deterministic fixture providers and zero external spend:
 
 ```bash
-docker compose -f deploy/compose.quickstart.yaml up -d --build
+docker compose -f deploy/compose.quickstart.yaml up -d
 ```
 
 For production hosts polling an OCI registry (GHCR or Quay) by signed digest, configure `deploy/host/pull-update.sh` with `deploy/host/kurogate-update.timer` and verify image digests and rollback paths as documented in [OPERATIONS.md](OPERATIONS.md).

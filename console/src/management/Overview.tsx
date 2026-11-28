@@ -110,7 +110,7 @@ export function OverviewView() {
         unresolved={unresolved}
         spend={spend}
         gateway={gateway}
-        retries={[reloadFleet, reloadUnresolved, reloadSpend]}
+        retries={[reloadFleet, reloadUnresolved, reloadSpend, reloadGateway]}
         appName={appName}
         onActivated={(rel) => {
           if (rel) setLive(`Release ${rel} is live.`);
@@ -135,8 +135,8 @@ function NeedsYou({
   unresolved: Load<AllItems<PaidOperation>>;
   spend: Load<ListPage<UsageRow>>;
   gateway: Load<GatewayOverviewSummary>;
-  /** Reloads for fleet, unresolved and spend, in that order. */
-  retries: [() => void, () => void, () => void];
+  /** Reloads for fleet, unresolved, spend, and gateway, in that order. */
+  retries: [() => void, () => void, () => void, () => void];
   appName: (id: string) => string;
   onActivated: (release: string) => void;
 }) {
@@ -239,12 +239,13 @@ function NeedsYou({
       </li>,
     );
   }
-  const loads = [fleet, unresolved, spend];
-  const [retryFleet, retryUnresolved, retrySpend] = retries;
+  const loads = [fleet, unresolved, spend, gateway];
+  const [retryFleet, retryUnresolved, retrySpend, retryGateway] = retries;
   const failures = [
     [fleet, retryFleet],
     [unresolved, retryUnresolved],
     [spend, retrySpend],
+    [gateway, retryGateway],
   ] as const;
   const loading = loads.some((l) => l.status === 'loading');
   const failed = loads.some((l) => l.status === 'error');
@@ -284,28 +285,28 @@ function GatewaySummary({ gateway, reload }: { gateway: Load<GatewayOverviewSumm
               {
                 id: 'routing',
                 area: 'Model routing aliases',
-                detail: `${count(s.enabledRoutes)} enabled (${count(s.totalRoutes)} total)`,
+                detail: `${count(s.enabledRoutes)} enabled (${count(s.totalRoutes)} shown)`,
                 to: href('resources', 'routing'),
                 linkLabel: 'Configure routes',
               },
               {
                 id: 'prompts',
                 area: 'Prompt registry',
-                detail: `${count(s.enabledPrompts)} enabled (${count(s.totalPrompts)} total)`,
+                detail: `${count(s.enabledPrompts)} enabled (${count(s.totalPrompts)} shown)`,
                 to: href('resources', 'prompts'),
                 linkLabel: 'Manage prompts',
               },
               {
                 id: 'guardrails',
                 area: 'Guardrails and lockouts',
-                detail: `${count(s.enabledGuardrails)} enabled · ${count(s.activeLocks)} active lock(s)`,
+                detail: `${count(s.enabledGuardrails)} enabled · ${count(s.activeLocks)} active ${s.activeLocks === 1 ? 'lockout' : 'lockouts'}`,
                 to: href('operations', 'guardrails'),
                 linkLabel: 'Inspect guardrails',
               },
               {
                 id: 'usage',
                 area: '30-day governed traffic',
-                detail: `${count(s.requests30d)} requests · ${dollars(s.costMicros30d)} charged · ${count(s.guardrailEvents30d)} guardrail hit(s)`,
+                detail: `${count(s.requests30d)} ${s.requests30d === 1 ? 'request' : 'requests'} · ${dollars(s.costMicros30d)} charged · ${count(s.guardrailEvents30d)} guardrail ${s.guardrailEvents30d === 1 ? 'hit' : 'hits'}`,
                 to: href('operations', 'usage'),
                 linkLabel: 'Usage breakdown',
               },

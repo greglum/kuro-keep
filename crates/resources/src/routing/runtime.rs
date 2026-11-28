@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 
 use kernel::ApiResult;
-use serde_json::{Value, json};
 use sqlx::{PgPool, types::Json};
 
 use super::{RouteStrategy, RouteTarget};
@@ -12,6 +11,14 @@ use super::{RouteStrategy, RouteTarget};
 pub struct CandidatePlan {
     pub route_id: Option<String>,
     pub targets: Vec<String>,
+}
+
+/// Authorized model routing alias metadata (transport-neutral).
+#[derive(Debug, Clone)]
+pub(crate) struct AuthorizedRoute {
+    pub id: String,
+    pub strategy: String,
+    pub created: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -92,7 +99,7 @@ pub(crate) async fn list_authorized_routes(
     db: &PgPool,
     app_id: &str,
     authorized_models: &[String],
-) -> ApiResult<Vec<Value>> {
+) -> ApiResult<Vec<AuthorizedRoute>> {
     if authorized_models.is_empty() {
         return Ok(Vec::new());
     }
@@ -114,14 +121,11 @@ pub(crate) async fn list_authorized_routes(
             .iter()
             .any(|t| allowed.contains(t.resource_id.as_str()))
         {
-            items.push(json!({
-                "id": r.id,
-                "object": "model",
-                "created": r.created,
-                "owned_by": "kurogate-route",
-                "route_strategy": r.strategy,
-                "capabilities": ["model.generate"],
-            }));
+            items.push(AuthorizedRoute {
+                id: r.id,
+                strategy: r.strategy,
+                created: r.created,
+            });
         }
     }
     Ok(items)

@@ -100,8 +100,8 @@ The contract, the options each preset offers and the native fields each protocol
 - **OpenAI-compatible** `reasoning_effort`: the Chat Completions reference lists `none` through
   `xhigh` and `max`, and says not every reasoning model supports every value;
   `max_completion_tokens` covers reasoning tokens. `max` is refused: Azure offers it only on the
-  Responses API (GPT-6 and GPT-5.6), and `minimal` only on the original GPT-5 models. OpenAI's own
-  per-model limits were not confirmed (its guide was not readable).
+  Responses API (GPT-6 and GPT-5.6), and `minimal` only on the original GPT-5 models. Verify
+  provider-specific reasoning limits against the model catalog before enabling.
 - **Anthropic** `thinking`: `{type: enabled}` is refused by Claude 4.7 and later and is the only
   form on Claude 4.5 models; thinking tokens count toward `max_tokens` and bill as output.
 - **Gemini** `thinkingConfig`: `thinkingBudget` (largest documented range 32768, 2.5 Pro) is

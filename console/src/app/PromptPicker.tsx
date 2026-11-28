@@ -94,7 +94,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
             disabled={renderState.status === 'pending'}
             onClick={() => void runRender(active)}
           >
-            {renderState.status === 'pending' ? 'Rendering...' : 'Apply prompt'}
+            {renderState.status === 'pending' ? 'Rendering…' : 'Apply prompt'}
           </button>
         </div>
         <ActionStatus state={renderState} pending="Rendering template" success={() => <p>Applied {active.id}.</p>} />

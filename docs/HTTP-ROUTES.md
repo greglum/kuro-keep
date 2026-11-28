@@ -1,4 +1,4 @@
-# Middleware HTTP routes
+# KuroGate HTTP routes
 
 Routes, request bodies and response shapes. Contracts they rely on are in
 [ARCHITECTURE.md](ARCHITECTURE.md).

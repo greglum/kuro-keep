@@ -1,6 +1,6 @@
 //! Prompt loading, variable rendering, and app-facing runtime prompt endpoints (`/_mw/api/v1/prompts*`).
 
-use axum::{Json, extract::State as AxState, http::HeaderMap};
+use axum::{Json, extract::State as AxState};
 use kernel::{
     ApiError, ApiResult, Body, Code, PathArgs,
     context::AppSession,
@@ -12,6 +12,43 @@ use sqlx::{PgPool, types::Json as SqlJson};
 
 use super::template::{PromptVariable, render_template};
 use crate::state::State;
+
+/// Enabled prompt summary shared by app runtime and MCP prompt listing.
+#[derive(sqlx::FromRow, Serialize)]
+pub(crate) struct EnabledPromptRow {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub app_id: Option<String>,
+    pub tags: Vec<String>,
+    pub current_version: i32,
+    pub variables: SqlJson<Vec<PromptVariable>>,
+    pub default_model: Option<String>,
+    pub default_max_tokens: Option<i32>,
+}
+
+/// List enabled prompts visible to `app_id`. Pass `limit: None` for full discovery (MCP) or
+/// `Some(n)` for bounded REST listings.
+pub(crate) async fn list_enabled_prompts(
+    db: &PgPool,
+    app_id: &str,
+    limit: Option<i64>,
+) -> ApiResult<Vec<EnabledPromptRow>> {
+    let rows = sqlx::query_as(
+        "SELECT p.id, p.display_name, p.description, p.app_id, p.tags, p.current_version,
+                r.variables, r.default_model, r.default_max_tokens
+           FROM prompts p
+           JOIN prompt_revisions r ON r.prompt_id = p.id AND r.version = p.current_version
+          WHERE p.enabled AND (p.app_id IS NULL OR p.app_id = $1)
+          ORDER BY p.id ASC
+          LIMIT $2",
+    )
+    .bind(app_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RenderedPrompt {
@@ -88,28 +125,6 @@ pub(crate) async fn load_and_render(
     })
 }
 
-/// Parse optional `x-kurogate-prompt: <id>[@<version>]` gateway header.
-pub(crate) fn parse_prompt_header(headers: &HeaderMap) -> ApiResult<Option<(String, Option<i32>)>> {
-    let Some(raw) = headers.get("x-kurogate-prompt") else {
-        return Ok(None);
-    };
-    let s = raw
-        .to_str()
-        .map_err(|_| ApiError::validation("x-kurogate-prompt must be ASCII.").field("x-kurogate-prompt"))?
-        .trim();
-    if s.is_empty() {
-        return Ok(None);
-    }
-    if let Some((id, ver)) = s.split_once('@') {
-        let parsed_ver: i32 = ver.parse().map_err(|_| {
-            ApiError::validation("Invalid version in x-kurogate-prompt.").field("x-kurogate-prompt")
-        })?;
-        Ok(Some((id.to_owned(), Some(parsed_ver))))
-    } else {
-        Ok(Some((s.to_owned(), None)))
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderBody {
@@ -121,22 +136,7 @@ pub struct RenderBody {
 
 #[utoipa::path(get, path = "/_mw/api/v1/prompts", tag = "prompts", responses((status = 200, description = "Enabled prompts accessible to the current app", body = serde_json::Value), (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody)))]
 pub async fn list_app(AxState(state): AxState<State>, app: AppSession) -> ApiResult<Json<Value>> {
-    let items: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object(
-                'id', p.id, 'display_name', p.display_name, 'description', p.description,
-                'app_id', p.app_id, 'tags', p.tags, 'current_version', p.current_version,
-                'variables', r.variables, 'default_model', r.default_model,
-                'default_max_tokens', r.default_max_tokens
-            )
-           FROM prompts p
-           JOIN prompt_revisions r ON r.prompt_id = p.id AND r.version = p.current_version
-          WHERE p.enabled AND (p.app_id IS NULL OR p.app_id = $1)
-          ORDER BY p.id ASC
-          LIMIT 200",
-    )
-    .bind(&app.app_id)
-    .fetch_all(&state.kernel.db)
-    .await?;
+    let items = list_enabled_prompts(&state.kernel.db, &app.app_id, Some(200)).await?;
     Ok(Json(json!({ "items": items })))
 }
 
