@@ -2,7 +2,7 @@
 //! Embeddings V2. SDK retries are disabled and timeouts are explicit. Credentials come from the
 //! default chain (the EC2 instance role). Only request construction is exercised in tests.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use aws_sdk_bedrockruntime::{
     Client,
@@ -11,15 +11,52 @@ use aws_sdk_bedrockruntime::{
     operation::converse_stream::builders::ConverseStreamFluentBuilder,
     primitives::Blob,
     types::{
-        ContentBlock, ContentBlockDelta, ConversationRole, ConverseStreamOutput, InferenceConfiguration,
-        Message as BrMessage, SystemContentBlock,
+        AnyToolChoice, AutoToolChoice, ContentBlock, ContentBlockDelta, ContentBlockStart, ConversationRole,
+        ConverseStreamOutput, InferenceConfiguration, Message as BrMessage, SpecificToolChoice,
+        SystemContentBlock, Tool, ToolChoice as BrToolChoice, ToolConfiguration, ToolInputSchema,
+        ToolResultBlock, ToolResultContentBlock, ToolSpecification, ToolUseBlock,
     },
 };
+use aws_smithy_types::{Document, Number};
 use serde_json::{Value, json};
 
 use super::{
     EmbedRequest, EmbedResult, EventStream, GenerateRequest, Native, ProviderError, ProviderEvent, Role,
+    ToolCallDelta, ToolChoice, tools::parse_arguments_object,
 };
+
+fn json_to_document(v: &Value) -> Result<Document, ProviderError> {
+    match v {
+        Value::Null => Ok(Document::Null),
+        Value::Bool(b) => Ok(Document::Bool(*b)),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Document::Number(Number::PosInt(u)))
+            } else if let Some(i) = n.as_i64() {
+                Ok(Document::Number(Number::NegInt(i)))
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite())
+                && !super::tools::has_lossy_json_number(&n.to_string())
+            {
+                Ok(Document::Number(Number::Float(f)))
+            } else {
+                Err(ProviderError::not_sent(
+                    "bedrock document contains unrepresentable number",
+                ))
+            }
+        }
+        Value::String(s) => Ok(Document::String(s.clone())),
+        Value::Array(arr) => arr
+            .iter()
+            .map(json_to_document)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Document::Array),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), json_to_document(v)?)))
+            .collect::<Result<HashMap<_, _>, _>>()
+            .map(Document::Object),
+    }
+}
 
 pub struct Bedrock {
     client: Client,
@@ -76,22 +113,72 @@ impl Bedrock {
         }
     }
 
-    pub fn converse_request(client: &Client, req: &GenerateRequest) -> ConverseStreamFluentBuilder {
-        let messages = req
-            .messages
-            .iter()
-            .filter_map(|m| {
-                let role = match m.role {
-                    Role::User => ConversationRole::User,
-                    Role::Assistant => ConversationRole::Assistant,
-                };
-                BrMessage::builder()
-                    .role(role)
-                    .content(ContentBlock::Text(m.content.clone()))
+    pub fn converse_request(
+        client: &Client,
+        req: &GenerateRequest,
+    ) -> Result<ConverseStreamFluentBuilder, ProviderError> {
+        let mut messages: Vec<BrMessage> = Vec::with_capacity(req.messages.len());
+        let mut pending_results: Vec<ContentBlock> = Vec::new();
+        let flush_results = |messages: &mut Vec<BrMessage>, pending: &mut Vec<ContentBlock>| {
+            if !pending.is_empty()
+                && let Ok(msg) = BrMessage::builder()
+                    .role(ConversationRole::User)
+                    .set_content(Some(std::mem::take(pending)))
                     .build()
-                    .ok()
-            })
-            .collect();
+            {
+                messages.push(msg);
+            }
+        };
+        for m in &req.messages {
+            match m.role {
+                Role::Tool => {
+                    if let Ok(tr) = ToolResultBlock::builder()
+                        .tool_use_id(m.tool_call_id.as_deref().unwrap_or_default())
+                        .content(ToolResultContentBlock::Text(m.content.clone()))
+                        .build()
+                    {
+                        pending_results.push(ContentBlock::ToolResult(tr));
+                    }
+                }
+                Role::User => {
+                    flush_results(&mut messages, &mut pending_results);
+                    if let Ok(msg) = BrMessage::builder()
+                        .role(ConversationRole::User)
+                        .content(ContentBlock::Text(m.content.clone()))
+                        .build()
+                    {
+                        messages.push(msg);
+                    }
+                }
+                Role::Assistant => {
+                    flush_results(&mut messages, &mut pending_results);
+                    let mut blocks = Vec::new();
+                    if !m.content.is_empty() || m.tool_calls.is_empty() {
+                        blocks.push(ContentBlock::Text(m.content.clone()));
+                    }
+                    for tc in &m.tool_calls {
+                        let parsed = parse_arguments_object(&tc.arguments)?;
+                        let input = json_to_document(&Value::Object(parsed))?;
+                        if let Ok(tu) = ToolUseBlock::builder()
+                            .tool_use_id(&tc.id)
+                            .name(&tc.name)
+                            .input(input)
+                            .build()
+                        {
+                            blocks.push(ContentBlock::ToolUse(tu));
+                        }
+                    }
+                    if let Ok(msg) = BrMessage::builder()
+                        .role(ConversationRole::Assistant)
+                        .set_content(Some(blocks))
+                        .build()
+                    {
+                        messages.push(msg);
+                    }
+                }
+            }
+        }
+        flush_results(&mut messages, &mut pending_results);
         let max_tokens = i32::try_from(req.max_tokens).unwrap_or(i32::MAX);
         let mut b = client
             .converse_stream()
@@ -101,75 +188,166 @@ impl Bedrock {
         if let Some(s) = &req.system {
             b = b.system(SystemContentBlock::Text(s.clone()));
         }
-        b
+        let has_tool_history = req
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
+        let skip_tools = matches!(req.tool_choice, Some(ToolChoice::None)) && !has_tool_history;
+        if !req.tools.is_empty() && !skip_tools {
+            let mut tc_builder = ToolConfiguration::builder();
+            for t in &req.tools {
+                let schema_doc = json_to_document(&t.parameters)?;
+                let mut spec = ToolSpecification::builder()
+                    .name(&t.name)
+                    .input_schema(ToolInputSchema::Json(schema_doc));
+                if let Some(desc) = &t.description {
+                    spec = spec.description(desc);
+                }
+                if let Ok(built) = spec.build() {
+                    tc_builder = tc_builder.tools(Tool::ToolSpec(built));
+                }
+            }
+            if let Some(choice) = &req.tool_choice {
+                match choice {
+                    ToolChoice::Auto | ToolChoice::None => {
+                        tc_builder =
+                            tc_builder.tool_choice(BrToolChoice::Auto(AutoToolChoice::builder().build()));
+                    }
+                    ToolChoice::Required => {
+                        tc_builder =
+                            tc_builder.tool_choice(BrToolChoice::Any(AnyToolChoice::builder().build()));
+                    }
+                    ToolChoice::Named { name } => {
+                        if let Ok(spec) = SpecificToolChoice::builder().name(name).build() {
+                            tc_builder = tc_builder.tool_choice(BrToolChoice::Tool(spec));
+                        }
+                    }
+                }
+            }
+            if let Ok(cfg) = tc_builder.build() {
+                b = b.tool_config(cfg);
+            }
+        }
+        Ok(b)
     }
 
     pub async fn generate(&self, req: GenerateRequest) -> Result<EventStream, ProviderError> {
-        let out = Self::converse_request(&self.client, &req)
+        let out = Self::converse_request(&self.client, &req)?
             .send()
             .await
             .map_err(classify)?;
         // `next`: an event held back because one stream item became two.
-        let start = (Some(out.stream), None::<ProviderEvent>);
-        let stream = futures::stream::unfold(start, |(rx, next)| async move {
-            let mut rx = rx?;
-            if let Some(ev) = next {
-                return Some((Ok(ev), (Some(rx), None)));
-            }
-            loop {
-                match rx.recv().await {
-                    Ok(Some(ConverseStreamOutput::ContentBlockDelta(d))) => {
-                        if let Some(ContentBlockDelta::Text(t)) = d.delta {
-                            return Some((Ok(ProviderEvent::Delta(t)), (Some(rx), None)));
+        let start = (
+            Some(out.stream),
+            None::<ProviderEvent>,
+            HashMap::<i32, usize>::new(),
+            0usize,
+        );
+        let stream =
+            futures::stream::unfold(start, |(rx, next, mut block_to_tool, mut next_tool)| async move {
+                let mut rx = rx?;
+                if let Some(ev) = next {
+                    return Some((Ok(ev), (Some(rx), None, block_to_tool, next_tool)));
+                }
+                loop {
+                    match rx.recv().await {
+                        Ok(Some(ConverseStreamOutput::ContentBlockStart(s))) => {
+                            if let Some(ContentBlockStart::ToolUse(tu)) = s.start {
+                                let idx = next_tool;
+                                if idx >= super::tools::MAX_TOOLS {
+                                    return Some((
+                                        Err(ProviderError::ambiguous("provider emitted too many tool calls")),
+                                        (None, None, block_to_tool, next_tool),
+                                    ));
+                                }
+                                next_tool = next_tool.saturating_add(1);
+                                block_to_tool.insert(s.content_block_index, idx);
+                                let ev = ProviderEvent::ToolCallDelta(ToolCallDelta {
+                                    index: idx,
+                                    id: Some(tu.tool_use_id),
+                                    name: Some(tu.name),
+                                    arguments_delta: String::new(),
+                                    thought_signature: None,
+                                });
+                                return Some((Ok(ev), (Some(rx), None, block_to_tool, next_tool)));
+                            }
                         }
-                    }
-                    Ok(Some(ConverseStreamOutput::MessageStop(m))) => {
-                        if let Some(n) = Native::finish(m.stop_reason.as_str()) {
-                            return Some((Ok(ProviderEvent::Native(n)), (Some(rx), None)));
-                        }
-                    }
-                    Ok(Some(ConverseStreamOutput::Metadata(m))) => {
-                        if let Some(u) = m.usage {
-                            let cache_read = u
-                                .cache_read_input_tokens
-                                .filter(|v| *v >= 0)
-                                .map(i64::from)
-                                .unwrap_or(0);
-                            let cache_write = u
-                                .cache_write_input_tokens
-                                .filter(|v| *v >= 0)
-                                .map(i64::from)
-                                .unwrap_or(0);
-                            let ev = ProviderEvent::Usage {
-                                input: i64::from(u.input_tokens)
-                                    .max(0)
-                                    .saturating_add(cache_read)
-                                    .saturating_add(cache_write),
-                                output: i64::from(u.output_tokens).max(0),
-                            };
-                            let counts = [
-                                ("cacheReadInputTokens", u.cache_read_input_tokens),
-                                ("cacheWriteInputTokens", u.cache_write_input_tokens),
-                            ];
-                            let mut native = Native::default();
-                            for (k, v) in counts {
-                                if let Some(v) = v.filter(|v| *v >= 0) {
-                                    native.usage.insert(k, i64::from(v));
+                        Ok(Some(ConverseStreamOutput::ContentBlockDelta(d))) => match d.delta {
+                            Some(ContentBlockDelta::Text(t)) => {
+                                return Some((
+                                    Ok(ProviderEvent::Delta(t)),
+                                    (Some(rx), None, block_to_tool, next_tool),
+                                ));
+                            }
+                            Some(ContentBlockDelta::ToolUse(tu)) if !tu.input.is_empty() => {
+                                if let Some(&idx) = block_to_tool.get(&d.content_block_index) {
+                                    let ev = ProviderEvent::ToolCallDelta(ToolCallDelta {
+                                        index: idx,
+                                        id: None,
+                                        name: None,
+                                        arguments_delta: tu.input,
+                                        thought_signature: None,
+                                    });
+                                    return Some((Ok(ev), (Some(rx), None, block_to_tool, next_tool)));
                                 }
                             }
-                            if native.usage.is_empty() {
-                                return Some((Ok(ev), (Some(rx), None)));
+                            _ => {}
+                        },
+                        Ok(Some(ConverseStreamOutput::MessageStop(m))) => {
+                            if let Some(n) = Native::finish(m.stop_reason.as_str()) {
+                                return Some((
+                                    Ok(ProviderEvent::Native(n)),
+                                    (Some(rx), None, block_to_tool, next_tool),
+                                ));
                             }
-                            return Some((Ok(ProviderEvent::Native(native)), (Some(rx), Some(ev))));
                         }
+                        Ok(Some(ConverseStreamOutput::Metadata(m))) => {
+                            if let Some(u) = m.usage {
+                                let cache_read = u
+                                    .cache_read_input_tokens
+                                    .filter(|v| *v >= 0)
+                                    .map(i64::from)
+                                    .unwrap_or(0);
+                                let cache_write = u
+                                    .cache_write_input_tokens
+                                    .filter(|v| *v >= 0)
+                                    .map(i64::from)
+                                    .unwrap_or(0);
+                                let ev = ProviderEvent::Usage {
+                                    input: i64::from(u.input_tokens)
+                                        .max(0)
+                                        .saturating_add(cache_read)
+                                        .saturating_add(cache_write),
+                                    output: i64::from(u.output_tokens).max(0),
+                                };
+                                let counts = [
+                                    ("cacheReadInputTokens", u.cache_read_input_tokens),
+                                    ("cacheWriteInputTokens", u.cache_write_input_tokens),
+                                ];
+                                let mut native = Native::default();
+                                for (k, v) in counts {
+                                    if let Some(v) = v.filter(|v| *v >= 0) {
+                                        native.usage.insert(k, i64::from(v));
+                                    }
+                                }
+                                if native.usage.is_empty() {
+                                    return Some((Ok(ev), (Some(rx), None, block_to_tool, next_tool)));
+                                }
+                                return Some((
+                                    Ok(ProviderEvent::Native(native)),
+                                    (Some(rx), Some(ev), block_to_tool, next_tool),
+                                ));
+                            }
+                        }
+                        // Metadata (usage) follows MessageStop, so the end is the stream's end.
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return Some((Ok(ProviderEvent::Done), (None, None, block_to_tool, next_tool)));
+                        }
+                        Err(e) => return Some((Err(classify(e)), (None, None, block_to_tool, next_tool))),
                     }
-                    // Metadata (usage) follows MessageStop, so the end is the stream's end.
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Some((Ok(ProviderEvent::Done), (None, None))),
-                    Err(e) => return Some((Err(classify(e)), (None, None))),
                 }
-            }
-        });
+            });
         Ok(Box::pin(stream))
     }
 
@@ -214,44 +392,5 @@ impl Bedrock {
 }
 
 #[cfg(test)]
-mod tests {
-    use aws_sdk_bedrockruntime::config::Credentials;
-
-    use super::*;
-    use crate::model::Message;
-
-    /// Builds the client and a ConverseStream request without sending anything.
-    #[test]
-    fn bedrock_requests_build_with_retries_disabled() {
-        let base = aws_sdk_bedrockruntime::Config::builder().credentials_provider(Credentials::new(
-            "test",
-            "test",
-            None,
-            None,
-            "unit-test",
-        ));
-        let conf = client_config(base, "us-west-2".into(), Duration::from_secs(30));
-        assert_eq!(conf.retry_config().map(|r| r.max_attempts()), Some(1));
-        let client = Client::from_conf(conf);
-        let req = GenerateRequest {
-            model: "amazon.nova-micro-v1:0".into(),
-            system: Some("Be brief.".into()),
-            messages: vec![Message {
-                role: Role::User,
-                content: "hello".into(),
-            }],
-            max_tokens: 64,
-            request_hash: "h".into(),
-            response_schema: None,
-            provider_options: None,
-        };
-        let built = Bedrock::converse_request(&client, &req);
-        let input = built.as_input();
-        assert_eq!(input.get_model_id().as_deref(), Some("amazon.nova-micro-v1:0"));
-        assert_eq!(input.get_messages().as_ref().map(Vec::len), Some(1));
-        assert_eq!(
-            input.get_inference_config().as_ref().and_then(|c| c.max_tokens()),
-            Some(64)
-        );
-    }
-}
+#[path = "bedrock_tests.rs"]
+mod tests;

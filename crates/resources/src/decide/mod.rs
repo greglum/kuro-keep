@@ -166,6 +166,9 @@ async fn own(
         request_hash: t.request_hash.clone(),
         response_schema: Some(d.response_schema()),
         provider_options: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        parallel_tool_calls: None,
     };
     let bound = (request_input_bound(&req), i64::from(req.max_tokens));
     let (usage, end, text, native) = drive(&state, &t, req).await;
@@ -234,6 +237,7 @@ async fn drive(state: &State, t: &Ticket, req: GenerateRequest) -> Driven {
                         t
                     });
             }
+            Some(Ok(ProviderEvent::ToolCallDelta(_))) => {}
             Some(Ok(ProviderEvent::Usage { input, output })) => usage = Some((input, output)),
             Some(Ok(ProviderEvent::Native(n))) => native.merge(n),
             Some(Ok(ProviderEvent::Done)) => return (usage, End::Done, text, native),

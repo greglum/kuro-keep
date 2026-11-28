@@ -13,9 +13,11 @@ pub mod http_fixture;
 mod native;
 pub mod openai;
 mod sse;
+pub mod tools;
 
 pub use auth::AuthHeader;
 pub use native::{Native, TokenBreakdown};
+pub use tools::{ToolCall, ToolCallDelta, ToolChoice, ToolDefinition};
 
 use std::{pin::Pin, time::Duration};
 
@@ -29,6 +31,7 @@ use crate::{connection::Auth, egress};
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     Delta(String),
+    ToolCallDelta(ToolCallDelta),
     Usage {
         input: i64,
         output: i64,
@@ -71,6 +74,7 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderE
 pub(crate) enum StreamMsg {
     Start(Value),
     Delta(String),
+    ToolCallDelta(ToolCallDelta),
     Usage {
         usage_json: Value,
         input_tokens: Option<i64>,
@@ -91,6 +95,24 @@ pub(crate) enum StreamMsg {
 pub struct Message {
     pub role: Role,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+impl Message {
+    pub fn text(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -98,6 +120,7 @@ pub struct Message {
 pub enum Role {
     User,
     Assistant,
+    Tool,
 }
 
 pub struct GenerateRequest {
@@ -113,6 +136,12 @@ pub struct GenerateRequest {
     /// Provider options checked at admission against the resource's capability matrix; each
     /// adapter sends only its own namespace.
     pub provider_options: Option<crate::capabilities::ProviderOptions>,
+    /// Optional normalized function tool definitions (`/v1/chat/completions`).
+    pub tools: Vec<ToolDefinition>,
+    /// Optional normalized `tool_choice` directive (`/v1/chat/completions`).
+    pub tool_choice: Option<ToolChoice>,
+    /// Optional `parallel_tool_calls` constraint (`/v1/chat/completions`).
+    pub parallel_tool_calls: Option<bool>,
 }
 
 /// A JSON Schema the answer must match. `strict` is OpenAI's strict mode, set only for schemas it
@@ -351,11 +380,62 @@ pub(crate) fn vectors(v: &Value, inputs: usize, dims: usize) -> Result<Vec<Vec<f
 
 /// Chat messages with the system prompt first as role `system` (OpenAI-compatible and Cohere).
 fn chat_messages(req: &GenerateRequest) -> Vec<Value> {
-    let system = req
-        .system
-        .iter()
-        .map(|s| json!({ "role": "system", "content": s }));
-    system.chain(req.messages.iter().map(|m| json!(m))).collect()
+    let mut out = Vec::with_capacity(req.messages.len() + usize::from(req.system.is_some()));
+    if let Some(s) = &req.system {
+        out.push(json!({ "role": "system", "content": s }));
+    }
+    for m in &req.messages {
+        match m.role {
+            Role::User => out.push(json!({ "role": "user", "content": m.content })),
+            Role::Assistant => {
+                if m.tool_calls.is_empty() {
+                    out.push(json!({ "role": "assistant", "content": m.content }));
+                } else {
+                    let tcs: Vec<Value> = m
+                        .tool_calls
+                        .iter()
+                        .map(|tc| {
+                            let mut obj = json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments,
+                                },
+                            });
+                            if let Some(sig) = &tc.thought_signature {
+                                obj["extra_content"] = json!({
+                                    "google": { "thought_signature": sig }
+                                });
+                            }
+                            obj
+                        })
+                        .collect();
+                    let content = if m.content.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(m.content.clone())
+                    };
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": tcs,
+                    }));
+                }
+            }
+            Role::Tool => {
+                let mut obj = json!({
+                    "role": "tool",
+                    "content": m.content,
+                });
+                if let Some(id) = &m.tool_call_id {
+                    obj["tool_call_id"] = json!(id);
+                }
+                out.push(obj);
+            }
+        }
+    }
+    out
 }
 
 /// Largest embed response accepted: about 32 bytes per JSON number plus room for the envelope,

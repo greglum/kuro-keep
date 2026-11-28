@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     AuthHeader, EmbedRequest, EmbedResult, EventStream, GenerateRequest, Native, OpenAiWire, ProviderError,
-    auth, chat_messages, embed_cap, read_json, sse,
+    ToolChoice, auth, chat_messages, embed_cap, read_json, sse,
 };
 
 pub struct OpenAi {
@@ -97,6 +97,37 @@ fn chat_body(req: &GenerateRequest, max_completion_tokens: bool, structured: boo
             "json_schema": { "name": "decision", "schema": rs.schema, "strict": rs.strict },
         });
     }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                let mut f = json!({
+                    "name": t.name,
+                    "parameters": t.parameters,
+                });
+                if let Some(desc) = &t.description {
+                    f["description"] = json!(desc);
+                }
+                if let Some(strict) = t.strict {
+                    f["strict"] = json!(strict);
+                }
+                json!({ "type": "function", "function": f })
+            })
+            .collect();
+        body["tools"] = Value::Array(tools);
+        if let Some(choice) = &req.tool_choice {
+            body["tool_choice"] = match choice {
+                ToolChoice::Auto => json!("auto"),
+                ToolChoice::None => json!("none"),
+                ToolChoice::Required => json!("required"),
+                ToolChoice::Named { name } => json!({ "type": "function", "function": { "name": name } }),
+            };
+        }
+        if let Some(parallel) = req.parallel_tool_calls {
+            body["parallel_tool_calls"] = json!(parallel);
+        }
+    }
     body
 }
 
@@ -154,5 +185,55 @@ mod tests {
         let mut no_usage = v.clone();
         no_usage["usage"] = Value::Null;
         assert!(embed_result(&no_usage, 2, 2).is_err());
+    }
+
+    #[test]
+    fn chat_body_preserves_thought_signature_strict_and_parallel_tool_calls() {
+        use crate::model::{Message, Role, ToolCall, ToolDefinition};
+        let req = GenerateRequest {
+            model: "gemini-2.5-flash".into(),
+            system: None,
+            messages: vec![
+                Message::text(Role::User, "Weather?"),
+                Message {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "get_weather".into(),
+                        arguments: "{\"city\":\"SEA\"}".into(),
+                        thought_signature: Some("sig_opaque_123".into()),
+                    }],
+                    tool_call_id: None,
+                    tool_name: None,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: "54F".into(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("call_1".into()),
+                    tool_name: Some("get_weather".into()),
+                },
+            ],
+            max_tokens: 64,
+            request_hash: "h".into(),
+            response_schema: None,
+            provider_options: None,
+            tools: vec![ToolDefinition {
+                name: "get_weather".into(),
+                description: None,
+                parameters: json!({"type":"object"}),
+                strict: Some(true),
+            }],
+            tool_choice: Some(ToolChoice::Auto),
+            parallel_tool_calls: Some(false),
+        };
+        let b = chat_body(&req, true, true);
+        assert_eq!(b["parallel_tool_calls"], false);
+        assert_eq!(b["tools"][0]["function"]["strict"], true);
+        assert_eq!(
+            b["messages"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig_opaque_123"
+        );
     }
 }

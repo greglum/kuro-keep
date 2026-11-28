@@ -9,11 +9,14 @@ use kernel::{
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
-use super::engine::{
-    EvalStage, GuardrailAction, GuardrailRule, GuardrailStage, HitLimit, MAX_EVAL_BYTES, PolicySpec, RuleHit,
-    evaluate_text, evaluate_text_bounded,
+use super::{
+    engine::{
+        EvalStage, GuardrailAction, GuardrailRule, GuardrailStage, HitLimit, MAX_EVAL_BYTES, PolicySpec,
+        RuleHit, evaluate_text_bounded,
+    },
+    tool_json::{evaluate_immutable_text, evaluate_tool_arguments, evaluate_tool_definitions},
 };
-use crate::model::Message;
+use crate::model::{Message, ToolDefinition};
 
 #[derive(sqlx::FromRow)]
 struct PolicyRow {
@@ -38,11 +41,6 @@ impl PolicyRow {
             hit_limit: self.hit_limit.map(|h| h.0),
         })
     }
-}
-
-pub enum OutputVerdict {
-    Allow(String),
-    Block(String),
 }
 
 pub(crate) struct HitContext<'a> {
@@ -221,7 +219,8 @@ pub(crate) async fn record_hits_and_enforce_locks(
     Ok(())
 }
 
-/// Check active lockouts and evaluate input policies on `system` + `messages` in place.
+/// Check active lockouts and evaluate input policies on `system`, `messages`, and `tools` in place.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_input(
     db: &PgPool,
     request_id: Uuid,
@@ -230,6 +229,7 @@ pub(crate) async fn evaluate_input(
     api_key_id: Option<Uuid>,
     system: &mut Option<String>,
     messages: &mut [Message],
+    tools: &mut [ToolDefinition],
 ) -> ApiResult<()> {
     check_lock(db, principal_id, app_id).await?;
     let policies = load_policies(db, Some(app_id), EvalStage::Input).await?;
@@ -251,15 +251,44 @@ pub(crate) async fn evaluate_input(
         }
     }
 
+    if blocked_msg.is_none() && !tools.is_empty() {
+        evaluate_tool_definitions(&policies, tools, &mut remaining, &mut all_hits, &mut blocked_msg);
+    }
+
     if blocked_msg.is_none() {
-        for msg in messages.iter_mut() {
+        'msgs: for msg in messages.iter_mut() {
             let out = evaluate_text_bounded(&policies, EvalStage::Input, &msg.content, remaining);
             remaining = remaining.saturating_sub(out.text.len());
             msg.content = out.text;
             all_hits.extend(out.hits);
             if out.blocked {
                 blocked_msg = out.block_message;
-                break;
+                break 'msgs;
+            }
+            for tc in &mut msg.tool_calls {
+                evaluate_immutable_text(
+                    &policies,
+                    EvalStage::Input,
+                    &tc.name,
+                    &mut remaining,
+                    &mut all_hits,
+                    &mut blocked_msg,
+                    "Tool call name violated a guardrail policy.",
+                );
+                if blocked_msg.is_some() {
+                    break 'msgs;
+                }
+                tc.arguments = evaluate_tool_arguments(
+                    &policies,
+                    EvalStage::Input,
+                    &tc.arguments,
+                    &mut remaining,
+                    &mut all_hits,
+                    &mut blocked_msg,
+                );
+                if blocked_msg.is_some() {
+                    break 'msgs;
+                }
             }
         }
     }
@@ -286,8 +315,10 @@ pub(crate) async fn evaluate_input(
     Ok(())
 }
 
-/// Evaluate pre-loaded output policies on a completed model response and persist hits/locks.
-pub(crate) async fn evaluate_output_with_policies(
+/// Evaluate pre-loaded output policies across response text and any tool-call arguments in one
+/// shared `MAX_EVAL_BYTES` budget, recording hits and rolling lockouts once per response.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_output_parts_with_policies(
     db: &PgPool,
     request_id: Uuid,
     app_id: &str,
@@ -295,12 +326,58 @@ pub(crate) async fn evaluate_output_with_policies(
     api_key_id: Option<Uuid>,
     policies: &[PolicySpec],
     text: &str,
-) -> ApiResult<OutputVerdict> {
+    tool_calls: &[crate::model::ToolCall],
+) -> ApiResult<Result<(String, Vec<crate::model::ToolCall>), String>> {
     if policies.is_empty() {
-        return Ok(OutputVerdict::Allow(text.to_owned()));
+        return Ok(Ok((text.to_owned(), tool_calls.to_vec())));
     }
-    let out = evaluate_text(policies, EvalStage::Output, text);
-    if !out.hits.is_empty() {
+    let mut remaining = MAX_EVAL_BYTES;
+    let mut all_hits = Vec::new();
+    let mut blocked_msg: Option<String> = None;
+
+    let text_out = evaluate_text_bounded(policies, EvalStage::Output, text, remaining);
+    remaining = remaining.saturating_sub(text_out.text.len());
+    all_hits.extend(text_out.hits);
+    if text_out.blocked {
+        blocked_msg = text_out.block_message;
+    }
+
+    let mut safe_tools = Vec::with_capacity(tool_calls.len());
+    if blocked_msg.is_none() {
+        for tc in tool_calls {
+            evaluate_immutable_text(
+                policies,
+                EvalStage::Output,
+                &tc.name,
+                &mut remaining,
+                &mut all_hits,
+                &mut blocked_msg,
+                "Tool call name violated a guardrail policy.",
+            );
+            if blocked_msg.is_some() {
+                break;
+            }
+            let safe_args = evaluate_tool_arguments(
+                policies,
+                EvalStage::Output,
+                &tc.arguments,
+                &mut remaining,
+                &mut all_hits,
+                &mut blocked_msg,
+            );
+            if blocked_msg.is_some() {
+                break;
+            }
+            safe_tools.push(crate::model::ToolCall {
+                id: tc.id.clone(),
+                name: tc.name.clone(),
+                arguments: safe_args,
+                thought_signature: tc.thought_signature.clone(),
+            });
+        }
+    }
+
+    if !all_hits.is_empty() {
         record_hits_and_enforce_locks(
             db,
             HitContext {
@@ -311,15 +388,14 @@ pub(crate) async fn evaluate_output_with_policies(
                 stage: EvalStage::Output,
             },
             policies,
-            &out.hits,
+            &all_hits,
         )
         .await?;
     }
-    if out.blocked {
-        Ok(OutputVerdict::Block(out.block_message.unwrap_or_else(|| {
-            "Response blocked by guardrail policy.".to_owned()
-        })))
+
+    if let Some(reason) = blocked_msg {
+        Ok(Err(reason))
     } else {
-        Ok(OutputVerdict::Allow(out.text))
+        Ok(Ok((text_out.text, safe_tools)))
     }
 }

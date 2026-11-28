@@ -4,7 +4,9 @@
 //! `embed` owner tasks so usage settles even if a client disconnects mid-stream.
 
 mod chat;
+mod parse;
 mod stream;
+mod tools;
 
 use axum::{
     Json,

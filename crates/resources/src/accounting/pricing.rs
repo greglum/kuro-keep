@@ -1,8 +1,10 @@
 //! Token estimation and microdollar pricing for paid model reservations and settlements.
 
+use std::collections::HashMap;
+
 use crate::{
     config::Pricing,
-    model::{GenerateRequest, TokenBreakdown},
+    model::{GenerateRequest, Message, TokenBreakdown, ToolChoice, ToolDefinition},
 };
 
 /// Chat formatting adds tokens around each message and primes the reply. OpenAI's cookbook
@@ -79,22 +81,90 @@ pub fn text_bound<'a>(texts: impl IntoIterator<Item = &'a str>) -> i64 {
         .fold(0, i64::saturating_add)
 }
 
-/// `text_bound` for a chat request as sent: each message (the system instruction is one) with
-/// its overhead, the reply priming and a decision's response schema, counted as `chat_tokens`
-/// and `paid::reserve_in` count them.
-pub fn request_input_bound(req: &GenerateRequest) -> i64 {
-    let messages = req
-        .messages
+/// Shared input token counter for chat requests with optional tools, tool calls, tool results,
+/// thought signatures, and named `tool_choice`. `measure` is `text_tokens` (reservation estimate)
+/// or `text_bound` (conservative unresolved byte upper bound).
+fn count_chat_input(
+    system: Option<&str>,
+    messages: &[Message],
+    tools: &[ToolDefinition],
+    tool_choice: Option<&ToolChoice>,
+    measure: fn(&str) -> i64,
+) -> i64 {
+    let mut id_to_name: HashMap<&str, &str> = HashMap::new();
+    let mut total = messages
         .iter()
         .map(|m| m.content.as_str())
-        .chain(req.system.as_deref())
-        .map(|m| text_bound([m]).saturating_add(TOKENS_PER_MESSAGE))
+        .chain(system)
+        .map(|s| measure(s).saturating_add(TOKENS_PER_MESSAGE))
         .fold(TOKENS_PER_REPLY, i64::saturating_add);
+    for m in messages {
+        for tc in &m.tool_calls {
+            id_to_name.insert(tc.id.as_str(), tc.name.as_str());
+            total = total
+                .saturating_add(measure(&tc.id))
+                .saturating_add(measure(&tc.name))
+                .saturating_add(measure(&tc.arguments))
+                .saturating_add(tc.thought_signature.as_deref().map_or(0, measure))
+                .saturating_add(TOKENS_PER_MESSAGE);
+        }
+        if let Some(id) = &m.tool_call_id {
+            total = total
+                .saturating_add(measure(id))
+                .saturating_add(TOKENS_PER_MESSAGE);
+            let resolved_name = m
+                .tool_name
+                .as_deref()
+                .or_else(|| id_to_name.get(id.as_str()).copied());
+            if let Some(name) = resolved_name {
+                total = total.saturating_add(measure(name));
+            }
+        }
+    }
+    for t in tools {
+        let params = t.parameters.to_string();
+        total = total
+            .saturating_add(measure(&t.name))
+            .saturating_add(t.description.as_deref().map_or(0, measure))
+            .saturating_add(measure(&params))
+            .saturating_add(TOKENS_PER_MESSAGE);
+    }
+    if let Some(choice) = tool_choice {
+        total = total.saturating_add(TOKENS_PER_MESSAGE);
+        if let ToolChoice::Named { name } = choice {
+            total = total.saturating_add(measure(name));
+        }
+    }
+    total
+}
+
+/// Estimated input tokens for a chat request including system, messages, tool definitions,
+/// assistant tool calls, tool results (including resolved function names), and `tool_choice`.
+pub fn chat_input_tokens(
+    system: Option<&str>,
+    messages: &[Message],
+    tools: &[ToolDefinition],
+    tool_choice: Option<&ToolChoice>,
+) -> i64 {
+    count_chat_input(system, messages, tools, tool_choice, |s| text_tokens([s]))
+}
+
+/// `text_bound` for a chat request as sent: each message (the system instruction is one) with
+/// its overhead, assistant tool calls, tool results (with repeated function names), serialized
+/// tool definitions, named `tool_choice`, reply priming and a decision's response schema.
+pub fn request_input_bound(req: &GenerateRequest) -> i64 {
+    let total = count_chat_input(
+        req.system.as_deref(),
+        &req.messages,
+        &req.tools,
+        req.tool_choice.as_ref(),
+        |s| text_bound([s]),
+    );
     let schema = req
         .response_schema
         .as_ref()
         .map_or(0, |s| text_bound([s.schema.to_string().as_str()]));
-    messages.saturating_add(schema)
+    total.saturating_add(schema)
 }
 
 pub fn estimate_tokens(input_tokens: i64, max_tokens: u32) -> i64 {
@@ -207,5 +277,94 @@ mod tests {
             },
         );
         assert_eq!(clamped, 13_405_000);
+    }
+
+    #[test]
+    fn chat_input_tokens_and_unresolved_bound_count_parallel_results_and_named_choice() {
+        use crate::model::{GenerateRequest, Message, Role, ToolCall, ToolChoice, ToolDefinition};
+        use serde_json::json;
+
+        let base_req = GenerateRequest {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message::text(Role::User, "Weather?")],
+            max_tokens: 32,
+            request_hash: "h".into(),
+            response_schema: None,
+            provider_options: None,
+            tools: vec![ToolDefinition {
+                name: "get_weather".into(),
+                description: Some("Weather".into()),
+                parameters: json!({"type":"object"}),
+                strict: None,
+            }],
+            tool_choice: None,
+            parallel_tool_calls: None,
+        };
+        let base_est = super::chat_input_tokens(None, &base_req.messages, &base_req.tools, None);
+        let base_bound = super::request_input_bound(&base_req);
+
+        let named = Some(ToolChoice::Named {
+            name: "get_weather".into(),
+        });
+        let with_named = GenerateRequest {
+            tool_choice: named.clone(),
+            ..base_req
+        };
+        let named_est =
+            super::chat_input_tokens(None, &with_named.messages, &with_named.tools, named.as_ref());
+        let named_bound = super::request_input_bound(&with_named);
+        assert!(named_est > base_est, "named tool_choice must raise estimate");
+        assert!(
+            named_bound >= base_bound + "get_weather".len() as i64 + super::TOKENS_PER_MESSAGE,
+            "named tool_choice must raise unresolved bound"
+        );
+
+        let mut parallel_msgs = with_named.messages.clone();
+        parallel_msgs.push(Message {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "get_weather".into(),
+                    arguments: "{\"city\":\"SEA\"}".into(),
+                    thought_signature: Some("sig1".into()),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "get_weather".into(),
+                    arguments: "{\"city\":\"NYC\"}".into(),
+                    thought_signature: None,
+                },
+            ],
+            tool_call_id: None,
+            tool_name: None,
+        });
+        parallel_msgs.push(Message {
+            role: Role::Tool,
+            content: "54F".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("c1".into()),
+            tool_name: None,
+        });
+        parallel_msgs.push(Message {
+            role: Role::Tool,
+            content: "45F".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("c2".into()),
+            tool_name: None,
+        });
+        let parallel_req = GenerateRequest {
+            messages: parallel_msgs,
+            ..with_named
+        };
+        let par_bound = super::request_input_bound(&parallel_req);
+        // Both tool results resolve "get_weather" from assistant tool_calls so Gemini's repeated
+        // functionResponse.name is accounted even when m.tool_name is None.
+        assert!(
+            par_bound >= named_bound + 2 * ("get_weather".len() as i64) + "sig1".len() as i64,
+            "parallel tool results and thought signature must be counted in bound"
+        );
     }
 }

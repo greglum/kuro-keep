@@ -11,12 +11,16 @@
 //! count keeps its largest value, `keep_larger`). A stream that ends cleanly after a normal finish reason gets `Done`; one that
 //! ends without a finish reason stays unresolved. Charge evidence follows `openai.rs`.
 
-use serde_json::{Value, json};
+use std::collections::HashMap;
+
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
 
 use super::{
     AuthHeader, EmbedRequest, EmbedResult, EventStream, GenerateRequest, HttpWire, Native, ProviderError,
-    ProviderEvent, Role, auth, gemini_embed,
+    ProviderEvent, Role, ToolCallDelta, ToolChoice, auth, gemini_embed,
     sse::{self, Dialect, Item},
+    tools::parse_arguments_object,
 };
 
 /// Finish reasons that end a candidate normally. Safety and policy stops are billed and end
@@ -73,12 +77,13 @@ impl Gemini {
 
     pub async fn generate(&self, req: GenerateRequest) -> Result<EventStream, ProviderError> {
         let url = format!("{}?alt=sse", self.url(&req.model, "streamGenerateContent")?);
-        let builder = auth::post(&self.http, &url, self.auth.as_ref(), &body(&req))?;
+        let payload = body(&req)?;
+        let builder = auth::post(&self.http, &url, self.auth.as_ref(), &payload)?;
         let resp = auth::send(builder).await?;
         Ok(sse::events_with(
             resp,
             sse::stream_cap(req.max_tokens),
-            Events::default(),
+            Events::new(),
         ))
     }
 
@@ -87,24 +92,125 @@ impl Gemini {
     }
 }
 
-fn body(req: &GenerateRequest) -> Value {
-    let contents: Vec<Value> = req
-        .messages
-        .iter()
-        .map(|m| {
-            let role = match m.role {
-                Role::User => "user",
-                Role::Assistant => "model",
-            };
-            json!({ "role": role, "parts": [{ "text": m.content }] })
-        })
-        .collect();
+fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
+    let mut contents: Vec<Value> = Vec::with_capacity(req.messages.len());
+    let mut pending_calls: Vec<(&str, &str)> = Vec::new();
+    let mut pending_results: Vec<(Option<&str>, &str, &str)> = Vec::new();
+    let flush_responses = |contents: &mut Vec<Value>,
+                           calls: &mut Vec<(&str, &str)>,
+                           results: &mut Vec<(Option<&str>, &str, &str)>| {
+        if results.is_empty() {
+            return;
+        }
+        let mut by_id: HashMap<&str, &str> = HashMap::new();
+        for (id, _, content) in results.iter() {
+            if let Some(id) = id {
+                by_id.insert(*id, *content);
+            }
+        }
+        let mut parts: Vec<Value> = Vec::with_capacity(results.len());
+        if !calls.is_empty() {
+            // Emit Gemini functionResponse parts in the exact order of the preceding model's
+            // functionCall parts, always deriving the function name from the original call.
+            for (call_id, call_name) in calls.drain(..) {
+                if let Some(content) = by_id.remove(call_id) {
+                    parts.push(json!({
+                        "functionResponse": {
+                            "name": call_name,
+                            "response": { "result": content },
+                        }
+                    }));
+                }
+            }
+        }
+        for (id, fallback_name, content) in results.drain(..) {
+            if id.is_none_or(|k| by_id.contains_key(k)) {
+                parts.push(json!({
+                    "functionResponse": {
+                        "name": fallback_name,
+                        "response": { "result": content },
+                    }
+                }));
+            }
+        }
+        if !parts.is_empty() {
+            contents.push(json!({ "role": "user", "parts": parts }));
+        }
+    };
+    for m in &req.messages {
+        match m.role {
+            Role::Tool => {
+                pending_results.push((
+                    m.tool_call_id.as_deref(),
+                    m.tool_name.as_deref().unwrap_or("tool"),
+                    m.content.as_str(),
+                ));
+            }
+            Role::User => {
+                flush_responses(&mut contents, &mut pending_calls, &mut pending_results);
+                contents.push(json!({ "role": "user", "parts": [{ "text": m.content }] }));
+            }
+            Role::Assistant => {
+                flush_responses(&mut contents, &mut pending_calls, &mut pending_results);
+                pending_calls.clear();
+                let mut parts = Vec::new();
+                if !m.content.is_empty() || m.tool_calls.is_empty() {
+                    parts.push(json!({ "text": m.content }));
+                }
+                for tc in &m.tool_calls {
+                    pending_calls.push((tc.id.as_str(), tc.name.as_str()));
+                    let mut part = json!({
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": Value::Object(parse_arguments_object(&tc.arguments)?),
+                        }
+                    });
+                    if let Some(sig) = &tc.thought_signature {
+                        part["thoughtSignature"] = json!(sig);
+                    }
+                    parts.push(part);
+                }
+                contents.push(json!({ "role": "model", "parts": parts }));
+            }
+        }
+    }
+    flush_responses(&mut contents, &mut pending_calls, &mut pending_results);
     let mut body = json!({
         "contents": contents,
         "generationConfig": { "maxOutputTokens": req.max_tokens },
     });
     if let Some(system) = &req.system {
         body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+    }
+    if !req.tools.is_empty() {
+        let decls: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                let mut d = json!({
+                    "name": t.name,
+                    "parameters": crate::decide::provider_schema::for_gemini(&t.parameters),
+                });
+                if let Some(desc) = &t.description {
+                    d["description"] = json!(desc);
+                }
+                d
+            })
+            .collect();
+        body["tools"] = json!([{ "functionDeclarations": decls }]);
+        if let Some(choice) = &req.tool_choice {
+            body["toolConfig"] = match choice {
+                ToolChoice::Auto => json!({ "functionCallingConfig": { "mode": "AUTO" } }),
+                ToolChoice::None => json!({ "functionCallingConfig": { "mode": "NONE" } }),
+                ToolChoice::Required => json!({ "functionCallingConfig": { "mode": "ANY" } }),
+                ToolChoice::Named { name } => json!({
+                    "functionCallingConfig": {
+                        "mode": "ANY",
+                        "allowedFunctionNames": [name],
+                    }
+                }),
+            };
+        }
     }
     // Admission checked the option against the resource's flags and its documented range.
     if let Some(tc) = req
@@ -123,7 +229,7 @@ fn body(req: &GenerateRequest) -> Value {
         body["generationConfig"]["responseJsonSchema"] =
             crate::decide::provider_schema::for_gemini(&rs.schema);
     }
-    body
+    Ok(body)
 }
 
 /// Prompt tokens (plus tool-use prompt tokens) in; candidate plus thinking tokens out, since
@@ -144,13 +250,28 @@ fn usage(m: &Value, finished: bool) -> Option<ProviderEvent> {
     })
 }
 
-#[derive(Default)]
 struct Events {
     finished: bool,
     usage: Option<ProviderEvent>,
+    next_tool: usize,
+    call_prefix: String,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Events {
+    fn new() -> Self {
+        Self {
+            finished: false,
+            usage: None,
+            next_tool: 0,
+            call_prefix: uuid::Uuid::new_v4().simple().to_string(),
+        }
+    }
     /// A later complete usage replaces an earlier one unless it reports fewer output tokens:
     /// a trailing chunk with a smaller count must not lower what the call is billed.
     fn keep_larger(&mut self, u: ProviderEvent) {
@@ -164,48 +285,145 @@ impl Events {
     }
 }
 
+/// Typed Gemini SSE chunk using `RawValue` for `functionCall.args` so arbitrary-precision
+/// numbers (including 400-digit literals) never pass through `f64` and duplicate `functionCall`
+/// keys on a single part fail closed instead of mixing members.
+#[derive(Deserialize)]
+struct GeminiChunk {
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    candidates: Option<Vec<GeminiCandidate>>,
+    #[serde(default, rename = "usageMetadata")]
+    usage_metadata: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct GeminiCandidate {
+    #[serde(default)]
+    content: Option<GeminiContent>,
+    #[serde(default, rename = "finishReason")]
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GeminiContent {
+    #[serde(default)]
+    parts: Option<Vec<GeminiPart>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiPart {
+    #[serde(default)]
+    thought: Option<bool>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default, rename = "functionCall")]
+    function_call: Option<GeminiFunctionCall>,
+    #[serde(default, rename = "thoughtSignature", alias = "thought_signature")]
+    thought_signature: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GeminiFunctionCall {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    args: Option<Box<RawValue>>,
+}
+
 impl Dialect for Events {
     fn line(&mut self, line: &[u8]) -> Vec<Item> {
-        let v = match sse::data(line) {
-            None => return Vec::new(),
-            Some(Err(e)) => return vec![Err(e)],
-            Some(Ok(v)) => v,
+        let Ok(text) = std::str::from_utf8(line) else {
+            return vec![Err(ProviderError::ambiguous("provider event is not UTF-8"))];
         };
-        if !v["error"].is_null() {
+        let Some(data) = text.trim().strip_prefix("data:") else {
+            return Vec::new();
+        };
+        let chunk: GeminiChunk = match serde_json::from_str(data.trim()) {
+            Ok(c) => c,
+            Err(_) => return vec![Err(ProviderError::ambiguous("invalid provider event"))],
+        };
+        if chunk.error.as_ref().is_some_and(|e| !e.is_null()) {
             return vec![Err(ProviderError::ambiguous(
                 "provider reported an error mid-stream",
             ))];
         }
         let mut out = Vec::new();
-        let candidate = &v["candidates"][0];
-        if let Some(parts) = candidate["content"]["parts"].as_array() {
-            for p in parts {
-                if p["thought"] == true {
-                    continue;
-                }
-                if let Some(t) = p["text"].as_str()
-                    && !t.is_empty()
-                {
-                    out.push(Ok(ProviderEvent::Delta(t.to_owned())));
+        if let Some(candidate) = chunk.candidates.as_deref().and_then(|cs| cs.first()) {
+            if let Some(parts) = candidate.content.as_ref().and_then(|c| c.parts.as_deref()) {
+                for p in parts {
+                    if p.thought == Some(true) {
+                        continue;
+                    }
+                    if let Some(t) = p.text.as_deref()
+                        && !t.is_empty()
+                    {
+                        out.push(Ok(ProviderEvent::Delta(t.to_owned())));
+                    }
+                    if let Some(fc) = &p.function_call
+                        && let Some(name) = fc.name.as_deref()
+                        && !name.is_empty()
+                    {
+                        let idx = self.next_tool;
+                        if idx >= super::tools::MAX_TOOLS {
+                            return vec![Err(ProviderError::ambiguous(
+                                "provider emitted too many tool calls",
+                            ))];
+                        }
+                        self.next_tool = self.next_tool.saturating_add(1);
+                        let id = fc
+                            .id
+                            .as_deref()
+                            .filter(|s| super::tools::is_valid_tool_call_id(s))
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("call_{}_{idx}", self.call_prefix));
+                        let thought_signature = p
+                            .thought_signature
+                            .as_deref()
+                            .filter(|s| super::tools::is_valid_thought_signature(s))
+                            .map(str::to_owned);
+                        let arguments_delta = fc
+                            .args
+                            .as_deref()
+                            .map(|r| r.get().to_owned())
+                            .unwrap_or_else(|| "{}".to_owned());
+                        out.push(Ok(ProviderEvent::ToolCallDelta(ToolCallDelta {
+                            index: idx,
+                            id: Some(id),
+                            name: Some(name.to_owned()),
+                            arguments_delta,
+                            thought_signature,
+                        })));
+                    }
                 }
             }
-        }
-        if let Some(reason) = candidate["finishReason"].as_str() {
-            if !NORMAL_FINISH.contains(&reason) {
-                out.push(Err(ProviderError::ambiguous("provider finished with an error")));
-                return out;
+            if let Some(reason) = candidate.finish_reason.as_deref() {
+                if !NORMAL_FINISH.contains(&reason) {
+                    out.push(Err(ProviderError::ambiguous("provider finished with an error")));
+                    return out;
+                }
+                self.finished = true;
+                let mapped = if reason == "STOP" && self.next_tool > 0 {
+                    "tool_calls"
+                } else {
+                    reason
+                };
+                out.extend(Native::finish(mapped).map(|n| Ok(ProviderEvent::Native(n))));
             }
-            self.finished = true;
-            out.extend(Native::finish(reason).map(|n| Ok(ProviderEvent::Native(n))));
         }
-        let paths = &[
-            "cachedContentTokenCount",
-            "thoughtsTokenCount",
-            "toolUsePromptTokenCount",
-        ];
-        out.extend(Native::counts(&v["usageMetadata"], paths).map(|n| Ok(ProviderEvent::Native(n))));
-        if let Some(u) = usage(&v["usageMetadata"], self.finished) {
-            self.keep_larger(u);
+        if let Some(usage_meta) = &chunk.usage_metadata {
+            let paths = &[
+                "cachedContentTokenCount",
+                "thoughtsTokenCount",
+                "toolUsePromptTokenCount",
+            ];
+            out.extend(Native::counts(usage_meta, paths).map(|n| Ok(ProviderEvent::Native(n))));
+            if let Some(u) = usage(usage_meta, self.finished) {
+                self.keep_larger(u);
+            }
         }
         out
     }
@@ -222,59 +440,5 @@ impl Dialect for Events {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_parts_usage_and_a_clean_end() {
-        let mut d = Events::default();
-        let mut out = Vec::new();
-        for line in [
-            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"},{"text":"plan","thought":true}]}}],"usageMetadata":{"promptTokenCount":5}}"#,
-            r#"data: {"candidates":[{"content":{"parts":[{"text":" there"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"thoughtsTokenCount":3}}"#,
-        ] {
-            out.extend(d.line(line.as_bytes()));
-        }
-        out.extend(d.end());
-        let ok: Vec<_> = out.into_iter().map(|r| r.expect("ok")).collect();
-        assert_eq!(
-            ok,
-            vec![
-                ProviderEvent::Delta("Hi".into()),
-                ProviderEvent::Delta(" there".into()),
-                Native::event(Some("STOP"), &[]),
-                Native::event(None, &[("thoughtsTokenCount", 3)]),
-                ProviderEvent::Usage { input: 5, output: 5 },
-                ProviderEvent::Done,
-            ]
-        );
-        // A later usage with a smaller output count never lowers the bill.
-        let mut d = Events::default();
-        d.line(br#"data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":9}}"#);
-        d.line(br#"data: {"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#);
-        assert_eq!(
-            d.end().into_iter().map(|r| r.expect("ok")).collect::<Vec<_>>(),
-            vec![ProviderEvent::Usage { input: 5, output: 9 }, ProviderEvent::Done]
-        );
-        // No finish reason: the end adds nothing, so the caller records the stream as ended early.
-        let mut d = Events::default();
-        d.line(br#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]}}]}"#);
-        assert!(d.end().is_empty());
-        // Usage without both counts is no usage: the stream ends `Done` and stays unresolved.
-        let mut d = Events::default();
-        d.line(br#"data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":"x","candidatesTokenCount":1}}"#);
-        assert!(matches!(d.end().as_slice(), [Ok(ProviderEvent::Done)]));
-        // A thinking model that spent the cap on thoughts: no candidate count after the finish.
-        let mut d = Events::default();
-        d.line(br#"data: {"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":7,"thoughtsTokenCount":40}}"#);
-        assert_eq!(
-            d.end().into_iter().map(|r| r.expect("ok")).collect::<Vec<_>>(),
-            vec![ProviderEvent::Usage { input: 7, output: 40 }, ProviderEvent::Done]
-        );
-        // Before any finish reason, a missing candidate count is still no usage.
-        let mut d = Events::default();
-        d.line(br#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]}}],"usageMetadata":{"promptTokenCount":7}}"#);
-        d.line(br#"data: {"candidates":[{"finishReason":"STOP"}]}"#);
-        assert!(matches!(d.end().as_slice(), [Ok(ProviderEvent::Done)]));
-    }
-}
+#[path = "gemini_tests.rs"]
+mod tests;

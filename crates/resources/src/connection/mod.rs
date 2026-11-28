@@ -9,7 +9,7 @@ mod settings;
 
 use kernel::{ApiError, Code};
 use serde_json::{Value, json};
-pub use settings::{Auth, AuthKind, Preset, Protocol, Settings, supports};
+pub use settings::{Auth, AuthKind, Preset, Protocol, Settings, structured_output, supports};
 
 use crate::{
     capabilities::Shape,

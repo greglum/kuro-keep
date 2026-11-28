@@ -36,7 +36,9 @@ use crate::{
         runtime::load_policies,
     },
     ledger::{self, Terminal},
-    model::{GenerateRequest, Message, Native, ProviderEvent, StreamMsg, TokenBreakdown},
+    model::{
+        GenerateRequest, Message, Native, ProviderEvent, Role, StreamMsg, TokenBreakdown, tools::ToolParams,
+    },
     paid::{self, Spec, Ticket},
     requests::{self, Ask},
     state::State,
@@ -78,6 +80,7 @@ pub(crate) fn spawn_model_stream(
     messages: Vec<Message>,
     max_tokens: u32,
     provider_options: Option<ProviderOptions>,
+    tool_params: ToolParams,
     start: Value,
     buffer: usize,
 ) -> (String, mpsc::Receiver<StreamMsg>) {
@@ -90,6 +93,9 @@ pub(crate) fn spawn_model_stream(
         request_hash: ticket.request_hash.clone(),
         response_schema: None,
         provider_options,
+        tools: tool_params.tools,
+        tool_choice: tool_params.tool_choice,
+        parallel_tool_calls: tool_params.parallel_tool_calls,
     };
     let (tx, rx) = mpsc::channel::<StreamMsg>(buffer);
     state
@@ -146,6 +152,7 @@ pub async fn handler(
         parsed.messages,
         parsed.max_tokens,
         parsed.provider_options,
+        ToolParams::default(),
         start,
         BUFFER,
     );
@@ -161,7 +168,7 @@ pub async fn handler(
             policies: output_policies,
         },
     )
-    .map(|ev| Ok::<_, Infallible>(guarded_to_sse(ev)));
+    .filter_map(|ev| async move { guarded_to_sse(ev).map(Ok::<_, Infallible>) });
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
         .into_response();
@@ -170,10 +177,11 @@ pub async fn handler(
     resp
 }
 
-fn guarded_to_sse(ev: GuardedEvent) -> Event {
-    match ev {
+fn guarded_to_sse(ev: GuardedEvent) -> Option<Event> {
+    Some(match ev {
         GuardedEvent::Start(v) => event("start", v),
         GuardedEvent::Delta(text) => event("delta", json!({ "text": text })),
+        GuardedEvent::ToolCallDelta(_) => return None,
         GuardedEvent::Usage { usage_json, .. } => event("usage", usage_json),
         GuardedEvent::Done {
             finish_reason,
@@ -206,7 +214,7 @@ fn guarded_to_sse(ev: GuardedEvent) -> Event {
             }),
         ),
         GuardedEvent::StreamError(code) => event("error", json!({ "code": code })),
-    }
+    })
 }
 
 async fn admit(
@@ -227,6 +235,14 @@ async fn admit(
         return Err(ApiError::validation("too many messages or too much input")
             .field("/messages")
             .fix(format!("Send 1 to {} messages.", kernel::config::MODEL_MAX_ITEMS)));
+    }
+    if parsed.messages.iter().any(|m| {
+        m.role == Role::Tool || !m.tool_calls.is_empty() || m.tool_call_id.is_some() || m.tool_name.is_some()
+    }) {
+        return Err(ApiError::validation(
+            "tool messages and tool_calls are only supported on /v1/chat/completions",
+        )
+        .field("/messages"));
     }
     if chars > limits.model_max_input_chars {
         return Err(ApiError::validation("too many messages or too much input")
@@ -253,6 +269,7 @@ async fn admit(
         ask.api_key_id,
         &mut parsed.system,
         &mut parsed.messages,
+        &mut [],
     )
     .await?;
     let spec = Spec {
@@ -518,6 +535,16 @@ async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sende
                 out.deltas += 1;
                 if out.client.is_none() {
                     match send(state, tx, StreamMsg::Delta(text)).await {
+                        Ok(()) => {}
+                        Err(SendErr::Closed) => out.client = Some(End::Disconnected),
+                        Err(SendErr::Stalled) => out.client = Some(End::SlowClient),
+                    }
+                }
+            }
+            Some(Ok(ProviderEvent::ToolCallDelta(delta))) => {
+                out.deltas += 1;
+                if out.client.is_none() {
+                    match send(state, tx, StreamMsg::ToolCallDelta(delta)).await {
                         Ok(()) => {}
                         Err(SendErr::Closed) => out.client = Some(End::Disconnected),
                         Err(SendErr::Stalled) => out.client = Some(End::SlowClient),

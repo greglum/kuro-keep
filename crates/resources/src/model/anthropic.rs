@@ -11,11 +11,15 @@
 //! counts arrived. Charge evidence follows `openai.rs`: only connect or build failures are
 //! `not_sent`.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
 use super::{
-    AuthHeader, EventStream, GenerateRequest, HttpWire, Native, ProviderError, ProviderEvent, auth,
+    AuthHeader, EventStream, GenerateRequest, HttpWire, Native, ProviderError, ProviderEvent, Role,
+    ToolCallDelta, ToolChoice, auth,
     sse::{self, Dialect, Item},
+    tools::parse_arguments_object,
 };
 
 /// Stored on save when an Anthropic connection sets no `api_version` (`Settings::normalize`).
@@ -51,7 +55,8 @@ impl Anthropic {
 
     pub async fn generate(&self, req: GenerateRequest) -> Result<EventStream, ProviderError> {
         let url = format!("{}/v1/messages", self.base);
-        let mut builder = auth::post(&self.http, &url, self.auth.as_ref(), &body(&req))?;
+        let payload = body(&req)?;
+        let mut builder = auth::post(&self.http, &url, self.auth.as_ref(), &payload)?;
         if let Some(v) = &self.version {
             builder = builder.header("anthropic-version", v);
         }
@@ -64,11 +69,58 @@ impl Anthropic {
     }
 }
 
-fn body(req: &GenerateRequest) -> Value {
+fn anthropic_messages(req: &GenerateRequest) -> Result<Vec<Value>, ProviderError> {
+    let mut out: Vec<Value> = Vec::with_capacity(req.messages.len());
+    let mut pending_results: Vec<Value> = Vec::new();
+    let flush_results = |out: &mut Vec<Value>, pending: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            out.push(json!({ "role": "user", "content": std::mem::take(pending) }));
+        }
+    };
+    for m in &req.messages {
+        match m.role {
+            Role::Tool => {
+                pending_results.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id.as_deref().unwrap_or_default(),
+                    "content": m.content,
+                }));
+            }
+            Role::User => {
+                flush_results(&mut out, &mut pending_results);
+                out.push(json!({ "role": "user", "content": m.content }));
+            }
+            Role::Assistant => {
+                flush_results(&mut out, &mut pending_results);
+                if m.tool_calls.is_empty() {
+                    out.push(json!({ "role": "assistant", "content": m.content }));
+                } else {
+                    let mut blocks = Vec::new();
+                    if !m.content.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": m.content }));
+                    }
+                    for tc in &m.tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": Value::Object(parse_arguments_object(&tc.arguments)?),
+                        }));
+                    }
+                    out.push(json!({ "role": "assistant", "content": blocks }));
+                }
+            }
+        }
+    }
+    flush_results(&mut out, &mut pending_results);
+    Ok(out)
+}
+
+fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
     let mut body = json!({
         "model": req.model,
         "max_tokens": req.max_tokens,
-        "messages": req.messages,
+        "messages": anthropic_messages(req)?,
         "stream": true,
     });
     if let Some(system) = &req.system {
@@ -83,7 +135,42 @@ fn body(req: &GenerateRequest) -> Value {
     {
         body["thinking"] = json!(thinking);
     }
-    body
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                let mut obj = json!({
+                    "name": t.name,
+                    "input_schema": t.parameters,
+                });
+                if let Some(desc) = &t.description {
+                    obj["description"] = json!(desc);
+                }
+                obj
+            })
+            .collect();
+        body["tools"] = Value::Array(tools);
+        let disable_parallel = req.parallel_tool_calls == Some(false);
+        let mut choice_val = match &req.tool_choice {
+            Some(ToolChoice::Auto) => Some(json!({ "type": "auto" })),
+            Some(ToolChoice::None) => Some(json!({ "type": "none" })),
+            Some(ToolChoice::Required) => Some(json!({ "type": "any" })),
+            Some(ToolChoice::Named { name }) => Some(json!({ "type": "tool", "name": name })),
+            None if disable_parallel => Some(json!({ "type": "auto" })),
+            None => None,
+        };
+        if disable_parallel
+            && !matches!(req.tool_choice, Some(ToolChoice::None))
+            && let Some(ref mut obj) = choice_val
+        {
+            obj["disable_parallel_tool_use"] = json!(true);
+        }
+        if let Some(val) = choice_val {
+            body["tool_choice"] = val;
+        }
+    }
+    Ok(body)
 }
 
 /// Anthropic usage details kept as native values.
@@ -102,6 +189,9 @@ struct Events {
     cache_creation_input: i64,
     cache_read_input: i64,
     output: Option<i64>,
+    /// Maps Anthropic `content_block` index -> `(tool_index, saw_args_delta)`.
+    block_to_tool: HashMap<usize, (usize, bool)>,
+    next_tool: usize,
 }
 
 impl Events {
@@ -140,10 +230,63 @@ impl Dialect for Events {
                 self.record_input(usage);
                 native_usage(usage).into_iter().collect()
             }
+            "content_block_start" if v["content_block"]["type"] == "tool_use" => {
+                let block_idx = v["index"].as_u64().unwrap_or(0) as usize;
+                let tool_idx = self.next_tool;
+                if tool_idx >= super::tools::MAX_TOOLS {
+                    return vec![Err(ProviderError::ambiguous(
+                        "provider emitted too many tool calls",
+                    ))];
+                }
+                self.next_tool = self.next_tool.saturating_add(1);
+                self.block_to_tool.insert(block_idx, (tool_idx, false));
+                let cb = &v["content_block"];
+                vec![Ok(ProviderEvent::ToolCallDelta(ToolCallDelta {
+                    index: tool_idx,
+                    id: cb["id"].as_str().map(str::to_owned),
+                    name: cb["name"].as_str().map(str::to_owned),
+                    arguments_delta: String::new(),
+                    thought_signature: None,
+                }))]
+            }
             "content_block_delta" if v["delta"]["type"] == "text_delta" => {
                 match v["delta"]["text"].as_str() {
                     Some(t) if !t.is_empty() => vec![Ok(ProviderEvent::Delta(t.to_owned()))],
                     _ => Vec::new(),
+                }
+            }
+            "content_block_delta" if v["delta"]["type"] == "input_json_delta" => {
+                let block_idx = v["index"].as_u64().unwrap_or(0) as usize;
+                match (
+                    self.block_to_tool.get_mut(&block_idx),
+                    v["delta"]["partial_json"].as_str(),
+                ) {
+                    (Some((tool_idx, saw_args)), Some(pj)) if !pj.is_empty() => {
+                        *saw_args = true;
+                        vec![Ok(ProviderEvent::ToolCallDelta(ToolCallDelta {
+                            index: *tool_idx,
+                            id: None,
+                            name: None,
+                            arguments_delta: pj.to_owned(),
+                            thought_signature: None,
+                        }))]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            "content_block_stop" => {
+                let block_idx = v["index"].as_u64().unwrap_or(0) as usize;
+                if let Some((tool_idx, false)) = self.block_to_tool.remove(&block_idx) {
+                    // Zero-argument Anthropic tool calls emit no input_json_delta; emit valid `{}`.
+                    vec![Ok(ProviderEvent::ToolCallDelta(ToolCallDelta {
+                        index: tool_idx,
+                        id: None,
+                        name: None,
+                        arguments_delta: "{}".to_owned(),
+                        thought_signature: None,
+                    }))]
+                } else {
+                    Vec::new()
                 }
             }
             "message_delta" => {
@@ -245,5 +388,85 @@ mod tests {
             _ => None,
         });
         assert_eq!(usage, Some((800, 50)));
+    }
+
+    #[test]
+    fn maps_tool_use_request_and_input_json_delta_stream() {
+        use crate::model::{Message, ToolCall, ToolDefinition};
+        let req = GenerateRequest {
+            model: "claude-sonnet-4".into(),
+            system: None,
+            messages: vec![
+                Message::text(Role::User, "Weather?"),
+                Message {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "toolu_1".into(),
+                        name: "get_weather".into(),
+                        arguments: "{\"city\":\"SEA\"}".into(),
+                        thought_signature: None,
+                    }],
+                    tool_call_id: None,
+                    tool_name: None,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: "54F".into(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("toolu_1".into()),
+                    tool_name: Some("get_weather".into()),
+                },
+            ],
+            max_tokens: 64,
+            request_hash: "h".into(),
+            response_schema: None,
+            provider_options: None,
+            tools: vec![ToolDefinition {
+                name: "get_weather".into(),
+                description: Some("Weather".into()),
+                parameters: json!({"type":"object"}),
+                strict: None,
+            }],
+            tool_choice: Some(ToolChoice::Required),
+            parallel_tool_calls: Some(false),
+        };
+        let b = body(&req).expect("valid body");
+        assert_eq!(b["tool_choice"]["type"], "any");
+        assert_eq!(b["tool_choice"]["disable_parallel_tool_use"], true);
+        assert_eq!(b["messages"][1]["content"][0]["type"], "tool_use");
+        assert_eq!(b["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(b["messages"][2]["content"][0]["tool_use_id"], "toolu_1");
+
+        let out: Vec<_> = run(&[
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}"#,
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_9","name":"get_weather","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"SEA\"}"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ])
+        .into_iter()
+        .map(|r| r.expect("ok"))
+        .collect();
+        assert_eq!(
+            out[0],
+            ProviderEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("toolu_9".into()),
+                name: Some("get_weather".into()),
+                arguments_delta: String::new(),
+                thought_signature: None,
+            })
+        );
+        assert_eq!(
+            out[1],
+            ProviderEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments_delta: "{\"city\":\"SEA\"}".into(),
+                thought_signature: None,
+            })
+        );
     }
 }

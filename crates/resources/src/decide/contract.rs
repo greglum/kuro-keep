@@ -138,10 +138,7 @@ pub fn user_message(input: &str, context: Option<&str>) -> Vec<Message> {
         Some(c) => format!("Context:\n{c}\n\nInput:\n{input}"),
         None => input.to_owned(),
     };
-    vec![Message {
-        role: Role::User,
-        content,
-    }]
+    vec![Message::text(Role::User, content)]
 }
 
 /// The decision in the model's text, or `None` when it is not valid JSON matching the envelope.

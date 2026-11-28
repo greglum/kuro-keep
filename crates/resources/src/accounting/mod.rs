@@ -10,7 +10,7 @@ mod pricing;
 
 use kernel::{ApiError, ApiResult, Code, Kernel, sha256_hex};
 pub use pricing::{
-    TOKENS_PER_MESSAGE, chat_tokens, cost_micros, estimate_tokens, request_input_bound,
+    TOKENS_PER_MESSAGE, chat_input_tokens, chat_tokens, cost_micros, estimate_tokens, request_input_bound,
     reservation_cost_micros, settled_cost_micros, text_bound, text_tokens,
 };
 use sqlx::PgConnection;

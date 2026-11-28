@@ -31,12 +31,21 @@ impl Fixture {
     }
 
     pub async fn generate(&self, req: GenerateRequest) -> Result<EventStream, ProviderError> {
-        let body = json!({
+        let mut body = json!({
             "model": req.model,
             "system": req.system,
             "messages": req.messages,
             "max_tokens": req.max_tokens,
         });
+        if !req.tools.is_empty() {
+            body["tools"] = json!(req.tools);
+        }
+        if let Some(choice) = &req.tool_choice {
+            body["tool_choice"] = json!(choice);
+        }
+        if let Some(parallel) = req.parallel_tool_calls {
+            body["parallel_tool_calls"] = json!(parallel);
+        }
         let resp = self.send("generate", &req.request_hash, &body).await?;
         Ok(sse::events_with(resp, sse::stream_cap(req.max_tokens), Ndjson))
     }
@@ -75,6 +84,24 @@ impl Dialect for Ndjson {
             Some("delta") => Ok(ProviderEvent::Delta(
                 v["text"].as_str().unwrap_or_default().to_owned(),
             )),
+            Some("tool_call_delta") => match v["index"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&i| i < super::tools::MAX_TOOLS)
+            {
+                Some(index) => Ok(ProviderEvent::ToolCallDelta(super::ToolCallDelta {
+                    index,
+                    id: v["id"].as_str().map(str::to_owned),
+                    name: v["name"].as_str().map(str::to_owned),
+                    arguments_delta: v["arguments"].as_str().unwrap_or_default().to_owned(),
+                    thought_signature: v["thought_signature"].as_str().map(str::to_owned),
+                })),
+                None => Err(ProviderError::ambiguous("fixture tool call index out of bounds")),
+            },
+            Some("finish") => match v["reason"].as_str().and_then(super::Native::finish) {
+                Some(n) => Ok(ProviderEvent::Native(n)),
+                None => return Vec::new(),
+            },
             Some("usage") => match (v["input_tokens"].as_i64(), v["output_tokens"].as_i64()) {
                 (Some(input), Some(output)) => Ok(ProviderEvent::Usage { input, output }),
                 _ => Err(ProviderError::ambiguous("fixture usage without token counts")),

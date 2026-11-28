@@ -54,10 +54,7 @@ pub(crate) async fn call_model_tool(
             .filter(|n| *n >= 1 && *n <= limits.model_max_output_tokens)
             .ok_or_else(|| RpcErr::invalid_params("max_tokens is out of range."))?,
     };
-    let mut messages = vec![Message {
-        role: Role::User,
-        content: prompt,
-    }];
+    let mut messages = vec![Message::text(Role::User, prompt)];
     let total_chars: usize = messages.iter().map(|m| m.content.chars().count()).sum::<usize>()
         + system.as_ref().map_or(0, |s| s.chars().count());
     if total_chars > limits.model_max_input_chars {
@@ -76,6 +73,7 @@ pub(crate) async fn call_model_tool(
         Some(key.id),
         &mut system,
         &mut messages,
+        &mut [],
     )
     .await
     {
@@ -132,6 +130,7 @@ pub(crate) async fn call_model_tool(
         messages,
         max_tokens,
         None,
+        crate::model::tools::ToolParams::default(),
         json!({}),
         64,
     );

@@ -1,5 +1,5 @@
 //! Transport-neutral bounded output-guardrail buffering and evaluation shared across
-//! app SSE, OpenAI SSE, OpenAI JSON, and MCP `model__*` responses.
+//! app SSE, OpenAI SSE, OpenAI JSON, and MCP `model__*` responses (text deltas and tool calls).
 
 use std::collections::VecDeque;
 
@@ -12,9 +12,12 @@ use uuid::Uuid;
 
 use super::{
     engine::{MAX_EVAL_BYTES, PolicySpec},
-    runtime::{OutputVerdict, evaluate_output_with_policies},
+    runtime::evaluate_output_parts_with_policies,
 };
-use crate::model::StreamMsg;
+use crate::model::{
+    StreamMsg, ToolCall, ToolCallDelta,
+    tools::{MAX_TOOLS, merge_tool_delta},
+};
 
 /// Owned guardrail evaluation context for streaming responses.
 pub(crate) struct OutputGuardCtx {
@@ -40,6 +43,7 @@ pub(crate) struct OutputGuardRef<'a> {
 pub(crate) enum GuardedEvent {
     Start(Value),
     Delta(String),
+    ToolCallDelta(ToolCallDelta),
     Usage {
         usage_json: Value,
         input_tokens: Option<i64>,
@@ -59,6 +63,7 @@ pub(crate) enum GuardedEvent {
 pub(crate) enum CollectedOutput {
     Ok {
         content: String,
+        tool_calls: Vec<ToolCall>,
         finish_reason: Option<&'static str>,
         input_tokens: i64,
         output_tokens: i64,
@@ -70,8 +75,39 @@ pub(crate) enum CollectedOutput {
     GuardrailError(ApiError),
 }
 
+fn delta_byte_len(d: &ToolCallDelta) -> usize {
+    d.id.as_ref()
+        .map_or(0, String::len)
+        .saturating_add(d.name.as_ref().map_or(0, String::len))
+        .saturating_add(d.arguments_delta.len())
+        .saturating_add(d.thought_signature.as_ref().map_or(0, String::len))
+}
+
+async fn evaluate_text_and_tools(
+    guard: OutputGuardRef<'_>,
+    text: &str,
+    tool_calls: &[ToolCall],
+) -> Result<Result<(String, Vec<ToolCall>), String>, ApiError> {
+    let compacted: Vec<ToolCall> = tool_calls
+        .iter()
+        .filter(|tc| !tc.id.is_empty() || !tc.name.is_empty() || !tc.arguments.is_empty())
+        .cloned()
+        .collect();
+    evaluate_output_parts_with_policies(
+        guard.db,
+        guard.request_id,
+        guard.app_id,
+        guard.principal_id,
+        guard.api_key_id,
+        guard.policies,
+        text,
+        &compacted,
+    )
+    .await
+}
+
 /// Apply bounded output-guardrail buffering and evaluation to a `StreamMsg` stream.
-/// When `ctx.policies` is empty, deltas pass through immediately with zero buffering.
+/// When `ctx.policies` is empty, text and tool deltas pass through immediately with zero buffering.
 pub(crate) fn guard_stream(
     rx: mpsc::Receiver<StreamMsg>,
     pending: VecDeque<StreamMsg>,
@@ -83,6 +119,8 @@ pub(crate) fn guard_stream(
         queue: VecDeque<GuardedEvent>,
         held_usage: Option<GuardedEvent>,
         accumulated: String,
+        accumulated_tools: Vec<ToolCall>,
+        buffered_bytes: usize,
         ctx: OutputGuardCtx,
         finished: bool,
     }
@@ -92,6 +130,8 @@ pub(crate) fn guard_stream(
         queue: VecDeque::new(),
         held_usage: None,
         accumulated: String::new(),
+        accumulated_tools: Vec::new(),
+        buffered_bytes: 0,
         ctx,
         finished: false,
     };
@@ -112,12 +152,33 @@ pub(crate) fn guard_stream(
                 StreamMsg::Delta(text) => {
                     if st.ctx.policies.is_empty() {
                         st.queue.push_back(GuardedEvent::Delta(text));
-                    } else if st.accumulated.len().saturating_add(text.len()) > MAX_EVAL_BYTES {
+                    } else if st.buffered_bytes.saturating_add(text.len()) > MAX_EVAL_BYTES {
                         st.queue.push_back(GuardedEvent::BufferLimitExceeded);
                         st.finished = true;
                         st.rx = None;
                     } else {
+                        st.buffered_bytes = st.buffered_bytes.saturating_add(text.len());
                         st.accumulated.push_str(&text);
+                    }
+                }
+                StreamMsg::ToolCallDelta(delta) => {
+                    if delta.index >= MAX_TOOLS {
+                        st.queue.push_back(GuardedEvent::StreamError("upstream_failed"));
+                        st.finished = true;
+                        st.rx = None;
+                    } else if st.ctx.policies.is_empty() {
+                        st.queue.push_back(GuardedEvent::ToolCallDelta(delta));
+                    } else {
+                        let bytes = delta_byte_len(&delta);
+                        if st.buffered_bytes.saturating_add(bytes) > MAX_EVAL_BYTES
+                            || !merge_tool_delta(&mut st.accumulated_tools, &delta)
+                        {
+                            st.queue.push_back(GuardedEvent::BufferLimitExceeded);
+                            st.finished = true;
+                            st.rx = None;
+                        } else {
+                            st.buffered_bytes = st.buffered_bytes.saturating_add(bytes);
+                        }
                     }
                 }
                 StreamMsg::Usage {
@@ -146,20 +207,27 @@ pub(crate) fn guard_stream(
                             native,
                         });
                     } else {
-                        match evaluate_output_with_policies(
-                            &st.ctx.db,
-                            st.ctx.request_id,
-                            &st.ctx.app_id,
-                            st.ctx.principal_id,
-                            st.ctx.api_key_id,
-                            &st.ctx.policies,
-                            &st.accumulated,
-                        )
-                        .await
-                        {
-                            Ok(OutputVerdict::Allow(safe)) => {
+                        let guard = OutputGuardRef {
+                            db: &st.ctx.db,
+                            request_id: st.ctx.request_id,
+                            app_id: &st.ctx.app_id,
+                            principal_id: st.ctx.principal_id,
+                            api_key_id: st.ctx.api_key_id,
+                            policies: &st.ctx.policies,
+                        };
+                        match evaluate_text_and_tools(guard, &st.accumulated, &st.accumulated_tools).await {
+                            Ok(Ok((safe, safe_tools))) => {
                                 if !safe.is_empty() {
                                     st.queue.push_back(GuardedEvent::Delta(safe));
+                                }
+                                for (index, tc) in safe_tools.into_iter().enumerate() {
+                                    st.queue.push_back(GuardedEvent::ToolCallDelta(ToolCallDelta {
+                                        index,
+                                        id: (!tc.id.is_empty()).then_some(tc.id),
+                                        name: (!tc.name.is_empty()).then_some(tc.name),
+                                        arguments_delta: tc.arguments,
+                                        thought_signature: tc.thought_signature,
+                                    }));
                                 }
                                 if let Some(u) = st.held_usage.take() {
                                     st.queue.push_back(u);
@@ -169,7 +237,7 @@ pub(crate) fn guard_stream(
                                     native,
                                 });
                             }
-                            Ok(OutputVerdict::Block(msg)) => {
+                            Ok(Err(msg)) => {
                                 if let Some(u) = st.held_usage.take() {
                                     st.queue.push_back(u);
                                 }
@@ -204,6 +272,8 @@ pub(crate) async fn collect_guarded_stream(
     guard: OutputGuardRef<'_>,
 ) -> CollectedOutput {
     let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    let mut buffered_bytes = 0usize;
     let mut input_tokens = 0i64;
     let mut output_tokens = 0i64;
     loop {
@@ -217,10 +287,23 @@ pub(crate) async fn collect_guarded_stream(
         match msg {
             StreamMsg::Start(_) => {}
             StreamMsg::Delta(text) => {
-                if !guard.policies.is_empty() && content.len().saturating_add(text.len()) > MAX_EVAL_BYTES {
+                if !guard.policies.is_empty() && buffered_bytes.saturating_add(text.len()) > MAX_EVAL_BYTES {
                     return CollectedOutput::BufferLimitExceeded;
                 }
+                buffered_bytes = buffered_bytes.saturating_add(text.len());
                 content.push_str(&text);
+            }
+            StreamMsg::ToolCallDelta(delta) => {
+                if delta.index >= MAX_TOOLS {
+                    return CollectedOutput::StreamError("upstream_failed");
+                }
+                let bytes = delta_byte_len(&delta);
+                if (!guard.policies.is_empty() && buffered_bytes.saturating_add(bytes) > MAX_EVAL_BYTES)
+                    || !merge_tool_delta(&mut tool_calls, &delta)
+                {
+                    return CollectedOutput::BufferLimitExceeded;
+                }
+                buffered_bytes = buffered_bytes.saturating_add(bytes);
             }
             StreamMsg::Usage {
                 input_tokens: i,
@@ -231,24 +314,15 @@ pub(crate) async fn collect_guarded_stream(
                 output_tokens = o.unwrap_or(0);
             }
             StreamMsg::Done { finish_reason, .. } => {
-                return match evaluate_output_with_policies(
-                    guard.db,
-                    guard.request_id,
-                    guard.app_id,
-                    guard.principal_id,
-                    guard.api_key_id,
-                    guard.policies,
-                    &content,
-                )
-                .await
-                {
-                    Ok(OutputVerdict::Allow(safe)) => CollectedOutput::Ok {
+                return match evaluate_text_and_tools(guard, &content, &tool_calls).await {
+                    Ok(Ok((safe, safe_tools))) => CollectedOutput::Ok {
                         content: safe,
+                        tool_calls: safe_tools,
                         finish_reason,
                         input_tokens,
                         output_tokens,
                     },
-                    Ok(OutputVerdict::Block(msg)) => CollectedOutput::Blocked(msg),
+                    Ok(Err(msg)) => CollectedOutput::Blocked(msg),
                     Err(e) => CollectedOutput::GuardrailError(e),
                 };
             }

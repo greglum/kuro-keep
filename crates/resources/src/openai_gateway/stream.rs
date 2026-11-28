@@ -66,6 +66,7 @@ struct StreamFold {
     created: i64,
     include_usage: bool,
     role_sent: bool,
+    saw_tool_calls: bool,
     finished: bool,
     input_tokens: i64,
     output_tokens: i64,
@@ -168,6 +169,7 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
         created: p.created,
         include_usage: p.include_usage,
         role_sent: false,
+        saw_tool_calls: false,
         finished: false,
         input_tokens: 0,
         output_tokens: 0,
@@ -192,6 +194,32 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
                         None,
                     ));
                 }
+                GuardedEvent::ToolCallDelta(d) => {
+                    push_role(&mut st);
+                    st.saw_tool_calls = true;
+                    let mut func = json!({ "arguments": d.arguments_delta });
+                    if let Some(name) = d.name {
+                        func["name"] = json!(name);
+                    }
+                    let mut tc = json!({
+                        "index": d.index,
+                        "function": func,
+                    });
+                    if let Some(id) = d.id {
+                        tc["id"] = json!(id);
+                        tc["type"] = json!("function");
+                    }
+                    if let Some(sig) = d.thought_signature {
+                        tc["extra_content"] = json!({ "google": { "thought_signature": sig } });
+                    }
+                    st.queue.push_back(chunk_event(
+                        &st.id,
+                        &st.model,
+                        st.created,
+                        json!({ "tool_calls": [tc] }),
+                        None,
+                    ));
+                }
                 GuardedEvent::Usage {
                     input_tokens,
                     output_tokens,
@@ -201,7 +229,12 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
                     st.output_tokens = output_tokens.unwrap_or(0);
                 }
                 GuardedEvent::Done { finish_reason, .. } => {
-                    push_finish(&mut st, map_finish_reason(finish_reason), true);
+                    let mapped = if st.saw_tool_calls && matches!(finish_reason, None | Some("stop")) {
+                        "tool_calls"
+                    } else {
+                        map_finish_reason(finish_reason)
+                    };
+                    push_finish(&mut st, mapped, true);
                 }
                 GuardedEvent::Blocked(_) => {
                     push_finish(&mut st, "content_filter", true);

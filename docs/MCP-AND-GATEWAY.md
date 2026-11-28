@@ -25,7 +25,7 @@ curl https://app.example.test/v1/chat/completions \
 Supported routes:
 
 - `GET /v1/models`: returns enabled model resources granted to the key's principal and app, plus enabled `model.generate` routing aliases whose targets are reachable by that caller.
-- `POST /v1/chat/completions`: synchronous JSON or SSE streaming (`stream: true`, `stream_options.include_usage`), enforcing per-key RPM limits and optional monthly USD ceilings.
+- `POST /v1/chat/completions`: synchronous JSON or SSE streaming (`stream: true`, `stream_options.include_usage`), enforcing per-key RPM/TPM limits, per-principal monthly ceilings, and optional function tool calling (`tools`, `tool_choice`, assistant `tool_calls`, and `role: "tool"` messages across OpenAI-compatible, Anthropic, Gemini, and Bedrock providers; Cohere fails closed with `422 unsupported_capability`). Guardrails inspect both text and tool call arguments/results under the shared 2 MiB budget.
 - `POST /v1/embeddings`: embeddings (`input` string or array), attributed to `api_key_id`.
 
 ### Prompt registry binding

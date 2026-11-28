@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use futures::StreamExt;
 use serde_json::Value;
 
-use super::{EventStream, Native, ProviderError, ProviderEvent, body_error};
+use super::{EventStream, Native, ProviderError, ProviderEvent, ToolCallDelta, body_error};
 
 /// OpenAI usage details kept as native values.
 const OPENAI_USAGE: &[&str] = &[
@@ -94,6 +94,45 @@ impl Dialect for OpenAiDialect {
         {
             out.push(Ok(ProviderEvent::Delta(text.to_owned())));
         }
+        if let Some(tool_calls) = choice["delta"]["tool_calls"].as_array() {
+            for tc in tool_calls {
+                let Some(index) = tc["index"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&i| i < super::tools::MAX_TOOLS)
+                else {
+                    return vec![Err(ProviderError::ambiguous(
+                        "provider emitted tool call index out of bounds",
+                    ))];
+                };
+                let id = tc["id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                let name = tc["function"]["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let arguments_delta = tc["function"]["arguments"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let thought_signature = tc["extra_content"]["google"]["thought_signature"]
+                    .as_str()
+                    .filter(|s| super::tools::is_valid_thought_signature(s))
+                    .map(str::to_owned);
+                if id.is_some()
+                    || name.is_some()
+                    || !arguments_delta.is_empty()
+                    || thought_signature.is_some()
+                {
+                    out.push(Ok(ProviderEvent::ToolCallDelta(ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments_delta,
+                        thought_signature,
+                    })));
+                }
+            }
+        }
         if let Some(reason) = choice["finish_reason"].as_str() {
             if !NORMAL_FINISH.contains(&reason) {
                 out.push(Err(ProviderError::ambiguous("provider finished with an error")));
@@ -167,7 +206,10 @@ pub fn events_with(resp: reqwest::Response, cap: usize, dialect: impl Dialect) -
             if let Some(item) = r.pending.pop_front() {
                 r.finished = !matches!(
                     item,
-                    Ok(ProviderEvent::Delta(_) | ProviderEvent::Usage { .. } | ProviderEvent::Native(_))
+                    Ok(ProviderEvent::Delta(_)
+                        | ProviderEvent::ToolCallDelta(_)
+                        | ProviderEvent::Usage { .. }
+                        | ProviderEvent::Native(_))
                 );
                 return Some((item, r));
             }
@@ -268,6 +310,41 @@ mod tests {
         assert!(ok(": keep-alive").is_empty());
         assert!(ok("event: message").is_empty());
         assert!(ok(r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#).is_empty());
+        // Incremental tool_calls deltas and tool_calls finish reason.
+        assert_eq!(
+            ok(
+                r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]},"finish_reason":null}]}"#
+            ),
+            vec![ProviderEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some("get_weather".into()),
+                arguments_delta: "{\"city\":".into(),
+                thought_signature: None,
+            })]
+        );
+        assert_eq!(
+            ok(
+                r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"NYC\"}"}}]},"finish_reason":"tool_calls"}]}"#
+            ),
+            vec![
+                ProviderEvent::ToolCallDelta(ToolCallDelta {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    arguments_delta: "\"NYC\"}".into(),
+                    thought_signature: None,
+                }),
+                Native::event(Some("tool_calls"), &[]),
+            ]
+        );
+        let bad_idx = OpenAiDialect.line(
+            br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":999,"id":"c","function":{"name":"f","arguments":"{}"}}]}}]}"#,
+        );
+        assert!(
+            bad_idx.iter().any(Result::is_err),
+            "index >= MAX_TOOLS must error"
+        );
     }
 
     #[test]

@@ -69,6 +69,119 @@ impl Shape {
         provider_options::available(protocol, preset).find(|s| s.name == name)
     }
 
+    /// Whether this protocol adapter supports native tool / function calling.
+    pub fn supports_tools(self) -> bool {
+        !matches!(
+            self,
+            Self::Connection {
+                protocol: Protocol::Cohere,
+                ..
+            }
+        )
+    }
+
+    /// Fail closed before admission/dispatch if a chat request uses tool features this
+    /// provider/preset cannot faithfully enforce.
+    pub fn check_tools(
+        self,
+        messages: &[crate::model::Message],
+        tools: &[crate::model::ToolDefinition],
+        tool_choice: Option<&crate::model::ToolChoice>,
+        parallel_tool_calls: Option<bool>,
+        has_tool_history: bool,
+    ) -> ApiResult<()> {
+        let uses_tools = !tools.is_empty() || has_tool_history || parallel_tool_calls.is_some();
+        if !uses_tools {
+            return Ok(());
+        }
+        if !self.supports_tools() {
+            return Err(ApiError::with_message(
+                Code::UnsupportedCapability,
+                "This model provider does not support tool calling.",
+            )
+            .field("tools"));
+        }
+        let structured_replay = matches!(
+            self,
+            Self::Bedrock
+                | Self::Connection {
+                    protocol: Protocol::Anthropic | Protocol::Gemini,
+                    ..
+                }
+        );
+        if structured_replay
+            && messages.iter().any(|m| {
+                m.tool_calls.iter().any(|tc| {
+                    crate::model::tools::has_lossy_json_number(&tc.arguments)
+                        || crate::model::tools::parse_arguments_object(&tc.arguments).is_err()
+                })
+            })
+        {
+            return Err(ApiError::with_message(
+                Code::UnsupportedCapability,
+                "This model provider cannot faithfully represent one or more replayed tool call arguments.",
+            )
+            .field("messages"));
+        }
+        if self == Self::Bedrock
+            && tools
+                .iter()
+                .any(|t| crate::model::tools::has_lossy_json_number(&t.parameters.to_string()))
+        {
+            return Err(ApiError::with_message(
+                Code::UnsupportedCapability,
+                "Bedrock cannot faithfully represent numeric constraints in tool schemas outside 64-bit precision.",
+            )
+            .field("tools"));
+        }
+        let any_strict = tools.iter().any(|t| t.strict == Some(true));
+        if any_strict {
+            let strict_ok = match self {
+                Self::Fixture => true,
+                Self::Connection {
+                    protocol: Protocol::OpenaiCompatible,
+                    preset,
+                } => connection::structured_output(preset),
+                _ => false,
+            };
+            if !strict_ok {
+                return Err(ApiError::with_message(
+                    Code::UnsupportedCapability,
+                    "This model provider does not enforce strict function schemas.",
+                )
+                .field("tools"));
+            }
+        }
+        if parallel_tool_calls == Some(false) {
+            let parallel_ok = matches!(
+                self,
+                Self::Fixture
+                    | Self::Connection {
+                        protocol: Protocol::OpenaiCompatible | Protocol::Anthropic,
+                        ..
+                    }
+            );
+            if !parallel_ok {
+                return Err(ApiError::with_message(
+                    Code::UnsupportedCapability,
+                    "This model provider does not support parallel_tool_calls=false.",
+                )
+                .field("parallel_tool_calls"));
+            }
+        }
+        if self == Self::Bedrock
+            && has_tool_history
+            && (tools.is_empty() || matches!(tool_choice, Some(crate::model::ToolChoice::None)))
+        {
+            return Err(ApiError::with_message(
+                Code::UnsupportedCapability,
+                "Bedrock requires tool definitions (and does not support tool_choice 'none') when messages include tool call history.",
+            )
+            .field("tools"));
+        }
+        Ok(())
+    }
+
     /// Whether the embed purpose changes what the provider is sent (Cohere, Gemini).
     fn purpose_applied(self) -> bool {
         matches!(

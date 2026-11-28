@@ -138,6 +138,25 @@ async fn generate(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(bod
     for m in messages {
         prompt.push_str(m["content"].as_str().unwrap_or_default());
     }
+    let tools = body["tools"].as_array().cloned().unwrap_or_default();
+    let last_role = messages.last().and_then(|m| m["role"].as_str()).unwrap_or("user");
+    let chosen_tool = if !tools.is_empty() && last_role != "tool" {
+        let mode = body["tool_choice"]["mode"].as_str();
+        if mode == Some("named") {
+            body["tool_choice"]["name"].as_str().map(str::to_owned)
+        } else if mode == Some("required") || prompt.contains("[[tool-call]]") {
+            tools.first().and_then(|t| t["name"].as_str()).map(str::to_owned)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let tool_arg_override = if prompt.contains("[[tool-pii]]") {
+        Some("{\"email\":\"alice@example.com\"}")
+    } else {
+        None
+    };
     if prompt.contains("[[hang]]") {
         // Dropped when the client disconnects.
         std::future::pending::<()>().await;
@@ -177,29 +196,70 @@ async fn generate(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(bod
     let (tx, rx) = mpsc::channel::<Bytes>(4);
     tokio::spawn(async move {
         let line = |v: Value| Bytes::from(format!("{v}\n"));
-        for (i, w) in words.iter().enumerate() {
-            if slow {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-            if fail_mid && i == 2 {
-                let _ = tx
-                    .send(line(
-                        json!({ "type": "error", "message": "fixture mid-stream failure" }),
-                    ))
-                    .await;
-                return;
-            }
+        let mut out_tokens = words.len();
+        if let Some(tool_name) = chosen_tool {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
+            let call_id = format!("call_fixture_{}", NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed));
+            let full_args = tool_arg_override.unwrap_or("{\"query\":\"hello\"}");
+            let mid = full_args.len() / 2;
+            let (p1, p2) = full_args.split_at(mid);
+            out_tokens = tokens(full_args.len()).max(1) as usize;
             if tx
-                .send(line(json!({ "type": "delta", "text": w })))
+                .send(line(json!({
+                    "type": "tool_call_delta",
+                    "index": 0,
+                    "id": call_id,
+                    "name": tool_name,
+                    "arguments": p1,
+                })))
                 .await
                 .is_err()
             {
                 return;
             }
+            if tx
+                .send(line(json!({
+                    "type": "tool_call_delta",
+                    "index": 0,
+                    "arguments": p2,
+                })))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if tx
+                .send(line(json!({ "type": "finish", "reason": "tool_calls" })))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            for (i, w) in words.iter().enumerate() {
+                if slow {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                if fail_mid && i == 2 {
+                    let _ = tx
+                        .send(line(
+                            json!({ "type": "error", "message": "fixture mid-stream failure" }),
+                        ))
+                        .await;
+                    return;
+                }
+                if tx
+                    .send(line(json!({ "type": "delta", "text": w })))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }
         if !no_usage {
-            let usage =
-                json!({ "type": "usage", "input_tokens": input_tokens, "output_tokens": words.len() });
+            let usage = json!({ "type": "usage", "input_tokens": input_tokens, "output_tokens": out_tokens });
             if tx.send(line(usage)).await.is_err() {
                 return;
             }
