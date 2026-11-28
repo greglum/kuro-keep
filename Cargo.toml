@@ -6,7 +6,10 @@ members = ["crates/kernel", "crates/access", "crates/releases", "crates/resource
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/greglum/kurogate"
+homepage = "https://github.com/greglum/kurogate"
+description = "Lean, governed Rust middleware and LLM gateway with immutable app hosting"
 publish = false
 
 [workspace.dependencies]

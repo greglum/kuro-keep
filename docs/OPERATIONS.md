@@ -12,7 +12,7 @@ three kinds of rollback are in [RECOVERY.md](RECOVERY.md); the contract is
 | Deploy a digest | `deploy/promote.sh promote <repo@sha256:...> [--config f] [--site-env f]` | `deploy/promote.sh`, `deploy/host/apply-release.sh` |
 | Roll back the image | `deploy/promote.sh rollback` | below |
 | Publish a frontend release (and activate it) | `deploy/publish-frontend.sh <app> <archive.tar.gz> [--activate] [--host <app-host>]` | the script header, "Frontend releases" below |
-| Create or update an app without the console | on the host: `docker compose ... exec -T middleware middleware app-ensure <app> <name> <public\|protected>` | ARCHITECTURE.md, "Operations" |
+| Create or update an app without the console | on the host: `docker compose ... exec -T middleware kurogate app-ensure <app> <name> <public\|protected>` | ARCHITECTURE.md, "Operations" |
 | Take a recovery set now | on the host: `bash /srv/middleware/current/host/backup.sh` | `deploy/host/backup.sh` |
 | Prove a recovery set restores (drill) | on the host: `bash /srv/middleware/current/host/recovery.sh drill <stamp>` | RECOVERY.md, "Database and artifact restore" |
 | Restore a recovery set and make it live (restore, then promote) | on the host: `bash /srv/middleware/current/host/recovery.sh recover <stamp>` | RECOVERY.md, "Database and artifact restore" |
@@ -33,9 +33,8 @@ the stack at boot; Compose restarts a failing container at most five times.
 At shutdown its `compose stop` runs under systemd's default 90 s stop timeout, while the
 middleware may take up to its 70 s stop grace and PostgreSQL up to 60 s after it. If systemd
 times out it kills only the `compose` client; dockerd keeps stopping each container within its own
-grace, and PostgreSQL recovers from its WAL if it is cut short. Set `TimeoutStopSec=150` in the unit
-(`infra/terraform/envs/middleware/user_data.sh.tftpl`) at the next planned instance rebuild: any
-edit to that template replaces the instance on the next apply (`user_data_replace_on_change`).
+grace, and PostgreSQL recovers from its WAL if it is cut short. Set `TimeoutStopSec=150` in your
+host systemd unit definition at the next planned instance rebuild.
 
 ## First-time setup
 
@@ -54,7 +53,7 @@ authority** (Let's Encrypt by default); without them no certificate is issued.
    file by hand in an SSM Session Manager shell; never pass a secret through Run Command, which is
    logged.
 3. **First operator:** their `(issuer, subject)` goes in `bootstrap_operators` (empty is accepted
-   and starts with no operator; `middleware bootstrap-operator <issuer> <subject>` also works). The
+   and starts with no operator; `kurogate bootstrap-operator <issuer> <subject>` also works). The
    host refuses a config or site.env containing `REPLACE-`, the marker on `client_id` and the
    operator subject in the example config. The issuer and `*.example.test` hosts carry no marker:
    an unreplaced issuer fails OIDC discovery, an unreplaced host never receives requests.
@@ -65,9 +64,10 @@ authority** (Let's Encrypt by default); without them no certificate is issued.
 
 `apply-release.sh` holds `state/promote.lock` for the whole run (a second promotion or a backup
 fails at once; nothing clears the lock by hand). Before anything live changes it pulls by digest,
-checks `linux/arm64`, stages config and site.env as `*.next`, and runs the new image's
-`check-config` (site.env gets the `REPLACE-` and `BACKUP_REGION` checks). If the image's
-`io.middleware.schema` label differs from the running image's, it takes a recovery set first and
+checks the target platform (`MW_PLATFORM`, defaulting to the host architecture), stages config and
+site.env as `*.next`, and runs the new image's `kurogate check-config` (site.env gets the
+`REPLACE-` and `BACKUP_REGION` checks). If the image's schema label (`io.kurogate.schema` or legacy
+`io.middleware.schema`) differs from the running image's, it takes a recovery set first and
 stops if that fails. Then it swaps config, site.env, `.env` and `current` (keeping `*.prev`), waits
 for health, recreates Caddy when the Caddyfile changed, and checks `/readyz` and `x-mw-release`
 through Caddy. An image change must not change the active frontend release; if the header
@@ -89,8 +89,7 @@ again (RELEASES.md); `release-stage` is not affected, since it holds `state/prom
 `deploy/promote.sh rollback` returns to `state/previous` and records the image it left in
 `state/rejected`. `previous` does not move, so a second rollback is refused instead of
 redeploying the bad image; to go anywhere else, promote an explicit digest from
-the release lock (`MW_RELEASES_LOCK`; this repository keeps it at
-`infra/terraform/envs/middleware/releases.lock`; `deploy/promote.sh` has the default). Rollback across a schema change is refused: restore instead
+the release lock (`MW_RELEASES_LOCK`, defaulting to `deploy/releases.lock`). Rollback across a schema change is refused: restore instead
 (RECOVERY.md). A promotion from a registry other than the running image's is refused; moving
 registries is a deliberate host change (edit `state/current`). Grants, releases and unresolved
 paid operations are untouched. Frontend and
@@ -108,19 +107,19 @@ retention is a pending check (#832).
 
 ## Frontend releases
 
-`deploy/publish-frontend.sh` publishes a `middleware pack` archive without a browser session:
+`deploy/publish-frontend.sh` publishes a `kurogate pack` archive without a browser session:
 S3 upload, then `deploy/host/stage-frontend.sh` through SSM, which holds `state/promote.lock` and
-runs `middleware release-stage` (the script headers have the steps and their checks). With
+runs `kurogate release-stage` (the script headers have the steps and their checks). With
 `--activate` it activates by compare-and-set and checks `x-mw-release` through Caddy and public
 DNS (skipped for a protected app, which redirects to sign-in). Release ids are immutable, and
 archives in S3 expire after 30 days. To go back, activate the previous release (the script prints
-it) from the console or with `middleware release-activate`.
+it) from the console or with `kurogate release-activate`.
 
 ## Backups
 
 `mw-backup.timer` runs `current/host/backup.sh` daily (about 03:17 UTC); promotions run it before
-a schema change. Each run writes a set (`middleware backup` with `pg_dump` run in the postgres
-container; RECOVERY.md, "Backups"), checks it with `middleware verify-backup`,
+a schema change. Each run writes a set (`kurogate backup` with `pg_dump` run in the postgres
+container; RECOVERY.md, "Backups"), checks it with `kurogate verify-backup`,
 uploads the three files to `s3://<bucket>/backups/<UTC stamp>/` create-only (`If-None-Match: *`;
 the host cannot replace or delete objects) with SHA-256 checksums S3 verifies, then writes the
 `BackupSucceeded` metric. Sets live 21 days, then 21 more as noncurrent versions. The script runs as
@@ -138,7 +137,7 @@ stopped run removes its copy, and the next run removes any `state/backup-upload.
 killed run left behind.
 
 Free space: a run needs room on the data volume for the new set in `data/backups/` (written by
-`middleware backup`) plus a copy of its largest file in `state/`, one file at a time. Each copy
+`kurogate backup`) plus a copy of its largest file in `state/`, one file at a time. Each copy
 must fit in half the free space left at that moment, and never more than 8 GiB. So the volume
 needs free space of at least the set's size plus twice the size of `artifacts.tar`, usually its
 largest file. Check with `df -h /srv/middleware` and `du -sh /srv/middleware/data/backups/*`.
@@ -181,6 +180,6 @@ release; do not copy the set off by hand as root.
 
 ## Cutover from a previous host
 
-Follow `docs/specs/middleware-cutover-runbook.md` in the parent repository: it switches DNS first
-and keeps the previous host's domain claim through the rollback window. A www redirect needs both
-`REDIRECT_HOSTS` and `REDIRECT_TARGET` in site.env (`deploy/site.env.example`).
+During DNS cutover, switch DNS records first and keep the previous host's domain claim active
+through the rollback window. A `www` redirect needs both `REDIRECT_HOSTS` and `REDIRECT_TARGET` in
+site.env (`deploy/site.env.example`).

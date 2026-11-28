@@ -1,0 +1,17 @@
+[Unit]
+Description=Check OCI registry for new KuroGate digest and apply safely
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+Nice=10
+Environment=MW_ROOT=/srv/middleware
+EnvironmentFile=-/srv/middleware/site.env
+ExecStart=/usr/bin/env bash /srv/middleware/current/host/pull-update.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

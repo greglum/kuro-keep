@@ -61,12 +61,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SETS=/var/lib/middleware/backups
 RESTORE_DIR=/var/lib/middleware/restore
 
-# Write a set: `middleware backup` exports a snapshot and waits; pg_dump reads that snapshot as
+# Write a set: `kurogate backup` exports a snapshot and waits; pg_dump reads that snapshot as
 # the control role and its output goes into the set through the middleware container; `done`
 # lets the backup finish the manifest. Without `done` the backup fails and nothing is verified.
 write_set() {
   local dir=$1 line snapshot="" database="" status=0 pid out in
-  coproc BACKUP { mw middleware backup "$dir"; }
+  coproc BACKUP { mw kurogate backup "$dir"; }
   # Own copies of the coprocess pipes (bash drops BACKUP once it exits), and close the originals
   # so that closing $in is the only thing that ends the backup's stdin.
   pid=$BACKUP_PID
@@ -99,7 +99,7 @@ write_set() {
   fi
   exec {out}<&-
   ((status == 0)) || die "backup failed with status $status; the set is incomplete"
-  mw middleware verify-backup "$dir"
+  mw kurogate verify-backup "$dir"
 }
 
 # Fetching, restoring and checking the isolated copy.
@@ -271,7 +271,7 @@ fi
 ! box test -e "$RESTORE_DIR" || die "data/restore exists (a previous restore); remove it first (docs/RECOVERY.md)"
 
 box test -d "$SETS/$stamp" || fetch_set "$stamp"
-box middleware verify-backup "$SETS/$stamp" >/dev/null || die "set $stamp does not verify"
+box kurogate verify-backup "$SETS/$stamp" >/dev/null || die "set $stamp does not verify"
 log "set $stamp verified"
 
 trap 'cleanup_copy' EXIT

@@ -25,7 +25,7 @@ import { ResourcesView } from './ResourcesView.tsx';
 import { AccessView } from './AccessView.tsx';
 import { OperationsView } from './OperationsView.tsx';
 
-const PRODUCT = 'Middleware console';
+const PRODUCT = 'KuroGate console';
 /** The largest page the server sends; the nav count reads one page at most. */
 const NAV_LIMIT = 200;
 
@@ -95,7 +95,7 @@ export function ManagementShell() {
       <SkipLink />
       <header class="topbar tone-stage">
         <a class="brand" href={href(fallback)}>
-          Middleware
+          KuroGate
         </a>
         {allowed.length > 1 && <MainNav views={allowed} current={viewId} operator={session.is_operator} />}
         <div class="who">

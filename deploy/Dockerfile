@@ -1,6 +1,6 @@
-# Middleware image. Build context: the middleware directory itself (the export root), so
-#   docker build --platform linux/arm64 -f deploy/Dockerfile -t middleware:dev .
-# works in a clean export. Targets: `runtime` (default, last stage) and `fixtures` (local only).
+# KuroGate image. Build context: the repository root, so
+#   docker build --platform linux/arm64 -f deploy/Dockerfile -t kurogate:dev .
+# works anywhere. Targets: `runtime` (default, last stage) and `fixtures` (local only).
 #
 # Every base image is pinned by tag and index digest (looked up 2026-10-29 from Docker Hub).
 # The file uses no BuildKit-only syntax, so the classic builder can build it too.
@@ -14,14 +14,14 @@ RUN npm ci --no-audit --no-fund
 COPY console/ ./
 RUN npm run build
 
-# --- Rust workspace: the `middleware` server binary and the `fixtures` binary ---
+# --- Rust workspace: the `kurogate` server binary and the `fixtures` binary ---
 FROM rust:1.99.1-slim-bookworm@sha256:24707e70a4f1e23d9a7b25202ec43126d28a52294b96aad5c670df1fd1f1d400 AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY crates ./crates
 COPY migrations ./migrations
 RUN cargo build --release --locked -p server -p fixtures \
- && install -D -m 0755 target/release/middleware /out/middleware \
+ && install -D -m 0755 target/release/kurogate /out/kurogate \
  && install -D -m 0755 target/release/fixtures /out/fixtures
 
 # --- Fixtures: local OIDC issuer and deterministic model provider. Never deployed. ---
@@ -44,9 +44,19 @@ RUN apt-get update \
  && groupadd --system --gid 10001 middleware \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin middleware \
  && install -d -o 10001 -g 10001 -m 0750 /var/lib/middleware /var/lib/middleware/artifacts /var/lib/middleware/staging
+ARG OCI_REVISION=dev
+ARG OCI_VERSION=0.1.0
+ARG OCI_SCHEMA=dev
+LABEL org.opencontainers.image.title="KuroGate" \
+      org.opencontainers.image.description="Safe Rust AI, data, and application gateway with integrated console" \
+      org.opencontainers.image.source="https://github.com/greglum/kurogate" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.revision="${OCI_REVISION}" \
+      org.opencontainers.image.version="${OCI_VERSION}" \
+      io.kurogate.schema="${OCI_SCHEMA}"
 ENV PATH=/app/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    MIDDLEWARE_CONFIG=/etc/middleware/middleware.toml
-COPY --from=builder /out/middleware /app/bin/middleware
+    KUROGATE_CONFIG=/etc/middleware/middleware.toml
+COPY --from=builder /out/kurogate /app/bin/kurogate
 COPY --from=console /console/dist /app/console
 # Deployment files travel with the image, so a host runs compose, proxy, database init and
 # backup files at the same digest as the binary (deploy/host/apply-release.sh extracts them).
@@ -54,12 +64,12 @@ COPY deploy/compose.yaml /app/deploy/runtime/compose.yaml
 COPY deploy/caddy/Caddyfile /app/deploy/runtime/caddy/Caddyfile
 COPY deploy/postgres/initdb/ /app/deploy/runtime/postgres/initdb/
 COPY deploy/host/backup.sh deploy/host/recovery.sh deploy/host/recovery-copy.sh \
-     deploy/host/revocations-read.sql \
+     deploy/host/pull-update.sh deploy/host/revocations-read.sql \
      deploy/host/revocations-apply.sql /app/deploy/runtime/host/
 # Smoke check input (deploy/publish.sh build): must pass check-config with no network.
 COPY deploy/middleware.example.toml /app/share/middleware.example.toml
 WORKDIR /var/lib/middleware
 USER 10001:10001
 EXPOSE 8080
-ENTRYPOINT ["/app/bin/middleware"]
+ENTRYPOINT ["/app/bin/kurogate"]
 CMD ["serve"]

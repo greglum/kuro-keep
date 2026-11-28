@@ -44,7 +44,7 @@ fn info(title: &str) -> openapi::Info {
 pub fn app() -> openapi::OpenApi {
     let mut doc = resources::openapi::app();
     doc.merge(AppSelf::openapi());
-    doc.info = info("Middleware app API");
+    doc.info = info("KuroGate app API");
     doc
 }
 
@@ -54,7 +54,7 @@ pub fn operator() -> openapi::OpenApi {
     doc.merge(releases::openapi::operator());
     doc.merge(resources::openapi::operator());
     doc.merge(OperatorSelf::openapi());
-    doc.info = info("Middleware operator API");
+    doc.info = info("KuroGate operator API");
     doc
 }
 

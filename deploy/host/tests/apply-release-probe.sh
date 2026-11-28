@@ -3,7 +3,7 @@
 # with stub docker, curl and sleep first on PATH (no Docker, no host, no AWS), and checks what it
 # leaves behind in four failure cases. Each case prints PASS or FAIL with its evidence.
 #
-#   bash apps/middleware/deploy/host/tests/apply-release-probe.sh
+#   bash deploy/host/tests/apply-release-probe.sh
 #
 # Needs bash 4+, flock, sha256sum and GNU mv (`mv -T`). On macOS: brew install bash flock
 # coreutils; the probe puts Homebrew's gnubin first on PATH when it exists.
@@ -17,6 +17,7 @@ trap 'rm -rf "$WORK"' EXIT
 OLD_IMAGE=registry.test/mw@sha256:$(printf 'a%.0s' {1..64})
 NEW_IMAGE=registry.test/mw@sha256:$(printf 'b%.0s' {1..64})
 VERIFY_HOST=mw.example.test
+HOST_ARCH=$(case $(uname -m) in arm64|aarch64) echo linux/arm64 ;; x86_64|amd64) echo linux/amd64 ;; *) echo linux/amd64 ;; esac)
 failures=0
 
 # --- Stubs --------------------------------------------------------------------------------------
@@ -45,8 +46,8 @@ case $1 in
     img=${*: -1}
     case $args in
       *RepoDigests*) echo "[\"$img\"]" ;;
-      *Architecture*) echo linux/arm64 ;;
-      *io.middleware.schema*)
+      *Architecture*) echo "${PROBE_ARCH:-linux/arm64}" ;;
+      *io.kurogate.schema*|*io.middleware.schema*)
         if [[ $img == "$PROBE_NEW_IMAGE" ]]; then echo "$PROBE_NEW_SCHEMA"; else echo 7; fi ;;
     esac ;;
   create) echo probe-cid ;;
@@ -114,7 +115,7 @@ run_case() {
   set +e
   OUT=$(env PATH="$PATH_PREFIX:$PATH" MW_ROOT="$ROOT" PROBE_CALLS="$CALLS" \
     PROBE_UP_COUNT="$ROOT/.probe-up-count" PROBE_RELEASE_SRC="$WORK/new-release-src" \
-    PROBE_NEW_IMAGE="$NEW_IMAGE" PROBE_NEW_SCHEMA=7 \
+    PROBE_NEW_IMAGE="$NEW_IMAGE" PROBE_NEW_SCHEMA=7 PROBE_ARCH="$HOST_ARCH" \
     MW_CONFIG_B64="$(printf 'new = true\n' | base64)" MW_SITE_ENV_B64="$(printf 'SITE=new\n' | base64)" \
     "$@" bash "$SCRIPT" promote "$NEW_IMAGE" "$VERIFY_HOST" 2>&1)
   RC=$?

@@ -45,14 +45,14 @@ A recovery set is three files in one directory:
   of the snapshot transaction. `snapshot_at` is the moment the restored state describes; the
   steps below measure from it.
 
-`deploy/host/backup.sh` writes one with `recovery.sh set`, which works in two steps. `middleware
+`deploy/host/backup.sh` writes one with `recovery.sh set`, which works in two steps. `kurogate
 backup <dir>` exports the snapshot, prints `snapshot <id> <database>` and waits. The host then runs `pg_dump`
 in the postgres container on that snapshot, as the control role over the container's socket, and
 writes its output into the set through the middleware container. Only then does it send `done`,
 and the backup writes the tar and the manifest. Without `done` the backup fails. The middleware
 image has no PostgreSQL client, so the dump always comes from the server's own version.
 
-`middleware verify-backup <dir>` recomputes every digest and fails on any mismatch; `backup.sh`
+`kurogate verify-backup <dir>` recomputes every digest and fails on any mismatch; `backup.sh`
 runs it before uploading. Copy the whole directory off the host; a set is only useful complete.
 
 ## Interrupted uploads
@@ -91,7 +91,7 @@ then the same prefix with `run --rm --no-deps -T --entrypoint rm middleware -rf 
 migration version, every app's active release, and a directory for every listed release. Any
 failure removes the copy; `drill` removes it after the checks pass too.
 
-1. Verify the set's digests with `middleware verify-backup`.
+1. Verify the set's digests with `kurogate verify-backup`.
 2. Create `mw_restore` closed to other roles, add pgvector as the superuser while it still owns
    the database (it is not a trusted extension), hand the database to the control role, and run
    `pg_restore --no-owner --no-comments --exit-on-error` in the postgres container as the control

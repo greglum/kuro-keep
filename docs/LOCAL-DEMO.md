@@ -6,8 +6,8 @@ deterministic model provider. Nothing calls a paid service. Every value in
 
 ## Run the stack
 
-Colima shares only `$HOME` with containers, so run Compose from a directory under it: this
-directory, or an export (`scripts/export.sh --worktree .local/e2e-export`).
+Colima shares only `$HOME` with containers, so run Compose from a directory under it (such as
+this repository checkout):
 
 ```
 docker compose -f deploy/compose.local.yaml up --build -d
@@ -34,17 +34,14 @@ the console, or run the proof below, which does all of it through the API.
 ## End-to-end proof
 
 ```
-CHROME_PATH=<chrome-headless-shell> PLAYWRIGHT_CORE=<playwright-core dir> AXE_CORE=<axe-core dir> scripts/e2e-local.sh --fresh --stack-dir .local/e2e-export
+CHROME_PATH=<chrome-headless-shell> PLAYWRIGHT_CORE=<playwright-core dir> AXE_CORE=<axe-core dir> scripts/e2e-local.sh --fresh
 ```
 
-Inputs in `.local/e2e/`: `portfolio.tar.gz` (a `middleware pack` release `5.0.0-test1`) and
-`policy.json` (its app record with the header policy). To make the archive in the parent
-repository: build the portfolio with `PORTFOLIO_RELEASE_BASE=/_r/5.0.0-test1/`, write its pack
-spec with `node scripts/middleware/portfolio-release.mjs --release 5.0.0-test1 --out spec.json`,
-then run `middleware pack <dist> portfolio 5.0.0-test1 spec.json portfolio.tar.gz`. Check `c`
-(public baseline) needs the parent repository's capture tool and is SKIPPED in a clean export.
+Inputs in `.local/e2e/`: `portfolio.tar.gz` (a `kurogate pack` release `5.0.0-test1`) and
+`policy.json` (its app record with the header policy). Build your bundle first, then run
+`kurogate pack <dist> portfolio 5.0.0-test1 spec.json portfolio.tar.gz`. Check `c`
+(public baseline) needs a separate baseline capture and is SKIPPED when unavailable.
 
 The script records PASS, FAIL or SKIPPED per check, with no cookies, tokens, keys or preview URLs,
-in `docs/specs/middleware-evidence/` in the parent repository (`.local/e2e/` in a clean export),
-and exits non-zero unless every check passes. `--only` is for iteration on a fresh stack (later
-checks use state from earlier ones); the proof is one full run from `--fresh`.
+in `.local/e2e/`, and exits non-zero unless every check passes. `--only` is for iteration on a
+fresh stack (later checks use state from earlier ones); the proof is one full run from `--fresh`.

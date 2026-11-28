@@ -28,7 +28,7 @@ x-dev-env: &dev-env
   RUST_LOG: info
 
 x-hardened: &hardened
-  image: middleware-local:dev
+  image: kurogate-local:dev
   read_only: true
   user: "10001:10001"
   cap_drop: [ALL]
@@ -125,7 +125,7 @@ services:
     entrypoint: ["bash", "/seed/seed.sh", "corpus"]
     environment:
       <<: *dev-env
-      MIDDLEWARE_CONFIG: /etc/middleware/middleware.toml
+      KUROGATE_CONFIG: /etc/middleware/middleware.toml
       MW_SEED_RESOURCE_URL: postgres://postgres@postgres:5432/mw_resources
       HOME: /tmp
     volumes:
@@ -144,7 +144,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: fixtures
-    image: middleware-fixtures:dev
+    image: kurogate-fixtures:dev
     command:
       - oidc
       - --listen
@@ -175,7 +175,7 @@ services:
     restart: on-failure:5
 
   model:
-    image: middleware-fixtures:dev
+    image: kurogate-fixtures:dev
     command: ["model", "--listen", "0.0.0.0:9091"]
     network_mode: "service:middleware"
     read_only: true

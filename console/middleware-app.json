@@ -3,7 +3,7 @@
   "id": "workbench",
   "display_name": "Workbench",
   "visibility": "protected",
-  "hosts": { "production": "workbench.greglum.com" },
+  "hosts": { "production": "workbench.example.test" },
   "build": {
     "command": ["npm", "run", "build", "--", "--outDir", "{out}", "--emptyOutDir"],
     "release_base_env": "CONSOLE_RELEASE_BASE",

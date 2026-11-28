@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs ON THE HOST as root. Writes one recovery set and copies it off the host:
-#   1. `recovery.sh set`: `middleware backup` in the running container with pg_dump from the
-#      postgres container, then `middleware verify-backup`;
+#   1. `recovery.sh set`: `kurogate backup` in the running container with pg_dump from the
+#      postgres container, then `kurogate verify-backup`;
 #   2. each file to s3://$BACKUP_BUCKET/backups/<UTC stamp>/ with If-None-Match: * (create only)
 #      and a SHA-256 checksum S3 verifies on receipt;
 #   3. the BackupSucceeded metric that the freshness alarm watches.

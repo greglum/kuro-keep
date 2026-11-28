@@ -6,14 +6,12 @@
 #
 #   --fresh      docker compose down -v, then up -d (seeded) before the checks
 #   --build      with --fresh: rebuild the images first
-#   --stack-dir  directory holding deploy/compose.local.yaml (default: this middleware directory).
-#                Colima shares only $HOME with containers, so it must live under $HOME; an
-#                export made with scripts/export.sh --worktree .local/e2e-export works.
+#   --stack-dir  directory holding deploy/compose.local.yaml (default: this repository root).
+#                Colima shares only $HOME with containers, so it must live under $HOME.
 #   --only       run a subset (iteration only; the proof is one full run from --fresh)
-#   --out        evidence file (default: <repo>/docs/specs/middleware-evidence/e2e-local-<UTC date>.json
-#                inside the parent repository, else .local/e2e/e2e-local-<date>.json)
+#   --out        evidence file (default: .local/e2e/e2e-local-<UTC date>.json)
 #
-# Inputs in .local/e2e/: portfolio.tar.gz (a `middleware pack` release 5.0.0-test1) and policy.json
+# Inputs in .local/e2e/: portfolio.tar.gz (a `kurogate pack` release 5.0.0-test1) and policy.json
 # (its app record: display_name, asset_visibility, header_policy). Browser checks need Node (the
 # exact version in console/.nvmrc, installed with fnm), chrome-headless-shell ($CHROME_PATH),
 # playwright-core ($PLAYWRIGHT_CORE, a package directory) and axe-core ($AXE_CORE). Screenshots go
@@ -61,11 +59,7 @@ for f in portfolio.tar.gz policy.json; do
   [[ -s $work/$f ]] || { echo "missing $work/$f (see the header)" >&2; exit 2; }
 done
 if [[ -z $out ]]; then
-  if top=$(git -C "$mw" rev-parse --show-toplevel 2>/dev/null) && [[ -d $top/docs/specs/middleware-evidence ]]; then
-    out=$top/docs/specs/middleware-evidence/e2e-local-$(date -u +%F).json
-  else
-    out=$work/e2e-local-$(date -u +%F).json
-  fi
+  out=$work/e2e-local-$(date -u +%F).json
 fi
 
 compose=(docker compose -f "$stack/deploy/compose.local.yaml")

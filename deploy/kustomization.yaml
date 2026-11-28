@@ -18,6 +18,6 @@ configMapGenerator:
         app.kubernetes.io/name: postgres
 images:
   - name: middleware
-    newName: registry.example.test/middleware
-    # Deploy by digest only. Replace with the digest recorded by deploy/publish.sh.
+    newName: ghcr.io/greglum/kurogate
+    # Deploy by digest only. Replace with a published digest from GHCR or deploy/releases.lock.
     digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

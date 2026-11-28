@@ -1,0 +1,18 @@
+apiVersion: v2
+name: kurogate
+description: Safe Rust AI, data, and application gateway with integrated operator console
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/greglum/kurogate
+sources:
+  - https://github.com/greglum/kurogate
+keywords:
+  - ai-gateway
+  - llm-gateway
+  - rust
+  - middleware
+  - oidc
+  - pgvector
+maintainers:
+  - name: Greg Lum

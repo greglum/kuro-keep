@@ -1,9 +1,10 @@
 # Single-replica Kubernetes packaging
 
-Portable packaging, validated offline; no production cluster runs it. One middleware replica
-(`Recreate`, so two pods never share the artifacts volume), one PostgreSQL StatefulSet, private by
-NetworkPolicy. TLS and hostnames belong to the cluster's ingress, which must forward `Host` and set
-`X-Forwarded-For`; set `trusted_proxies` in the ConfigMap to the ingress pod CIDR.
+Portable packaging (`deploy/kustomization.yaml` and Helm chart at `deploy/helm/kurogate/`),
+validated offline. One KuroGate replica (`Recreate`, so two pods never share the artifacts
+volume), one PostgreSQL StatefulSet, private by NetworkPolicy. TLS and hostnames belong to the
+cluster's ingress, which must forward `Host` and set `X-Forwarded-For`; set `trusted_proxies`
+in the ConfigMap to the ingress pod CIDR.
 
 Before applying:
 

@@ -107,7 +107,7 @@ def _pack(dist: Path, app: str, release: str, spec: dict) -> Path:
             "--rm",
             "-v",
             f"{WORK}:/w",
-            "middleware-local:dev",
+            "kurogate-local:dev",
             "pack",
             rel(dist),
             app,
@@ -118,7 +118,7 @@ def _pack(dist: Path, app: str, release: str, spec: dict) -> Path:
         capture_output=True,
         text=True,
     )
-    expect(p.returncode == 0, f"middleware pack {app} {release}: {p.stderr.strip()[-300:]}")
+    expect(p.returncode == 0, f"kurogate pack {app} {release}: {p.stderr.strip()[-300:]}")
     return out
 
 

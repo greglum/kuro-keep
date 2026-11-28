@@ -15,7 +15,7 @@ use kernel::{Config, Kernel, context::resolve_origin};
 use sqlx::{PgPool, migrate::Migrator};
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 
-const USAGE: &str = "usage: middleware <command> --config <path> [args]
+const USAGE: &str = "usage: kurogate <command> --config <path> [args]
 commands:
   serve | migrate | check-config
   bootstrap-operator <issuer> <subject>
@@ -43,6 +43,7 @@ async fn main() {
     let (config_flag, args) = cli::split_flag(&args, "--config").unwrap_or_else(|e| fail(e));
     let config_path = config_flag
         .map(PathBuf::from)
+        .or_else(|| std::env::var_os("KUROGATE_CONFIG").map(PathBuf::from))
         .or_else(|| std::env::var_os("MIDDLEWARE_CONFIG").map(PathBuf::from));
     let Some(command) = args.first().cloned() else {
         usage()
@@ -197,7 +198,7 @@ async fn shutdown_signal() {
 /// `deploy/host/apply-release.sh`'s 180-second `--wait-timeout`; Kubernetes' startup probe allows
 /// 120 s. 75 s leaves room for the rest of startup inside the shorter window, so a stuck
 /// migration fails the deploy, whose rollback then runs, instead of running on in a container
-/// being replaced. A migration that needs longer runs unbounded with `middleware migrate` in a
+/// being replaced. A migration that needs longer runs unbounded with `kurogate migrate` in a
 /// maintenance window, with the old image stopped (docs/ARCHITECTURE.md, Operations).
 const SERVE_MIGRATION_TIMEOUT: Duration = Duration::from_secs(75);
 

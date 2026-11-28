@@ -1,0 +1,132 @@
+name: Release OCI & Helm
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push multi-arch image and chart (false = dry build)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+jobs:
+  publish:
+    name: Build multi-arch OCI image and Helm chart
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute image metadata inputs
+        id: info
+        env:
+          QUAY_IMAGE: ${{ vars.QUAY_IMAGE }}
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_TOKEN: ${{ secrets.QUAY_TOKEN }}
+        run: |
+          repo_lc=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          owner_lc=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          schema=$(find migrations -type f -name '*.sql' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16)
+          {
+            echo "owner_lc=$owner_lc"
+            echo "primary_image=ghcr.io/$repo_lc"
+            echo "schema=$schema"
+            echo "images<<EOF"
+            echo "ghcr.io/$repo_lc"
+            if [[ -n $QUAY_IMAGE && -n $QUAY_USERNAME && -n $QUAY_TOKEN ]]; then
+              echo "$QUAY_IMAGE"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: ${{ github.event_name == 'push' || inputs.push }}
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/login-action@v3
+        if: ${{ (github.event_name == 'push' || inputs.push) && vars.QUAY_IMAGE != '' && secrets.QUAY_USERNAME != '' && secrets.QUAY_TOKEN != '' }}
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Generate OCI tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.info.outputs.images }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build and push multi-arch OCI image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' || inputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            io.kurogate.schema=${{ steps.info.outputs.schema }}
+            io.middleware.schema=${{ steps.info.outputs.schema }}
+          build-args: |
+            OCI_REVISION=${{ github.sha }}
+            OCI_VERSION=${{ github.ref_name }}
+            OCI_SCHEMA=${{ steps.info.outputs.schema }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Public Rekor/attestation logging runs only once the repository is public.
+      - uses: sigstore/cosign-installer@v3
+        if: ${{ !github.event.repository.private && (github.event_name == 'push' || inputs.push) && steps.build.outputs.digest != '' }}
+
+      - name: Sign container image digest (public repo only)
+        if: ${{ !github.event.repository.private && (github.event_name == 'push' || inputs.push) && steps.build.outputs.digest != '' }}
+        env:
+          IMAGE: ${{ steps.info.outputs.primary_image }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE"
+
+      - name: Attest build provenance (public repo only)
+        if: ${{ !github.event.repository.private && (github.event_name == 'push' || inputs.push) && steps.build.outputs.digest != '' }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.info.outputs.primary_image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - uses: azure/setup-helm@v4
+
+      - name: Package and publish Helm chart
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.push) }}
+        env:
+          HELM_EXPERIMENTAL_OCI: "1"
+          OWNER: ${{ steps.info.outputs.owner_lc }}
+        run: |
+          ver=${GITHUB_REF_NAME#v}
+          helm lint deploy/helm/kurogate
+          helm package deploy/helm/kurogate --version "$ver" --app-version "$ver"
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "kurogate-${ver}.tgz" "oci://ghcr.io/${OWNER}/charts"

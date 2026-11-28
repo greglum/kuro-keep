@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Seed synthetic demo data for the SQL, vector and model resources. Local development only;
-# every value is invented. Needs psql and a built `middleware` binary.
+# every value is invented. Needs psql and a built `kurogate` binary.
 #
 #   seed.sh [migrate|sql|corpus]   one step, or all three in order when none is named
 #
 # deploy/compose.local.yaml runs the steps as three one-shot services, because no single image has
-# both: `seed-migrate` and `seed` (corpus) in the middleware image, `seed-sql` in the postgres one.
+# both: `seed-migrate` and `seed` (corpus) in the kurogate image, `seed-sql` in the postgres one.
 #
 #   MW_SEED_RESOURCE_URL  superuser URL of the resource database (gets schemas facts and vec)
-#   MW_SEED_CONTROL_URL   URL of the control database (migrated here with `middleware migrate`)
+#   MW_SEED_CONTROL_URL   URL of the control database (migrated here with `kurogate migrate`)
 #   MW_READER_PASSWORD    password to set for the mw_sql_reader and mw_vector_reader roles
-#   MIDDLEWARE_CONFIG     middleware config file, for migrate and the corpus loader
-# Optional: MW_FIXTURE_ENDPOINT (http://127.0.0.1:9091), MIDDLEWARE_BIN (middleware),
+#   KUROGATE_CONFIG       kurogate config file (or MIDDLEWARE_CONFIG), for migrate and corpus load
+# Optional: MW_FIXTURE_ENDPOINT (http://127.0.0.1:9091), KUROGATE_BIN / MIDDLEWARE_BIN (kurogate),
 # MW_SEED_DEMO_APP (1: also run 04_workbench_demo.sql, a workbench app with operator grants),
 # MW_OPERATOR_ISSUER (http://127.0.0.1:19090), MW_OPERATOR_SUBJECT (operator-1).
 #
@@ -22,13 +22,15 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 : "${MW_SEED_RESOURCE_URL:?set MW_SEED_RESOURCE_URL}"
 step=${1:-all}
-bin=${MIDDLEWARE_BIN:-middleware}
+bin=${KUROGATE_BIN:-${MIDDLEWARE_BIN:-kurogate}}
 fixture=${MW_FIXTURE_ENDPOINT:-http://127.0.0.1:9091}
+config=${KUROGATE_CONFIG:-${MIDDLEWARE_CONFIG:-}}
 
 # The control schema must exist before 03 inserts resources; migrate is idempotent and safe to
 # run beside a starting server (both take the migration lock).
 if [[ $step == all || $step == migrate ]]; then
-  "$bin" migrate --config "${MIDDLEWARE_CONFIG:?set MIDDLEWARE_CONFIG}"
+  : "${config:?set KUROGATE_CONFIG or MIDDLEWARE_CONFIG}"
+  "$bin" migrate --config "$config"
 fi
 
 if [[ $step == all || $step == sql ]]; then
@@ -62,6 +64,7 @@ for _ in $(seq 1 60); do
 done
 # The loader writes with the superuser reference; the running server only ever reads through
 # mw_vector_reader.
-"$bin" load-corpus --config "$MIDDLEWARE_CONFIG" \
+: "${config:?set KUROGATE_CONFIG or MIDDLEWARE_CONFIG}"
+"$bin" load-corpus --config "$config" \
   docs-vector "$here/corpus/handbook.jsonl" env:MW_SEED_RESOURCE_URL
 echo "seeded facts-sql, docs-vector (corpus handbook) and fixture-model"

@@ -9,7 +9,7 @@
 #   MW_CONFIG_B64    new config/middleware.toml
 #   MW_SITE_ENV_B64  new site.env (hostnames, ACME email, backup bucket; no secrets)
 #
-# Layout under /srv/middleware: see apps/middleware/docs/OPERATIONS.md. State files:
+# Layout under /srv/middleware: see docs/OPERATIONS.md. State files:
 #   state/current, state/previous  image references (previous = where a rollback goes)
 #   state/rejected                 images rolled away from; never restored by a rollback
 #   state/history                  one line per run
@@ -62,14 +62,30 @@ if [[ $registry == *.dkr.ecr.*.amazonaws.com ]]; then
   install -d -m 0700 "$DOCKER_CONFIG"
   printf '{"credHelpers":{"%s":"ecr-login"}}\n' "$registry" > "$DOCKER_CONFIG/config.json"
 fi
-docker pull --quiet --platform linux/arm64 "$image" >/dev/null || die "pull failed"
+host_arch() {
+  case $(uname -m) in
+    arm64|aarch64) echo linux/arm64 ;;
+    x86_64|amd64) echo linux/amd64 ;;
+    *) die "unsupported host architecture: $(uname -m); set MW_PLATFORM" ;;
+  esac
+}
+platform=${MW_PLATFORM:-$(host_arch)}
+docker pull --quiet --platform "$platform" "$image" >/dev/null || die "pull failed"
 docker image inspect --format '{{json .RepoDigests}}' "$image" | grep -q "$digest" \
   || die "pulled image does not carry digest $digest"
 arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")
-[[ $arch == linux/arm64 ]] || die "image platform is $arch, expected linux/arm64"
-schema() { docker image inspect --format '{{index .Config.Labels "io.middleware.schema"}}' "$1" 2>/dev/null || true; }
+[[ $arch == "$platform" ]] || die "image platform is $arch, expected $platform"
+schema() {
+  local s
+  s=$(docker image inspect --format '{{index .Config.Labels "io.kurogate.schema"}}' "$1" 2>/dev/null || true)
+  if [[ -z $s || $s == '<no value>' ]]; then
+    s=$(docker image inspect --format '{{index .Config.Labels "io.middleware.schema"}}' "$1" 2>/dev/null || true)
+  fi
+  [[ $s == '<no value>' ]] && s=""
+  printf '%s' "$s"
+}
 new_schema=$(schema "$image")
-[[ -n $new_schema ]] || die "image has no io.middleware.schema label (build it with deploy/publish.sh)"
+[[ -n $new_schema ]] || die "image has no io.kurogate.schema (or io.middleware.schema) label (build it with deploy/publish.sh)"
 
 # 2. Extract the deploy files that travel with this image.
 release_dir=$ROOT/releases/${digest#sha256:}
@@ -131,13 +147,13 @@ if [[ -n $current ]]; then
   # A replaced instance keeps state on the data volume but has no images yet: pull the current
   # image and start its stack, so the schema comparison and the pre-promotion backup are real.
   docker image inspect "$current" >/dev/null 2>&1 \
-    || docker pull --quiet --platform linux/arm64 "$current" >/dev/null \
+    || docker pull --quiet --platform "$platform" "$current" >/dev/null \
     || die "cannot pull the current image $current"
   "${COMPOSE[@]}" ps --status running --services 2>/dev/null | grep -qx middleware \
     || "${COMPOSE[@]}" up -d --wait --wait-timeout 180 \
     || die "the current release does not start; restore per RECOVERY.md before promoting"
   cur_schema=$(schema "$current")
-  [[ -n $cur_schema ]] || die "current image has no io.middleware.schema label"
+  [[ -n $cur_schema ]] || die "current image has no io.kurogate.schema (or io.middleware.schema) label"
 fi
 if [[ -n $current && $new_schema != "$cur_schema" ]]; then
   if [[ $mode == rollback ]]; then

@@ -1,0 +1,166 @@
+# 60-second local quickstart stack for KuroGate.
+# Pulls KUROGATE_IMAGE when available (or builds from local source with `--build`),
+# starts PostgreSQL + pgvector, fixture OIDC issuer, deterministic model provider,
+# and seeds synthetic resources with zero external credentials or spend.
+#
+#   docker compose -f deploy/compose.quickstart.yaml up -d --build
+#
+# Open http://console.localhost:8080 and sign in as `operator-1`.
+
+name: kurogate-quickstart
+
+x-dev-env: &dev-env
+  MIDDLEWARE_DATABASE_URL: postgres://mw_control@postgres:5432/mw_control
+  MIDDLEWARE_OIDC_CLIENT_SECRET: local-fixture-secret
+  MW_FACTS_READER_URL: postgres://mw_sql_reader:local-dev-reader@postgres:5432/mw_resources
+  MW_VECTOR_READER_URL: postgres://mw_vector_reader:local-dev-reader@postgres:5432/mw_resources
+  RUST_LOG: info
+
+x-hardened: &hardened
+  image: ${KUROGATE_IMAGE:-ghcr.io/greglum/kurogate:latest}
+  pull_policy: missing
+  read_only: true
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: [/tmp]
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/initdb:/docker-entrypoint-initdb.d:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  middleware:
+    <<: *hardened
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    command: ["serve", "--config", "/etc/middleware/middleware.toml"]
+    environment: *dev-env
+    volumes:
+      - ./compose.local.toml:/etc/middleware/middleware.toml:ro
+      - artifacts:/var/lib/middleware
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:19090:19090"
+      - "127.0.0.1:9091:9091"
+    networks: [data, egress]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: on-failure:5
+
+  seed-migrate:
+    <<: *hardened
+    command: ["migrate", "--config", "/etc/middleware/middleware.toml"]
+    environment: *dev-env
+    volumes:
+      - ./compose.local.toml:/etc/middleware/middleware.toml:ro
+    network_mode: "service:middleware"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  seed-sql:
+    image: pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d
+    entrypoint: ["bash", "/seed/seed.sh", "sql"]
+    user: postgres
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    environment:
+      MW_SEED_RESOURCE_URL: postgres://postgres@postgres:5432/mw_resources
+      MW_SEED_CONTROL_URL: postgres://mw_control@postgres:5432/mw_control
+      MW_READER_PASSWORD: local-dev-reader
+      MW_SEED_DEMO_APP: "1"
+      HOME: /tmp
+    volumes:
+      - ./local/seed:/seed:ro
+    networks: [data]
+    depends_on:
+      seed-migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  seed:
+    <<: *hardened
+    entrypoint: ["bash", "/seed/seed.sh", "corpus"]
+    environment:
+      <<: *dev-env
+      KUROGATE_CONFIG: /etc/middleware/middleware.toml
+      MW_SEED_RESOURCE_URL: postgres://postgres@postgres:5432/mw_resources
+      HOME: /tmp
+    volumes:
+      - ./compose.local.toml:/etc/middleware/middleware.toml:ro
+      - ./local/seed:/seed:ro
+    network_mode: "service:middleware"
+    depends_on:
+      seed-sql:
+        condition: service_completed_successfully
+      model:
+        condition: service_started
+    restart: "no"
+
+  oidc:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: fixtures
+    image: kurogate-fixtures:dev
+    command:
+      - oidc
+      - --listen
+      - 0.0.0.0:19090
+      - --issuer
+      - http://127.0.0.1:19090
+      - --client-id
+      - middleware-local
+      - --client-secret
+      - local-fixture-secret
+      - --redirect
+      - http://console.localhost:8080/auth/callback
+      - --redirect
+      - http://portfolio.localhost:8080/_mw/auth/callback
+      - --redirect
+      - http://workbench.localhost:8080/_mw/auth/callback
+      - --redirect
+      - http://fixture.localhost:8080/_mw/auth/callback
+    network_mode: "service:middleware"
+    read_only: true
+    cap_drop: [ALL]
+    restart: on-failure:5
+
+  model:
+    image: kurogate-fixtures:dev
+    command: ["model", "--listen", "0.0.0.0:9091"]
+    network_mode: "service:middleware"
+    read_only: true
+    cap_drop: [ALL]
+    depends_on: [oidc]
+    restart: on-failure:5
+
+networks:
+  data:
+    internal: true
+  egress: {}
+
+volumes:
+  pgdata: {}
+  artifacts: {}

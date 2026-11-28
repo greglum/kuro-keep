@@ -1,13 +1,11 @@
-# Middleware architecture and contracts
+# KuroGate architecture and contracts
 
-This subtree is self-contained: `scripts/export.sh` copies it into an empty directory that
-builds and runs without the parent repository. Nothing here imports portfolio source or names
-a production domain. Deployment bindings (hosts, issuer, providers, prices, limits) come from
-configuration.
+This repository is standalone: it builds, tests, and runs with no external monorepo dependencies.
+Nothing here imports downstream application source or hardcodes a production domain. Deployment
+bindings (hosts, issuer, providers, prices, limits) come from configuration.
 
-Product contract: parent issue #829 (AC01-AC18) and children #830, #831, #832. This file is the
-implementation contract every module follows. Change it in the same commit as any behavior it
-describes.
+Original core contracts: AC01-AC18. This file is the implementation contract every module follows.
+Change it in the same commit as any behavior it describes.
 
 ## Layout and ownership
 
@@ -110,8 +108,8 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 - Migrations run before every command except `pack`, `verify-backup` and `check-config`, on one
   connection with a 30-second `lock_timeout`. Under `serve` a 75-second bound per statement and
   per run keeps them inside the deploy's health wait (`server/src/main.rs`); a run that hits it
-  exits and the deploy rolls back. `middleware migrate` has no bound: a long migration runs in a
-  maintenance window (recovery set, stop the server, `middleware migrate` from the new image,
+  exits and the deploy rolls back. `kurogate migrate` has no bound: a long migration runs in a
+  maintenance window (recovery set, stop the server, `kurogate migrate` from the new image,
   promote). Going back after that is a restore, not a rollback.
 - Logs: errors, refusals and a few lifecycle lines (listening, retention pruning, retired releases removed, shutdown drain), never bodies, prompts, model text, SQL rows, documents,
   cookies, tokens or credentials. There is no per-request log line.

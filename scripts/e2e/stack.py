@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-MW = Path(__file__).resolve().parents[2]  # apps/middleware
+MW = Path(__file__).resolve().parents[2]  # kurogate repository root
 STACK = Path(os.environ.get("E2E_STACK_DIR", MW))
 # Absolute tool paths (ruff S607); each falls back to its bare name so a missing tool fails loudly.
 DOCKER, NPM, NODE, GIT = (shutil.which(t) or t for t in ("docker", "npm", "node", "git"))

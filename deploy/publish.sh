@@ -21,7 +21,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 step=${1:-}
 lock=${MW_RELEASES_LOCK:-deploy/releases.lock}
-platform=linux/arm64
+default_platform() {
+  case $(uname -m) in
+    arm64|aarch64) echo linux/arm64 ;;
+    x86_64|amd64) echo linux/amd64 ;;
+    *) echo "publish: unsupported host architecture: $(uname -m); set MW_PLATFORM" >&2; exit 1 ;;
+  esac
+}
+platform=${MW_PLATFORM:-$(default_platform)}
 
 die() { echo "publish: $*" >&2; exit 1; }
 
@@ -38,7 +45,7 @@ sha=$(source_sha)
 ver=$(version)
 [[ $sha =~ ^[0-9a-f]{7,40}$ ]] || die "bad source sha: $sha"
 [[ $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || die "bad workspace version: $ver"
-local_ref="middleware:src-$sha"
+local_ref="kurogate:src-$sha"
 # Identifies the migration set; the host takes a recovery set before any promotion that changes it.
 schema=$(find migrations -type f -name '*.sql' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-16)
 
@@ -47,8 +54,10 @@ build)
   # Build with a scrubbed environment: no AWS or registry credentials can reach the build.
   env -i PATH="$PATH" HOME="$HOME" ${DOCKER_HOST:+DOCKER_HOST="$DOCKER_HOST"} \
     docker build --pull --platform "$platform" -f deploy/Dockerfile \
-      --label "org.opencontainers.image.revision=$sha" \
-      --label "org.opencontainers.image.version=$ver" \
+      --build-arg "OCI_REVISION=$sha" \
+      --build-arg "OCI_VERSION=$ver" \
+      --build-arg "OCI_SCHEMA=$schema" \
+      --label "io.kurogate.schema=$schema" \
       --label "io.middleware.schema=$schema" \
       -t "$local_ref" .
 
@@ -57,7 +66,7 @@ build)
   arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_ref")
   [[ $arch == "$platform" ]] || die "built $arch, expected $platform"
   docker run --rm --network none --read-only --entrypoint sh "$local_ref" -c \
-    'middleware check-config --config /app/share/middleware.example.toml &&
+    'kurogate check-config --config /app/share/middleware.example.toml &&
      ! command -v pg_dump >/dev/null &&
      test -f /app/console/index.html && test "$(id -u)" = 10001' \
     || die "smoke check failed"

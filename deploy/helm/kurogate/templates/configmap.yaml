@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kurogate.fullname" . }}-config
+  labels:
+    {{- include "kurogate.labels" . | nindent 4 }}
+data:
+  middleware.toml: |
+    listen = {{ .Values.config.listen | quote }}
+    database_url = "file:/run/secrets/control_db_url"
+    artifacts_dir = "/var/lib/middleware/artifacts"
+    staging_dir = "/var/lib/middleware/staging"
+    console_dir = "/app/console"
+    console_base_path = {{ .Values.config.consoleBasePath | quote }}
+    trusted_proxies = [
+      {{- range $i, $cidr := .Values.config.trustedProxies }}
+      {{- if $i }}, {{ end }}{{ $cidr | quote }}
+      {{- end }}
+    ]
+    {{- if .Values.config.bootstrapOperators }}
+    bootstrap_operators = [
+      {{- range .Values.config.bootstrapOperators }}
+      { issuer = {{ .issuer | quote }}, subject = {{ .subject | quote }} },
+      {{- end }}
+    ]
+    {{- end }}
+
+    [oidc]
+    issuer = {{ .Values.config.oidc.issuer | quote }}
+    client_id = {{ .Values.config.oidc.clientId | quote }}
+    client_secret = "file:/run/secrets/oidc_client_secret"
+
+    [limits]
+    public_egress_budget_bytes = {{ .Values.config.limits.publicEgressBudgetBytes | int64 }}
+
+    {{- range .Values.config.origins }}
+    [[origins]]
+    host = {{ .host | quote }}
+    kind = {{ .kind | quote }}
+    {{- if .app }}
+    app = {{ .app | quote }}
+    {{- end }}
+    public_url = {{ .publicUrl | quote }}
+    {{- end }}
+{{- if .Values.postgres.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kurogate.fullname" . }}-postgres-initdb
+  labels:
+    {{- include "kurogate.labels" . | nindent 4 }}
+data:
+  10-roles.sh: |
+{{ .Files.Get "files/10-roles.sh" | indent 4 }}
+{{- end }}

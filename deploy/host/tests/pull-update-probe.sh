@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Offline probe for deploy/host/pull-update.sh using stub docker, cosign, and apply-release.sh.
+# Usage: bash deploy/host/tests/pull-update-probe.sh
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SCRIPT=$HERE/../pull-update.sh
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/pull-update-probe.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+
+OLD_DIGEST=sha256:$(printf 'a%.0s' {1..64})
+NEW_DIGEST=sha256:$(printf 'b%.0s' {1..64})
+REPO="ghcr.io/greglum/kurogate"
+TAG_REF="$REPO:v0"
+VERIFY_HOST="console.example.test"
+failures=0
+
+STUBS=$WORK/stubs
+mkdir -p "$STUBS"
+
+cat > "$STUBS/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >> "$PROBE_CALLS"
+if [[ $1 == buildx && $2 == imagetools && $3 == inspect ]]; then
+  if [[ -n ${PROBE_NO_BUILDX:-} ]]; then
+    exit 1
+  fi
+  echo "Name:      $4"
+  echo "MediaType: application/vnd.oci.image.index.v1+json"
+  echo "Digest:    ${PROBE_RESOLVED_DIGEST}"
+  exit 0
+fi
+if [[ $1 == pull ]]; then
+  exit 0
+fi
+if [[ $1 == image && $2 == inspect ]]; then
+  echo "${PROBE_REPO}@${PROBE_RESOLVED_DIGEST}"
+  exit 0
+fi
+echo "docker stub: unexpected call: $*" >&2
+exit 99
+EOF
+
+cat > "$STUBS/cosign" <<'EOF'
+#!/usr/bin/env bash
+echo "cosign $*" >> "$PROBE_CALLS"
+[[ -z ${PROBE_FAIL_COSIGN:-} ]] || exit 1
+EOF
+
+cat > "$WORK/stub-apply.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "apply-release $*" >> "$PROBE_CALLS"
+EOF
+
+chmod +x "$STUBS"/* "$WORK/stub-apply.sh"
+
+setup_root() {
+  ROOT=$WORK/root-$1
+  mkdir -p "$ROOT/state" "$ROOT/config"
+  echo "CONSOLE_HOST=$VERIFY_HOST" > "$ROOT/site.env"
+  echo "IMAGE_REF=$TAG_REF" >> "$ROOT/site.env"
+  echo "$REPO@$OLD_DIGEST" > "$ROOT/state/current"
+}
+
+run_case() {
+  local id=$1; shift
+  CALLS=$WORK/calls-$id
+  : > "$CALLS"
+  set +e
+  OUT=$(env PATH="$STUBS:$PATH" MW_ROOT="$ROOT" MW_APPLY_RELEASE="$WORK/stub-apply.sh" \
+    PROBE_CALLS="$CALLS" PROBE_REPO="$REPO" PROBE_RESOLVED_DIGEST="$NEW_DIGEST" \
+    "$@" bash "$SCRIPT" 2>&1)
+  RC=$?
+  set -e
+}
+
+check() {
+  local what=$1; shift
+  if "$@" >/dev/null 2>&1; then
+    echo "    ok   $what"
+  else
+    echo "    MISS $what"
+    case_ok=0
+  fi
+}
+
+finish() {
+  if [[ $case_ok -eq 1 ]]; then
+    echo "PASS $1"
+  else
+    echo "FAIL $1"
+    failures=$((failures + 1))
+    echo "$OUT" | sed 's/^/  | /'
+  fi
+}
+
+echo "case 1: up-to-date digest is a no-op"
+case_ok=1; setup_root 1
+run_case 1 PROBE_RESOLVED_DIGEST="$OLD_DIGEST"
+check "exits 0" test "$RC" -eq 0
+check "logs up to date" grep -q "up to date ($REPO@$OLD_DIGEST)" <<<"$OUT"
+check "does not invoke apply-release" bash -c '! grep -q "^apply-release " "$1"' _ "$CALLS"
+finish "case 1: up-to-date"
+
+echo "case 2: new digest promotes via apply-release"
+case_ok=1; setup_root 2
+run_case 2
+check "exits 0" test "$RC" -eq 0
+check "calls apply-release with digest" grep -qx "apply-release promote $REPO@$NEW_DIGEST $VERIFY_HOST" "$CALLS"
+finish "case 2: promote"
+
+echo "case 3: digest in state/rejected is refused"
+case_ok=1; setup_root 3
+echo "$REPO@$NEW_DIGEST" > "$ROOT/state/rejected"
+run_case 3 PROBE_NO_BUILDX=1
+check "exits non-zero" test "$RC" -ne 0
+check "falls back to docker pull when buildx absent" grep -q '^docker pull ' "$CALLS"
+check "mentions state/rejected" grep -q "rejected" <<<"$OUT"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 3: rejected digest"
+
+echo "case 4: failed cosign check blocks promotion"
+case_ok=1; setup_root 4
+run_case 4 KUROGATE_VERIFY_COSIGN=1 KUROGATE_COSIGN_KEY=/tmp/test.pub PROBE_FAIL_COSIGN=1
+check "exits non-zero" test "$RC" -ne 0
+check "ran cosign verify" grep -q '^cosign verify ' "$CALLS"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 4: cosign failure"
+
+echo "case 5: .env.failed blocks polling"
+case_ok=1; setup_root 5
+touch "$ROOT/.env.failed"
+run_case 5
+check "exits non-zero" test "$RC" -ne 0
+check "no docker calls" test ! -s "$CALLS"
+check "mentions .env.failed" grep -q ".env.failed" <<<"$OUT"
+finish "case 5: .env.failed guard"
+
+if [[ $failures -eq 0 ]]; then
+  echo "pull-update probe: all 5 cases PASS"
+else
+  echo "pull-update probe: $failures case(s) FAIL"
+  exit 1
+fi
