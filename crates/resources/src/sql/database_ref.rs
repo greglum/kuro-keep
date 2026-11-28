@@ -59,6 +59,97 @@ pub async fn resolve(r: &SecretRef, kernel: &Kernel) -> Result<Secret, &'static 
     }
 }
 
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Compare two PostgreSQL connection strings (URL or libpq `key=value`) by canonical
+/// `(host, port, database, username)` so query parameters (`application_name`, `sslmode`) or
+/// alternate spellings cannot disguise the control database role as a separate writer.
+pub fn same_pg_identity(a: &str, b: &str) -> bool {
+    fn norm_host(h: &str) -> String {
+        let lower = h.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "" | "localhost" | "127.0.0.1" | "::1" | "[::1]" => "loopback".to_owned(),
+            _ => lower,
+        }
+    }
+    fn parse_pg(raw: &str) -> Option<(String, u16, String, String)> {
+        let t = raw.trim();
+        if let Ok(u) = url::Url::parse(t)
+            && matches!(u.scheme(), "postgres" | "postgresql")
+        {
+            let mut host = norm_host(u.host_str().unwrap_or("localhost"));
+            let mut port = u.port().unwrap_or(5432);
+            let mut db = percent_decode(u.path().trim_start_matches('/'));
+            let mut user = percent_decode(u.username());
+            for (k, v) in u.query_pairs() {
+                match k.as_ref() {
+                    "host" | "hostaddr" => host = norm_host(&v),
+                    "port" => {
+                        if let Ok(p) = v.parse() {
+                            port = p;
+                        }
+                    }
+                    "dbname" => db = v.into_owned(),
+                    "user" => user = v.into_owned(),
+                    _ => {}
+                }
+            }
+            return Some((host, port, db, user));
+        }
+        let mut host = String::new();
+        let mut port = 5432u16;
+        let mut db = String::new();
+        let mut user = String::new();
+        let mut matched = false;
+        for token in t.split_whitespace() {
+            if let Some((k, v)) = token.split_once('=') {
+                let val = v.trim_matches('\'').trim_matches('"');
+                match k {
+                    "host" | "hostaddr" => {
+                        host = val.to_owned();
+                        matched = true;
+                    }
+                    "port" => {
+                        if let Ok(p) = val.parse() {
+                            port = p;
+                            matched = true;
+                        }
+                    }
+                    "dbname" => {
+                        db = val.to_owned();
+                        matched = true;
+                    }
+                    "user" => {
+                        user = val.to_owned();
+                        matched = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        matched.then(|| (norm_host(&host), port, db, user))
+    }
+    matches!((parse_pg(a), parse_pg(b)), (Some(x), Some(y)) if x == y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

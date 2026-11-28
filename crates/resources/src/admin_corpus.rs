@@ -257,6 +257,18 @@ async fn change(
             _ => return Err(ApiError::validation("type must be app (with app), user (with principal), group (with group) or document (with principal and document)")),
         };
         let mut tx = db.begin().await?;
+        if add
+            && b.kind == "document"
+            && let Some(doc) = b.document.as_deref()
+        {
+            crate::ingest::lock_document(&mut tx, r, c, doc).await?;
+            if crate::ingest::has_pending_deletion(&mut tx, r, c, doc).await? {
+                return Err(ApiError::with_message(
+                    Code::Conflict,
+                    "This document is being deleted; retry once deletion completes.",
+                ));
+            }
+        }
         let n = match q.execute(&mut *tx).await {
             Ok(r) => r.rows_affected(),
             Err(e)

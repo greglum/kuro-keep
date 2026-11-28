@@ -103,22 +103,37 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     let (hits, adapter, score_order, all_corpus) = match &r.target {
         Target::Pgvector { pool, schema } => {
             let documents = pgvector::allowed_documents(&r.terms);
+            // Refresh live document grants + generations AFTER embedding, right before ranking,
+            // then revalidate ownership, primary state, grants, and generations against the exact
+            // transaction that served the hits BEFORE returning results.
+            let (fresh_restricted, before_gens) =
+                crate::ingest::guard::snapshot_restricted_grants(db, ask.principal, ask.resource, &r.corpus)
+                    .await?;
             let rank = pgvector::Rank {
                 schema,
                 corpus: &r.corpus,
-                restricted: &r.restricted,
+                restricted: &fresh_restricted,
                 documents: documents.as_deref(),
                 qvec,
                 dimension: r.meta.dimension,
                 k: r.k,
                 timeout_ms: limits.sql_timeout_ms,
             };
-            (
-                pgvector::rank(pool, rank).await?,
-                "pgvector",
-                "higher_is_better",
-                false,
+            let ranked = pgvector::rank(pool, rank).await?;
+            crate::ingest::guard::verify_rank_authorization(
+                db,
+                ask.principal,
+                ask.resource,
+                schema,
+                &r.corpus,
+                ranked.system_identifier,
+                &ranked.database,
+                ranked.in_recovery,
+                &ranked.restricted_doc_ids,
+                &before_gens,
             )
+            .await?;
+            (ranked.hits, "pgvector", "higher_is_better", false)
         }
         Target::Store { wire, corpus } => {
             let plan = store::Plan {

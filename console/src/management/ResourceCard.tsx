@@ -12,6 +12,7 @@ import { TableRegion } from '../components/Table.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
 import { ModelResourceForm } from './ModelResourceForm.tsx';
 import { SqlResourceForm } from './SqlResourceForm.tsx';
+import { CorpusIngest } from './CorpusIngest.tsx';
 import { connectionHref, modelSettings, providerOf, type Group } from './catalog.ts';
 import { DEFAULT_MAX_TOKENS, outputSummary } from './decideContract.ts';
 
@@ -57,7 +58,7 @@ export function ResourceCard({
         </div>
         {credentialsOf(r).map(([name, c]) => (
           <div key={name}>
-            <dt>{name === 'database_url' ? 'Database' : name}</dt>
+            <dt>{name === 'database_url' ? 'Database' : name === 'writer_database_url' ? 'Writer database' : name}</dt>
             <dd>
               <code>{c.ref}</code>{' '}
               <span class={`badge ${c.set ? 'badge-ok' : 'badge-bad'}`}>{c.set ? 'Resolves' : 'Does not resolve'}</span>
@@ -65,7 +66,13 @@ export function ResourceCard({
           </div>
         ))}
       </dl>
-      {r.kind === 'vector' && <Corpora resourceId={r.id} />}
+      {r.kind === 'vector' && (
+        <Corpora
+          resourceId={r.id}
+          isPgvector={!r.config?.['connection']}
+          hasWriter={credentialsOf(r).some(([k, c]) => k === 'writer_database_url' && c.set)}
+        />
+      )}
       <div class="form-actions">
         <button
           type="button"
@@ -228,48 +235,62 @@ function Facts({
   );
 }
 
-function Corpora({ resourceId }: { resourceId: string }) {
-  const [list] = useLoad(`corpora-${resourceId}`, (signal) =>
+function Corpora({
+  resourceId,
+  isPgvector,
+  hasWriter,
+}: {
+  resourceId: string;
+  isPgvector: boolean;
+  hasWriter: boolean;
+}) {
+  const [list, reload] = useLoad(`corpora-${resourceId}`, (signal) =>
     request<{ items: Corpus[] }>(`/admin/resources/${encodeURIComponent(resourceId)}/corpora`, { signal }),
   );
   return (
     <details class="corpora">
       <summary>Corpora</summary>
-      <Show load={list} label="Loading corpora">
-        {(page) =>
-          page.items.length === 0 ? (
-            <p class="dim">
-              No corpora loaded. pgvector corpora are loaded offline; a store’s corpora are mapped in the resource settings.
-            </p>
-          ) : (
-            <TableRegion label={`Corpora in ${resourceId}`}>
-              <table>
-                <thead>
-                  <tr>
-                    <th scope="col">Corpus</th>
-                    <th scope="col">Embedding model</th>
-                    <th scope="col">Dimension</th>
-                    <th scope="col">Documents or collection</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {page.items.map((c) => (
-                    <tr key={c.id}>
-                      <th scope="row">
-                        {c.title ?? c.id} {c.title && <code class="dim">{c.id}</code>}
-                      </th>
-                      <td>
-                        <code>{c.embedding_model}</code> <span class="dim">{c.model_version}</span>
-                      </td>
-                      <td>{c.dimension}</td>
-                      <td>{c.documents ?? (c.collection ? <code>{c.collection}</code> : '')}</td>
+      <Show load={list} label="Loading corpora" retry={reload}>
+        {(page) => (
+          <div class="stack">
+            {page.items.length === 0 ? (
+              <p class="dim">
+                No corpora loaded. pgvector corpora can be ingested below or loaded offline; a store’s corpora are mapped in the
+                resource settings.
+              </p>
+            ) : (
+              <TableRegion label={`Corpora in ${resourceId}`}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Corpus</th>
+                      <th scope="col">Embedding model</th>
+                      <th scope="col">Dimension</th>
+                      <th scope="col">Documents or collection</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </TableRegion>
-          )
-        }
+                  </thead>
+                  <tbody>
+                    {page.items.map((c) => (
+                      <tr key={c.id}>
+                        <th scope="row">
+                          {c.title ?? c.id} {c.title && <code class="dim">{c.id}</code>}
+                        </th>
+                        <td>
+                          <code>{c.embedding_model}</code> <span class="dim">{c.model_version}</span>
+                        </td>
+                        <td>{c.dimension}</td>
+                        <td>{c.documents ?? (c.collection ? <code>{c.collection}</code> : '')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </TableRegion>
+            )}
+            {isPgvector && (
+              <CorpusIngest resourceId={resourceId} corpora={page.items} hasWriter={hasWriter} onChanged={reload} />
+            )}
+          </div>
+        )}
       </Show>
     </details>
   );

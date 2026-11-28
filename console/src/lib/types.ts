@@ -146,6 +146,15 @@ export interface Corpus {
   collection?: string;
 }
 
+export interface CorpusDocument {
+  id: string;
+  corpus: string;
+  title: string;
+  source_ref: string;
+  visibility: 'corpus' | 'restricted';
+  chunks: number;
+}
+
 export interface Principal {
   id: string;
   issuer: string;

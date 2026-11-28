@@ -65,6 +65,10 @@ export interface ResourceInput {
   needsDb: boolean;
   databaseUrl: string;
   currentRef: string | undefined;
+  /** Optional pgvector writer credential reference for runtime ingestion. */
+  writerDatabaseUrl?: string;
+  currentWriterRef?: string | undefined;
+  clearWriterRef?: boolean;
 }
 
 /** The config to save from the generic resource form, or the first problem with it. */
@@ -81,6 +85,7 @@ export function resourceConfig(input: ResourceInput): { config: Record<string, u
     if (!input.store.connection) return { problem: 'Choose a search connection.' };
     cfg['connection'] = input.store.connection;
     delete cfg['database_url'];
+    delete cfg['writer_database_url'];
     // Mirrors the server's range (search/managed/mod.rs); the server still checks every save.
     const price = cfg['micros_per_query'];
     const priced = Number.isInteger(price) && (price as number) >= 0 && (price as number) <= 1_000_000;
@@ -91,6 +96,16 @@ export function resourceConfig(input: ResourceInput): { config: Record<string, u
   } else if (input.needsDb) {
     const problem = withDatabaseRef(cfg, input.databaseUrl, input.currentRef);
     if (problem) return { problem };
+    const writer = (input.writerDatabaseUrl ?? '').trim();
+    if (writer && !REF.test(writer)) {
+      return {
+        problem:
+          'The writer database connection must be a reference such as env:MW_NAME or file:/run/secrets/name, not a value.',
+      };
+    }
+    if (writer) cfg['writer_database_url'] = writer;
+    else if (!input.clearWriterRef && input.currentWriterRef) cfg['writer_database_url'] = input.currentWriterRef;
+    else delete cfg['writer_database_url'];
   }
   return { config: cfg };
 }

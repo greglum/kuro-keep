@@ -7,6 +7,7 @@ import { modelConfig } from '../src/management/modelConfig.ts';
 import { sqlSettings, emptyOperation } from '../src/management/sqlConfig.ts';
 import { labelRow } from '../src/management/decideContract.ts';
 import { budgetBody, reconcileBody } from '../src/management/accountingBody.ts';
+import { ingestSuccessMessage, keyForSubmit, shouldClearKeyOnError } from '../src/management/corpusIngest.ts';
 
 const form = (fields: Record<string, string>) => {
   const f = new FormData();
@@ -84,12 +85,33 @@ test('resource settings must be an object with a database or store reference', (
   assert.deepEqual(resourceConfig({ ...input, currentRef: 'file:/run/secrets/db' }), {
     config: { database_url: 'file:/run/secrets/db' },
   });
+  assert.match(
+    problemOf(resourceConfig({ ...input, currentRef: 'env:MW_DB', writerDatabaseUrl: 'postgres://u:p@h/db' })),
+    /writer database connection must be a reference/,
+  );
+  assert.deepEqual(
+    resourceConfig({ ...input, currentRef: 'env:MW_DB', writerDatabaseUrl: ' env:MW_WRITER ' }),
+    { config: { database_url: 'env:MW_DB', writer_database_url: 'env:MW_WRITER' } },
+  );
+  assert.deepEqual(
+    resourceConfig({ ...input, currentRef: 'env:MW_DB', currentWriterRef: 'env:MW_WRITER' }),
+    { config: { database_url: 'env:MW_DB', writer_database_url: 'env:MW_WRITER' } },
+  );
+  assert.deepEqual(
+    resourceConfig({
+      ...input,
+      currentRef: 'env:MW_DB',
+      currentWriterRef: 'env:MW_WRITER',
+      clearWriterRef: true,
+    }),
+    { config: { database_url: 'env:MW_DB' } },
+  );
   assert.deepEqual(resourceConfig({ ...input, needsDb: false }), { config: {} });
 
   const store = (connection: string, protocol: string, cfg: Record<string, unknown> = {}) =>
     resourceConfig({
       ...input,
-      configText: JSON.stringify({ database_url: 'env:MW_X', ...cfg }),
+      configText: JSON.stringify({ database_url: 'env:MW_X', writer_database_url: 'env:MW_W', ...cfg }),
       store: { connection, protocol },
     });
   assert.equal(problemOf(store('', 'qdrant')), 'Choose a search connection.');
@@ -173,4 +195,34 @@ test('money forms: a blank cost is no limit or the resource rates, and dollars b
   const unpriced = reconcileBody('settled', form({ reason: 'r', input_tokens: '1', output_tokens: '2', cost: '' }));
   assert.equal('cost_micros' in unpriced, false, 'a blank cost prices the tokens at the resource rates');
   assert.deepEqual(reconcileBody('released_no_charge', filled), { to: 'released_no_charge', reason: 'checked the usage page' });
+});
+
+test('corpus ingest retains idempotency key across unchanged retries unless key itself is rejected', () => {
+  let seq = 0;
+  const gen = () => `v1.100.key${++seq}`;
+  const first = keyForSubmit(null, '{"corpus":"c1","doc":"d1"}', gen);
+  assert.equal(first.key, 'v1.100.key1');
+  // Unchanged payload reuses the same key.
+  assert.equal(keyForSubmit(first, '{"corpus":"c1","doc":"d1"}', gen).key, 'v1.100.key1');
+  // Changed payload generates a fresh key.
+  assert.equal(keyForSubmit(first, '{"corpus":"c1","doc":"d2"}', gen).key, 'v1.100.key2');
+
+  assert.equal(shouldClearKeyOnError({ code: 'key_expired' }), true);
+  assert.equal(shouldClearKeyOnError({ code: 'idempotency_conflict' }), true);
+  // Post-charge 404/422/5xx/network errors MUST retain the key so retrying can resume.
+  assert.equal(shouldClearKeyOnError({ code: 'validation_failed' }), false);
+  assert.equal(shouldClearKeyOnError({ code: 'not_found' }), false);
+  assert.equal(shouldClearKeyOnError({ code: 'forbidden' }), false);
+  assert.equal(shouldClearKeyOnError({ code: 'conflict' }), false);
+  assert.equal(shouldClearKeyOnError({ code: 'unavailable' }), false);
+
+  assert.match(ingestSuccessMessage({ corpus: 'c1', document_id: 'd1', chunks: 3 }, 'x', 'y'), /Ingested d1 \(3 chunks\) into c1/);
+  assert.match(
+    ingestSuccessMessage({ corpus: 'c1', document_id: 'd1', chunks: 3, duplicate: true, resumed: true }, 'x', 'y'),
+    /Resumed and saved d1 \(3 chunks\) into c1/,
+  );
+  assert.match(
+    ingestSuccessMessage({ duplicate: true }, 'c1', 'd1'),
+    /Already ingested d1 into c1/,
+  );
 });

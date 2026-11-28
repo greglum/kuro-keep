@@ -85,6 +85,11 @@ pub enum ParamType {
 pub struct VectorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database_url: Option<SecretRef>,
+    /// Optional writer database URL reference for runtime document ingestion on pgvector resources.
+    /// Read/search queries never use this reference; it is validated under the same secret scope
+    /// and reserved-secret rules as `database_url` and redacted to `{ref, set}` in API views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_database_url: Option<SecretRef>,
     /// Schema holding `corpora`, `documents` and `chunks` (see deploy/local/seed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
@@ -103,9 +108,14 @@ pub struct VectorConfig {
 }
 
 impl VectorConfig {
-    /// The pgvector store's credential and schema, when this is the pgvector form.
+    /// The pgvector store's read credential and schema, when this is the pgvector form.
     pub fn pgvector(&self) -> Option<(&SecretRef, &str)> {
         Some((self.database_url.as_ref()?, self.schema.as_deref()?))
+    }
+
+    /// The pgvector store's writer credential and schema, when runtime ingestion is configured.
+    pub fn pgvector_writer(&self) -> Option<(&SecretRef, &str)> {
+        Some((self.writer_database_url.as_ref()?, self.schema.as_deref()?))
     }
 }
 
@@ -265,40 +275,54 @@ impl ResourceConfig {
         caps.into_iter().map(String::from).collect()
     }
 
-    /// A SQL or pgvector resource's `database_url`.
-    pub fn database_ref(&self) -> Option<&SecretRef> {
+    /// Every database URL secret reference configured on a SQL or pgvector resource
+    /// (`database_url`, plus optional `writer_database_url` on pgvector), paired with whether
+    /// it is a writer credential.
+    pub fn database_refs(&self) -> Vec<&SecretRef> {
         match self {
-            Self::Sql(c) => Some(&c.database_url),
-            Self::Vector(c) => c.database_url.as_ref(),
-            Self::Model(_) => None,
+            Self::Sql(c) => vec![&c.database_url],
+            Self::Vector(c) => [c.database_url.as_ref(), c.writer_database_url.as_ref()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            Self::Model(_) => Vec::new(),
         }
     }
 
-    /// Refuse a SQL or vector `database_url` that is the control database URL or the OIDC client
-    /// secret from the deployment config: by reference, or by resolved value when both resolve.
-    /// Values are compared, never logged or answered. Secrets resolve on the blocking pool. The
-    /// reference must first be in scope (`sql::database_ref`), checked before anything is read.
+    /// Refuse SQL/vector database refs matching the control DB URL or OIDC client secret.
+    /// For `writer_database_url`, also refuse PostgreSQL URLs matching the control DB identity.
     pub async fn check_database_ref(&self, kernel: &Kernel) -> Result<(), ApiError> {
-        let Some(r) = self.database_ref() else {
-            return Ok(());
+        let writer_ref = match self {
+            Self::Vector(c) => c.writer_database_url.as_ref(),
+            _ => None,
         };
-        crate::sql::database_ref::check(r, kernel).await.map_err(bad)?;
-        let value = crate::sql::database_ref::resolve(r, kernel).await.ok();
+        let refs = self.database_refs();
+        if refs.is_empty() {
+            return Ok(());
+        }
         let c = &kernel.config;
-        let reserved = std::iter::once(&c.database_url).chain(c.oidc.client_secret.as_ref());
-        for s in reserved {
-            if s == r {
-                return Err(bad(RESERVED_SECRET));
-            }
-            let same_value = match &value {
-                Some(a) => s
-                    .resolve_blocking_pool()
-                    .await
-                    .is_ok_and(|b| a.expose() == b.expose()),
-                None => false,
-            };
-            if same_value {
-                return Err(bad(RESERVED_SECRET));
+        for r in refs {
+            let is_writer = writer_ref.is_some_and(|w| std::ptr::eq(w, r));
+            crate::sql::database_ref::check(r, kernel).await.map_err(bad)?;
+            let value = crate::sql::database_ref::resolve(r, kernel).await.ok();
+            let reserved = std::iter::once((&c.database_url, true))
+                .chain(c.oidc.client_secret.as_ref().map(|s| (s, false)));
+            for (s, is_control_db) in reserved {
+                if s == r {
+                    return Err(bad(RESERVED_SECRET));
+                }
+                let same_value = match &value {
+                    Some(a) => s.resolve_blocking_pool().await.is_ok_and(|b| {
+                        a.expose() == b.expose()
+                            || (is_writer
+                                && is_control_db
+                                && crate::sql::database_ref::same_pg_identity(a.expose(), b.expose()))
+                    }),
+                    None => false,
+                };
+                if same_value {
+                    return Err(bad(RESERVED_SECRET));
+                }
             }
         }
         Ok(())
@@ -314,19 +338,21 @@ impl ResourceConfig {
     }
 }
 
-/// Replace every top-level `database_url` with `{ref, set}`; resolved values never leave. `set`
-/// reads the reference under its scope (`sql::database_ref`): one out of scope (stored before
-/// that rule) answers `false` without reading the file or variable.
+/// Replace every top-level `database_url` and `writer_database_url` with `{ref, set}`; resolved
+/// values never leave. `set` reads the reference under its scope (`sql::database_ref`): one out
+/// of scope (stored before that rule) answers `false` without reading the file or variable.
 pub async fn redact(kernel: &Kernel, config: &Value) -> Value {
     let mut out = config.clone();
-    if let Some(obj) = out.as_object_mut()
-        && let Some(Value::String(r)) = obj.get("database_url").cloned()
-    {
-        let set = match SecretRef::try_from(r.clone()) {
-            Ok(s) => crate::sql::database_ref::resolve(&s, kernel).await.is_ok(),
-            Err(_) => false,
-        };
-        obj.insert("database_url".into(), json!({ "ref": r, "set": set }));
+    if let Some(obj) = out.as_object_mut() {
+        for field in ["database_url", "writer_database_url"] {
+            if let Some(Value::String(r)) = obj.get(field).cloned() {
+                let set = match SecretRef::try_from(r.clone()) {
+                    Ok(s) => crate::sql::database_ref::resolve(&s, kernel).await.is_ok(),
+                    Err(_) => false,
+                };
+                obj.insert(field.into(), json!({ "ref": r, "set": set }));
+            }
+        }
     }
     out
 }

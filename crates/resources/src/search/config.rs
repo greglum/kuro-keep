@@ -161,6 +161,9 @@ pub fn check(c: &VectorConfig) -> Result<(), String> {
             }
         }
         (None, None, Some(id)) => {
+            if c.writer_database_url.is_some() {
+                return Err("writer_database_url applies to pgvector resources only".into());
+            }
             if !is_valid_id(id) {
                 return Err("connection must be a connection id".into());
             }

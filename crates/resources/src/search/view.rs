@@ -105,7 +105,18 @@ pub async fn corpora(
         .collect();
     if let Some((_, schema)) = v.pgvector()
         && let Ok(Client::Pool(pool)) = state.client(resource, revision, config).await
-        && let Ok(found) = pgvector::corpus_titles(&pool, schema, granted).await
+        && let Ok((sys_id, db_name, in_recovery, found)) =
+            pgvector::corpus_titles(&pool, schema, granted).await
+        && crate::ingest::guard::check_store_identity_readable(
+            &state.kernel.db,
+            sys_id,
+            &db_name,
+            in_recovery,
+            schema,
+            resource,
+        )
+        .await
+        .is_ok()
     {
         titles.extend(found);
     }

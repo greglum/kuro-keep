@@ -13,6 +13,7 @@
 //! logged.
 
 pub mod chroma;
+pub mod chunker;
 pub mod config;
 pub mod elastic;
 pub mod filter;
@@ -351,6 +352,13 @@ async fn search(
                 let Client::Pool(pool) = state.client(ask.resource, rev, &admitted.config).await? else {
                     return Err(ApiError::internal("vector resource built a non-pool client"));
                 };
+                crate::ingest::store::check_store_readable(
+                    &state.kernel.db,
+                    &pool,
+                    schema,
+                    ask.resource,
+                )
+                .await?;
                 let meta = pgvector::corpus_meta(&pool, schema, &b.corpus)
                     .await?
                     .ok_or_else(|| ApiError::new(Code::NotFound))?;

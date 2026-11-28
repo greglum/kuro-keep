@@ -21,6 +21,7 @@ mod egress;
 mod embed;
 mod generate;
 mod guardrails;
+mod ingest;
 mod ledger;
 mod loader;
 mod mcp;
@@ -144,6 +145,14 @@ fn router(state: state::State) -> Router<Kernel> {
         .route(
             &format!("{admin}/resources/{{id}}/corpora"),
             get(admin_resources::corpora),
+        )
+        .route(
+            &format!("{admin}/resources/{{id}}/documents"),
+            get(ingest::list_documents).post(ingest::upsert_document),
+        )
+        .route(
+            &format!("{admin}/resources/{{id}}/documents/{{corpus}}/{{document_id}}"),
+            delete(ingest::delete_document),
         )
         .route(
             &format!("{admin}/resources/{{id}}/schema"),
@@ -289,12 +298,25 @@ pub async fn prune(kernel: &Kernel) {
         "WITH p AS (SELECT $1::bigint AS batch, $2::int AS days, $3::date AS period, $4::float8 AS margin) ";
     // `ctid = ANY(ARRAY(...))` runs the bounded select once and deletes only its rows (a TID
     // scan); `key IN (subquery)` planned a hash join over a scan of the whole table per batch.
-    let statements: [(&str, &str); 5] = [
+    let statements: [(&str, &str); 6] = [
         (
             "idempotency_keys",
             "DELETE FROM idempotency_keys WHERE ctid = ANY(ARRAY(
                SELECT ctid FROM idempotency_keys, p
                  WHERE expires_at < now() - make_interval(secs => p.margin) LIMIT (SELECT batch FROM p)))",
+        ),
+        (
+            "corpus_ingest_jobs_pending",
+            "UPDATE corpus_ingest_jobs
+                SET state = 'failed', pending_chunks = NULL, pending_vectors = NULL,
+                    error_code = 'expired', error_message = 'Idempotency window expired before vector commit.',
+                    updated_at = now()
+              WHERE ctid = ANY(ARRAY(
+               SELECT j.ctid FROM corpus_ingest_jobs j, p
+                 WHERE j.state = 'embedded'
+                   AND j.updated_at < now() - make_interval(secs => p.margin)
+                   AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.request_id = j.request_id)
+                 LIMIT (SELECT batch FROM p)))",
         ),
         (
             "paid_operations",

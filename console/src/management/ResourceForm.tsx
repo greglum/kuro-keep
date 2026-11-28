@@ -22,6 +22,7 @@ function editableConfig(r: Resource | undefined): Record<string, unknown> {
   const out: Record<string, unknown> = { ...r?.config };
   if (r) for (const [k, c] of credentialsOf(r)) out[k] = c.ref;
   delete out['database_url'];
+  delete out['writer_database_url'];
   delete out['connection'];
   return out;
 }
@@ -85,6 +86,8 @@ export function ResourceForm({
   );
   const formId = existing ? `rev-${existing.id}` : `new-${kind}`;
   const current = existing ? credentialsOf(existing).find(([k]) => k === 'database_url')?.[1] : undefined;
+  const currentWriter = existing ? credentialsOf(existing).find(([k]) => k === 'writer_database_url')?.[1] : undefined;
+  const [clearWriter, setClearWriter] = useState(false);
 
   const submit = (form: HTMLFormElement) => {
     const f = new FormData(form);
@@ -94,6 +97,13 @@ export function ResourceForm({
       needsDb,
       databaseUrl: String(f.get('database_url') ?? ''),
       currentRef: current?.ref,
+      ...(kind === 'vector' && store === 'pgvector'
+        ? {
+            writerDatabaseUrl: String(f.get('writer_database_url') ?? ''),
+            currentWriterRef: currentWriter?.ref,
+            clearWriterRef: clearWriter,
+          }
+        : {}),
     });
     if ('problem' in built) {
       setProblem(built.problem);
@@ -216,6 +226,39 @@ export function ResourceForm({
             )}
           </small>
         </label>
+      )}
+      {kind === 'vector' && store === 'pgvector' && (
+        <div class="field">
+          <label class="field">
+            <span>Writer database connection (optional)</span>
+            <input
+              name="writer_database_url"
+              type="text"
+              autocomplete="off"
+              spellcheck={false}
+              placeholder="env:MW_VECTOR_WRITER or file:/run/secrets/vector-writer"
+            />
+            <small>
+              Optional writable PostgreSQL role for runtime document ingestion. Search queries always use the read connection.
+              {currentWriter && (
+                <>
+                  {' '}
+                  Current: <code>{currentWriter.ref}</code> ({currentWriter.set ? 'resolves' : 'does not resolve'}). Leave blank to keep it.
+                </>
+              )}
+            </small>
+          </label>
+          {currentWriter && (
+            <label class="check">
+              <input
+                type="checkbox"
+                checked={clearWriter}
+                onChange={(e) => setClearWriter(e.currentTarget.checked)}
+              />{' '}
+              Remove writer database connection on this revision
+            </label>
+          )}
+        </div>
       )}
       <label class="field">
         <span>Settings (JSON)</span>

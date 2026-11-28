@@ -36,6 +36,15 @@ CREATE TABLE IF NOT EXISTS vec.chunks (
     FOREIGN KEY (corpus_id, document_id) REFERENCES vec.documents (corpus_id, id) ON DELETE CASCADE
 );
 
+-- Idempotency receipts for runtime ingestion: survive subsequent document updates and deletes so
+-- retrying a job whose control-DB commit failed finishes bookkeeping without reapplying stale data.
+CREATE TABLE IF NOT EXISTS vec.ingest_receipts (
+    request_id  uuid PRIMARY KEY,
+    corpus_id   text NOT NULL,
+    document_id text NOT NULL,
+    applied_at  timestamptz NOT NULL DEFAULT now()
+);
+
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mw_vector_reader') THEN
@@ -54,3 +63,22 @@ BEGIN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO mw_vector_reader', current_database());
 END $$;
 GRANT USAGE ON SCHEMA public TO mw_vector_reader;
+
+-- Least-privilege writer role for runtime pgvector document ingestion (no access to control tables).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mw_vector_writer') THEN
+        CREATE ROLE mw_vector_writer LOGIN NOINHERIT CONNECTION LIMIT 16;
+    END IF;
+END $$;
+
+GRANT USAGE ON SCHEMA vec TO mw_vector_writer;
+GRANT SELECT, INSERT, UPDATE ON vec.corpora TO mw_vector_writer;
+GRANT SELECT, INSERT, UPDATE, DELETE ON vec.documents TO mw_vector_writer;
+GRANT SELECT, INSERT, DELETE ON vec.chunks TO mw_vector_writer;
+GRANT SELECT, INSERT ON vec.ingest_receipts TO mw_vector_writer;
+DO $$
+BEGIN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO mw_vector_writer', current_database());
+END $$;
+GRANT USAGE ON SCHEMA public TO mw_vector_writer;

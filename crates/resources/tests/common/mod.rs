@@ -123,7 +123,7 @@ async fn seed_roles(conn: &mut sqlx::PgConnection, seed: &[&'static str]) -> Res
     for &sql in seed {
         sqlx::raw_sql(sql).execute(&mut *conn).await?;
     }
-    for role in ["mw_sql_reader", "mw_vector_reader"] {
+    for role in ["mw_sql_reader", "mw_vector_reader", "mw_vector_writer"] {
         let q = format!("ALTER ROLE {role} PASSWORD '{READER_PASSWORD}'");
         sqlx::raw_sql(sqlx::AssertSqlSafe(q)).execute(&mut *conn).await?;
     }

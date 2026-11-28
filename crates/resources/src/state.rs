@@ -172,6 +172,8 @@ pub struct Shared {
     pub stall: Duration,
     /// Per-API-key sliding token-per-minute buckets checked at paid admission.
     pub key_tpm: TokenBuckets<Uuid>,
+    /// Bounds concurrent pgvector writer connections under `resource_pool_max`.
+    pub writer_slots: Arc<Semaphore>,
 }
 
 pub type State = Arc<Shared>;
@@ -181,6 +183,7 @@ impl Shared {
         let l = &kernel.config.limits;
         let slots = l.model_max_concurrency;
         let queue = slots + l.model_queue_depth;
+        let writer_slots = usize::try_from(l.resource_pool_max).unwrap_or(4).clamp(1, 8);
         Arc::new(Self {
             clients: Mutex::new(Cache::new(l.resource_pools_max)),
             queue: Arc::new(Semaphore::new(queue)),
@@ -189,6 +192,7 @@ impl Shared {
             shutdown: CancellationToken::new(),
             stall: l.stream_stall,
             key_tpm: TokenBuckets::new(MAX_KEY_TPM_BUCKETS),
+            writer_slots: Arc::new(Semaphore::new(writer_slots)),
             kernel,
         })
     }
@@ -245,7 +249,7 @@ impl Shared {
             }
             cache.generation(resource)
         };
-        if let Some(r) = cfg.database_ref() {
+        for r in cfg.database_refs() {
             crate::sql::database_ref::check(r, &self.kernel)
                 .await
                 .map_err(|why| {

@@ -388,6 +388,7 @@ pub(crate) mod tests {
         c.vector_field = None;
         let cfg = |c: &StoreCorpus, price: Option<i64>| VectorConfig {
             database_url: None,
+            writer_database_url: None,
             schema: None,
             connection: Some("search".into()),
             micros_per_query: price,
