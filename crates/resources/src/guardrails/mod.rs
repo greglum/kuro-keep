@@ -3,6 +3,6 @@
 
 pub mod admin;
 pub mod engine;
+pub(crate) mod output;
 mod patterns;
 pub mod runtime;
-pub(crate) mod stream;

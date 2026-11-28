@@ -1,24 +1,21 @@
 //! Governed MCP model generation tool execution (`model__*`).
 
+use std::collections::VecDeque;
+
 use axum::http::HeaderMap;
 use kernel::{api_key::ApiKeyAuth, authz::Operation, context::RequestCtx, sha256_hex};
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
 
 use super::tools::{RpcErr, api_err_to_tool_or_rpc, tool_result};
 use crate::{
     accounting::chat_tokens,
-    capabilities,
-    config::ResourceConfig,
-    generate::{self, StreamMsg},
+    capabilities, generate,
     guardrails::{
         engine::EvalStage,
-        runtime::{
-            MAX_BUFFERED_OUTPUT_BYTES, OutputVerdict, evaluate_input, evaluate_output_with_policies,
-            load_policies,
-        },
+        output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
+        runtime::{evaluate_input, load_policies},
     },
-    model::{GenerateRequest, Message, Role},
+    model::{Message, Role},
     paid::{self, Spec},
     requests::{self, Ask},
     state::State,
@@ -126,96 +123,71 @@ pub(crate) async fn call_model_tool(
         Err(_) => return Err(RpcErr::internal("unexpected idempotency replay")),
     };
     let req_id = ticket.request_id;
-    let upstream_model = match &admitted.config {
-        ResourceConfig::Model(m) => m.generate.as_ref().map(|g| g.model.clone()).unwrap_or_default(),
-        _ => resource.to_owned(),
-    };
-    let req = GenerateRequest {
-        model: upstream_model,
+    let (_, mut rx) = generate::spawn_model_stream(
+        state,
+        ticket,
+        &admitted.config,
+        resource,
         system,
         messages,
         max_tokens,
-        request_hash: ticket.request_hash.clone(),
-        response_schema: None,
-        provider_options: None,
+        None,
+        json!({}),
+        64,
+    );
+    let mut pending = VecDeque::new();
+    let guard = OutputGuardRef {
+        db: &state.kernel.db,
+        request_id: req_id,
+        app_id: &key.app_id,
+        principal_id: key.principal.id,
+        api_key_id: Some(key.id),
+        policies: &output_policies,
     };
-    let (tx, mut rx) = mpsc::channel::<StreamMsg>(64);
-    state
-        .tracker
-        .spawn(generate::own_stream(state.clone(), ticket, req, json!({}), tx));
-
-    let mut content = String::new();
-    let mut input_tokens = 0i64;
-    let mut output_tokens = 0i64;
-    while let Some(msg) = rx.recv().await {
-        match msg {
-            StreamMsg::Start(_) => {}
-            StreamMsg::Delta(chunk) => {
-                if !output_policies.is_empty()
-                    && content.len().saturating_add(chunk.len()) > MAX_BUFFERED_OUTPUT_BYTES
-                {
-                    let msg = "Response exceeded guardrail buffer limit.".to_owned();
-                    return Ok(tool_result(
-                        msg.clone(),
-                        json!({ "error": { "code": "content_filter", "message": msg } }),
-                        true,
-                    ));
-                }
-                content.push_str(&chunk);
-            }
-            StreamMsg::Usage {
-                input_tokens: i,
-                output_tokens: o,
-                ..
-            } => {
-                input_tokens = i.unwrap_or(0);
-                output_tokens = o.unwrap_or(0);
-            }
-            StreamMsg::Done { .. } => {
-                return match evaluate_output_with_policies(
-                    &state.kernel.db,
-                    req_id,
-                    &key.app_id,
-                    key.principal.id,
-                    Some(key.id),
-                    &output_policies,
-                    &content,
-                )
-                .await
-                {
-                    Ok(OutputVerdict::Allow(safe)) => {
-                        let structured = json!({
-                            "request_id": req_id,
-                            "model": resource,
-                            "content": safe,
-                            "usage": {
-                                "input_tokens": input_tokens,
-                                "output_tokens": output_tokens,
-                            },
-                        });
-                        Ok(tool_result(safe, structured, false))
-                    }
-                    Ok(OutputVerdict::Block(msg)) => Ok(tool_result(
-                        msg.clone(),
-                        json!({ "error": { "code": "content_filter", "message": msg } }),
-                        true,
-                    )),
-                    Err(e) => api_err_to_tool_or_rpc(e),
-                };
-            }
-            StreamMsg::Error { code, .. } => {
-                let msg = format!("upstream model failed: {code}");
-                return Ok(tool_result(
-                    msg.clone(),
-                    json!({ "error": { "code": code, "message": msg } }),
-                    true,
-                ));
-            }
+    match collect_guarded_stream(&mut rx, &mut pending, guard).await {
+        CollectedOutput::Ok {
+            content,
+            input_tokens,
+            output_tokens,
+            ..
+        } => {
+            let structured = json!({
+                "request_id": req_id,
+                "model": resource,
+                "content": content,
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                },
+            });
+            Ok(tool_result(content, structured, false))
         }
+        CollectedOutput::Blocked(msg) => Ok(tool_result(
+            msg.clone(),
+            json!({ "error": { "code": "content_filter", "message": msg } }),
+            true,
+        )),
+        CollectedOutput::BufferLimitExceeded => {
+            let msg = "Response exceeded guardrail buffer limit.".to_owned();
+            Ok(tool_result(
+                msg.clone(),
+                json!({ "error": { "code": "content_filter", "message": msg } }),
+                true,
+            ))
+        }
+        CollectedOutput::GuardrailError(e) => api_err_to_tool_or_rpc(e),
+        CollectedOutput::StreamError(code) => {
+            let msg = format!("upstream model failed: {code}");
+            Ok(tool_result(
+                msg.clone(),
+                json!({ "error": { "code": code, "message": msg } }),
+                true,
+            ))
+        }
+        CollectedOutput::UnexpectedEof => Ok(tool_result(
+            "Model stream ended unexpectedly.".into(),
+            json!({ "error": { "code": "upstream_failed", "message": "Model stream ended unexpectedly." } }),
+            true,
+        )),
     }
-    Ok(tool_result(
-        "Model stream ended unexpectedly.".into(),
-        json!({ "error": { "code": "upstream_failed", "message": "Model stream ended unexpectedly." } }),
-        true,
-    ))
 }

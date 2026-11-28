@@ -40,9 +40,6 @@ impl PolicyRow {
     }
 }
 
-/// Maximum bytes buffered when output guardrails inspect a model stream before emitting content.
-pub(crate) const MAX_BUFFERED_OUTPUT_BYTES: usize = MAX_EVAL_BYTES;
-
 pub enum OutputVerdict {
     Allow(String),
     Block(String),

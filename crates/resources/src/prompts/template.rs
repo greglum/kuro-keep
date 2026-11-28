@@ -11,9 +11,7 @@ const MAX_VAR_NAME_LEN: usize = 64;
 const MAX_VAR_DESC_CHARS: usize = 240;
 const MAX_VAR_DEFAULT_CHARS: usize = 2_000;
 
-fn yes() -> bool {
-    true
-}
+use crate::admin_resources::yes;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

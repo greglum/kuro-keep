@@ -4,7 +4,7 @@
 //! Only the response headers fall under the server's request timeout; the stream is bounded
 //! by the model deadline.
 
-use std::{convert::Infallible, time::Duration};
+use std::{collections::VecDeque, convert::Infallible, time::Duration};
 
 use axum::{
     body::Bytes,
@@ -23,16 +23,20 @@ use kernel::{
     sha256_hex,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::sleep_until};
 
 use crate::{
     accounting::{chat_tokens, request_input_bound, settled_cost_micros},
     capabilities::{self, ProviderOptions},
     config::ResourceConfig,
-    guardrails::{engine::EvalStage, runtime::load_policies, stream::guarded_app_sse},
+    guardrails::{
+        engine::EvalStage,
+        output::{GuardedEvent, OutputGuardCtx, guard_stream},
+        runtime::load_policies,
+    },
     ledger::{self, Terminal},
-    model::{GenerateRequest, Message, Native, ProviderEvent, TokenBreakdown},
+    model::{GenerateRequest, Message, Native, ProviderEvent, StreamMsg, TokenBreakdown},
     paid::{self, Spec, Ticket},
     requests::{self, Ask},
     state::State,
@@ -51,30 +55,48 @@ pub struct GenerateBody {
     pub provider_options: Option<ProviderOptions>,
 }
 
-/// Structured stream item emitted by `own_stream` so `/_mw/*` and `/v1/chat/completions` share
-/// one tracked owner, dispatch, disconnect-draining, and ledger reconciliation pipeline.
-#[derive(Debug)]
-pub(crate) enum StreamMsg {
-    Start(serde_json::Value),
-    Delta(String),
-    Usage {
-        usage_json: serde_json::Value,
-        input_tokens: Option<i64>,
-        output_tokens: Option<i64>,
-    },
-    Done {
-        finish_reason: Option<&'static str>,
-        native: Option<serde_json::Value>,
-    },
-    Error {
-        code: &'static str,
-        no_charge: bool,
-    },
-}
-
 /// Events buffered per client. A full buffer for longer than `stall` stops sending to that
 /// client; the provider stream is still read to its end so usage settles.
 pub(crate) const BUFFER: usize = 16;
+
+/// Extract the upstream model identifier from a model resource config, falling back to `fallback`.
+pub(crate) fn upstream_model_name(config: &ResourceConfig, fallback: &str) -> String {
+    match config {
+        ResourceConfig::Model(m) => m.generate.as_ref().map(|g| g.model.clone()).unwrap_or_default(),
+        _ => fallback.to_owned(),
+    }
+}
+
+/// Launch a tracked `own_stream` task for a paid model ticket and return the receiving channel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_model_stream(
+    state: &State,
+    ticket: Ticket,
+    config: &ResourceConfig,
+    fallback_model: &str,
+    system: Option<String>,
+    messages: Vec<Message>,
+    max_tokens: u32,
+    provider_options: Option<ProviderOptions>,
+    start: Value,
+    buffer: usize,
+) -> (String, mpsc::Receiver<StreamMsg>) {
+    let model = upstream_model_name(config, fallback_model);
+    let req = GenerateRequest {
+        model: model.clone(),
+        system,
+        messages,
+        max_tokens,
+        request_hash: ticket.request_hash.clone(),
+        response_schema: None,
+        provider_options,
+    };
+    let (tx, rx) = mpsc::channel::<StreamMsg>(buffer);
+    state
+        .tracker
+        .spawn(own_stream(state.clone(), ticket, req, start, tx));
+    (model, rx)
+}
 
 #[utoipa::path(post, path = "/_mw/api/v1/models/{resource}/generate", tag = "models", params(("resource" = String, Path), ("Idempotency-Key" = String, Header, description = "v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = GenerateBody, responses((status = 200, description = "Server-sent events: start, delta*, usage (with native), then done (finish_reason, native) or error", content_type = "text/event-stream", body = String), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn handler(
@@ -108,57 +130,52 @@ pub async fn handler(
         Err(duplicate) => return *duplicate,
     };
     let request_id = ticket.request_id;
-    let model = match &admitted.config {
-        ResourceConfig::Model(m) => m.generate.as_ref().map(|g| g.model.clone()).unwrap_or_default(),
-        _ => String::new(),
-    };
-    let req = GenerateRequest {
-        model: model.clone(),
-        system: parsed.system,
-        messages: parsed.messages,
-        max_tokens: parsed.max_tokens,
-        request_hash: ticket.request_hash.clone(),
-        response_schema: None,
-        provider_options: parsed.provider_options,
-    };
-    let (tx, rx) = mpsc::channel::<StreamMsg>(BUFFER);
+    let model = upstream_model_name(&admitted.config, "");
     let start = json!({
         "request_id": request_id,
         "model": model,
         "release": admitted.release,
         "resource_revision": ticket.revision,
     });
-    state
-        .tracker
-        .spawn(own_stream(state.clone(), ticket, req, start, tx));
-    let mut resp = if output_policies.is_empty() {
-        let stream = futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|msg| (Ok::<_, Infallible>(to_sse(msg)), rx))
-        });
-        Sse::new(stream)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-            .into_response()
-    } else {
-        guarded_app_sse(
-            rx,
-            state.kernel.db.clone(),
+    let (_, rx) = spawn_model_stream(
+        &state,
+        ticket,
+        &admitted.config,
+        "",
+        parsed.system,
+        parsed.messages,
+        parsed.max_tokens,
+        parsed.provider_options,
+        start,
+        BUFFER,
+    );
+    let stream = guard_stream(
+        rx,
+        VecDeque::new(),
+        OutputGuardCtx {
+            db: state.kernel.db.clone(),
             request_id,
-            app.app_id,
-            app.session.principal.id,
-            output_policies,
-        )
-    };
+            app_id: app.app_id,
+            principal_id: app.session.principal.id,
+            api_key_id: None,
+            policies: output_policies,
+        },
+    )
+    .map(|ev| Ok::<_, Infallible>(guarded_to_sse(ev)));
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response();
     resp.headers_mut()
         .insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
     resp
 }
 
-pub(crate) fn to_sse(msg: StreamMsg) -> Event {
-    match msg {
-        StreamMsg::Start(v) => event("start", v),
-        StreamMsg::Delta(text) => event("delta", json!({ "text": text })),
-        StreamMsg::Usage { usage_json, .. } => event("usage", usage_json),
-        StreamMsg::Done {
+fn guarded_to_sse(ev: GuardedEvent) -> Event {
+    match ev {
+        GuardedEvent::Start(v) => event("start", v),
+        GuardedEvent::Delta(text) => event("delta", json!({ "text": text })),
+        GuardedEvent::Usage { usage_json, .. } => event("usage", usage_json),
+        GuardedEvent::Done {
             finish_reason,
             native,
         } => {
@@ -171,7 +188,24 @@ pub(crate) fn to_sse(msg: StreamMsg) -> Event {
             }
             event("done", done)
         }
-        StreamMsg::Error { code, .. } => event("error", json!({ "code": code })),
+        GuardedEvent::Blocked(message) => {
+            event("error", json!({ "code": "content_filter", "message": message }))
+        }
+        GuardedEvent::BufferLimitExceeded => event(
+            "error",
+            json!({
+                "code": "content_filter",
+                "message": "Response exceeded guardrail buffer limit.",
+            }),
+        ),
+        GuardedEvent::GuardrailError => event(
+            "error",
+            json!({
+                "code": "upstream_failed",
+                "message": "Output guardrail check failed.",
+            }),
+        ),
+        GuardedEvent::StreamError(code) => event("error", json!({ "code": code })),
     }
 }
 

@@ -65,6 +65,27 @@ impl ProviderError {
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>;
 
+/// Structured stream item emitted by `generate::own_stream` so app SSE, OpenAI chat/SSE, and MCP
+/// `model__*` share one tracked owner, dispatch, disconnect-draining, and accounting pipeline.
+#[derive(Debug)]
+pub(crate) enum StreamMsg {
+    Start(Value),
+    Delta(String),
+    Usage {
+        usage_json: Value,
+        input_tokens: Option<i64>,
+        output_tokens: Option<i64>,
+    },
+    Done {
+        finish_reason: Option<&'static str>,
+        native: Option<Value>,
+    },
+    Error {
+        code: &'static str,
+        no_charge: bool,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Message {

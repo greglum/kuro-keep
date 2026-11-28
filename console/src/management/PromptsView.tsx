@@ -11,15 +11,11 @@ import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show } from '../components/State.tsx';
-import { buildPromptBody, buildRevisionBody, extractPlaceholders } from './promptBody.ts';
+import { buildPromptBody, buildRevisionBody, extractAllPlaceholders } from './promptBody.ts';
 
 function detectAllVars(system: string, user: string): string[] {
-  const s = extractPlaceholders(system);
-  const u = extractPlaceholders(user);
-  if (!s.ok || !u.ok) return [];
-  const merged = [...s.names];
-  for (const name of u.names) if (!merged.includes(name)) merged.push(name);
-  return merged;
+  const res = extractAllPlaceholders(system, user);
+  return res.ok ? res.names : [];
 }
 
 export function PromptsView({ nav }: { nav: JSX.Element }) {

@@ -294,7 +294,7 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
     assert!(String::from_utf8_lossy(&raw).contains("data: [DONE]"));
 
     // 2. Governed Streamable HTTP MCP endpoint (/mcp) auth and protocol lifecycle.
-    let (s, _, _) = h
+    let (s, _, b) = h
         .bearer(
             Method::POST,
             &h.app_host,
@@ -304,6 +304,10 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         )
         .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let v: serde_json::Value = serde_json::from_slice(&b).expect("mcp jsonrpc error");
+    assert_eq!(v["jsonrpc"], "2.0");
+    assert_eq!(v["error"]["code"], -32001);
+    assert_eq!(v["error"]["data"]["code"], "invalid_api_key");
     let (s, _, _) = h
         .bearer(
             Method::POST,

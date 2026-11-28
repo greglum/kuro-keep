@@ -1,6 +1,7 @@
-//! Streaming SSE response builder and bounded output guardrail enforcement for `/v1/chat/completions`.
+//! Streaming SSE response builder for `/v1/chat/completions`, delegating output-guardrail
+//! buffering and evaluation to `guardrails::output::guard_stream`.
 
-use std::{collections::VecDeque, convert::Infallible, time::Duration};
+use std::{collections::VecDeque, convert::Infallible, pin::Pin, time::Duration};
 
 use axum::{
     http::HeaderValue,
@@ -9,6 +10,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
+use futures::{Stream, StreamExt};
 use kernel::{ApiError, Code};
 use serde_json::json;
 use sqlx::PgPool;
@@ -16,11 +18,11 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
-    generate::StreamMsg,
     guardrails::{
         engine::PolicySpec,
-        runtime::{MAX_BUFFERED_OUTPUT_BYTES, OutputVerdict, evaluate_output_with_policies},
+        output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
+    model::StreamMsg,
 };
 
 pub(super) fn map_finish_reason(r: Option<&'static str>) -> &'static str {
@@ -57,8 +59,7 @@ pub(super) struct StreamParams {
 }
 
 struct StreamFold {
-    rx: Option<mpsc::Receiver<StreamMsg>>,
-    pending: VecDeque<StreamMsg>,
+    inner: Pin<Box<dyn Stream<Item = GuardedEvent> + Send>>,
     queue: VecDeque<Event>,
     id: String,
     model: String,
@@ -68,13 +69,6 @@ struct StreamFold {
     finished: bool,
     input_tokens: i64,
     output_tokens: i64,
-    db: PgPool,
-    request_id: Uuid,
-    app_id: String,
-    principal_id: Uuid,
-    api_key_id: Option<Uuid>,
-    output_policies: Vec<PolicySpec>,
-    accumulated: String,
 }
 
 fn chunk_event(id: &str, model: &str, created: i64, delta: serde_json::Value, finish: Option<&str>) -> Event {
@@ -107,6 +101,38 @@ fn push_role(st: &mut StreamFold) {
     }
 }
 
+fn push_finish(st: &mut StreamFold, reason: &'static str, with_usage: bool) {
+    push_role(st);
+    st.queue.push_back(chunk_event(
+        &st.id,
+        &st.model,
+        st.created,
+        json!({}),
+        Some(reason),
+    ));
+    if with_usage && st.include_usage {
+        st.queue.push_back(
+            Event::default().data(
+                json!({
+                    "id": st.id,
+                    "object": "chat.completion.chunk",
+                    "created": st.created,
+                    "model": st.model,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": st.input_tokens,
+                        "completion_tokens": st.output_tokens,
+                        "total_tokens": st.input_tokens + st.output_tokens,
+                    }
+                })
+                .to_string(),
+            ),
+        );
+    }
+    st.queue.push_back(Event::default().data("[DONE]"));
+    st.finished = true;
+}
+
 pub(super) fn attach_routing_headers(resp: &mut Response, route_id: Option<&str>, target_model: &str) {
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(target_model) {
@@ -122,9 +148,20 @@ pub(super) fn attach_routing_headers(resp: &mut Response, route_id: Option<&str>
 pub(super) fn stream_chat_response(p: StreamParams) -> Response {
     let route_id = p.route_id;
     let target_model = p.target_model;
+    let inner = Box::pin(guard_stream(
+        p.rx,
+        p.pending,
+        OutputGuardCtx {
+            db: p.db,
+            request_id: p.request_id,
+            app_id: p.app_id,
+            principal_id: p.principal_id,
+            api_key_id: p.api_key_id,
+            policies: p.output_policies,
+        },
+    ));
     let init = StreamFold {
-        rx: Some(p.rx),
-        pending: p.pending,
+        inner,
         queue: VecDeque::new(),
         id: p.id,
         model: p.model,
@@ -134,13 +171,6 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
         finished: false,
         input_tokens: 0,
         output_tokens: 0,
-        db: p.db,
-        request_id: p.request_id,
-        app_id: p.app_id,
-        principal_id: p.principal_id,
-        api_key_id: p.api_key_id,
-        output_policies: p.output_policies,
-        accumulated: String::new(),
     };
     let stream = futures::stream::unfold(init, |mut st| async move {
         loop {
@@ -150,39 +180,19 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
             if st.finished {
                 return None;
             }
-            let msg = match st.pending.pop_front() {
-                Some(m) => m,
-                None => st.rx.as_mut()?.recv().await?,
-            };
-            match msg {
-                StreamMsg::Start(_) => {}
-                StreamMsg::Delta(text) => {
-                    if st.output_policies.is_empty() {
-                        push_role(&mut st);
-                        st.queue.push_back(chunk_event(
-                            &st.id,
-                            &st.model,
-                            st.created,
-                            json!({ "content": text }),
-                            None,
-                        ));
-                    } else if st.accumulated.len().saturating_add(text.len()) > MAX_BUFFERED_OUTPUT_BYTES {
-                        push_role(&mut st);
-                        st.queue.push_back(chunk_event(
-                            &st.id,
-                            &st.model,
-                            st.created,
-                            json!({}),
-                            Some("content_filter"),
-                        ));
-                        st.queue.push_back(Event::default().data("[DONE]"));
-                        st.finished = true;
-                        st.rx = None;
-                    } else {
-                        st.accumulated.push_str(&text);
-                    }
+            match st.inner.next().await? {
+                GuardedEvent::Start(_) => {}
+                GuardedEvent::Delta(text) => {
+                    push_role(&mut st);
+                    st.queue.push_back(chunk_event(
+                        &st.id,
+                        &st.model,
+                        st.created,
+                        json!({ "content": text }),
+                        None,
+                    ));
                 }
-                StreamMsg::Usage {
+                GuardedEvent::Usage {
                     input_tokens,
                     output_tokens,
                     ..
@@ -190,86 +200,33 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
                     st.input_tokens = input_tokens.unwrap_or(0);
                     st.output_tokens = output_tokens.unwrap_or(0);
                 }
-                StreamMsg::Done { finish_reason, .. } => {
-                    let final_reason = if st.output_policies.is_empty() {
-                        Some(map_finish_reason(finish_reason))
-                    } else {
-                        match evaluate_output_with_policies(
-                            &st.db,
-                            st.request_id,
-                            &st.app_id,
-                            st.principal_id,
-                            st.api_key_id,
-                            &st.output_policies,
-                            &st.accumulated,
-                        )
-                        .await
-                        {
-                            Ok(OutputVerdict::Allow(safe)) => {
-                                push_role(&mut st);
-                                if !safe.is_empty() {
-                                    st.queue.push_back(chunk_event(
-                                        &st.id,
-                                        &st.model,
-                                        st.created,
-                                        json!({ "content": safe }),
-                                        None,
-                                    ));
+                GuardedEvent::Done { finish_reason, .. } => {
+                    push_finish(&mut st, map_finish_reason(finish_reason), true);
+                }
+                GuardedEvent::Blocked(_) => {
+                    push_finish(&mut st, "content_filter", true);
+                }
+                GuardedEvent::BufferLimitExceeded => {
+                    push_finish(&mut st, "content_filter", false);
+                }
+                GuardedEvent::GuardrailError => {
+                    st.queue.push_back(
+                        Event::default().data(
+                            json!({
+                                "error": {
+                                    "message": "Output guardrail check failed.",
+                                    "type": "server_error",
+                                    "param": null,
+                                    "code": "guardrail_error",
                                 }
-                                Some(map_finish_reason(finish_reason))
-                            }
-                            Ok(OutputVerdict::Block(_)) => Some("content_filter"),
-                            Err(_) => {
-                                st.queue.push_back(
-                                    Event::default().data(
-                                        json!({
-                                            "error": {
-                                                "message": "Output guardrail check failed.",
-                                                "type": "server_error",
-                                                "param": null,
-                                                "code": "guardrail_error",
-                                            }
-                                        })
-                                        .to_string(),
-                                    ),
-                                );
-                                st.queue.push_back(Event::default().data("[DONE]"));
-                                st.finished = true;
-                                continue;
-                            }
-                        }
-                    };
-                    push_role(&mut st);
-                    st.queue.push_back(chunk_event(
-                        &st.id,
-                        &st.model,
-                        st.created,
-                        json!({}),
-                        final_reason,
-                    ));
-                    if st.include_usage {
-                        st.queue.push_back(
-                            Event::default().data(
-                                json!({
-                                    "id": st.id,
-                                    "object": "chat.completion.chunk",
-                                    "created": st.created,
-                                    "model": st.model,
-                                    "choices": [],
-                                    "usage": {
-                                        "prompt_tokens": st.input_tokens,
-                                        "completion_tokens": st.output_tokens,
-                                        "total_tokens": st.input_tokens + st.output_tokens,
-                                    }
-                                })
-                                .to_string(),
-                            ),
-                        );
-                    }
+                            })
+                            .to_string(),
+                        ),
+                    );
                     st.queue.push_back(Event::default().data("[DONE]"));
                     st.finished = true;
                 }
-                StreamMsg::Error { code, .. } => {
+                GuardedEvent::StreamError(code) => {
                     st.queue.push_back(
                         Event::default().data(
                             json!({

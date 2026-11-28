@@ -95,7 +95,7 @@ async fn env(suffix: &str) -> Env {
         db: database(&url).await,
     };
     let access = access::init(kernel.clone()).await.expect("access init");
-    let resources = resources::init(kernel.clone()).await.expect("resources init");
+    let (resources, _res_handle) = resources::init(kernel.clone()).await.expect("resources init");
     let (releases, _handle) = releases::init(kernel.clone()).await.expect("releases init");
     let router = Router::new()
         .merge(access)

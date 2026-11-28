@@ -289,7 +289,7 @@ async fn ac09_restart_prune_late_settlement_and_reconciliation_preserve_obligati
     )
     .bind(crashed).bind(&e.app).bind(e.user).bind(&res).execute(e.db()).await.unwrap();
     // `init` marks every open row in the shared database; safe because `cargo test` runs test binaries one at a time.
-    let _router = resources::init(e.kernel.clone()).await.unwrap();
+    let (_router, _handle) = resources::init(e.kernel.clone()).await.unwrap();
     assert_eq!(
         e.op_state(crashed).await.unwrap(),
         ("unresolved".into(), Some("process_restart".into()))

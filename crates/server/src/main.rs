@@ -90,10 +90,10 @@ fn fail(e: impl std::fmt::Display) -> ! {
 /// Body and time limits apply to every route, the release fallback included, except release
 /// upload, which streams and enforces its own size limit and read deadline. Origin layers wrap
 /// everything.
-pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle), String> {
+pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle, resources::Handle), String> {
     let limits = &kernel.config.limits;
     let access_routes = access::init(kernel.clone()).await?;
-    let resource_routes = resources::init(kernel.clone()).await?;
+    let (resource_routes, resources_handle) = resources::init(kernel.clone()).await?;
     let (releases, handle) = releases::init(kernel.clone()).await?;
     let bounded = Router::new()
         .merge(health::router())
@@ -132,13 +132,13 @@ pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle), String> {
         ))
         .layer(middleware::from_fn_with_state(kernel.clone(), resolve_origin))
         .with_state(kernel);
-    Ok((router, handle))
+    Ok((router, handle, resources_handle))
 }
 
 async fn serve(kernel: Kernel) -> Result<(), String> {
     let addr = kernel.config.listen;
     let grace = Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
-    let (router, releases) = app(kernel.clone()).await?;
+    let (router, releases, resources) = app(kernel.clone()).await?;
     tokio::spawn(retention(kernel.clone()));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -166,7 +166,7 @@ async fn serve(kernel: Kernel) -> Result<(), String> {
             "egress flush did not finish within the shutdown grace; counts since the last flush are lost"
         );
     }
-    resources::shutdown(&kernel, grace).await;
+    resources.shutdown(grace).await;
     Ok(())
 }
 

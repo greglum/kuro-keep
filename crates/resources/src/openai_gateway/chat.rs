@@ -26,17 +26,13 @@ use super::{
 };
 use crate::{
     accounting::chat_tokens,
-    capabilities,
-    config::ResourceConfig,
-    generate::{self, StreamMsg},
+    capabilities, generate,
     guardrails::{
         engine::{EvalStage, PolicySpec},
-        runtime::{
-            MAX_BUFFERED_OUTPUT_BYTES, OutputVerdict, evaluate_input, evaluate_output_with_policies,
-            load_policies,
-        },
+        output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
+        runtime::{evaluate_input, load_policies},
     },
-    model::{GenerateRequest, Message, Role},
+    model::{Message, Role, StreamMsg},
     paid::{self, Spec},
     prompts::runtime::{RenderedPrompt, load_and_render},
     requests::{self, Ask},
@@ -341,24 +337,19 @@ async fn try_target(
         Ok(t) => t,
         Err(duplicate) => return DispatchOutcome::Duplicate(*duplicate),
     };
-    let upstream_model = match &admitted.config {
-        ResourceConfig::Model(m) => m.generate.as_ref().map(|g| g.model.clone()).unwrap_or_default(),
-        _ => target_model.to_owned(),
-    };
-    let req = GenerateRequest {
-        model: upstream_model,
-        system: parsed.system.clone(),
-        messages: parsed.messages.clone(),
-        max_tokens: parsed.max_tokens,
-        request_hash: ticket.request_hash.clone(),
-        response_schema: None,
-        provider_options: None,
-    };
     let req_id = ticket.request_id;
-    let (tx, mut rx) = mpsc::channel::<StreamMsg>(if parsed.stream { generate::BUFFER } else { 64 });
-    state
-        .tracker
-        .spawn(generate::own_stream(state.clone(), ticket, req, json!({}), tx));
+    let (_, mut rx) = generate::spawn_model_stream(
+        state,
+        ticket,
+        &admitted.config,
+        target_model,
+        parsed.system.clone(),
+        parsed.messages.clone(),
+        parsed.max_tokens,
+        None,
+        json!({}),
+        if parsed.stream { generate::BUFFER } else { 64 },
+    );
 
     let mut pending = VecDeque::new();
     while let Some(msg) = rx.recv().await {
@@ -531,84 +522,53 @@ async fn collect_json_response(
     rx: &mut mpsc::Receiver<StreamMsg>,
     pending: &mut VecDeque<StreamMsg>,
 ) -> Response {
-    let mut content = String::new();
-    let mut input_tokens = 0i64;
-    let mut output_tokens = 0i64;
-    loop {
-        let next_msg = match pending.pop_front() {
-            Some(m) => Some(m),
-            None => rx.recv().await,
-        };
-        let Some(msg) = next_msg else {
-            return openai_error(ApiError::new(Code::UpstreamFailed));
-        };
-        match msg {
-            StreamMsg::Start(_) => {}
-            StreamMsg::Delta(text) => {
-                if !output_policies.is_empty()
-                    && content.len().saturating_add(text.len()) > MAX_BUFFERED_OUTPUT_BYTES
-                {
-                    return openai_error(
-                        ApiError::with_message(
-                            Code::ValidationFailed,
-                            "Response exceeded guardrail buffer limit.",
-                        )
-                        .field("guardrail"),
-                    );
+    let guard = OutputGuardRef {
+        db: &state.kernel.db,
+        request_id: req_id,
+        app_id: &key.app_id,
+        principal_id: key.principal.id,
+        api_key_id: Some(key.id),
+        policies: output_policies,
+    };
+    match collect_guarded_stream(rx, pending, guard).await {
+        CollectedOutput::Ok {
+            content,
+            finish_reason,
+            input_tokens,
+            output_tokens,
+        } => {
+            let mut resp = Json(json!({
+                "id": cmpl_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": public_model,
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content },
+                    "finish_reason": map_finish_reason(finish_reason),
+                }],
+                "usage": {
+                    "prompt_tokens": input_tokens,
+                    "completion_tokens": output_tokens,
+                    "total_tokens": input_tokens + output_tokens,
                 }
-                content.push_str(&text);
-            }
-            StreamMsg::Usage {
-                input_tokens: i,
-                output_tokens: o,
-                ..
-            } => {
-                input_tokens = i.unwrap_or(0);
-                output_tokens = o.unwrap_or(0);
-            }
-            StreamMsg::Done {
-                finish_reason: fr, ..
-            } => {
-                let checked = match evaluate_output_with_policies(
-                    &state.kernel.db,
-                    req_id,
-                    &key.app_id,
-                    key.principal.id,
-                    Some(key.id),
-                    output_policies,
-                    &content,
-                )
-                .await
-                {
-                    Ok(OutputVerdict::Allow(safe)) => safe,
-                    Ok(OutputVerdict::Block(msg)) => {
-                        return openai_error(
-                            ApiError::with_message(Code::ValidationFailed, msg).field("guardrail"),
-                        );
-                    }
-                    Err(e) => return openai_error(e),
-                };
-                let mut resp = Json(json!({
-                    "id": cmpl_id,
-                    "object": "chat.completion",
-                    "created": created,
-                    "model": public_model,
-                    "choices": [{
-                        "index": 0,
-                        "message": { "role": "assistant", "content": checked },
-                        "finish_reason": map_finish_reason(fr),
-                    }],
-                    "usage": {
-                        "prompt_tokens": input_tokens,
-                        "completion_tokens": output_tokens,
-                        "total_tokens": input_tokens + output_tokens,
-                    }
-                }))
-                .into_response();
-                attach_routing_headers(&mut resp, route_id, target_model);
-                return resp;
-            }
-            StreamMsg::Error { code, .. } => return openai_error(error_from_stream_code(code)),
+            }))
+            .into_response();
+            attach_routing_headers(&mut resp, route_id, target_model);
+            resp
         }
+        CollectedOutput::Blocked(msg) => {
+            openai_error(ApiError::with_message(Code::ValidationFailed, msg).field("guardrail"))
+        }
+        CollectedOutput::BufferLimitExceeded => openai_error(
+            ApiError::with_message(
+                Code::ValidationFailed,
+                "Response exceeded guardrail buffer limit.",
+            )
+            .field("guardrail"),
+        ),
+        CollectedOutput::GuardrailError(e) => openai_error(e),
+        CollectedOutput::StreamError(code) => openai_error(error_from_stream_code(code)),
+        CollectedOutput::UnexpectedEof => openai_error(ApiError::new(Code::UpstreamFailed)),
     }
 }

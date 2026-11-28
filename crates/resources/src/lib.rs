@@ -36,10 +36,7 @@ mod search;
 mod sql;
 mod state;
 
-use std::{
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use axum::{
     Router,
@@ -49,15 +46,47 @@ use kernel::Kernel;
 
 pub use loader::load_corpus;
 
-/// The live crate state, so `shutdown` can drain the owner tasks `init` created.
-static LIVE: Mutex<Option<state::State>> = Mutex::new(None);
+/// Lets the server drain tracked resource owners and mark remaining open operations unresolved
+/// on shutdown without process-global mutable state.
+#[derive(Clone)]
+pub struct Handle {
+    state: state::State,
+}
 
-/// Startup recovery, then the router. Every paid operation still `reserved` or `dispatched`
-/// belongs to a process that no longer exists, so it becomes `unresolved` (`process_restart`)
-/// before anything is served. Nothing is redispatched. A request row still `started` is closed
-/// as `process_restart` too: a hard stop (or a runtime torn down before an `OpenRow` close ran)
-/// leaves it behind.
-pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
+impl Handle {
+    /// Call after the HTTP server stops accepting. Refuses new paid admission, gives owner
+    /// tasks `grace` to finish, cancels the rest (they record `unresolved`), then marks any
+    /// operation still open as `unresolved` (`shutdown`).
+    pub async fn shutdown(&self, grace: Duration) {
+        self.state.tracker.close();
+        let started = Instant::now();
+        if tokio::time::timeout(grace, self.state.tracker.wait())
+            .await
+            .is_err()
+        {
+            self.state.shutdown.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.state.tracker.wait()).await;
+        }
+        tracing::info!(
+            waited_ms = started.elapsed().as_millis() as u64,
+            "resource owners drained"
+        );
+        match ledger::mark_open_unresolved(&self.state.kernel.db, "shutdown").await {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(count = n, "open paid operations marked unresolved at shutdown"),
+            Err(e) => {
+                tracing::error!(kind = %state::db_kind(&e), "could not mark open operations at shutdown")
+            }
+        }
+    }
+}
+
+/// Startup recovery, then the router and shutdown handle. Every paid operation still `reserved` or
+/// `dispatched` belongs to a process that no longer exists, so it becomes `unresolved`
+/// (`process_restart`) before anything is served. Nothing is redispatched. A request row still
+/// `started` is closed as `process_restart` too: a hard stop (or a runtime torn down before an
+/// `OpenRow` close ran) leaves it behind.
+pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
     let recovered = ledger::mark_open_unresolved(&kernel.db, "process_restart")
         .await
         .map_err(|e| format!("paid-operation recovery failed: {}", state::db_kind(&e)))?;
@@ -80,8 +109,8 @@ pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
         tracing::warn!(kind = %state::db_kind(&e), "could not close request rows left open by a restart");
     }
     let state = state::Shared::new(kernel);
-    *LIVE.lock().unwrap_or_else(|p| p.into_inner()) = Some(state.clone());
-    Ok(router(state))
+    let handle = Handle { state: state.clone() };
+    Ok((router(state), handle))
 }
 
 fn router(state: state::State) -> Router<Kernel> {
@@ -337,29 +366,5 @@ pub async fn prune(kernel: &Kernel) {
         if total > 0 {
             tracing::info!(table, rows = total, "retention pruned");
         }
-    }
-}
-
-/// Call after the HTTP server stops accepting. Refuses new paid admission, gives owner
-/// tasks `grace` to finish, cancels the rest (they record `unresolved`), then marks any
-/// operation still open as `unresolved` (`shutdown`).
-pub async fn shutdown(kernel: &Kernel, grace: Duration) {
-    let live = LIVE.lock().unwrap_or_else(|p| p.into_inner()).take();
-    if let Some(state) = live {
-        state.tracker.close();
-        let started = Instant::now();
-        if tokio::time::timeout(grace, state.tracker.wait()).await.is_err() {
-            state.shutdown.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(5), state.tracker.wait()).await;
-        }
-        tracing::info!(
-            waited_ms = started.elapsed().as_millis() as u64,
-            "resource owners drained"
-        );
-    }
-    match ledger::mark_open_unresolved(&kernel.db, "shutdown").await {
-        Ok(0) => {}
-        Ok(n) => tracing::warn!(count = n, "open paid operations marked unresolved at shutdown"),
-        Err(e) => tracing::error!(kind = %state::db_kind(&e), "could not mark open operations at shutdown"),
     }
 }

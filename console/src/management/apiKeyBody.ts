@@ -2,7 +2,7 @@
  * Validation and request-body builder for virtual API key creation and status display.
  */
 import type { ApiKey } from '../lib/types.ts';
-import { hasControlChar } from '../lib/validate.ts';
+import { hasControlChar, parseBoundedInt } from '../lib/validate.ts';
 
 export interface ApiKeyDraft {
   name: string;
@@ -46,21 +46,15 @@ export function buildApiKeyBody(
 
   const rpmText = draft.rpm.trim();
   if (rpmText !== '') {
-    if (!/^\d+$/.test(rpmText)) return { ok: false, error: 'RPM limit must be a whole number from 1 to 100000.' };
-    const rpm = Number(rpmText);
-    if (!Number.isSafeInteger(rpm) || rpm < 1 || rpm > 100_000) {
-      return { ok: false, error: 'RPM limit must be from 1 to 100000.' };
-    }
+    const rpm = parseBoundedInt(rpmText, 'RPM limit', 1, 100_000);
+    if (typeof rpm === 'string') return { ok: false, error: rpm };
     body['rpm_limit'] = rpm;
   }
 
   const tpmText = (draft.tpm ?? '').trim();
   if (tpmText !== '') {
-    if (!/^\d+$/.test(tpmText)) return { ok: false, error: 'TPM limit must be a whole number from 1 to 100000000.' };
-    const tpm = Number(tpmText);
-    if (!Number.isSafeInteger(tpm) || tpm < 1 || tpm > 100_000_000) {
-      return { ok: false, error: 'TPM limit must be from 1 to 100000000.' };
-    }
+    const tpm = parseBoundedInt(tpmText, 'TPM limit', 1, 100_000_000);
+    if (typeof tpm === 'string') return { ok: false, error: tpm };
     body['tpm_limit'] = tpm;
   }
 
@@ -75,11 +69,8 @@ export function buildApiKeyBody(
 
   const expText = draft.expiresDays.trim();
   if (expText !== '') {
-    if (!/^\d+$/.test(expText)) return { ok: false, error: 'Expiry days must be a whole number from 1 to 3650.' };
-    const days = Number(expText);
-    if (!Number.isSafeInteger(days) || days < 1 || days > 3650) {
-      return { ok: false, error: 'Expiry days must be from 1 to 3650.' };
-    }
+    const days = parseBoundedInt(expText, 'Expiry days', 1, 3650);
+    if (typeof days === 'string') return { ok: false, error: days };
     body['expires_in_days'] = days;
   }
 

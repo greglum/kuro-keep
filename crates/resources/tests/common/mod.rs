@@ -247,7 +247,7 @@ pub async fn env_config(tune: impl FnOnce(&mut Config)) -> Env {
         .execute(&kernel.db)
         .await
         .expect("access");
-    let routes = resources::init(kernel.clone()).await.expect("init");
+    let (routes, _handle) = resources::init(kernel.clone()).await.expect("init");
     let router = Router::new()
         .merge(routes)
         .layer(middleware::from_fn(inject))

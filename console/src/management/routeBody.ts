@@ -2,7 +2,14 @@
  * Validation and request-body builder for model routing aliases.
  */
 import type { RouteStrategy, RouteTarget } from '../lib/types.ts';
-import { hasControlChar, ID_RULE_TEXT, MAX_ROUTE_TARGETS, MAX_ROUTE_WEIGHT, VALID_ID } from '../lib/validate.ts';
+import {
+  hasControlChar,
+  ID_RULE_TEXT,
+  MAX_ROUTE_TARGETS,
+  MAX_ROUTE_WEIGHT,
+  parseBoundedInt,
+  VALID_ID,
+} from '../lib/validate.ts';
 
 export interface TargetDraft {
   resource_id: string;
@@ -46,15 +53,8 @@ export function buildRouteBody(
     seen.add(resourceId);
 
     const wRaw = row.weight.trim();
-    const weight = wRaw === '' ? 100 : Number(wRaw);
-    if (
-      !/^\d+$/.test(wRaw === '' ? '100' : wRaw) ||
-      !Number.isSafeInteger(weight) ||
-      weight < 1 ||
-      weight > MAX_ROUTE_WEIGHT
-    ) {
-      return { ok: false, error: `Weight for ${resourceId} must be an integer from 1 to ${MAX_ROUTE_WEIGHT}.` };
-    }
+    const weight = parseBoundedInt(wRaw === '' ? '100' : wRaw, `Weight for ${resourceId}`, 1, MAX_ROUTE_WEIGHT);
+    if (typeof weight === 'string') return { ok: false, error: weight };
     targets.push({ resource_id: resourceId, weight });
   }
 

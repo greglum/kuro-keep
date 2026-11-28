@@ -2,7 +2,7 @@
  * Validation, request builders, and summaries for guardrail policies.
  */
 import type { GuardrailAction, GuardrailRule, GuardrailStage, PiiKind } from '../lib/types.ts';
-import { hasControlChar, ID_RULE_TEXT, VALID_ID } from '../lib/validate.ts';
+import { hasControlChar, ID_RULE_TEXT, parseBoundedInt, VALID_ID } from '../lib/validate.ts';
 
 export interface GuardrailDraft {
   id: string;
@@ -23,13 +23,6 @@ export interface GuardrailDraft {
   lockMessage: string;
 }
 
-function positiveInt(text: string, label: string, max: number): number | string {
-  if (!/^\d+$/.test(text.trim())) return `${label} must be a whole number from 1 to ${max}.`;
-  const n = Number(text.trim());
-  if (!Number.isSafeInteger(n) || n < 1 || n > max) return `${label} must be from 1 to ${max}.`;
-  return n;
-}
-
 export function buildGuardrailBody(
   draft: GuardrailDraft,
 ): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
@@ -41,13 +34,8 @@ export function buildGuardrailBody(
   if (!name || name.length > 80 || hasControlChar(name)) {
     return { ok: false, error: 'Display name must be 1 to 80 non-control characters.' };
   }
-  if (!/^\d+$/.test(draft.priority.trim())) {
-    return { ok: false, error: 'Priority must be a whole number from 0 to 10000.' };
-  }
-  const priority = Number(draft.priority.trim());
-  if (!Number.isSafeInteger(priority) || priority < 0 || priority > 10_000) {
-    return { ok: false, error: 'Priority must be from 0 to 10000.' };
-  }
+  const priority = parseBoundedInt(draft.priority, 'Priority', 0, 10_000);
+  if (typeof priority === 'string') return { ok: false, error: priority };
 
   const rules: GuardrailRule[] = [];
   if (draft.piiKinds.length > 0) rules.push({ kind: 'pii', kinds: draft.piiKinds });
@@ -85,11 +73,11 @@ export function buildGuardrailBody(
   if (draft.app_id) body['app_id'] = draft.app_id;
 
   if (draft.enableHitLimit) {
-    const maxHits = positiveInt(draft.maxHits, 'Max hits', 10_000);
+    const maxHits = parseBoundedInt(draft.maxHits, 'Max hits', 1, 10_000);
     if (typeof maxHits === 'string') return { ok: false, error: maxHits };
-    const win = positiveInt(draft.windowMinutes, 'Window (minutes)', 43_200);
+    const win = parseBoundedInt(draft.windowMinutes, 'Window (minutes)', 1, 43_200);
     if (typeof win === 'string') return { ok: false, error: win };
-    const lock = positiveInt(draft.lockMinutes, 'Lock duration (minutes)', 43_200);
+    const lock = parseBoundedInt(draft.lockMinutes, 'Lock duration (minutes)', 1, 43_200);
     if (typeof lock === 'string') return { ok: false, error: lock };
     const msg = draft.lockMessage.trim();
     if (msg.length > 240 || hasControlChar(msg)) {

@@ -2,18 +2,16 @@
  * The pages before a working session: signed out, signing in again after a session ended, and
  * signed in without access. Shared by the operator console and the Workbench app.
  */
-import { useEffect, useRef } from 'preact/hooks';
+import { useEffect } from 'preact/hooks';
 import { signIn, signOut } from '../lib/api.ts';
 import type { ApiError } from '../lib/api.ts';
 import { CopyButton } from './Controls.tsx';
 import { ErrorNotice, Loading, SignInLink } from './State.tsx';
 
 function useTitle(title: string) {
-  const ref = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     document.title = title;
   }, [title]);
-  return ref;
 }
 
 /** No heading on purpose: the first heading appears with the real page, which is what browser
@@ -29,11 +27,11 @@ export function Checking({ product }: { product: string }) {
 }
 
 export function SignedOut({ product, line }: { product: string; line: string }) {
-  const ref = useTitle(product);
+  useTitle(product);
   return (
     <main id="main" class="solo">
       <div class="auth">
-        <h1 ref={ref}>{product}</h1>
+        <h1>{product}</h1>
         <p class="auth-lead">{line}</p>
         <SignInLink />
       </div>
@@ -86,7 +84,6 @@ export function NoAccess({
   who,
   explain,
   onRecheck,
-  checking,
   requestLink,
 }: {
   product: string;
@@ -94,7 +91,6 @@ export function NoAccess({
   who: Identity;
   explain: string;
   onRecheck: () => void;
-  checking?: boolean;
   /** A console link that opens the grant form with this person chosen. */
   requestLink?: string;
 }) {
@@ -137,8 +133,8 @@ export function NoAccess({
           </p>
         )}
         <div class="form-actions">
-          <button type="button" class="button button-primary" disabled={checking} onClick={onRecheck}>
-            {checking ? 'Checking…' : 'Check again'}
+          <button type="button" class="button button-primary" onClick={onRecheck}>
+            Check again
           </button>
           <button type="button" class="button" onClick={() => void signOut()}>
             Sign out

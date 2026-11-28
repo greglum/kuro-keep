@@ -86,7 +86,7 @@ async fn setup() -> Harness {
         db: db.clone(),
     };
     let access_routes = access::init(kernel.clone()).await.expect("access init");
-    let resource_routes = resources::init(kernel.clone()).await.expect("resources init");
+    let (resource_routes, _res_handle) = resources::init(kernel.clone()).await.expect("resources init");
     let (releases_routes, _handle) = releases::init(kernel.clone()).await.expect("releases init");
     let router = Router::new()
         .merge(access_routes)

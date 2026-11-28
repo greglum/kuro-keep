@@ -2,7 +2,7 @@
  * Prompt template placeholder detection and payload builders.
  */
 import type { PromptVariable } from '../lib/types.ts';
-import { hasControlChar, ID_RULE_TEXT, VALID_ID } from '../lib/validate.ts';
+import { hasControlChar, ID_RULE_TEXT, parseBoundedInt, VALID_ID } from '../lib/validate.ts';
 
 const VALID_VAR = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
@@ -65,18 +65,28 @@ export interface PromptDraft extends RevisionDraft {
   tags: string;
 }
 
+export function extractAllPlaceholders(
+  system: string,
+  user: string,
+): { ok: true; names: string[] } | { ok: false; error: string } {
+  const sys = extractPlaceholders(system);
+  if (!sys.ok) return sys;
+  const usr = extractPlaceholders(user);
+  if (!usr.ok) return usr;
+  const names = [...sys.names];
+  for (const n of usr.names) if (!names.includes(n)) names.push(n);
+  return { ok: true, names };
+}
+
 export function buildRevisionBody(
   draft: RevisionDraft,
 ): { ok: true; body: Record<string, unknown>; placeholders: string[] } | { ok: false; error: string } {
   if (!draft.system_template.trim() && !draft.user_template.trim()) {
     return { ok: false, error: 'Enter a system template or user template.' };
   }
-  const sys = extractPlaceholders(draft.system_template);
-  if (!sys.ok) return sys;
-  const usr = extractPlaceholders(draft.user_template);
-  if (!usr.ok) return usr;
-  const placeholders = [...sys.names];
-  for (const n of usr.names) if (!placeholders.includes(n)) placeholders.push(n);
+  const merged = extractAllPlaceholders(draft.system_template, draft.user_template);
+  if (!merged.ok) return merged;
+  const placeholders = merged.names;
 
   const defaults = draft.defaults ?? {};
   const variables: PromptVariable[] = placeholders.map((name) => {
@@ -96,9 +106,8 @@ export function buildRevisionBody(
   }
   const toksText = draft.default_max_tokens.trim();
   if (toksText) {
-    if (!/^\d+$/.test(toksText)) return { ok: false, error: 'Default max tokens must be a positive whole number.' };
-    const n = Number(toksText);
-    if (!Number.isSafeInteger(n) || n < 1) return { ok: false, error: 'Default max tokens must be >= 1.' };
+    const n = parseBoundedInt(toksText, 'Default max tokens', 1, Number.MAX_SAFE_INTEGER);
+    if (typeof n === 'string') return { ok: false, error: n };
     body['default_max_tokens'] = n;
   }
   return { ok: true, body, placeholders };

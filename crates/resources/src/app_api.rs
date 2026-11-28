@@ -233,8 +233,10 @@ pub(crate) struct GrantedResource {
     pub id: String,
     pub kind: String,
     pub display_name: String,
+    pub created: i64,
     pub revision: i32,
     pub operations: Vec<String>,
+    pub capabilities: Vec<String>,
     config: Option<Value>,
     pub corpora: Vec<String>,
 }
@@ -245,7 +247,8 @@ pub(crate) async fn granted_resources(
     principal: Uuid,
 ) -> ApiResult<Vec<GrantedResource>> {
     Ok(sqlx::query_as(
-        "SELECT g.id, g.kind, g.display_name, g.revision, g.operations, v.config,
+        "SELECT g.id, g.kind, g.display_name, g.created, g.revision, g.operations,
+                COALESCE(v.capabilities, ARRAY[]::text[]) AS capabilities, v.config,
                 ARRAY(SELECT ac.corpus FROM app_corpus_grants ac
                        WHERE ac.app_id = $1 AND ac.resource_id = g.id
                          AND (EXISTS (SELECT 1 FROM user_corpus_grants uc
@@ -258,7 +261,9 @@ pub(crate) async fn granted_resources(
                                             AND gc.resource_id = ac.resource_id
                                             AND gc.corpus = ac.corpus))
                        ORDER BY ac.corpus) AS corpora
-           FROM (SELECT r.id, r.kind, r.display_name, r.current_revision AS revision,
+           FROM (SELECT r.id, r.kind, r.display_name,
+                        extract(epoch FROM r.created_at)::bigint AS created,
+                        r.current_revision AS revision,
                         array_agg(ag.operation ORDER BY ag.operation) AS operations
                    FROM resources r
                    JOIN apps a ON a.id = $1 AND a.enabled
@@ -278,7 +283,7 @@ pub(crate) async fn granted_resources(
                                      WHERE gm.principal_id = $2
                                        AND gg.resource_id = r.id
                                        AND gg.operation = ag.operation))
-                  GROUP BY r.id, r.kind, r.display_name, r.current_revision) g
+                  GROUP BY r.id, r.kind, r.display_name, r.created_at, r.current_revision) g
            LEFT JOIN resource_revisions v ON v.resource_id = g.id AND v.revision = g.revision
           ORDER BY g.id",
     )

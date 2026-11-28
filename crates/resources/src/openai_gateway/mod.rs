@@ -89,84 +89,74 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
 
 /// `GET /v1/models`: list enabled model resources accessible by this API key.
 pub async fn models(AxState(state): AxState<State>, _ctx: RequestCtx, key: ApiKeyAuth) -> Response {
-    let ops: Vec<String> = [Operation::ModelGenerate, Operation::ModelEmbed]
+    let ops: Vec<&'static str> = [Operation::ModelGenerate, Operation::ModelEmbed]
         .into_iter()
         .filter(|op| key.allows(*op))
-        .map(|op| op.as_str().to_owned())
+        .map(Operation::as_str)
         .collect();
     if ops.is_empty() {
         return Json(json!({ "object": "list", "data": [] })).into_response();
     }
-    let rows: Result<Vec<(String, Vec<String>, i64)>, sqlx::Error> = sqlx::query_as(
-        "SELECT DISTINCT r.id, rv.capabilities, extract(epoch FROM r.created_at)::bigint AS created
-           FROM resources r
-           JOIN resource_revisions rv ON rv.resource_id = r.id AND rv.revision = r.current_revision
-           JOIN apps a ON a.id = $2 AND a.enabled
-           JOIN app_resource_grants ag ON ag.app_id = a.id AND ag.resource_id = r.id
-          WHERE r.enabled AND r.kind = 'model' AND ag.operation = ANY($3)
-            AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.app_id = a.id AND ua.principal_id = $1)
-                 OR EXISTS (SELECT 1 FROM group_members gm
-                              JOIN group_app_access ga ON ga.group_id = gm.group_id
-                             WHERE gm.principal_id = $1 AND ga.app_id = a.id))
-            AND (EXISTS (SELECT 1 FROM user_resource_grants ug
-                          WHERE ug.principal_id = $1 AND ug.resource_id = r.id AND ug.operation = ag.operation)
-                 OR EXISTS (SELECT 1 FROM group_members gm
-                              JOIN group_resource_grants gg ON gg.group_id = gm.group_id
-                             WHERE gm.principal_id = $1 AND gg.resource_id = r.id AND gg.operation = ag.operation))
-          ORDER BY r.id",
-    )
-    .bind(key.principal.id)
-    .bind(&key.app_id)
-    .bind(&ops)
-    .fetch_all(&state.kernel.db)
-    .await;
+    let mut conn = match state.kernel.db.acquire().await {
+        Ok(c) => c,
+        Err(e) => return openai_error(ApiError::from(e)),
+    };
+    let rows = match crate::app_api::granted_resources(&mut conn, &key.app_id, key.principal.id).await {
+        Ok(r) => r,
+        Err(e) => return openai_error(e),
+    };
+    drop(conn);
 
-    match rows {
-        Ok(items) => {
-            let mut seen: std::collections::HashSet<String> =
-                items.iter().map(|(id, _, _)| id.clone()).collect();
-            let gen_ids: Vec<String> = items
+    let items: Vec<_> = rows
+        .into_iter()
+        .filter(|r| r.kind == "model" && r.operations.iter().any(|op| ops.contains(&op.as_str())))
+        .collect();
+
+    let mut seen: std::collections::HashSet<String> = items.iter().map(|r| r.id.clone()).collect();
+    let gen_ids: Vec<String> = items
+        .iter()
+        .filter(|r| {
+            r.operations
                 .iter()
-                .filter(|(_, caps, _)| caps.iter().any(|c| c == Operation::ModelGenerate.as_str()))
-                .map(|(id, _, _)| id.clone())
-                .collect();
-            let mut data: Vec<_> = items
-                .into_iter()
-                .map(|(id, capabilities, created)| {
-                    json!({
-                        "id": id,
-                        "object": "model",
-                        "created": created,
-                        "owned_by": "kurogate",
-                        "capabilities": capabilities,
-                    })
-                })
-                .collect();
-            if key.allows(Operation::ModelGenerate) && !gen_ids.is_empty() {
-                match crate::routing::runtime::list_authorized_routes(&state.kernel.db, &key.app_id, &gen_ids)
-                    .await
-                {
-                    Ok(routes) => {
-                        for r in routes {
-                            if seen.insert(r.id.clone()) {
-                                data.push(json!({
-                                    "id": r.id,
-                                    "object": "model",
-                                    "created": r.created,
-                                    "owned_by": "kurogate-route",
-                                    "route_strategy": r.strategy,
-                                    "capabilities": ["model.generate"],
-                                }));
-                            }
-                        }
+                .any(|o| o == Operation::ModelGenerate.as_str())
+                && r.capabilities
+                    .iter()
+                    .any(|c| c == Operation::ModelGenerate.as_str())
+        })
+        .map(|r| r.id.clone())
+        .collect();
+    let mut data: Vec<_> = items
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "object": "model",
+                "created": r.created,
+                "owned_by": "kurogate",
+                "capabilities": r.capabilities,
+            })
+        })
+        .collect();
+    if key.allows(Operation::ModelGenerate) && !gen_ids.is_empty() {
+        match crate::routing::runtime::list_authorized_routes(&state.kernel.db, &key.app_id, &gen_ids).await {
+            Ok(routes) => {
+                for r in routes {
+                    if seen.insert(r.id.clone()) {
+                        data.push(json!({
+                            "id": r.id,
+                            "object": "model",
+                            "created": r.created,
+                            "owned_by": "kurogate-route",
+                            "route_strategy": r.strategy,
+                            "capabilities": ["model.generate"],
+                        }));
                     }
-                    Err(e) => return openai_error(e),
                 }
             }
-            Json(json!({ "object": "list", "data": data })).into_response()
+            Err(e) => return openai_error(e),
         }
-        Err(e) => openai_error(ApiError::from(e)),
     }
+    Json(json!({ "object": "list", "data": data })).into_response()
 }
 
 #[derive(Deserialize)]

@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-28
+
+### Added
+
+- Per-key tokens-per-minute (TPM) limits (`api_keys.tpm_limit`), per-principal monthly token and microdollar budgets (`principal_budgets`, `/api/v1/admin/budgets/{app}/principals*`), and Prometheus `kurogate_budget_utilization_ratio` gauges (`migrations/2017_usage_quotas.sql`).
+- Cache-read, cache-write, and reasoning token pricing rates across OpenAI, Anthropic, Gemini, and Bedrock, with conservative reservation holds and explicit cost requirements during manual reconciliation when specialized rates apply.
+- Group/team RBAC grants (`migrations/2018_groups.sql`, `/api/v1/admin/groups*`, `group_app`, `group_resource`, and `group` corpus grants) enforced across app APIs, OpenAI gateway, MCP, search, and browser prompts, with Console management UI.
+- Optional OIDC group membership sync (`oidc.groups_claim`) restricted to pre-created groups, preserving manual memberships, auditing `group_sync.oidc`, and never modifying operator or publisher roles.
+- Pre-2018-compatible disaster recovery revocation reconciliation (`deploy/host/revocations-apply.sql`) covering all group tables and membership sources conditionally while keeping legacy revocations mandatory.
+
+### Changed
+
+- Unified output-guardrail buffering and evaluation into `guardrails::output`, removing the `generate <-> guardrails` module cycle and duplicated output loops across app SSE, OpenAI SSE/JSON, and MCP `model__*`.
+- Replaced `resources::LIVE` process-global state with an explicit `resources::Handle` returned by `resources::init`.
+- Deduplicated `/v1/models` grant discovery through `app_api::granted_resources` (tightening route-alias visibility to require an effective `model.generate` grant on at least one target), unified `/v1/*` and `/mcp` path classification in `kernel::api_key::classify_path`, and switched `/mcp` auth, preview-origin 404, admission 503, and rate-limit refusals to JSON-RPC 2.0 error envelopes.
+- Unified Console bounded-integer and prompt placeholder validation in `console/src/lib/validate.ts` and `console/src/management/promptBody.ts`, and removed dead props, refs, and unused struct fields.
+- Switched `.github/workflows/release.yml` from single-runner QEMU emulation to parallel native `ubuntu-latest` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) builds merged via `docker buildx imagetools create`, and reclaimed runner disk space in `.github/workflows/ci.yml`.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

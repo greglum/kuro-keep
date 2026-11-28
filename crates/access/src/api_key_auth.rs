@@ -3,15 +3,14 @@
 use std::{sync::Arc, time::Instant};
 
 use axum::{
-    Json,
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use kernel::{
     Kernel,
-    api_key::ApiKeyAuth,
+    api_key::{ApiKeyAuth, classify_path, gateway_error_response as gateway_err},
     audit::{self, Actor},
     authz::Operation,
     config::OriginKind,
@@ -51,8 +50,6 @@ impl ApiKeyAuthState {
 #[derive(sqlx::FromRow)]
 struct KeyRow {
     id: Uuid,
-    name: String,
-    key_prefix: String,
     secret_hash: String,
     app_id: String,
     app_enabled: bool,
@@ -68,21 +65,6 @@ struct KeyRow {
     subject: String,
     display_name: Option<String>,
     is_operator: bool,
-}
-
-fn openai_err(status: StatusCode, err_type: &str, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": message,
-                "type": err_type,
-                "param": null,
-                "code": code,
-            }
-        })),
-    )
-        .into_response()
 }
 
 fn parse_bearer_token(headers: &HeaderMap) -> Option<(&str, &str)> {
@@ -104,12 +86,12 @@ fn parse_bearer_token(headers: &HeaderMap) -> Option<(&str, &str)> {
 /// Authenticate `Authorization: Bearer kgk_...` on `/v1/*` and `/mcp` requests and enforce origin
 /// binding and per-key RPM caps. Other paths pass straight through untouched.
 pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Request, next: Next) -> Response {
-    let path = req.uri().path();
-    if !path.starts_with("/v1/") && path != "/mcp" {
+    let Some(surface) = classify_path(req.uri().path()) else {
         return next.run(req).await;
-    }
+    };
     let Some(ctx) = req.extensions().get::<RequestCtx>().cloned() else {
-        return openai_err(
+        return gateway_err(
+            surface,
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "internal",
@@ -117,7 +99,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         );
     };
     if ctx.origin.kind == OriginKind::Preview {
-        return openai_err(
+        return gateway_err(
+            surface,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "not_found",
@@ -125,7 +108,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         );
     }
     let Some((token, prefix)) = parse_bearer_token(req.headers()) else {
-        return openai_err(
+        return gateway_err(
+            surface,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_api_key",
@@ -134,7 +118,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     };
 
     let row: Option<KeyRow> = match sqlx::query_as(
-        "SELECT k.id, k.name, k.key_prefix, k.secret_hash, k.app_id, a.enabled AS app_enabled,
+        "SELECT k.id, k.secret_hash, k.app_id, a.enabled AS app_enabled,
                 k.scopes, k.rpm_limit, k.tpm_limit, k.monthly_budget_micros, k.expires_at, k.revoked_at,
                 (k.last_used_at IS NULL OR k.last_used_at < now() - interval '60 seconds') AS last_used_stale,
                 p.id AS principal_id, p.issuer, p.subject, p.display_name, p.is_operator
@@ -150,7 +134,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "api_key lookup failed");
-            return openai_err(
+            return gateway_err(
+                surface,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server_error",
                 "unavailable",
@@ -160,7 +145,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     };
 
     let Some(row) = row else {
-        return openai_err(
+        return gateway_err(
+            surface,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_api_key",
@@ -181,7 +167,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             json!({ "reason": "bad_secret" }),
         )
         .await;
-        return openai_err(
+        return gateway_err(
+            surface,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_api_key",
@@ -201,7 +188,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             json!({ "reason": "revoked" }),
         )
         .await;
-        return openai_err(
+        return gateway_err(
+            surface,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "api_key_revoked",
@@ -221,7 +209,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             json!({ "reason": "expired" }),
         )
         .await;
-        return openai_err(
+        return gateway_err(
+            surface,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "api_key_expired",
@@ -241,7 +230,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             json!({ "reason": "app_disabled" }),
         )
         .await;
-        return openai_err(
+        return gateway_err(
+            surface,
             StatusCode::FORBIDDEN,
             "permission_error",
             "app_disabled",
@@ -261,7 +251,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             json!({ "reason": "origin_mismatch" }),
         )
         .await;
-        return openai_err(
+        return gateway_err(
+            surface,
             StatusCode::FORBIDDEN,
             "permission_error",
             "origin_mismatch",
@@ -272,7 +263,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     if let Some(rpm) = row.rpm_limit
         && let Err(retry_after) = state.take_rpm(row.id, rpm, Instant::now())
     {
-        let mut resp = openai_err(
+        let mut resp = gateway_err(
+            surface,
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             "rate_limit_exceeded",
@@ -300,8 +292,6 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         .collect::<Vec<_>>();
     let auth = ApiKeyAuth {
         id: row.id,
-        key_prefix: row.key_prefix,
-        name: row.name,
         principal: Principal {
             id: row.principal_id,
             issuer: row.issuer,
@@ -311,7 +301,6 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         },
         app_id: row.app_id,
         scopes,
-        rpm_limit: row.rpm_limit,
         tpm_limit: row.tpm_limit,
         monthly_budget_micros: row.monthly_budget_micros,
     };

@@ -19,11 +19,16 @@ permissions:
   attestations: write
 
 jobs:
-  publish:
-    name: Build multi-arch OCI image and Helm chart
+  validate:
+    name: Validate versions, metadata, and Helm chart
     runs-on: ubuntu-latest
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      owner_lc: ${{ steps.info.outputs.owner_lc }}
+      primary_image: ${{ steps.info.outputs.primary_image }}
+      images: ${{ steps.info.outputs.images }}
+      schema: ${{ steps.info.outputs.schema }}
+      quay_enabled: ${{ steps.info.outputs.quay_enabled }}
+      chart_version: ${{ steps.chart.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -53,6 +58,7 @@ jobs:
       - uses: azure/setup-helm@v4
 
       - name: Lint, package, and render Helm chart
+        id: chart
         run: |
           chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
           ver=${chart_ver}
@@ -62,6 +68,14 @@ jobs:
           helm lint deploy/helm/kurogate
           helm template kurogate deploy/helm/kurogate >/dev/null
           helm package deploy/helm/kurogate --version "$ver" --app-version "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Upload packaged Helm chart
+        uses: actions/upload-artifact@v4
+        with:
+          name: helm-chart
+          path: kurogate-*.tgz
+          retention-days: 1
 
       - name: Compute image metadata inputs
         id: info
@@ -90,7 +104,22 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-qemu-action@v3
+  build:
+    name: Native build (${{ matrix.platform }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -101,17 +130,101 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: docker/login-action@v3
-        if: ${{ (github.event_name == 'push' || inputs.push) && steps.info.outputs.quay_enabled == 'true' }}
+        if: ${{ (github.event_name == 'push' || inputs.push) && needs.validate.outputs.quay_enabled == 'true' }}
         with:
           registry: quay.io
           username: ${{ secrets.QUAY_USERNAME }}
           password: ${{ secrets.QUAY_TOKEN }}
 
-      - name: Generate OCI tags and labels
+      - name: Generate OCI labels
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.info.outputs.images }}
+          images: ${{ needs.validate.outputs.images }}
+
+      - name: Build native platform image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            io.kurogate.schema=${{ needs.validate.outputs.schema }}
+            io.middleware.schema=${{ needs.validate.outputs.schema }}
+          build-args: |
+            OCI_REVISION=${{ github.sha }}
+            OCI_VERSION=${{ github.ref_name }}
+            OCI_SCHEMA=${{ needs.validate.outputs.schema }}
+          outputs: ${{ (github.event_name == 'push' || inputs.push) && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.validate.outputs.primary_image) || '' }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=buildx-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=buildx-${{ matrix.arch }}
+
+      - name: Export platform digest
+        if: ${{ github.event_name == 'push' || inputs.push }}
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          digest="${DIGEST#sha256:}"
+          [[ $digest =~ ^[0-9a-f]{64}$ ]] || { echo "invalid platform digest: $DIGEST" >&2; exit 1; }
+          touch "/tmp/digests/${digest}"
+
+      - name: Upload platform digest
+        if: ${{ github.event_name == 'push' || inputs.push }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge multi-arch OCI index and publish Helm chart
+    needs: [validate, build]
+    if: ${{ github.event_name == 'push' || inputs.push }}
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: azure/setup-helm@v4
+
+      - name: Download platform digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Download packaged Helm chart
+        uses: actions/download-artifact@v4
+        with:
+          name: helm-chart
+          path: .
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/login-action@v3
+        if: ${{ needs.validate.outputs.quay_enabled == 'true' }}
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Generate OCI tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.validate.outputs.images }}
           flavor: |
             latest=auto
           tags: |
@@ -119,52 +232,50 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Build and push multi-arch OCI image
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' || inputs.push }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: |
-            ${{ steps.meta.outputs.labels }}
-            io.kurogate.schema=${{ steps.info.outputs.schema }}
-            io.middleware.schema=${{ steps.info.outputs.schema }}
-          build-args: |
-            OCI_REVISION=${{ github.sha }}
-            OCI_VERSION=${{ github.ref_name }}
-            OCI_SCHEMA=${{ steps.info.outputs.schema }}
-          sbom: true
-          provenance: mode=max
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Create and push multi-arch OCI manifest index
+        id: merge
+        env:
+          PRIMARY_IMAGE: ${{ needs.validate.outputs.primary_image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          mapfile -t tag_args < <(while IFS= read -r t; do
+            [[ -n $t ]] && printf -- '-t\n%s\n' "$t"
+          done <<< "$TAGS")
+          sources=()
+          for f in /tmp/digests/*; do
+            [[ -f $f ]] && sources+=("${PRIMARY_IMAGE}@sha256:$(basename "$f")")
+          done
+          ((${#sources[@]} == 2)) || { echo "expected 2 platform digests, got ${#sources[@]}" >&2; exit 1; }
+          docker buildx imagetools create --metadata-file /tmp/merge-meta.json "${tag_args[@]}" "${sources[@]}"
+          digest=$(jq -er '.["containerimage.descriptor"].digest' /tmp/merge-meta.json)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid merged index digest: $digest" >&2; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       # Public Rekor/attestation logging runs only once the repository is public.
       - uses: sigstore/cosign-installer@v3
-        if: ${{ !github.event.repository.private && (github.event_name == 'push' || inputs.push) && steps.build.outputs.digest != '' }}
+        if: ${{ !github.event.repository.private }}
 
       - name: Sign container image digest (public repo only)
-        if: ${{ !github.event.repository.private && (github.event_name == 'push' || inputs.push) && steps.build.outputs.digest != '' }}
+        if: ${{ !github.event.repository.private }}
         env:
-          IMAGE: ${{ steps.info.outputs.primary_image }}@${{ steps.build.outputs.digest }}
+          IMAGE: ${{ needs.validate.outputs.primary_image }}@${{ steps.merge.outputs.digest }}
         run: cosign sign --yes "$IMAGE"
 
       - name: Attest build provenance (public repo only)
-        if: ${{ !github.event.repository.private && (github.event_name == 'push' || inputs.push) && steps.build.outputs.digest != '' }}
+        if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ${{ steps.info.outputs.primary_image }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-name: ${{ needs.validate.outputs.primary_image }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
           push-to-registry: true
 
       - name: Publish Helm chart
-        if: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.push) }}
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         env:
           HELM_EXPERIMENTAL_OCI: "1"
-          OWNER: ${{ steps.info.outputs.owner_lc }}
+          OWNER: ${{ needs.validate.outputs.owner_lc }}
+          VER: ${{ needs.validate.outputs.chart_version }}
         run: |
-          ver=${GITHUB_REF_NAME#v}
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "kurogate-${ver}.tgz" "oci://ghcr.io/${OWNER}/charts"
+          helm push "kurogate-${VER}.tgz" "oci://ghcr.io/${OWNER}/charts"

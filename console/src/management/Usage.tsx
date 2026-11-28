@@ -32,7 +32,7 @@ export function loadUsage(signal: AbortSignal) {
   return request<ListPage<UsageRow>>('/admin/usage', { signal });
 }
 
-export function loadBreakdown(signal: AbortSignal) {
+function loadBreakdown(signal: AbortSignal) {
   return request<UsageBreakdown>('/admin/usage/breakdown', { signal, query: { days: 30 } });
 }
 

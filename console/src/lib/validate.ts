@@ -18,3 +18,12 @@ export function hasControlChar(value: string): boolean {
   }
   return false;
 }
+
+/** Parse a base-10 non-negative integer string within `[min, max]`, or return a human error message. */
+export function parseBoundedInt(text: string, label: string, min: number, max: number): number | string {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return `${label} must be a whole number from ${min} to ${max}.`;
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < min || n > max) return `${label} must be from ${min} to ${max}.`;
+  return n;
+}
