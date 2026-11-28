@@ -159,7 +159,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
             onKeyDown={submitOnModEnter}
             aria-describedby="answer-keys"
           />
-          <small id="answer-keys">Ctrl+Enter or ⌘+Enter asks it.</small>
+          <small id="answer-keys">Ctrl+Enter or Command+Enter asks it.</small>
         </label>
         {sqlChoice && (
           <fieldset class="field">

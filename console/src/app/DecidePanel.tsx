@@ -119,7 +119,7 @@ export function DecidePanel({ resources }: { resources: AppResource[] }) {
         <label class="field">
           <span>Input</span>
           <textarea name="input" rows={4} required maxLength={20000} onKeyDown={submitOnModEnter} aria-describedby="dec-keys" />
-          <small id="dec-keys">Ctrl+Enter or ⌘+Enter runs it.</small>
+          <small id="dec-keys">Ctrl+Enter or Command+Enter runs it.</small>
         </label>
         <label class="field">
           <span>Context (optional)</span>

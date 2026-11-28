@@ -184,6 +184,12 @@
 }
 
 @media (max-width: 40rem) {
+  .tabs {
+    flex-wrap: wrap;
+    width: 100%;
+    border-radius: 1.25rem;
+    overflow-x: visible;
+  }
   .searchbar {
     grid-template-columns: 1fr;
   }
@@ -246,6 +252,18 @@
   gap: 0.5rem 0.75rem;
   margin-bottom: 0.375rem;
 }
+.thread-branch-btn {
+  margin-inline-start: auto;
+}
+@media (max-width: 40rem) {
+  .thread-branch-btn {
+    margin-inline-start: 0;
+  }
+}
+.thread-branch-btn[aria-pressed='true'] {
+  border-color: var(--primary);
+  color: var(--primary);
+}
 .thread-msg-body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -262,6 +280,10 @@
   .subnav a[aria-current='page'] {
     outline: 2px solid Highlight;
     outline-offset: -2px;
+  }
+  .thread-row-btn[aria-pressed='true'],
+  .thread-branch-btn[aria-pressed='true'] {
+    border: 2px solid Highlight;
   }
   .attention > li,
   .op,

@@ -73,12 +73,18 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
                 <label class="field" key={`${active.id}-${v.name}`}>
                   <span>
                     {v.name}
-                    {v.required ? ' *' : ''}
+                    {v.required ? (
+                      <>
+                        {' '}
+                        <span class="dim">(required)</span>
+                      </>
+                    ) : null}
                   </span>
                   <input
                     type="text"
                     value={cur}
                     placeholder={v.default ?? ''}
+                    aria-required={v.required || undefined}
                     onInput={(e) => setVars((prev) => ({ ...prev, [v.name]: e.currentTarget.value }))}
                   />
                   {v.description && <small>{v.description}</small>}

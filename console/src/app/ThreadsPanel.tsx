@@ -274,7 +274,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
                     <span class="actions">
                       <button
                         type="button"
-                        class="button button-small button-quiet"
+                        class="button button-small"
                         onClick={() => {
                           reloadThreads();
                           reloadDetail();
@@ -285,7 +285,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
                       {branchParentId && (
                         <button
                           type="button"
-                          class="button button-small button-quiet"
+                          class="button button-small"
                           onClick={() => setBranchParentId(null)}
                         >
                           Return to latest branch
@@ -302,7 +302,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
                     <p class="dim">No messages yet. Send the first message below.</p>
                   ) : (
                     <ol class="thread-transcript">
-                      {visible.map((m) => (
+                      {visible.map((m, idx) => (
                         <li key={m.id} class={`thread-msg thread-msg-${m.role}`}>
                           <div class="thread-msg-head">
                             <strong>{m.role === 'user' ? 'You' : (m.resource_id ?? 'Assistant')}</strong>
@@ -313,11 +313,12 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
                             {m.role === 'assistant' && (
                               <button
                                 type="button"
-                                class="button button-small button-quiet"
+                                class="button button-small thread-branch-btn"
                                 aria-pressed={branchParentId === m.id}
                                 onClick={() => setBranchParentId(branchParentId === m.id ? null : m.id)}
                               >
                                 {branchParentId === m.id ? 'Branching here' : 'Branch from here'}
+                                <span class="visually-hidden"> (message {idx + 1})</span>
                               </button>
                             )}
                           </div>
@@ -343,8 +344,9 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
                         value={currentDraft}
                         onInput={(e) => setDraftFor(selectedId, e.currentTarget.value)}
                         onKeyDown={submitOnModEnter}
+                        aria-describedby="thread-msg-keys"
                       />
-                      <small>Ctrl+Enter or Command+Enter sends the turn.</small>
+                      <small id="thread-msg-keys">Ctrl+Enter or Command+Enter sends the turn.</small>
                     </label>
                     <div class="form-row">
                       <ModelSelect models={models} value={activeModel} onChange={setModel} />
