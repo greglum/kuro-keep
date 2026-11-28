@@ -24,6 +24,7 @@ use utoipa::OpenApi;
     crate::admin_grants::create,
     crate::admin_grants::remove,
     crate::admin_audit::list,
+    crate::admin_audit::export,
 ))]
 struct Operator;
 

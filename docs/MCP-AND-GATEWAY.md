@@ -91,8 +91,9 @@ Configure policies under Console -> **Operations -> Guardrails** (`POST /api/v1/
 
 ## 4. Observability and Prometheus Metrics
 
-- **Console & API Breakdown**: `GET /api/v1/admin/usage/breakdown?days=30` aggregates requests, error counts, settled tokens, and USD microdollars by resource/operation, by virtual API key (`key_prefix`), and by guardrail policy.
-- **Prometheus Scrape Endpoint**: `GET /api/v1/admin/metrics` (operator session) exports `text/plain; version=0.0.4` series including `kurogate_requests_total`, `kurogate_tokens_total`, `kurogate_cost_micros_total`, `kurogate_guardrail_events_total`, `kurogate_active_api_keys`, `kurogate_enabled_routes`, and `kurogate_enabled_prompts`.
+- **Console & API Breakdown**: `GET /api/v1/admin/usage/breakdown?days=30` aggregates requests, error counts, `p50_ms` and `p95_ms` latency percentiles, settled tokens, UTC daily rollups, and USD microdollars by resource/operation, by virtual API key (`key_prefix`), and by guardrail policy.
+- **Audited CSV Export**: `POST /api/v1/admin/requests/export` and `POST /api/v1/admin/audit/export` download bounded (up to 5,000 rows), formula-injection-neutralized RFC 4180 metadata CSVs with CSRF protection and audit logging.
+- **Prometheus Scrape Endpoint**: `GET /api/v1/admin/metrics` (operator session) exports `text/plain; version=0.0.4` series including `kurogate_requests_total`, `kurogate_request_duration_ms_sum`, `kurogate_request_duration_ms_count`, `kurogate_tokens_total`, `kurogate_cost_micros_total`, `kurogate_guardrail_events_total`, `kurogate_active_api_keys`, `kurogate_enabled_routes`, `kurogate_enabled_prompts`, `kurogate_stored_threads`, and `kurogate_budget_utilization_ratio`.
 
 ---
 

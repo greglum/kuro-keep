@@ -1,7 +1,7 @@
 //! Operator usage breakdowns (`/api/v1/admin/usage/breakdown`) and Prometheus metrics
 //! (`/api/v1/admin/metrics`). Exports aggregate metadata and token/cost totals only.
 
-use std::fmt::Write as _;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 use axum::{
     Json,
@@ -42,9 +42,12 @@ pub async fn breakdown(
                 'resource_id', r.resource_id,
                 'operation', r.operation,
                 'requests', COUNT(*),
-                'errors', COUNT(*) FILTER (WHERE r.outcome <> 'ok'),
+                'ok_requests', COUNT(*) FILTER (WHERE r.outcome = 'ok'),
+                'errors', COUNT(*) FILTER (WHERE r.outcome NOT IN ('ok', 'started')),
                 'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0)), 0)::bigint,
-                'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint
+                'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint,
+                'p50_ms', ROUND(percentile_cont(0.5) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL))::bigint,
+                'p95_ms', ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL))::bigint
             )
            FROM resource_requests r
            LEFT JOIN paid_operations p ON p.request_id = r.id
@@ -66,9 +69,11 @@ pub async fn breakdown(
                 'key_prefix', k.key_prefix,
                 'app_id', k.app_id,
                 'requests', COUNT(r.id),
-                'errors', COUNT(r.id) FILTER (WHERE r.outcome <> 'ok'),
+                'errors', COUNT(r.id) FILTER (WHERE r.outcome NOT IN ('ok', 'started')),
                 'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0)), 0)::bigint,
-                'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint
+                'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint,
+                'p50_ms', ROUND(percentile_cont(0.5) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL))::bigint,
+                'p95_ms', ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL))::bigint
             )
            FROM api_keys k
            LEFT JOIN resource_requests r ON r.api_key_id = k.id
@@ -82,6 +87,47 @@ pub async fn breakdown(
     .bind(days)
     .bind(app_id)
     .fetch_all(db)
+    .await?;
+
+    let by_day: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+                'day', to_char(date_trunc('day', r.started_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD'),
+                'requests', COUNT(*),
+                'errors', COUNT(*) FILTER (WHERE r.outcome NOT IN ('ok', 'started')),
+                'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0)), 0)::bigint,
+                'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint
+            )
+           FROM resource_requests r
+           LEFT JOIN paid_operations p ON p.request_id = r.id
+          WHERE r.started_at >= now() - ($1::bigint * interval '1 day')
+            AND ($2::text IS NULL OR r.app_id = $2)
+          GROUP BY date_trunc('day', r.started_at AT TIME ZONE 'UTC')
+          ORDER BY date_trunc('day', r.started_at AT TIME ZONE 'UTC') DESC
+          LIMIT 92",
+    )
+    .bind(days)
+    .bind(app_id)
+    .fetch_all(db)
+    .await?;
+
+    let summary: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+                'requests', COUNT(*),
+                'ok_requests', COUNT(*) FILTER (WHERE r.outcome = 'ok'),
+                'errors', COUNT(*) FILTER (WHERE r.outcome NOT IN ('ok', 'started')),
+                'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0)), 0)::bigint,
+                'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint,
+                'p50_ms', ROUND(percentile_cont(0.5) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL))::bigint,
+                'p95_ms', ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL))::bigint
+            )
+           FROM resource_requests r
+           LEFT JOIN paid_operations p ON p.request_id = r.id
+          WHERE r.started_at >= now() - ($1::bigint * interval '1 day')
+            AND ($2::text IS NULL OR r.app_id = $2)",
+    )
+    .bind(days)
+    .bind(app_id)
+    .fetch_one(db)
     .await?;
 
     let guardrail_hits: Vec<Value> = sqlx::query_scalar(
@@ -106,8 +152,10 @@ pub async fn breakdown(
 
     Ok(Json(json!({
         "window_days": days,
+        "summary": summary,
         "by_model": by_model,
         "by_key": by_key,
+        "by_day": by_day,
         "guardrail_hits": guardrail_hits,
     })))
 }
@@ -119,6 +167,8 @@ struct ReqMetricRow {
     operation: String,
     outcome: String,
     cnt: i64,
+    duration_ms_sum: i64,
+    duration_ms_count: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -167,7 +217,10 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
     let db = &state.kernel.db;
 
     let reqs: Vec<ReqMetricRow> = sqlx::query_as(
-        "SELECT app_id, resource_id, operation, outcome, COUNT(*)::bigint AS cnt
+        "SELECT app_id, resource_id, operation, outcome,
+                COUNT(*)::bigint AS cnt,
+                COALESCE(SUM(duration_ms), 0)::bigint AS duration_ms_sum,
+                COUNT(duration_ms)::bigint AS duration_ms_count
            FROM resource_requests
           GROUP BY app_id, resource_id, operation, outcome
           ORDER BY app_id, resource_id, operation, outcome",
@@ -207,6 +260,9 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
     let enabled_prompts: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM prompts WHERE enabled")
         .fetch_one(db)
         .await?;
+    let stored_threads: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM threads")
+        .fetch_one(db)
+        .await?;
     let period = period_of(time::OffsetDateTime::now_utc());
     let budgets: Vec<BudgetUtilRow> = sqlx::query_as(
         "SELECT b.app_id,
@@ -236,6 +292,7 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
         "# HELP kurogate_requests_total Governed resource and gateway requests."
     );
     let _ = writeln!(out, "# TYPE kurogate_requests_total counter");
+    let mut durations: BTreeMap<(String, String, String), (i64, i64)> = BTreeMap::new();
     for r in reqs {
         let _ = writeln!(
             out,
@@ -246,6 +303,13 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
             escape_label(&r.outcome),
             r.cnt
         );
+        if r.duration_ms_count > 0 {
+            let entry = durations
+                .entry((r.app_id, r.resource_id, r.operation))
+                .or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(r.duration_ms_sum);
+            entry.1 = entry.1.saturating_add(r.duration_ms_count);
+        }
     }
 
     let _ = writeln!(
@@ -319,6 +383,45 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
     );
     let _ = writeln!(out, "# TYPE kurogate_enabled_prompts gauge");
     let _ = writeln!(out, "kurogate_enabled_prompts {enabled_prompts}");
+
+    let _ = writeln!(
+        out,
+        "# HELP kurogate_stored_threads Active stored conversation threads across opt-in apps."
+    );
+    let _ = writeln!(out, "# TYPE kurogate_stored_threads gauge");
+    let _ = writeln!(out, "kurogate_stored_threads {stored_threads}");
+
+    let _ = writeln!(
+        out,
+        "# HELP kurogate_request_duration_ms_sum Total finished request duration in milliseconds within the retention window."
+    );
+    let _ = writeln!(out, "# TYPE kurogate_request_duration_ms_sum gauge");
+    for ((app_id, resource_id, operation), (sum, _)) in &durations {
+        let _ = writeln!(
+            out,
+            "kurogate_request_duration_ms_sum{{app_id=\"{}\",resource_id=\"{}\",operation=\"{}\"}} {}",
+            escape_label(app_id),
+            escape_label(resource_id),
+            escape_label(operation),
+            sum
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP kurogate_request_duration_ms_count Finished requests with recorded duration within the retention window."
+    );
+    let _ = writeln!(out, "# TYPE kurogate_request_duration_ms_count gauge");
+    for ((app_id, resource_id, operation), (_, count)) in &durations {
+        let _ = writeln!(
+            out,
+            "kurogate_request_duration_ms_count{{app_id=\"{}\",resource_id=\"{}\",operation=\"{}\"}} {}",
+            escape_label(app_id),
+            escape_label(resource_id),
+            escape_label(operation),
+            count
+        );
+    }
 
     let _ = writeln!(
         out,

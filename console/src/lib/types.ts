@@ -574,9 +574,12 @@ export interface ModelUsageRow {
   resource_id: string;
   operation: string;
   requests: number;
+  ok_requests?: number;
   errors: number;
   settled_tokens: number;
   cost_micros: number;
+  p50_ms?: number | null;
+  p95_ms?: number | null;
 }
 
 export interface KeyUsageRow {
@@ -588,6 +591,26 @@ export interface KeyUsageRow {
   errors: number;
   settled_tokens: number;
   cost_micros: number;
+  p50_ms?: number | null;
+  p95_ms?: number | null;
+}
+
+export interface DailyUsageRow {
+  day: string;
+  requests: number;
+  errors: number;
+  settled_tokens: number;
+  cost_micros: number;
+}
+
+export interface UsageSummary {
+  requests: number;
+  ok_requests: number;
+  errors: number;
+  settled_tokens: number;
+  cost_micros: number;
+  p50_ms: number | null;
+  p95_ms: number | null;
 }
 
 export interface GuardrailHitRow {
@@ -600,7 +623,9 @@ export interface GuardrailHitRow {
 
 export interface UsageBreakdown {
   window_days: number;
+  summary?: UsageSummary;
   by_model: ModelUsageRow[];
   by_key: KeyUsageRow[];
+  by_day?: DailyUsageRow[];
   guardrail_hits: GuardrailHitRow[];
 }

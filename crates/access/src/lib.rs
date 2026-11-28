@@ -100,6 +100,7 @@ pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
                 .delete(admin_grants::remove),
         )
         .route("/api/v1/admin/audit", get(admin_audit::list))
+        .route("/api/v1/admin/audit/export", post(admin_audit::export))
         .with_state(state))
 }
 

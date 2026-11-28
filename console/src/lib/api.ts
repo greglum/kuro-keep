@@ -266,6 +266,62 @@ export async function request<T>(path: string, opts: RequestOptions = {}, retrie
   return { data, requestId: requestId || (typeof data?.request_id === 'string' ? data.request_id : '') };
 }
 
+export interface CsvDownloadResult {
+  filename: string;
+  truncated: boolean;
+  bytes: number;
+  requestId: string;
+}
+
+/**
+ * Download an operator CSV export over POST (carrying management CSRF protection), triggering a
+ * browser file save and returning truncation/size metadata for honest UI feedback.
+ */
+export async function downloadCsv(
+  path: string,
+  body: Record<string, unknown>,
+  fallbackFilename: string,
+  retried = false,
+): Promise<CsvDownloadResult> {
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), {
+      method: 'POST',
+      headers: mutationHeaders({ accept: 'text/csv, application/json', 'content-type': 'application/json' }),
+      credentials: 'same-origin',
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(0, 'unavailable', 'The server could not be reached. Check the connection and try again.', '');
+  }
+  if (!res.ok) {
+    const err = await errorFrom(res);
+    if (err.code === 'csrf_failed' && !retried && (await refreshCsrf())) {
+      return downloadCsv(path, body, fallbackFilename, true);
+    }
+    throw err;
+  }
+  const text = await res.text();
+  const disp = res.headers.get('content-disposition') ?? '';
+  const match = /filename="([a-zA-Z0-9._-]+)"/.exec(disp);
+  const filename = match?.[1] ?? fallbackFilename;
+  const truncated = res.headers.get('x-kurogate-truncated') === 'true';
+  const requestId = res.headers.get('x-mw-request-id') ?? '';
+  const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  return { filename, truncated, bytes: blob.size, requestId };
+}
+
 /** Paged list shape every list route answers with. */
 export interface Page<T> {
   items: T[];

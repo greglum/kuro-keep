@@ -3,13 +3,13 @@
  * stores prompts, rows, documents or model text in these records.
  */
 import { useState } from 'preact/hooks';
-import { nextCursor, request, requestAll, type Page as ListPage } from '../lib/api.ts';
+import { downloadCsv, nextCursor, request, requestAll, type CsvDownloadResult, type Page as ListPage } from '../lib/api.ts';
 import { billing, count, manyIssuers, personLabel, short } from '../lib/format.ts';
-import { useLoad } from '../lib/hooks.ts';
+import { useAction, useLoad } from '../lib/hooks.ts';
 import type { AuditEvent, Principal, RequestRecord } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 
 function outcomeBadge(outcome: AuditEvent['outcome']) {
   return outcome === 'success' ? <span class="badge badge-ok">Succeeded</span> : <span class="badge badge-off">Refused</span>;
@@ -65,10 +65,40 @@ const outcomeOf = (o: string) => (
   </span>
 );
 
+function exportNotice(r: CsvDownloadResult): string {
+  return r.truncated
+    ? `Downloaded ${r.filename} (latest rows up to the export cap; older rows were omitted).`
+    : `Downloaded ${r.filename}.`;
+}
+
 export function RequestsTable() {
   const { load, reload, pager } = usePaged<RequestRecord>('/admin/requests');
+  const [notice, setNotice] = useState('');
+  const [exportState, runExport] = useAction(
+    async () => {
+      const r = await downloadCsv('/admin/requests/export', { days: 30, limit: 5000 }, 'kurogate-requests.csv');
+      setNotice(exportNotice(r));
+      return { data: r, requestId: r.requestId };
+    },
+  );
   return (
-    <Show load={load} label="Loading requests" retry={reload}>
+    <>
+      <div class="form-actions">
+        <button
+          type="button"
+          class="button button-small"
+          disabled={exportState.status === 'pending'}
+          onClick={() => {
+            setNotice('');
+            void runExport();
+          }}
+        >
+          {exportState.status === 'pending' ? 'Exporting CSV' : 'Export CSV (30d)'}
+        </button>
+      </div>
+      <Announce text={notice} />
+      <ActionStatus state={exportState} pending="Preparing request CSV" />
+      <Show load={load} label="Loading requests" retry={reload}>
       {(page) => (
         <>
           {page.items.length === 0 ? (
@@ -129,17 +159,42 @@ export function RequestsTable() {
         </>
       )}
     </Show>
+    </>
   );
 }
 
 export function AuditTable() {
   const { load, reload, pager } = usePaged<AuditEvent>('/admin/audit');
   const [people] = useLoad('audit-people', (signal) => requestAll<Principal>('/admin/principals', { signal }));
+  const [notice, setNotice] = useState('');
+  const [exportState, runExport] = useAction(
+    async () => {
+      const r = await downloadCsv('/admin/audit/export', { days: 30, limit: 5000 }, 'kurogate-audit.csv');
+      setNotice(exportNotice(r));
+      return { data: r, requestId: r.requestId };
+    },
+  );
   const all = people.status === 'ok' ? people.data.items : [];
   const many = manyIssuers(all);
   const names = new Map(all.map((p) => [p.id, personLabel(p, many)]));
   return (
-    <Show load={load} label="Loading audit events" retry={reload}>
+    <>
+      <div class="form-actions">
+        <button
+          type="button"
+          class="button button-small"
+          disabled={exportState.status === 'pending'}
+          onClick={() => {
+            setNotice('');
+            void runExport();
+          }}
+        >
+          {exportState.status === 'pending' ? 'Exporting CSV' : 'Export CSV (30d)'}
+        </button>
+      </div>
+      <Announce text={notice} />
+      <ActionStatus state={exportState} pending="Preparing audit CSV" />
+      <Show load={load} label="Loading audit events" retry={reload}>
       {(page) => (
         <>
           {page.items.length === 0 ? (
@@ -179,5 +234,6 @@ export function AuditTable() {
         </>
       )}
     </Show>
+    </>
   );
 }

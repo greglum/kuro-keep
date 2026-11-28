@@ -7,6 +7,7 @@
 mod accounting;
 mod admin_connections;
 mod admin_corpus;
+mod admin_export;
 mod admin_ledger;
 mod admin_principal_budgets;
 mod admin_resources;
@@ -180,6 +181,10 @@ fn router(state: state::State) -> Router<Kernel> {
                 .delete(admin_corpus::revoke),
         )
         .route(&format!("{admin}/requests"), get(admin_ledger::requests))
+        .route(
+            &format!("{admin}/requests/export"),
+            post(admin_export::export_requests),
+        )
         .route(&format!("{admin}/usage"), get(admin_ledger::usage))
         .route(
             &format!("{admin}/budgets/{{app}}"),

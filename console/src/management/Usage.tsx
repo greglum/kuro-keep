@@ -32,15 +32,24 @@ export function loadUsage(signal: AbortSignal) {
   return request<ListPage<UsageRow>>('/admin/usage', { signal });
 }
 
-function loadBreakdown(signal: AbortSignal) {
-  return request<UsageBreakdown>('/admin/usage/breakdown', { signal, query: { days: 30 } });
+function formatMs(ms: number | null | undefined): string {
+  return ms == null ? '-' : `${count(ms)} ms`;
 }
 
 export function UsagePanel() {
   const [usage, reload] = useLoad('usage', loadUsage);
-  const [breakdown, reloadBreakdown] = useLoad('usage-breakdown', loadBreakdown);
+  const [windowDays, setWindowDays] = useState<7 | 30 | 90>(30);
+  const [filterApp, setFilterApp] = useState('');
+  const breakdownKey = `usage-breakdown:${windowDays}:${filterApp ? `app:${filterApp}` : 'all'}`;
+  const [breakdown, reloadBreakdown] = useLoad(breakdownKey, (signal) =>
+    request<UsageBreakdown>('/admin/usage/breakdown', {
+      signal,
+      query: { days: windowDays, app_id: filterApp || undefined },
+    }),
+  );
   const [editing, setEditing] = useState<UsageRow | null>(null);
   const [saved, setSaved] = useState('');
+  const appIds = usage.status === 'ok' ? usage.data.items.map((r) => r.app_id) : [];
   return (
     <>
       <Section title="Usage and allowances" panel={false}>
@@ -133,26 +142,91 @@ export function UsagePanel() {
         )}
       </Section>
 
-      <PrincipalBudgets apps={usage.status === 'ok' ? usage.data.items.map((r) => r.app_id) : []} />
+      <PrincipalBudgets apps={appIds} />
 
-      <Section title="Usage by model (30 days)" panel={false}>
+      <Section title={`Usage breakdown (${windowDays} days)`} panel={false}>
+        <div class="form form-grid">
+          <label class="field">
+            <span>Window</span>
+            <select
+              value={String(windowDays)}
+              onChange={(e) => {
+                const v = Number(e.currentTarget.value);
+                if (v === 7 || v === 30 || v === 90) setWindowDays(v);
+              }}
+            >
+              <option value="7">Last 7 days</option>
+              <option value="30">Last 30 days</option>
+              <option value="90">Last 90 days</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>App</span>
+            <select value={filterApp} onChange={(e) => setFilterApp(e.currentTarget.value)}>
+              <option value="">All apps</option>
+              {appIds.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
         <p class="small">
           Prometheus text metrics for scraping are available at <code>/api/v1/admin/metrics</code> for operator sessions.
         </p>
         <Show load={breakdown} label="Loading model breakdown" retry={reloadBreakdown}>
+          {(data) => (
+            <>
+              {data.summary && (
+                <p class="small">
+                  <strong>{count(data.summary.requests)}</strong> {data.summary.requests === 1 ? 'request' : 'requests'} ·{' '}
+                  <strong>{count(data.summary.errors)}</strong> {data.summary.errors === 1 ? 'error' : 'errors'} · p50{' '}
+                  <strong>{formatMs(data.summary.p50_ms)}</strong> · p95 <strong>{formatMs(data.summary.p95_ms)}</strong> ·{' '}
+                  <strong>{count(data.summary.settled_tokens)}</strong> tokens ·{' '}
+                  <strong>{dollars(data.summary.cost_micros)}</strong> charged.
+                </p>
+              )}
+              {data.by_model.length === 0 ? (
+                <Empty>
+                  <p>No governed resource calls recorded in the last {data.window_days} days.</p>
+                </Empty>
+              ) : (
+                <DataTable
+                  label="Usage by model table"
+                  rows={data.by_model}
+                  rowKey={(r) => `${r.resource_id}:${r.operation}`}
+                  columns={[
+                    { label: 'Resource', head: true, cell: (r) => r.resource_id },
+                    { label: 'Operation', cell: (r) => r.operation },
+                    { label: 'Requests', cell: (r) => count(r.requests) },
+                    { label: 'Errors', cell: (r) => (r.errors > 0 ? count(r.errors) : <span class="dim">0</span>) },
+                    { label: 'p50', cell: (r) => formatMs(r.p50_ms) },
+                    { label: 'p95', cell: (r) => formatMs(r.p95_ms) },
+                    { label: 'Settled tokens', cell: (r) => count(r.settled_tokens) },
+                    { label: 'Charged', cell: (r) => dollars(r.cost_micros) },
+                  ]}
+                />
+              )}
+            </>
+          )}
+        </Show>
+      </Section>
+
+      <Section title={`Daily activity (${windowDays} days, UTC)`} panel={false}>
+        <Show load={breakdown} label="Loading daily activity" retry={reloadBreakdown}>
           {(data) =>
-            data.by_model.length === 0 ? (
+            !data.by_day || data.by_day.length === 0 ? (
               <Empty>
-                <p>No governed resource calls recorded in the last {data.window_days} days.</p>
+                <p>No daily activity recorded in the last {data.window_days} days.</p>
               </Empty>
             ) : (
               <DataTable
-                label="Usage by model table"
-                rows={data.by_model}
-                rowKey={(r) => `${r.resource_id}:${r.operation}`}
+                label="Daily usage table"
+                rows={data.by_day}
+                rowKey={(r) => r.day}
                 columns={[
-                  { label: 'Resource', head: true, cell: (r) => r.resource_id },
-                  { label: 'Operation', cell: (r) => r.operation },
+                  { label: 'Day (UTC)', head: true, cell: (r) => r.day },
                   { label: 'Requests', cell: (r) => count(r.requests) },
                   { label: 'Errors', cell: (r) => (r.errors > 0 ? count(r.errors) : <span class="dim">0</span>) },
                   { label: 'Settled tokens', cell: (r) => count(r.settled_tokens) },
@@ -164,7 +238,7 @@ export function UsagePanel() {
         </Show>
       </Section>
 
-      <Section title="Usage by API key (30 days)" panel={false}>
+      <Section title={`Usage by API key (${windowDays} days)`} panel={false}>
         <Show load={breakdown} label="Loading API key breakdown" retry={reloadBreakdown}>
           {(data) =>
             data.by_key.length === 0 ? (
@@ -189,6 +263,8 @@ export function UsagePanel() {
                   { label: 'App', cell: (r) => r.app_id },
                   { label: 'Requests', cell: (r) => count(r.requests) },
                   { label: 'Errors', cell: (r) => (r.errors > 0 ? count(r.errors) : <span class="dim">0</span>) },
+                  { label: 'p50', cell: (r) => formatMs(r.p50_ms) },
+                  { label: 'p95', cell: (r) => formatMs(r.p95_ms) },
                   { label: 'Settled tokens', cell: (r) => count(r.settled_tokens) },
                   { label: 'Charged', cell: (r) => dollars(r.cost_micros) },
                 ]}

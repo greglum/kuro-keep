@@ -23,6 +23,7 @@ use utoipa::OpenApi;
     crate::admin_corpus::grant,
     crate::admin_corpus::revoke,
     crate::admin_ledger::requests,
+    crate::admin_export::export_requests,
     crate::admin_ledger::usage,
     crate::admin_ledger::get_budget,
     crate::admin_ledger::put_budget,

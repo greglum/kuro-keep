@@ -6,6 +6,7 @@ pub mod audit;
 pub mod authz;
 pub mod config;
 pub mod context;
+pub mod csv;
 pub mod error;
 pub mod extract;
 pub mod id;
