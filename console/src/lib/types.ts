@@ -200,6 +200,8 @@ export interface RequestRecord {
   outcome: string;
   duration_ms?: number | null;
   billing_state?: string | null;
+  api_key_id?: string | null;
+  api_key_prefix?: string | null;
 }
 
 /** One app's budget period: its limits beside what is settled, open and unresolved. */
@@ -351,4 +353,114 @@ export interface DecideResult {
   request_id: string;
   result: unknown;
   usage: StreamUsage;
+}
+
+export type GuardrailStage = 'input' | 'output' | 'both';
+export type GuardrailAction = 'block' | 'redact' | 'audit';
+export type PiiKind = 'ssn' | 'credit_card' | 'email' | 'phone' | 'secret_key';
+
+export type GuardrailRule =
+  | { kind: 'pii'; kinds: PiiKind[] }
+  | { kind: 'regex'; name: string; pattern: string; replacement?: string | null }
+  | { kind: 'prompt_injection' };
+
+export interface GuardrailHitLimit {
+  max_hits: number;
+  window_minutes: number;
+  lock_minutes: number;
+  message?: string | null;
+}
+
+export interface GuardrailPolicy {
+  id: string;
+  display_name: string;
+  app_id: string | null;
+  stage: GuardrailStage;
+  action: GuardrailAction;
+  priority: number;
+  enabled: boolean;
+  rules: GuardrailRule[];
+  hit_limit?: GuardrailHitLimit | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GuardrailHit {
+  id: string;
+  policy_id: string;
+  request_id: string | null;
+  app_id: string;
+  principal_id: string;
+  principal_subject?: string | null;
+  api_key_id?: string | null;
+  stage: 'input' | 'output';
+  rule_kind: string;
+  action: GuardrailAction;
+  match_count: number;
+  created_at: string;
+}
+
+export interface GuardrailLock {
+  id: string;
+  policy_id: string;
+  app_id: string;
+  principal_id: string;
+  principal_subject?: string | null;
+  reason: string;
+  locked_until: string;
+  cleared_at?: string | null;
+  created_at: string;
+}
+
+export interface GuardrailEvalResult {
+  text: string;
+  blocked: boolean;
+  block_message: string | null;
+  redacted: boolean;
+  hits: Array<{ policy_id: string; rule_kind: string; action: GuardrailAction; match_count: number }>;
+}
+
+export interface PromptVariable {
+  name: string;
+  required: boolean;
+  default?: string | null;
+  description?: string | null;
+}
+
+export interface PromptSummary {
+  id: string;
+  display_name: string;
+  description: string;
+  app_id: string | null;
+  tags: string[];
+  current_version: number;
+  enabled: boolean;
+  default_model?: string | null;
+  default_max_tokens?: number | null;
+  variables: PromptVariable[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PromptRevision {
+  version: number;
+  system_template: string;
+  user_template: string;
+  variables: PromptVariable[];
+  default_model?: string | null;
+  default_max_tokens?: number | null;
+  created_at: string;
+}
+
+export interface PromptDetail extends PromptSummary {
+  revisions: PromptRevision[];
+}
+
+export interface PromptRenderResult {
+  prompt_id: string;
+  version: number;
+  system: string | null;
+  user: string | null;
+  default_model: string | null;
+  default_max_tokens: number | null;
 }

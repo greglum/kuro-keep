@@ -24,6 +24,8 @@ uuid.workspace = true
 time.workspace = true
 futures.workspace = true
 url.workspace = true
+# Linear-time regex engine (already in tree via tracing-subscriber; zero new crates).
+regex-lite.workspace = true
 # `Authorization: Basic` for OpenSearch and Elasticsearch search connections.
 base64.workspace = true
 # Operator-configured provider endpoints only. Retries are disabled per client (see model/http_fixture.rs).

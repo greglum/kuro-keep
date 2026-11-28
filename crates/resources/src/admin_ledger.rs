@@ -43,11 +43,14 @@ pub async fn requests(
     let sql = format!(
         "SELECT q.id, jsonb_build_object(
                   'id', q.id, 'app_id', q.app_id, 'release', q.release, 'principal_id', q.principal_id,
+                  'api_key_id', q.api_key_id, 'api_key_prefix', k.key_prefix,
                   'resource_id', q.resource_id, 'resource_revision', q.resource_revision,
                   'operation', q.operation, 'outcome', q.outcome, 'started_at', q.started_at,
                   'duration_ms', q.duration_ms, 'billing_state', p.state,
                   'native_finish_reason', q.native_finish_reason)
-           FROM resource_requests q LEFT JOIN paid_operations p ON p.request_id = q.id
+           FROM resource_requests q
+           LEFT JOIN paid_operations p ON p.request_id = q.id
+           LEFT JOIN api_keys k ON k.id = q.api_key_id
           WHERE {} AND {}
           ORDER BY q.id DESC LIMIT $3",
         optional(q.app.is_some(), "q.app_id = $1", "$1::text IS NULL"),

@@ -25,12 +25,29 @@ use utoipa::OpenApi;
     crate::admin_ledger::put_budget,
     crate::admin_ledger::operations,
     crate::admin_ledger::reconcile,
+    crate::guardrails::admin::list,
+    crate::guardrails::admin::create,
+    crate::guardrails::admin::update,
+    crate::guardrails::admin::remove,
+    crate::guardrails::admin::evaluate,
+    crate::guardrails::admin::hits,
+    crate::guardrails::admin::locks,
+    crate::guardrails::admin::clear_lock,
+    crate::prompts::admin::list,
+    crate::prompts::admin::create,
+    crate::prompts::admin::get,
+    crate::prompts::admin::revise,
+    crate::prompts::admin::update,
+    crate::prompts::admin::remove,
+    crate::prompts::admin::render,
 ))]
 struct Operator;
 
 #[derive(OpenApi)]
 #[openapi(paths(
     crate::app_api::app_info,
+    crate::prompts::runtime::list_app,
+    crate::prompts::runtime::render_app,
     crate::app_api::sql,
     crate::search::handler,
     crate::search::query,

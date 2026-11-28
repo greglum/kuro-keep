@@ -4,6 +4,7 @@
 //! `embed` owner tasks so usage settles even if a client disconnects mid-stream.
 
 mod chat;
+mod stream;
 
 use axum::{
     Json,
@@ -56,6 +57,11 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
         Code::UpstreamFailed => "An upstream model provider failed.",
         _ => "Request failed.",
     };
+    let code_str = match (&err.code, err.field.as_deref()) {
+        (Code::ValidationFailed, Some("guardrail")) => "content_filter",
+        (Code::Forbidden, Some("guardrail_lock")) => "guardrail_locked",
+        _ => err.code.as_str(),
+    };
     let msg = err.message.unwrap_or_else(|| fallback.to_owned());
     (
         status,
@@ -64,7 +70,7 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
                 "message": msg,
                 "type": err_type,
                 "param": err.field,
-                "code": err.code.as_str(),
+                "code": code_str,
             }
         })),
     )

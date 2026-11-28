@@ -42,6 +42,7 @@ use super::serve;
 #[derive(Default)]
 pub struct Recorder {
     by_hash: Mutex<HashMap<String, u64>>,
+    bodies: Mutex<Vec<Value>>,
     /// Set by `release_hung`; a hung embed request then answers.
     released: AtomicBool,
     release: tokio::sync::Notify,
@@ -58,6 +59,17 @@ impl Recorder {
             .to_owned();
         let mut map = self.by_hash.lock().unwrap_or_else(|p| p.into_inner());
         *map.entry(hash).or_default() += 1;
+    }
+
+    fn record_body(&self, body: &Value) {
+        self.bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(body.clone());
+    }
+
+    pub fn prompts(&self) -> Vec<Value> {
+        self.bodies.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn total(&self) -> u64 {
@@ -119,6 +131,7 @@ fn tokens(chars: usize) -> u64 {
 
 async fn generate(State(rec): State<Arc<Recorder>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     rec.record(&headers);
+    rec.record_body(&body);
     let mut prompt = body["system"].as_str().unwrap_or_default().to_owned();
     let empty = Vec::new();
     let messages = body["messages"].as_array().unwrap_or(&empty);

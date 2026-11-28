@@ -60,7 +60,7 @@ async fn setup() -> Harness {
     let app_b_host = format!("{app_b}.localhost");
     let preview_host = format!("preview-{tag}.localhost");
 
-    let cfg: Config = serde_json::from_value(json!({
+    let mut cfg: Config = serde_json::from_value(json!({
         "listen": "127.0.0.1:0",
         "database_url": format!("file:{}", secret.display()),
         "artifacts_dir": dir,
@@ -78,6 +78,7 @@ async fn setup() -> Harness {
         ]
     }))
     .expect("test config");
+    cfg.limits.min_free_disk_bytes = 1;
     cfg.validate().expect("valid config");
 
     let kernel = Kernel {

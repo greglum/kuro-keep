@@ -19,12 +19,14 @@ mod decide;
 mod egress;
 mod embed;
 mod generate;
+mod guardrails;
 mod ledger;
 mod loader;
 mod model;
 mod openai_gateway;
 pub mod openapi;
 mod paid;
+mod prompts;
 mod requests;
 mod search;
 mod sql;
@@ -37,7 +39,7 @@ use std::{
 
 use axum::{
     Router,
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
 };
 use kernel::Kernel;
 
@@ -135,7 +137,48 @@ fn router(state: state::State) -> Router<Kernel> {
             &format!("{admin}/operations/{{id}}/reconcile"),
             post(admin_ledger::reconcile),
         )
+        .route(
+            &format!("{admin}/guardrails"),
+            get(guardrails::admin::list).post(guardrails::admin::create),
+        )
+        .route(
+            &format!("{admin}/guardrails/evaluate"),
+            post(guardrails::admin::evaluate),
+        )
+        .route(&format!("{admin}/guardrails/hits"), get(guardrails::admin::hits))
+        .route(
+            &format!("{admin}/guardrails/locks"),
+            get(guardrails::admin::locks),
+        )
+        .route(
+            &format!("{admin}/guardrails/locks/{{id}}"),
+            delete(guardrails::admin::clear_lock),
+        )
+        .route(
+            &format!("{admin}/guardrails/{{id}}"),
+            patch(guardrails::admin::update).delete(guardrails::admin::remove),
+        )
+        .route(
+            &format!("{admin}/prompts"),
+            get(prompts::admin::list).post(prompts::admin::create),
+        )
+        .route(
+            &format!("{admin}/prompts/{{id}}"),
+            get(prompts::admin::get)
+                .put(prompts::admin::revise)
+                .patch(prompts::admin::update)
+                .delete(prompts::admin::remove),
+        )
+        .route(
+            &format!("{admin}/prompts/{{id}}/render"),
+            post(prompts::admin::render),
+        )
         .route(&format!("{app}/app"), get(app_api::app_info))
+        .route(&format!("{app}/prompts"), get(prompts::runtime::list_app))
+        .route(
+            &format!("{app}/prompts/{{id}}/render"),
+            post(prompts::runtime::render_app),
+        )
         .route(
             &format!("{app}/sql/{{resource}}/{{operation}}"),
             post(app_api::sql),
@@ -194,7 +237,7 @@ pub async fn prune(kernel: &Kernel) {
         "WITH p AS (SELECT $1::bigint AS batch, $2::int AS days, $3::date AS period, $4::float8 AS margin) ";
     // `ctid = ANY(ARRAY(...))` runs the bounded select once and deletes only its rows (a TID
     // scan); `key IN (subquery)` planned a hash join over a scan of the whole table per batch.
-    let statements: [(&str, &str); 3] = [
+    let statements: [(&str, &str); 5] = [
         (
             "idempotency_keys",
             "DELETE FROM idempotency_keys WHERE ctid = ANY(ARRAY(
@@ -217,6 +260,20 @@ pub async fn prune(kernel: &Kernel) {
                  WHERE q.started_at < now() - make_interval(days => p.days)
                    AND NOT EXISTS (SELECT 1 FROM paid_operations o WHERE o.request_id = q.id)
                    AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.request_id = q.id)
+                 LIMIT (SELECT batch FROM p)))",
+        ),
+        (
+            "guardrail_hits",
+            "DELETE FROM guardrail_hits WHERE ctid = ANY(ARRAY(
+               SELECT ctid FROM guardrail_hits, p
+                 WHERE created_at < now() - make_interval(days => p.days)
+                 LIMIT (SELECT batch FROM p)))",
+        ),
+        (
+            "guardrail_locks",
+            "DELETE FROM guardrail_locks WHERE ctid = ANY(ARRAY(
+               SELECT ctid FROM guardrail_locks, p
+                 WHERE COALESCE(cleared_at, locked_until) < now() - make_interval(days => p.days)
                  LIMIT (SELECT batch FROM p)))",
         ),
     ];

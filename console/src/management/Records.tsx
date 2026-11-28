@@ -110,6 +110,12 @@ export function RequestsTable() {
                     <>
                       {r.app_id ?? <span class="dim">Console</span>}
                       {r.release && <code class="dim"> {r.release}</code>}
+                      {r.api_key_prefix && (
+                        <>
+                          {' '}
+                          <code title={r.api_key_id ?? ''}>{r.api_key_prefix}</code>
+                        </>
+                      )}
                     </>
                   ),
                 },

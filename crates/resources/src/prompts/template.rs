@@ -1,0 +1,297 @@
+//! Prompt template placeholder parser, variable schema resolver, and scalar renderer.
+
+use std::collections::{HashMap, HashSet};
+
+use kernel::{ApiError, ApiResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+const MAX_VARS_PER_PROMPT: usize = 50;
+const MAX_VAR_NAME_LEN: usize = 64;
+const MAX_VAR_DESC_CHARS: usize = 240;
+const MAX_VAR_DEFAULT_CHARS: usize = 2_000;
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptVariable {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+pub fn is_valid_var_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_VAR_NAME_LEN {
+        return false;
+    }
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn extract_placeholders(template: &str) -> ApiResult<Vec<String>> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = 0usize;
+
+    while cursor < template.len() {
+        let rest = &template[cursor..];
+        let next_open = rest.find("{{");
+        let next_close = rest.find("}}");
+        match (next_open, next_close) {
+            (None, None) => break,
+            (None, Some(_)) => {
+                return Err(ApiError::validation("Unmatched '}}' in prompt template."));
+            }
+            (Some(o), Some(c)) if c < o => {
+                return Err(ApiError::validation("Unmatched '}}' in prompt template."));
+            }
+            (Some(o), _) => {
+                let after_open = &rest[o + 2..];
+                let Some(close_rel) = after_open.find("}}") else {
+                    return Err(ApiError::validation("Unclosed '{{' in prompt template."));
+                };
+                let inner = &after_open[..close_rel];
+                if inner.contains("{{") {
+                    return Err(ApiError::validation(
+                        "Nested '{{' inside template placeholder is invalid.",
+                    ));
+                }
+                let name = inner.trim();
+                if !is_valid_var_name(name) {
+                    return Err(ApiError::validation(format!(
+                        "Invalid placeholder name '{name}'; use [A-Za-z_][A-Za-z0-9_]*."
+                    )));
+                }
+                if seen.insert(name.to_owned()) {
+                    names.push(name.to_owned());
+                }
+                cursor += o + 2 + close_rel + 2;
+            }
+        }
+    }
+    Ok(names)
+}
+
+pub fn resolve_variables(
+    system: &str,
+    user: &str,
+    supplied: Option<Vec<PromptVariable>>,
+) -> ApiResult<Vec<PromptVariable>> {
+    let mut placeholders = extract_placeholders(system).map_err(|e| e.field("/system_template"))?;
+    for name in extract_placeholders(user).map_err(|e| e.field("/user_template"))? {
+        if !placeholders.contains(&name) {
+            placeholders.push(name);
+        }
+    }
+    if placeholders.len() > MAX_VARS_PER_PROMPT {
+        return Err(ApiError::validation(format!(
+            "Prompt templates may use at most {MAX_VARS_PER_PROMPT} variables."
+        ))
+        .field("/variables"));
+    }
+
+    match supplied {
+        None => Ok(placeholders
+            .into_iter()
+            .map(|name| PromptVariable {
+                name,
+                required: true,
+                default: None,
+                description: None,
+            })
+            .collect()),
+        Some(mut vars) => {
+            if vars.len() > MAX_VARS_PER_PROMPT {
+                return Err(ApiError::validation(format!(
+                    "At most {MAX_VARS_PER_PROMPT} variables may be declared."
+                ))
+                .field("/variables"));
+            }
+            let mut declared = HashSet::new();
+            for (i, v) in vars.iter_mut().enumerate() {
+                v.name = v.name.trim().to_owned();
+                if !is_valid_var_name(&v.name) {
+                    return Err(
+                        ApiError::validation("Variable name must match [A-Za-z_][A-Za-z0-9_]*.")
+                            .field(format!("/variables/{i}/name")),
+                    );
+                }
+                if !declared.insert(v.name.clone()) {
+                    return Err(ApiError::validation(format!("Duplicate variable '{}'.", v.name))
+                        .field(format!("/variables/{i}/name")));
+                }
+                if let Some(desc) = &v.description
+                    && (desc.chars().count() > MAX_VAR_DESC_CHARS || desc.chars().any(char::is_control))
+                {
+                    return Err(ApiError::validation(
+                        "Variable description is too long or has control chars.",
+                    )
+                    .field(format!("/variables/{i}/description")));
+                }
+                if let Some(def) = &v.default
+                    && def.chars().count() > MAX_VAR_DEFAULT_CHARS
+                {
+                    return Err(ApiError::validation(format!(
+                        "Variable default must be at most {MAX_VAR_DEFAULT_CHARS} characters."
+                    ))
+                    .field(format!("/variables/{i}/default")));
+                }
+            }
+            for name in &placeholders {
+                if !declared.contains(name) {
+                    return Err(ApiError::validation(format!(
+                        "Placeholder '{{{{ {name} }}}}' is missing from declared variables."
+                    ))
+                    .field("/variables"));
+                }
+            }
+            Ok(vars)
+        }
+    }
+}
+
+pub fn render_template(
+    template: &str,
+    vars: &[PromptVariable],
+    values: &Map<String, Value>,
+    max_chars: usize,
+) -> ApiResult<String> {
+    let var_map: HashMap<&str, &PromptVariable> = vars.iter().map(|v| (v.name.as_str(), v)).collect();
+    let mut out = String::with_capacity(template.len());
+    let mut cursor = 0usize;
+
+    while cursor < template.len() {
+        let rest = &template[cursor..];
+        let Some(open) = rest.find("{{") else {
+            out.push_str(rest);
+            break;
+        };
+        if rest[..open].contains("}}") {
+            return Err(ApiError::validation("Unmatched '}}' in prompt template."));
+        }
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            return Err(ApiError::validation("Unclosed '{{' in prompt template."));
+        };
+        let name = after[..close].trim();
+        if !is_valid_var_name(name) {
+            return Err(ApiError::validation(format!("Invalid placeholder '{name}'.")));
+        }
+
+        let val_str = match values.get(name) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Bool(b)) => b.to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Array(_)) | Some(Value::Object(_)) => {
+                return Err(ApiError::validation(format!(
+                    "Prompt variable '{name}' must be a string, number, or boolean."
+                ))
+                .field(name));
+            }
+            None | Some(Value::Null) => match var_map.get(name) {
+                Some(def) if def.default.is_some() => def.default.clone().unwrap_or_default(),
+                Some(def) if def.required => {
+                    return Err(
+                        ApiError::validation(format!("Missing required prompt variable '{name}'."))
+                            .field(name),
+                    );
+                }
+                Some(_) => String::new(),
+                None => {
+                    return Err(
+                        ApiError::validation(format!("Missing value for prompt variable '{name}'."))
+                            .field(name),
+                    );
+                }
+            },
+        };
+
+        out.push_str(&val_str);
+        cursor += open + 2 + close + 2;
+    }
+
+    if out.chars().count() > max_chars {
+        return Err(ApiError::validation(format!(
+            "Rendered prompt exceeds {max_chars} characters."
+        )));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn extracts_and_renders_with_defaults_and_scalars() {
+        let sys = "Help {{ user_name }} with {{ topic }}.";
+        let usr = "Count {{count}} active={{ active }} {{ topic }}";
+        let vars = resolve_variables(
+            sys,
+            usr,
+            Some(vec![
+                PromptVariable {
+                    name: "user_name".into(),
+                    required: true,
+                    default: None,
+                    description: None,
+                },
+                PromptVariable {
+                    name: "topic".into(),
+                    required: false,
+                    default: Some("billing".into()),
+                    description: None,
+                },
+                PromptVariable {
+                    name: "count".into(),
+                    required: true,
+                    default: None,
+                    description: None,
+                },
+                PromptVariable {
+                    name: "active".into(),
+                    required: true,
+                    default: None,
+                    description: None,
+                },
+            ]),
+        )
+        .expect("resolve vars");
+        let mut vals = Map::new();
+        vals.insert("user_name".into(), json!("Ada"));
+        vals.insert("count".into(), json!(3));
+        vals.insert("active".into(), json!(true));
+        let rendered = render_template(usr, &vars, &vals, 1000).expect("render");
+        assert_eq!(rendered, "Count 3 active=true billing");
+    }
+
+    #[test]
+    fn rejects_malformed_braces_missing_required_and_objects() {
+        assert!(extract_placeholders("Hello {{ unclosed").is_err());
+        assert!(extract_placeholders("Hello unmatched }}").is_err());
+        let vars = resolve_variables("", "Hi {{ name }}", None).expect("auto vars");
+        assert!(render_template("Hi {{ name }}", &vars, &Map::new(), 1000).is_err());
+        let mut bad = Map::new();
+        bad.insert("name".into(), json!({ "nested": 1 }));
+        assert!(render_template("Hi {{ name }}", &vars, &bad, 1000).is_err());
+        let mut big = Map::new();
+        big.insert("name".into(), json!("abcdefgh"));
+        assert!(render_template("Hi {{ name }}", &vars, &big, 5).is_err());
+    }
+}

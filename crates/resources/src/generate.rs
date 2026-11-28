@@ -163,7 +163,7 @@ async fn admit(
     body: &Bytes,
 ) -> ApiResult<(paid::Paid, GenerateBody, requests::Admitted)> {
     let limits = &state.kernel.config.limits;
-    let parsed: GenerateBody = crate::body::parse(body, "generate")?;
+    let mut parsed: GenerateBody = crate::body::parse(body, "generate")?;
     let chars: usize = parsed
         .messages
         .iter()
@@ -191,6 +191,16 @@ async fn admit(
                 limits.model_max_output_tokens
             )));
     }
+    crate::guardrails::runtime::evaluate_input(
+        &state.kernel.db,
+        ask.ctx.id,
+        ask.app,
+        ask.principal,
+        ask.api_key_id,
+        &mut parsed.system,
+        &mut parsed.messages,
+    )
+    .await?;
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelGenerate,

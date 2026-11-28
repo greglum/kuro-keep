@@ -10,6 +10,7 @@ import type { Connection, Resource } from '../lib/types.ts';
 import { Page, Section, SubNav } from '../components/Page.tsx';
 import { Announce, Empty, Show } from '../components/State.tsx';
 import { ConnectionsView } from './ConnectionsView.tsx';
+import { PromptsView } from './PromptsView.tsx';
 import { ResourceCard } from './ResourceCard.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
 import { SqlResourceForm } from './SqlResourceForm.tsx';
@@ -18,6 +19,7 @@ import { GROUPS, groupFor, type Group } from './catalog.ts';
 
 export function ResourcesView({ route }: { route: string[] }) {
   if (route[0] === 'connections') return <ConnectionsView id={route[1]} nav={<ResourceNav current="connections" />} />;
+  if (route[0] === 'prompts') return <PromptsView nav={<ResourceNav current="prompts" />} />;
   const group = groupFor(route[0]);
   return (
     <Page title={group.label} intro={<p>{group.intro}</p>}>
@@ -33,7 +35,11 @@ function ResourceNav({ current }: { current: string }) {
       label="Resource groups"
       base="resources"
       current={current}
-      items={[...GROUPS.map((g) => ({ id: g.id, label: g.label })), { id: 'connections', label: 'Connections' }]}
+      items={[
+        ...GROUPS.map((g) => ({ id: g.id, label: g.label })),
+        { id: 'prompts', label: 'Prompts' },
+        { id: 'connections', label: 'Connections' },
+      ]}
     />
   );
 }

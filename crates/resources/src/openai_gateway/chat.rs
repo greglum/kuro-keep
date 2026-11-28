@@ -1,39 +1,44 @@
-//! OpenAI-compatible `/v1/chat/completions` handler (JSON and SSE streaming).
-
-use std::{collections::VecDeque, convert::Infallible, time::Duration};
+//! OpenAI-compatible `/v1/chat/completions` handler (JSON, prompt rendering, and guardrails).
 
 use axum::{
     Json,
     body::Bytes,
     extract::State as AxState,
-    http::{HeaderMap, HeaderValue},
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    http::HeaderMap,
+    response::{IntoResponse, Response},
 };
 use kernel::{
     ApiError, ApiResult, Code, api_key::ApiKeyAuth, authz::Operation, context::RequestCtx, id::is_valid_id,
     sha256_hex,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use super::openai_error;
+use super::{
+    openai_error,
+    stream::{StreamParams, error_from_stream_code, map_finish_reason, stream_chat_response},
+};
 use crate::{
     accounting::chat_tokens,
     capabilities,
     generate::{self, StreamMsg},
+    guardrails::{
+        engine::EvalStage,
+        runtime::{OutputVerdict, evaluate_input, evaluate_output, load_policies},
+    },
     model::{GenerateRequest, Message, Role},
     paid::{self, Spec},
+    prompts::runtime::{RenderedPrompt, load_and_render, parse_prompt_header},
     requests::{self, Ask},
     state::State,
 };
 
 #[derive(Deserialize)]
 struct ChatCompletionBody {
-    model: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     messages: Vec<OpenAiMessage>,
     #[serde(default)]
     max_tokens: Option<u32>,
@@ -45,6 +50,17 @@ struct ChatCompletionBody {
     stream_options: Option<StreamOptions>,
     #[serde(default)]
     n: Option<u32>,
+    #[serde(default)]
+    kurogate: Option<KuroGateExt>,
+}
+
+#[derive(Deserialize)]
+struct KuroGateExt {
+    prompt_id: String,
+    #[serde(default)]
+    prompt_version: Option<i32>,
+    #[serde(default)]
+    variables: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -107,19 +123,56 @@ struct ParsedChat {
     include_usage: bool,
 }
 
-fn parse_chat_body(state: &State, body: &[u8]) -> ApiResult<ParsedChat> {
+async fn resolve_prompt(
+    state: &State,
+    app_id: &str,
+    headers: &HeaderMap,
+    ext: Option<KuroGateExt>,
+) -> ApiResult<Option<RenderedPrompt>> {
+    let target = match ext {
+        Some(k) => Some((k.prompt_id, k.prompt_version, k.variables)),
+        None => parse_prompt_header(headers)?.map(|(id, ver)| (id, ver, Map::new())),
+    };
+    let Some((id, ver, vars)) = target else {
+        return Ok(None);
+    };
+    let max_chars = state.kernel.config.limits.model_max_input_chars;
+    Ok(Some(
+        load_and_render(&state.kernel.db, Some(app_id), &id, ver, &vars, max_chars).await?,
+    ))
+}
+
+async fn parse_and_prepare(
+    state: &State,
+    app_id: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> ApiResult<ParsedChat> {
     let raw: ChatCompletionBody = serde_json::from_slice(body)
         .map_err(|_| ApiError::validation("Invalid JSON body for chat completions."))?;
-    if !is_valid_id(&raw.model) {
-        return Err(ApiError::validation("Invalid model resource id.").field("model"));
-    }
     if raw.n.is_some_and(|n| n != 1) {
         return Err(ApiError::validation("Only n=1 is supported.").field("n"));
     }
+    let rendered = resolve_prompt(state, app_id, headers, raw.kurogate).await?;
+    let (prompt_sys, prompt_usr, default_model, default_max) = match rendered {
+        Some(p) => (p.system, p.user, p.default_model, p.default_max_tokens),
+        None => (None, None, None, None),
+    };
+
+    let model = raw
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .or(default_model)
+        .ok_or_else(|| ApiError::validation("model is required.").field("model"))?;
+    if !is_valid_id(&model) {
+        return Err(ApiError::validation("Invalid model resource id.").field("model"));
+    }
+
     let limits = &state.kernel.config.limits;
     let max_tokens = raw
         .max_completion_tokens
         .or(raw.max_tokens)
+        .or(default_max)
         .unwrap_or_else(|| limits.model_max_output_tokens.min(1024));
     if max_tokens == 0 || max_tokens > limits.model_max_output_tokens {
         return Err(ApiError::validation(format!(
@@ -129,8 +182,14 @@ fn parse_chat_body(state: &State, body: &[u8]) -> ApiResult<ParsedChat> {
         .field("max_tokens"));
     }
 
-    let mut sys_parts = Vec::new();
-    let mut messages = Vec::new();
+    let mut sys_parts: Vec<String> = prompt_sys.into_iter().collect();
+    let mut messages: Vec<Message> = prompt_usr
+        .map(|content| Message {
+            role: Role::User,
+            content,
+        })
+        .into_iter()
+        .collect();
     for m in raw.messages {
         let text = extract_text(m.content)?;
         match m.role.as_str() {
@@ -169,7 +228,7 @@ fn parse_chat_body(state: &State, body: &[u8]) -> ApiResult<ParsedChat> {
         .field("messages"));
     }
     Ok(ParsedChat {
-        model: raw.model,
+        model,
         system,
         messages,
         max_tokens,
@@ -192,10 +251,24 @@ pub async fn chat_completions(
             "This API key lacks the model.generate scope.",
         ));
     }
-    let parsed = match parse_chat_body(&state, &body) {
+    let mut parsed = match parse_and_prepare(&state, &key.app_id, &headers, &body).await {
         Ok(p) => p,
         Err(e) => return openai_error(e),
     };
+    if let Err(e) = evaluate_input(
+        &state.kernel.db,
+        ctx.id,
+        &key.app_id,
+        key.principal.id,
+        Some(key.id),
+        &mut parsed.system,
+        &mut parsed.messages,
+    )
+    .await
+    {
+        return openai_error(e);
+    }
+
     let ask = Ask {
         ctx: &ctx,
         app: &key.app_id,
@@ -245,8 +318,21 @@ pub async fn chat_completions(
         response_schema: None,
         provider_options: None,
     };
-    let cmpl_id = format!("chatcmpl-{}", ticket.request_id.simple());
+    let req_id = ticket.request_id;
+    let cmpl_id = format!("chatcmpl-{}", req_id.simple());
     let created = time::OffsetDateTime::now_utc().unix_timestamp();
+
+    let output_policies = if parsed.stream {
+        match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
+            Ok(p) => p,
+            Err(e) => {
+                paid::release(&state.kernel.db, req_id, e.code, e.code.as_str()).await;
+                return openai_error(e);
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     let (tx, mut rx) = mpsc::channel::<StreamMsg>(if parsed.stream { generate::BUFFER } else { 64 });
     state
@@ -254,7 +340,19 @@ pub async fn chat_completions(
         .spawn(generate::own_stream(state.clone(), ticket, req, json!({}), tx));
 
     if parsed.stream {
-        return stream_chat_response(rx, cmpl_id, parsed.model, created, parsed.include_usage);
+        return stream_chat_response(StreamParams {
+            rx,
+            id: cmpl_id,
+            model: parsed.model,
+            created,
+            include_usage: parsed.include_usage,
+            db: state.kernel.db.clone(),
+            request_id: req_id,
+            app_id: key.app_id,
+            principal_id: key.principal.id,
+            api_key_id: Some(key.id),
+            output_policies,
+        });
     }
 
     let mut content = String::new();
@@ -275,6 +373,24 @@ pub async fn chat_completions(
             StreamMsg::Done {
                 finish_reason: fr, ..
             } => {
+                let checked = match evaluate_output(
+                    &state.kernel.db,
+                    req_id,
+                    &key.app_id,
+                    key.principal.id,
+                    Some(key.id),
+                    &content,
+                )
+                .await
+                {
+                    Ok(OutputVerdict::Allow(safe)) => safe,
+                    Ok(OutputVerdict::Block(msg)) => {
+                        return openai_error(
+                            ApiError::with_message(Code::ValidationFailed, msg).field("guardrail"),
+                        );
+                    }
+                    Err(e) => return openai_error(e),
+                };
                 let finish_reason = map_finish_reason(fr);
                 return Json(json!({
                     "id": cmpl_id,
@@ -283,7 +399,7 @@ pub async fn chat_completions(
                     "model": parsed.model,
                     "choices": [{
                         "index": 0,
-                        "message": { "role": "assistant", "content": content },
+                        "message": { "role": "assistant", "content": checked },
                         "finish_reason": finish_reason,
                     }],
                     "usage": {
@@ -298,176 +414,4 @@ pub async fn chat_completions(
         }
     }
     openai_error(ApiError::new(Code::UpstreamFailed))
-}
-
-fn map_finish_reason(r: Option<&'static str>) -> &'static str {
-    match r {
-        Some("tool_use") => "tool_calls",
-        Some(other) => other,
-        None => "stop",
-    }
-}
-
-fn error_from_stream_code(code: &str) -> ApiError {
-    match code {
-        "overloaded" => ApiError::new(Code::Overloaded),
-        "unavailable" => ApiError::new(Code::Unavailable),
-        _ => ApiError::new(Code::UpstreamFailed),
-    }
-}
-
-struct StreamFold {
-    rx: mpsc::Receiver<StreamMsg>,
-    queue: VecDeque<Event>,
-    id: String,
-    model: String,
-    created: i64,
-    include_usage: bool,
-    role_sent: bool,
-    finished: bool,
-    input_tokens: i64,
-    output_tokens: i64,
-}
-
-fn chunk_event(id: &str, model: &str, created: i64, delta: serde_json::Value, finish: Option<&str>) -> Event {
-    Event::default().data(
-        json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish,
-            }]
-        })
-        .to_string(),
-    )
-}
-
-fn stream_chat_response(
-    rx: mpsc::Receiver<StreamMsg>,
-    id: String,
-    model: String,
-    created: i64,
-    include_usage: bool,
-) -> Response {
-    let init = StreamFold {
-        rx,
-        queue: VecDeque::new(),
-        id,
-        model,
-        created,
-        include_usage,
-        role_sent: false,
-        finished: false,
-        input_tokens: 0,
-        output_tokens: 0,
-    };
-    let stream = futures::stream::unfold(init, |mut st| async move {
-        loop {
-            if let Some(ev) = st.queue.pop_front() {
-                return Some((Ok::<_, Infallible>(ev), st));
-            }
-            if st.finished {
-                return None;
-            }
-            let msg = st.rx.recv().await?;
-            match msg {
-                StreamMsg::Start(_) => {}
-                StreamMsg::Delta(text) => {
-                    if !st.role_sent {
-                        st.role_sent = true;
-                        st.queue.push_back(chunk_event(
-                            &st.id,
-                            &st.model,
-                            st.created,
-                            json!({ "role": "assistant", "content": "" }),
-                            None,
-                        ));
-                    }
-                    st.queue.push_back(chunk_event(
-                        &st.id,
-                        &st.model,
-                        st.created,
-                        json!({ "content": text }),
-                        None,
-                    ));
-                }
-                StreamMsg::Usage {
-                    input_tokens,
-                    output_tokens,
-                    ..
-                } => {
-                    st.input_tokens = input_tokens.unwrap_or(0);
-                    st.output_tokens = output_tokens.unwrap_or(0);
-                }
-                StreamMsg::Done { finish_reason, .. } => {
-                    if !st.role_sent {
-                        st.role_sent = true;
-                        st.queue.push_back(chunk_event(
-                            &st.id,
-                            &st.model,
-                            st.created,
-                            json!({ "role": "assistant", "content": "" }),
-                            None,
-                        ));
-                    }
-                    st.queue.push_back(chunk_event(
-                        &st.id,
-                        &st.model,
-                        st.created,
-                        json!({}),
-                        Some(map_finish_reason(finish_reason)),
-                    ));
-                    if st.include_usage {
-                        st.queue.push_back(
-                            Event::default().data(
-                                json!({
-                                    "id": st.id,
-                                    "object": "chat.completion.chunk",
-                                    "created": st.created,
-                                    "model": st.model,
-                                    "choices": [],
-                                    "usage": {
-                                        "prompt_tokens": st.input_tokens,
-                                        "completion_tokens": st.output_tokens,
-                                        "total_tokens": st.input_tokens + st.output_tokens,
-                                    }
-                                })
-                                .to_string(),
-                            ),
-                        );
-                    }
-                    st.queue.push_back(Event::default().data("[DONE]"));
-                    st.finished = true;
-                }
-                StreamMsg::Error { code } => {
-                    st.queue.push_back(
-                        Event::default().data(
-                            json!({
-                                "error": {
-                                    "message": "Generation failed.",
-                                    "type": "upstream_error",
-                                    "param": null,
-                                    "code": code,
-                                }
-                            })
-                            .to_string(),
-                        ),
-                    );
-                    st.queue.push_back(Event::default().data("[DONE]"));
-                    st.finished = true;
-                }
-            }
-        }
-    });
-    let mut resp = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response();
-    let h = resp.headers_mut();
-    h.insert("cache-control", HeaderValue::from_static("no-store"));
-    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    resp
 }
