@@ -42,6 +42,7 @@ pub(crate) struct Oidc {
     client_secret: Option<Secret>,
     scopes: String,
     end_session_override: Option<String>,
+    groups_claim: Option<String>,
     cache: Mutex<Cache>,
 }
 
@@ -55,6 +56,8 @@ pub(crate) struct IdClaims {
     pub aud: serde_json::Value,
     pub email: Option<String>,
     pub name: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn upstream() -> ApiError {
@@ -94,12 +97,47 @@ impl Oidc {
             client_secret,
             scopes: config.oidc.scopes.join(" "),
             end_session_override: config.oidc.end_session_endpoint.clone(),
+            groups_claim: config.oidc.groups_claim.clone(),
             cache: Mutex::new(Cache::default()),
         })
     }
 
     pub fn issuer(&self) -> &str {
         &self.issuer
+    }
+
+    /// Extract valid group IDs from the configured `oidc.groups_claim`, or `None` when OIDC group
+    /// sync is disabled. When enabled, an absent, null, or non-array claim returns `Some(vec![])`
+    /// so stale OIDC memberships are revoked cleanly (fail closed).
+    pub fn extract_groups(&self, claims: &IdClaims) -> Option<Vec<String>> {
+        const MAX_OIDC_GROUPS: usize = 200;
+        let claim_name = self.groups_claim.as_deref()?;
+        let Some(val) = claims.extra.get(claim_name) else {
+            return Some(Vec::new());
+        };
+        if val.is_null() {
+            return Some(Vec::new());
+        }
+        let Some(arr) = val.as_array() else {
+            tracing::warn!(
+                claim = claim_name,
+                "OIDC groups claim is not an array; treating as empty"
+            );
+            return Some(Vec::new());
+        };
+        let mut out = Vec::new();
+        for item in arr.iter().take(1000) {
+            if out.len() >= MAX_OIDC_GROUPS {
+                break;
+            }
+            if let Some(s) = item.as_str()
+                && kernel::id::is_valid_id(s)
+                && !out.iter().any(|existing: &String| existing == s)
+            {
+                out.push(s.to_owned());
+            }
+        }
+        Some(out)
     }
 
     async fn read_json<T: DeserializeOwned>(mut resp: reqwest::Response) -> Result<T, ApiError> {
@@ -288,4 +326,65 @@ impl Oidc {
 /// RFC 6749 section 2.3.1: client credentials are form-encoded before HTTP Basic.
 fn form_encode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, json};
+
+    use super::*;
+
+    fn oidc_with_claim(groups_claim: Option<&str>) -> Oidc {
+        Oidc {
+            http: reqwest::Client::new(),
+            issuer: "https://issuer.test".into(),
+            client_id: "client".into(),
+            client_secret: None,
+            scopes: "openid".into(),
+            end_session_override: None,
+            groups_claim: groups_claim.map(str::to_owned),
+            cache: Mutex::new(Cache::default()),
+        }
+    }
+
+    fn claims_with(extra: Map<String, serde_json::Value>) -> IdClaims {
+        IdClaims {
+            sub: "alice".into(),
+            nonce: None,
+            iat: 0,
+            azp: None,
+            aud: json!("client"),
+            email: None,
+            name: None,
+            extra,
+        }
+    }
+
+    #[test]
+    fn extract_groups_filters_dedups_and_fails_closed_when_enabled() {
+        let mut extra = Map::new();
+        extra.insert(
+            "groups".into(),
+            json!(["eng-team", "eng-team", "BAD UPPER", "../escape", "data-ops", 42]),
+        );
+        let c = claims_with(extra);
+
+        assert_eq!(oidc_with_claim(None).extract_groups(&c), None);
+        assert_eq!(
+            oidc_with_claim(Some("groups")).extract_groups(&c),
+            Some(vec!["eng-team".into(), "data-ops".into()])
+        );
+        // Missing claim when sync is enabled returns empty (revokes stale OIDC rows).
+        assert_eq!(
+            oidc_with_claim(Some("roles")).extract_groups(&c),
+            Some(Vec::new())
+        );
+        // Non-array claim fails closed to empty.
+        let mut scalar = Map::new();
+        scalar.insert("groups".into(), json!("eng-team"));
+        assert_eq!(
+            oidc_with_claim(Some("groups")).extract_groups(&claims_with(scalar)),
+            Some(Vec::new())
+        );
+    }
 }

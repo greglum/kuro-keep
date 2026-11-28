@@ -121,42 +121,61 @@ pub async fn handle(
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
-        "tools/list" => match tools::list_tools(&state, &key).await {
-            Ok(list) => rpc_ok(id, json!({ "tools": list })),
-            Err(e) => rpc_err(id, api_to_rpc(e)),
-        },
-        "tools/call" => {
-            let Some(name) = req.params.get("name").and_then(|v| v.as_str()) else {
-                return rpc_err(id, RpcErr::invalid_params("params.name is required."));
-            };
-            let args = match req.params.get("arguments") {
-                None | Some(Value::Null) => Map::new(),
-                Some(Value::Object(m)) => m.clone(),
-                Some(_) => {
-                    return rpc_err(id, RpcErr::invalid_params("params.arguments must be an object."));
+        method @ ("tools/list" | "tools/call" | "prompts/list" | "prompts/get" | "resources/list"
+        | "resources/read") => {
+            match has_current_app_access(&state, key.principal.id, &key.app_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return rpc_err(
+                        id,
+                        RpcErr::forbidden("You do not have access to this application."),
+                    );
                 }
-            };
-            match tools::call_tool(&state, &ctx, &key, name, args).await {
-                Ok(res) => rpc_ok(id, res),
-                Err(e) => rpc_err(id, e),
+                Err(e) => return rpc_err(id, api_to_rpc(e)),
+            }
+            match method {
+                "tools/list" => match tools::list_tools(&state, &key).await {
+                    Ok(list) => rpc_ok(id, json!({ "tools": list })),
+                    Err(e) => rpc_err(id, api_to_rpc(e)),
+                },
+                "tools/call" => {
+                    let Some(name) = req.params.get("name").and_then(|v| v.as_str()) else {
+                        return rpc_err(id, RpcErr::invalid_params("params.name is required."));
+                    };
+                    let args = match req.params.get("arguments") {
+                        None | Some(Value::Null) => Map::new(),
+                        Some(Value::Object(m)) => m.clone(),
+                        Some(_) => {
+                            return rpc_err(
+                                id,
+                                RpcErr::invalid_params("params.arguments must be an object."),
+                            );
+                        }
+                    };
+                    match tools::call_tool(&state, &ctx, &key, name, args).await {
+                        Ok(res) => rpc_ok(id, res),
+                        Err(e) => rpc_err(id, e),
+                    }
+                }
+                "prompts/list" => match list_prompts(&state, &key.app_id).await {
+                    Ok(list) => rpc_ok(id, json!({ "prompts": list })),
+                    Err(e) => rpc_err(id, api_to_rpc(e)),
+                },
+                "prompts/get" => match get_prompt(&state, &key.app_id, &req.params).await {
+                    Ok(res) => rpc_ok(id, res),
+                    Err(e) => rpc_err(id, e),
+                },
+                "resources/list" => match list_resources(&state, &key).await {
+                    Ok(list) => rpc_ok(id, json!({ "resources": list })),
+                    Err(e) => rpc_err(id, api_to_rpc(e)),
+                },
+                "resources/read" => match read_resource(&state, &key, &req.params).await {
+                    Ok(res) => rpc_ok(id, res),
+                    Err(e) => rpc_err(id, e),
+                },
+                _ => unreachable!(),
             }
         }
-        "prompts/list" => match list_prompts(&state, &key.app_id).await {
-            Ok(list) => rpc_ok(id, json!({ "prompts": list })),
-            Err(e) => rpc_err(id, api_to_rpc(e)),
-        },
-        "prompts/get" => match get_prompt(&state, &key.app_id, &req.params).await {
-            Ok(res) => rpc_ok(id, res),
-            Err(e) => rpc_err(id, e),
-        },
-        "resources/list" => match list_resources(&state, &key).await {
-            Ok(list) => rpc_ok(id, json!({ "resources": list })),
-            Err(e) => rpc_err(id, api_to_rpc(e)),
-        },
-        "resources/read" => match read_resource(&state, &key, &req.params).await {
-            Ok(res) => rpc_ok(id, res),
-            Err(e) => rpc_err(id, e),
-        },
         _ => rpc_err(
             id,
             RpcErr {
@@ -165,6 +184,11 @@ pub async fn handle(
             },
         ),
     }
+}
+
+async fn has_current_app_access(state: &State, principal_id: uuid::Uuid, app_id: &str) -> ApiResult<bool> {
+    let mut conn = state.kernel.db.acquire().await?;
+    kernel::authz::has_app_access(&mut conn, principal_id, app_id).await
 }
 
 async fn list_prompts(state: &State, app_id: &str) -> ApiResult<Vec<Value>> {

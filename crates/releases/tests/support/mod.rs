@@ -106,6 +106,7 @@ pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> 
             client_secret: None,
             scopes: vec!["openid".into()],
             end_session_endpoint: None,
+            groups_claim: None,
         },
         dev_insecure_cookies: false,
         dev_fixture_providers: false,

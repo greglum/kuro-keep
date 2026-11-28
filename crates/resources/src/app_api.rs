@@ -247,15 +247,37 @@ pub(crate) async fn granted_resources(
     Ok(sqlx::query_as(
         "SELECT g.id, g.kind, g.display_name, g.revision, g.operations, v.config,
                 ARRAY(SELECT ac.corpus FROM app_corpus_grants ac
-                        JOIN user_corpus_grants uc
-                          ON uc.resource_id = ac.resource_id AND uc.corpus = ac.corpus AND uc.principal_id = $2
-                       WHERE ac.app_id = $1 AND ac.resource_id = g.id ORDER BY ac.corpus) AS corpora
+                       WHERE ac.app_id = $1 AND ac.resource_id = g.id
+                         AND (EXISTS (SELECT 1 FROM user_corpus_grants uc
+                                       WHERE uc.resource_id = ac.resource_id
+                                         AND uc.corpus = ac.corpus
+                                         AND uc.principal_id = $2)
+                              OR EXISTS (SELECT 1 FROM group_members gm
+                                           JOIN group_corpus_grants gc ON gc.group_id = gm.group_id
+                                          WHERE gm.principal_id = $2
+                                            AND gc.resource_id = ac.resource_id
+                                            AND gc.corpus = ac.corpus))
+                       ORDER BY ac.corpus) AS corpora
            FROM (SELECT r.id, r.kind, r.display_name, r.current_revision AS revision,
                         array_agg(ag.operation ORDER BY ag.operation) AS operations
                    FROM resources r
-                   JOIN app_resource_grants ag ON ag.resource_id = r.id AND ag.app_id = $1
-                   JOIN user_resource_grants ug ON ug.resource_id = r.id AND ug.principal_id = $2 AND ug.operation = ag.operation
+                   JOIN apps a ON a.id = $1 AND a.enabled
+                   JOIN app_resource_grants ag ON ag.resource_id = r.id AND ag.app_id = a.id
                   WHERE r.enabled
+                    AND (EXISTS (SELECT 1 FROM user_app_access ua
+                                  WHERE ua.app_id = a.id AND ua.principal_id = $2)
+                         OR EXISTS (SELECT 1 FROM group_members gm
+                                      JOIN group_app_access ga ON ga.group_id = gm.group_id
+                                     WHERE gm.principal_id = $2 AND ga.app_id = a.id))
+                    AND (EXISTS (SELECT 1 FROM user_resource_grants ug
+                                  WHERE ug.resource_id = r.id
+                                    AND ug.principal_id = $2
+                                    AND ug.operation = ag.operation)
+                         OR EXISTS (SELECT 1 FROM group_members gm
+                                      JOIN group_resource_grants gg ON gg.group_id = gm.group_id
+                                     WHERE gm.principal_id = $2
+                                       AND gg.resource_id = r.id
+                                       AND gg.operation = ag.operation))
                   GROUP BY r.id, r.kind, r.display_name, r.current_revision) g
            LEFT JOIN resource_revisions v ON v.resource_id = g.id AND v.revision = g.revision
           ORDER BY g.id",

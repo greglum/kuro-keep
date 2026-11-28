@@ -49,6 +49,7 @@ struct Grant {
     challenge: String,
     nonce: Option<String>,
     subject: String,
+    groups: Option<Vec<String>>,
     expires: Instant,
 }
 
@@ -248,6 +249,13 @@ async fn authorize(State(s): State<Shared>, Query(q): Query<HashMap<String, Stri
             challenge: challenge.to_owned(),
             nonce: get("nonce").map(str::to_owned),
             subject: subject.to_owned(),
+            groups: get("groups").map(|g| {
+                g.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }),
             expires: Instant::now() + CODE_TTL,
         },
     );
@@ -323,6 +331,9 @@ async fn token(
     });
     if let Some(nonce) = grant.nonce {
         claims["nonce"] = json!(nonce);
+    }
+    if let Some(groups) = grant.groups {
+        claims["groups"] = json!(groups);
     }
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     header.kid = Some(KID.into());

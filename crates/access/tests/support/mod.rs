@@ -72,6 +72,10 @@ async fn database() -> sqlx::PgPool {
 }
 
 pub async fn env() -> Env {
+    env_with_groups_claim(None).await
+}
+
+pub async fn env_with_groups_claim(groups_claim: Option<&str>) -> Env {
     let suffix = format!("t{:08x}", rand::random::<u32>());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let issuer = format!("http://127.0.0.1:{}", listener.local_addr().expect("addr").port());
@@ -108,6 +112,7 @@ pub async fn env() -> Env {
         issuer = "{issuer}"
         client_id = "middleware-test"
         client_secret = "file:{secret}"
+        {groups_line}
         [[origins]]
         host = "{mgmt}"
         kind = "management"
@@ -125,6 +130,9 @@ pub async fn env() -> Env {
         public_url = "http://{closed_host}"
         "#,
         secret = secret_path.display(),
+        groups_line = groups_claim
+            .map(|c| format!("groups_claim = \"{c}\""))
+            .unwrap_or_default(),
     );
     let config: Config = toml::from_str(&toml).expect("config");
     config.validate().expect("valid config");

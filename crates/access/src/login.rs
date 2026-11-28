@@ -247,9 +247,13 @@ async fn callback_inner(
         Err(e) if e.code == Code::Unauthenticated => return Err(refuse("token_rejected")),
         Err(e) => return Err(e),
     };
-    let display = claims.name.or(claims.email);
+    let display = claims.name.as_deref().or(claims.email.as_deref());
+    let synced_groups = st.oidc.extract_groups(&claims);
     let mut tx = st.kernel.db.begin().await?;
-    let principal = upsert_login(&mut tx, config, st.oidc.issuer(), &claims.sub, display.as_deref()).await?;
+    let principal = upsert_login(&mut tx, config, st.oidc.issuer(), &claims.sub, display).await?;
+    if let Some(groups) = synced_groups {
+        sync_oidc_groups(&mut tx, principal, ctx.id, &groups).await?;
+    }
     let kind = SessionKind::from(ctx.origin.kind);
     if let Some(app) = ctx.app_id() {
         let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM apps WHERE id = $1 AND enabled)")
@@ -296,6 +300,55 @@ async fn callback_inner(
         host_cookie(config, config.cookie_name(LOGIN_COOKIE), "", 0),
     );
     Ok(response)
+}
+
+/// Reconcile a principal's `source = 'oidc'` group memberships against pre-created `groups`.
+/// Manual memberships (`source = 'manual'`) are never removed or overwritten, unknown claim values
+/// never create groups, and operator/publisher flags are never touched.
+async fn sync_oidc_groups(
+    tx: &mut sqlx::PgConnection,
+    principal: uuid::Uuid,
+    request_id: uuid::Uuid,
+    claimed_ids: &[String],
+) -> ApiResult<()> {
+    let removed: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM group_members
+          WHERE principal_id = $1
+            AND source = 'oidc'
+            AND NOT (group_id = ANY($2))
+          RETURNING group_id",
+    )
+    .bind(principal)
+    .bind(claimed_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let added: Vec<String> = sqlx::query_scalar(
+        "INSERT INTO group_members (group_id, principal_id, source)
+         SELECT g.id, $1, 'oidc'
+           FROM groups g
+          WHERE g.id = ANY($2)
+         ON CONFLICT (group_id, principal_id) DO NOTHING
+         RETURNING group_id",
+    )
+    .bind(principal)
+    .bind(claimed_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !removed.is_empty() || !added.is_empty() {
+        let target = principal.to_string();
+        audit::record(
+            &mut *tx,
+            Event::success(
+                principal,
+                request_id,
+                "group_sync.oidc",
+                ("principal", &target),
+                json!({ "added": added, "removed": removed }),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Revoke the current session, clear the cookie and answer `{redirect}`: the issuer's

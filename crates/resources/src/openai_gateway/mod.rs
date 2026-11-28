@@ -102,11 +102,17 @@ pub async fn models(AxState(state): AxState<State>, _ctx: RequestCtx, key: ApiKe
            FROM resources r
            JOIN resource_revisions rv ON rv.resource_id = r.id AND rv.revision = r.current_revision
            JOIN apps a ON a.id = $2 AND a.enabled
-           JOIN user_app_access ua ON ua.app_id = a.id AND ua.principal_id = $1
            JOIN app_resource_grants ag ON ag.app_id = a.id AND ag.resource_id = r.id
-           JOIN user_resource_grants ug ON ug.principal_id = $1 AND ug.resource_id = r.id
-                AND ug.operation = ag.operation
           WHERE r.enabled AND r.kind = 'model' AND ag.operation = ANY($3)
+            AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.app_id = a.id AND ua.principal_id = $1)
+                 OR EXISTS (SELECT 1 FROM group_members gm
+                              JOIN group_app_access ga ON ga.group_id = gm.group_id
+                             WHERE gm.principal_id = $1 AND ga.app_id = a.id))
+            AND (EXISTS (SELECT 1 FROM user_resource_grants ug
+                          WHERE ug.principal_id = $1 AND ug.resource_id = r.id AND ug.operation = ag.operation)
+                 OR EXISTS (SELECT 1 FROM group_members gm
+                              JOIN group_resource_grants gg ON gg.group_id = gm.group_id
+                             WHERE gm.principal_id = $1 AND gg.resource_id = r.id AND gg.operation = ag.operation))
           ORDER BY r.id",
     )
     .bind(key.principal.id)

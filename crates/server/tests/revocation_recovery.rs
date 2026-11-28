@@ -1,0 +1,307 @@
+//! Recovery revocation SQL (`deploy/host/revocations-{read,apply}.sql`) integration tests:
+//! 1. Post-2018 live & restored DB: deleted groups, revoked group grants, and OIDC-vs-manual
+//!    membership source drift cannot be resurrected by a backup restore.
+//! 2. Post-2018 live DB + pre-2018 restored backup (lacking group tables): recovery succeeds
+//!    cleanly and removes revoked direct grants before startup migrations run.
+
+use sqlx::{migrate::Migrator, postgres::PgPoolOptions, types::Uuid};
+
+const READ_SQL: &str = include_str!("../../../deploy/host/revocations-read.sql");
+const APPLY_SQL: &str = include_str!("../../../deploy/host/revocations-apply.sql");
+
+async fn apply_live_and_revocations(conn: &mut sqlx::PgConnection, live_inserts: &[String]) {
+    sqlx::query("CREATE TEMP TABLE live (t text NOT NULL, k text NOT NULL)")
+        .execute(&mut *conn)
+        .await
+        .expect("temp live");
+    for stmt in live_inserts {
+        sqlx::query(sqlx::AssertSqlSafe(stmt.as_str()))
+            .execute(&mut *conn)
+            .await
+            .expect("insert live");
+    }
+    sqlx::raw_sql(APPLY_SQL)
+        .execute(&mut *conn)
+        .await
+        .expect("revocations-apply.sql");
+    // Re-invoking the temp function confirms both idempotency and the summary line format.
+    let summary: String = sqlx::query_scalar("SELECT pg_temp.apply_revocations()")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("summary");
+    assert!(
+        summary.contains("revocations applied: 0 grant(s) removed"),
+        "{summary}"
+    );
+}
+
+#[tokio::test]
+async fn recovery_revocation_sql_reconciles_deleted_groups_grants_and_membership_sources() {
+    let base = std::env::var("MW_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_revocation_recovery".into());
+    let url = format!("{base}_post2018");
+    kernel::test_db::create_database(&url, true).await;
+    let db = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("post-2018 db");
+    kernel::MIGRATOR.run(&db).await.expect("migrations");
+
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO principals (id, issuer, subject, is_operator) VALUES ($1, 'http://localhost:9090', $2, false)")
+        .bind(user_id)
+        .bind(format!("sub-{user_id}"))
+        .execute(&db)
+        .await
+        .expect("principal");
+    let app_id = "rec-app";
+    let model_id = "rec-model";
+    sqlx::query("INSERT INTO apps (id, display_name, enabled) VALUES ($1, $1, true)")
+        .bind(app_id)
+        .execute(&db)
+        .await
+        .expect("app");
+    sqlx::query("INSERT INTO resources (id, kind, display_name, enabled, current_revision) VALUES ($1, 'model', $1, true, 1)")
+        .bind(model_id)
+        .execute(&db)
+        .await
+        .expect("resource");
+
+    let g_keep = "keep-group";
+    let g_drop = "drop-group";
+    for g in [g_keep, g_drop] {
+        sqlx::query("INSERT INTO groups (id, display_name) VALUES ($1, $1)")
+            .bind(g)
+            .execute(&db)
+            .await
+            .expect("group");
+    }
+    // Live snapshot: g_keep has an 'oidc' membership, while g_drop will be deleted after backup.
+    sqlx::query("INSERT INTO group_members (group_id, principal_id, source) VALUES ($1, $2, 'oidc')")
+        .bind(g_keep)
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .expect("live oidc member");
+
+    let inserts: Vec<String> = sqlx::query_scalar(READ_SQL)
+        .fetch_all(&db)
+        .await
+        .expect("revocations-read.sql");
+
+    // Mutate DB to resemble an older restored backup: g_keep has a 'manual' membership (must NOT
+    // outlive live 'oidc'), g_keep has a revoked group_app, and g_drop still has grants/members.
+    sqlx::query("UPDATE group_members SET source = 'manual' WHERE group_id = $1 AND principal_id = $2")
+        .bind(g_keep)
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .expect("downgrade sim");
+    sqlx::query("INSERT INTO group_app_access (group_id, app_id) VALUES ($1, $2)")
+        .bind(g_keep)
+        .bind(app_id)
+        .execute(&db)
+        .await
+        .expect("stale group_app");
+    sqlx::query("INSERT INTO group_members (group_id, principal_id, source) VALUES ($1, $2, 'manual')")
+        .bind(g_drop)
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .expect("stale member");
+    sqlx::query("INSERT INTO group_resource_grants (group_id, resource_id, operation) VALUES ($1, $2, 'model.generate')")
+        .bind(g_drop)
+        .bind(model_id)
+        .execute(&db)
+        .await
+        .expect("stale group_resource");
+    sqlx::query("INSERT INTO group_corpus_grants (group_id, resource_id, corpus) VALUES ($1, $2, 'kb')")
+        .bind(g_drop)
+        .bind(model_id)
+        .execute(&db)
+        .await
+        .expect("stale group_corpus");
+
+    // Simulate g_drop deleted after the backup snapshot.
+    let live_inserts: Vec<String> = inserts.into_iter().filter(|s| !s.contains(g_drop)).collect();
+
+    let mut conn = db.acquire().await.expect("conn");
+    apply_live_and_revocations(&mut conn, &live_inserts).await;
+
+    let manual_survived: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_members WHERE group_id = $1 AND principal_id = $2)",
+    )
+    .bind(g_keep)
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("check manual");
+    assert!(
+        !manual_survived,
+        "restored manual row must not outlive live oidc row"
+    );
+
+    let drop_survived: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM groups WHERE id = $1)")
+        .bind(g_drop)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("check drop");
+    assert!(!drop_survived, "deleted group must not survive restore");
+
+    let stale_app_grant: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_app_access WHERE group_id = $1 AND app_id = $2)",
+    )
+    .bind(g_keep)
+    .bind(app_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("check app grant");
+    assert!(
+        !stale_app_grant,
+        "revoked group_app grant must not survive restore"
+    );
+}
+
+#[tokio::test]
+async fn recovery_revocation_sql_handles_pre_2018_backup_against_current_live_db() {
+    let base = std::env::var("MW_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_revocation_recovery".into());
+    let live_url = format!("{base}_live_cur");
+    let restore_url = format!("{base}_restore_pre2018");
+    kernel::test_db::create_database(&live_url, true).await;
+    kernel::test_db::create_database(&restore_url, true).await;
+
+    let live_db = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&live_url)
+        .await
+        .expect("live db");
+    kernel::MIGRATOR.run(&live_db).await.expect("live migrations");
+
+    // Restored backup only has migrations strictly before 2018_groups (no group tables).
+    let restore_db = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&restore_url)
+        .await
+        .expect("restore db");
+    let pre_2018 = Migrator::with_migrations(
+        kernel::MIGRATOR
+            .migrations
+            .iter()
+            .filter(|m| m.version < 2018)
+            .cloned()
+            .collect(),
+    );
+    pre_2018.run(&restore_db).await.expect("pre-2018 migrations");
+
+    let has_groups: Option<String> = sqlx::query_scalar("SELECT to_regclass('groups')::text")
+        .fetch_one(&restore_db)
+        .await
+        .expect("regclass");
+    assert!(has_groups.is_none(), "pre-2018 backup must not have groups table");
+
+    let user_keep = Uuid::new_v4();
+    let user_revoked = Uuid::new_v4();
+    let app_id = "legacy-app";
+    let model_id = "legacy-model";
+    for db in [&live_db, &restore_db] {
+        for u in [user_keep, user_revoked] {
+            sqlx::query("INSERT INTO principals (id, issuer, subject, is_operator) VALUES ($1, 'http://localhost:9090', $2, false)")
+                .bind(u)
+                .bind(format!("sub-{u}"))
+                .execute(db)
+                .await
+                .expect("principal");
+        }
+        sqlx::query("INSERT INTO apps (id, display_name, enabled) VALUES ($1, $1, true)")
+            .bind(app_id)
+            .execute(db)
+            .await
+            .expect("app");
+        sqlx::query("INSERT INTO resources (id, kind, display_name, enabled, current_revision) VALUES ($1, 'model', $1, true, 1)")
+            .bind(model_id)
+            .execute(db)
+            .await
+            .expect("resource");
+    }
+
+    // Live DB has a current group plus ONLY user_keep's direct grants (user_revoked was revoked).
+    sqlx::query("INSERT INTO groups (id, display_name) VALUES ('live-team', 'Live Team')")
+        .execute(&live_db)
+        .await
+        .expect("live group");
+    sqlx::query("INSERT INTO user_app_access (principal_id, app_id) VALUES ($1, $2)")
+        .bind(user_keep)
+        .bind(app_id)
+        .execute(&live_db)
+        .await
+        .expect("live keep app");
+    sqlx::query("INSERT INTO user_resource_grants (principal_id, resource_id, operation) VALUES ($1, $2, 'model.generate')")
+        .bind(user_keep)
+        .bind(model_id)
+        .execute(&live_db)
+        .await
+        .expect("live keep res");
+
+    // Pre-2018 backup still has BOTH users' direct grants.
+    for u in [user_keep, user_revoked] {
+        sqlx::query("INSERT INTO user_app_access (principal_id, app_id) VALUES ($1, $2)")
+            .bind(u)
+            .bind(app_id)
+            .execute(&restore_db)
+            .await
+            .expect("restore app");
+        sqlx::query("INSERT INTO user_resource_grants (principal_id, resource_id, operation) VALUES ($1, $2, 'model.generate')")
+            .bind(u)
+            .bind(model_id)
+            .execute(&restore_db)
+            .await
+            .expect("restore res");
+    }
+
+    // Read live state (including live group rows) and apply to the pre-2018 restored DB.
+    let live_inserts: Vec<String> = sqlx::query_scalar(READ_SQL)
+        .fetch_all(&live_db)
+        .await
+        .expect("revocations-read.sql");
+    assert!(
+        live_inserts.iter().any(|s| s.contains("live-team")),
+        "live snapshot should include group rows"
+    );
+
+    let mut conn = restore_db.acquire().await.expect("restore conn");
+    apply_live_and_revocations(&mut conn, &live_inserts).await;
+
+    let revoked_app_survived: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_app_access WHERE principal_id = $1 AND app_id = $2)",
+    )
+    .bind(user_revoked)
+    .bind(app_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("check revoked app");
+    let revoked_res_survived: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_resource_grants WHERE principal_id = $1 AND resource_id = $2)",
+    )
+    .bind(user_revoked)
+    .bind(model_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("check revoked res");
+    let kept_app_survived: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_app_access WHERE principal_id = $1 AND app_id = $2)",
+    )
+    .bind(user_keep)
+    .bind(app_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("check kept app");
+
+    assert!(!revoked_app_survived, "revoked direct app grant must be removed");
+    assert!(
+        !revoked_res_survived,
+        "revoked direct resource grant must be removed"
+    );
+    assert!(kept_app_survived, "active direct app grant must survive");
+}

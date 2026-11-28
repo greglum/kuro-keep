@@ -85,10 +85,17 @@ pub async fn authorize(
         SELECT r.current_revision, a.active_release
           FROM resources r
           JOIN apps a ON a.id = $2 AND a.enabled
-          JOIN user_app_access ua ON ua.app_id = a.id AND ua.principal_id = $1
           JOIN app_resource_grants ag ON ag.app_id = a.id AND ag.resource_id = r.id AND ag.operation = $4
-          JOIN user_resource_grants ug ON ug.principal_id = $1 AND ug.resource_id = r.id AND ug.operation = $4
          WHERE r.id = $3 AND r.enabled AND r.kind = $5
+           AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.app_id = a.id AND ua.principal_id = $1)
+                OR EXISTS (SELECT 1 FROM group_members gm
+                             JOIN group_app_access ga ON ga.group_id = gm.group_id
+                            WHERE gm.principal_id = $1 AND ga.app_id = a.id))
+           AND (EXISTS (SELECT 1 FROM user_resource_grants ug
+                         WHERE ug.principal_id = $1 AND ug.resource_id = r.id AND ug.operation = $4)
+                OR EXISTS (SELECT 1 FROM group_members gm
+                             JOIN group_resource_grants gg ON gg.group_id = gm.group_id
+                            WHERE gm.principal_id = $1 AND gg.resource_id = r.id AND gg.operation = $4))
         "#,
     )
     .bind(principal_id)
@@ -124,11 +131,17 @@ async fn missing_grant(
     let row: Option<(bool, bool, bool)> = sqlx::query_as(
         r#"
         SELECT EXISTS (SELECT 1 FROM app_resource_grants WHERE app_id = $2 AND resource_id = $3 AND operation = $4),
-               EXISTS (SELECT 1 FROM user_resource_grants WHERE principal_id = $1 AND resource_id = $3 AND operation = $4),
+               (EXISTS (SELECT 1 FROM user_resource_grants WHERE principal_id = $1 AND resource_id = $3 AND operation = $4)
+                OR EXISTS (SELECT 1 FROM group_members gm
+                             JOIN group_resource_grants gg ON gg.group_id = gm.group_id
+                            WHERE gm.principal_id = $1 AND gg.resource_id = $3 AND gg.operation = $4)),
                EXISTS (SELECT 1 FROM resources WHERE id = $3 AND enabled AND kind = $5)
           FROM apps a
-          JOIN user_app_access ua ON ua.app_id = a.id AND ua.principal_id = $1
          WHERE a.id = $2 AND a.enabled
+           AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.app_id = a.id AND ua.principal_id = $1)
+                OR EXISTS (SELECT 1 FROM group_members gm
+                             JOIN group_app_access ga ON ga.group_id = gm.group_id
+                            WHERE gm.principal_id = $1 AND ga.app_id = a.id))
            AND EXISTS (SELECT 1 FROM app_resource_grants WHERE app_id = $2 AND resource_id = $3)
         "#,
     )
@@ -162,8 +175,14 @@ pub async fn has_app_access(
     app_id: &str,
 ) -> Result<bool, ApiError> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM user_app_access ua JOIN apps a ON a.id = ua.app_id AND a.enabled
-          WHERE ua.principal_id = $1 AND ua.app_id = $2)",
+        "SELECT EXISTS (
+             SELECT 1 FROM apps a
+              WHERE a.id = $2 AND a.enabled
+                AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.principal_id = $1 AND ua.app_id = a.id)
+                     OR EXISTS (SELECT 1 FROM group_members gm
+                                  JOIN group_app_access ga ON ga.group_id = gm.group_id
+                                 WHERE gm.principal_id = $1 AND ga.app_id = a.id))
+         )",
     )
     .bind(principal_id)
     .bind(app_id)

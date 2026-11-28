@@ -88,6 +88,11 @@ pub struct OidcConfig {
     pub scopes: Vec<String>,
     /// Optional RP-initiated logout endpoint; when set it overrides the discovered one.
     pub end_session_endpoint: Option<String>,
+    /// Optional ID-token claim holding an array of pre-created group IDs to sync on sign-in.
+    /// Synced memberships are tagged `source = 'oidc'`; unknown claims are ignored and never
+    /// create groups or grant operator privileges.
+    #[serde(default)]
+    pub groups_claim: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -275,6 +280,20 @@ impl Config {
         let local_issuer = self.dev_insecure_cookies && self.oidc.issuer.starts_with("http://");
         if !self.oidc.issuer.starts_with("https://") && !local_issuer {
             return invalid("oidc.issuer must be https".into());
+        }
+        if let Some(claim) = &self.oidc.groups_claim {
+            const RESERVED_OIDC_CLAIMS: &[&str] = &[
+                "sub", "iss", "aud", "exp", "iat", "nbf", "jti", "nonce", "azp", "email", "name",
+            ];
+            let valid = (1..=64).contains(&claim.len())
+                && claim.bytes().all(|b| b.is_ascii_graphic())
+                && !RESERVED_OIDC_CLAIMS.contains(&claim.as_str());
+            if !valid {
+                return invalid(
+                    "oidc.groups_claim must be 1-64 printable ASCII characters without spaces and not a reserved OIDC claim"
+                        .into(),
+                );
+            }
         }
         let l = &self.limits;
         let positive = [

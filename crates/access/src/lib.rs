@@ -4,6 +4,7 @@
 mod admin_apps;
 mod admin_audit;
 mod admin_grants;
+mod admin_groups;
 mod api_key_auth;
 mod api_keys;
 mod login;
@@ -17,7 +18,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
 };
 use kernel::Kernel;
 
@@ -76,6 +77,22 @@ pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
             get(admin_apps::list).post(admin_apps::create),
         )
         .route("/api/v1/admin/apps/{app}", patch(admin_apps::update))
+        .route(
+            "/api/v1/admin/groups",
+            get(admin_groups::list).post(admin_groups::create),
+        )
+        .route(
+            "/api/v1/admin/groups/{id}",
+            patch(admin_groups::update).delete(admin_groups::remove),
+        )
+        .route(
+            "/api/v1/admin/groups/{id}/members",
+            get(admin_groups::list_members).post(admin_groups::add_member),
+        )
+        .route(
+            "/api/v1/admin/groups/{id}/members/{principal_id}",
+            delete(admin_groups::remove_member),
+        )
         .route(
             "/api/v1/admin/grants",
             get(admin_grants::list)

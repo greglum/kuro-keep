@@ -18,6 +18,8 @@ jobs:
     name: Rust fmt, clippy, and tests
     runs-on: ubuntu-latest
     steps:
+      - name: Free runner disk space for Rust test targets
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:

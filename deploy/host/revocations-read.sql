@@ -17,6 +17,19 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   UNION ALL SELECT 'document_grants',
          jsonb_build_object('p', principal_id, 'r', resource_id, 'c', corpus, 'd', document_id)::text
     FROM document_grants
+  UNION ALL SELECT 'groups', id FROM groups
+  UNION ALL SELECT 'group_members',
+         jsonb_build_object('g', group_id, 'p', principal_id, 's', source)::text
+    FROM group_members
+  UNION ALL SELECT 'group_app_access',
+         jsonb_build_object('g', group_id, 'a', app_id)::text
+    FROM group_app_access
+  UNION ALL SELECT 'group_resource_grants',
+         jsonb_build_object('g', group_id, 'r', resource_id, 'o', operation)::text
+    FROM group_resource_grants
+  UNION ALL SELECT 'group_corpus_grants',
+         jsonb_build_object('g', group_id, 'r', resource_id, 'c', corpus)::text
+    FROM group_corpus_grants
   UNION ALL SELECT 'principals.off', id::text FROM principals WHERE NOT is_operator
   UNION ALL SELECT 'apps.off', id FROM apps WHERE NOT enabled
   UNION ALL SELECT 'resources.off', id FROM resources WHERE NOT enabled

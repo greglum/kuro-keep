@@ -155,15 +155,39 @@ export interface Principal {
   last_login_at?: string | null;
 }
 
-export type GrantType = 'user_app' | 'app_resource' | 'user_resource' | 'publisher';
+export type GrantType =
+  | 'user_app'
+  | 'group_app'
+  | 'app_resource'
+  | 'user_resource'
+  | 'group_resource'
+  | 'publisher';
 
 export interface Grant {
   type: GrantType;
   principal_id?: string;
+  group_id?: string;
   app_id?: string;
   resource_id?: string;
   operation?: Operation;
   granted_at?: string;
+}
+
+export interface Group {
+  id: string;
+  display_name: string;
+  member_count?: number;
+  created_at?: string;
+}
+
+export interface GroupMember {
+  group_id: string;
+  principal_id: string;
+  issuer: string;
+  subject: string;
+  display_name?: string | null;
+  source: 'manual' | 'oidc';
+  added_at: string;
 }
 
 export interface ApiKey {

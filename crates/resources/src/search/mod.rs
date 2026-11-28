@@ -309,7 +309,10 @@ async fn search(
     };
     let granted: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM app_corpus_grants WHERE app_id = $1 AND resource_id = $3 AND corpus = $4)
-            AND EXISTS (SELECT 1 FROM user_corpus_grants WHERE principal_id = $2 AND resource_id = $3 AND corpus = $4)",
+            AND (EXISTS (SELECT 1 FROM user_corpus_grants WHERE principal_id = $2 AND resource_id = $3 AND corpus = $4)
+                 OR EXISTS (SELECT 1 FROM group_members gm
+                              JOIN group_corpus_grants gc ON gc.group_id = gm.group_id
+                             WHERE gm.principal_id = $2 AND gc.resource_id = $3 AND gc.corpus = $4))",
     )
     .bind(ask.app)
     .bind(ask.principal)

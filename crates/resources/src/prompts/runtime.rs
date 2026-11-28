@@ -136,6 +136,11 @@ pub struct RenderBody {
 
 #[utoipa::path(get, path = "/_mw/api/v1/prompts", tag = "prompts", responses((status = 200, description = "Enabled prompts accessible to the current app", body = serde_json::Value), (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody)))]
 pub async fn list_app(AxState(state): AxState<State>, app: AppSession) -> ApiResult<Json<Value>> {
+    let mut conn = state.kernel.db.acquire().await?;
+    if !kernel::authz::has_app_access(&mut conn, app.session.principal.id, &app.app_id).await? {
+        return Err(ApiError::new(Code::Forbidden));
+    }
+    drop(conn);
     let items = list_enabled_prompts(&state.kernel.db, &app.app_id, Some(200)).await?;
     Ok(Json(json!({ "items": items })))
 }
@@ -147,6 +152,11 @@ pub async fn render_app(
     PathArgs(id): PathArgs<String>,
     Body(b): Body<RenderBody>,
 ) -> ApiResult<Json<RenderedPrompt>> {
+    let mut conn = state.kernel.db.acquire().await?;
+    if !kernel::authz::has_app_access(&mut conn, app.session.principal.id, &app.app_id).await? {
+        return Err(ApiError::new(Code::Forbidden));
+    }
+    drop(conn);
     let max_chars = state.kernel.config.limits.model_max_input_chars;
     let rendered = load_and_render(
         &state.kernel.db,

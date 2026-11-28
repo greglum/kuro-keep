@@ -16,11 +16,12 @@ import { Dialog } from '../components/Dialog.tsx';
 import type { Options } from './GrantForm.tsx';
 
 interface CorpusRow {
-  type: 'app' | 'user' | 'document';
+  type: 'app' | 'user' | 'group' | 'document';
   resource: string;
   corpus: string;
   app?: string;
   principal?: string;
+  group?: string;
   document?: string;
   granted_at?: string;
 }
@@ -28,14 +29,14 @@ interface CorpusRow {
 interface Row {
   key: string;
   who: string;
-  whoIsApp: boolean;
+  whoTag?: 'app' | 'group';
   can: string;
   at: string | undefined;
   path: string;
   body: Record<string, unknown>;
 }
 
-const TYPES: GrantType[] = ['user_app', 'app_resource', 'user_resource', 'publisher'];
+const TYPES: GrantType[] = ['user_app', 'group_app', 'app_resource', 'user_resource', 'group_resource', 'publisher'];
 
 export function GrantList({ options, version }: { options: Options; version: number }) {
   const [list, reload] = useLoad('grant-list', async (signal) => {
@@ -80,19 +81,20 @@ export function GrantList({ options, version }: { options: Options; version: num
   const rows = (data: { grants: Grant[]; corpus: CorpusRow[] }): Row[] => [
     ...data.grants.map((g, i): Row => {
       const body: Record<string, unknown> = { type: g.type };
-      for (const f of ['principal_id', 'app_id', 'resource_id', 'operation'] as const) if (g[f]) body[f] = g[f];
+      for (const f of ['principal_id', 'group_id', 'app_id', 'resource_id', 'operation'] as const) if (g[f]) body[f] = g[f];
       const onRes = `${g.operation ?? ''} on ${resName(g.resource_id)}`;
       const can =
-        g.type === 'user_app'
+        g.type === 'user_app' || g.type === 'group_app'
           ? `open ${appName(g.app_id)}`
           : g.type === 'publisher'
             ? `publish ${appName(g.app_id)}`
             : `call ${onRes}`;
       const isApp = g.type === 'app_resource';
+      const isGroup = g.type === 'group_app' || g.type === 'group_resource';
       return {
         key: `g${i}`,
-        who: isApp ? appName(g.app_id) : person(g.principal_id),
-        whoIsApp: isApp,
+        who: isApp ? appName(g.app_id) : isGroup ? (g.group_id ?? '') : person(g.principal_id),
+        ...(isApp ? { whoTag: 'app' as const } : isGroup ? { whoTag: 'group' as const } : {}),
         can,
         at: g.granted_at,
         path: '/admin/grants',
@@ -103,13 +105,14 @@ export function GrantList({ options, version }: { options: Options; version: num
       const body: Record<string, unknown> = { type: c.type, resource: c.resource, corpus: c.corpus };
       if (c.app) body['app'] = c.app;
       if (c.principal) body['principal'] = c.principal;
+      if (c.group) body['group'] = c.group;
       if (c.document) body['document'] = c.document;
       const can =
         c.type === 'document' ? `see document ${c.document} in ${c.corpus}` : `search ${c.corpus} in ${resName(c.resource)}`;
       return {
         key: `c${i}`,
-        who: c.app ? appName(c.app) : person(c.principal),
-        whoIsApp: c.type === 'app',
+        who: c.app ? appName(c.app) : c.group ? c.group : person(c.principal),
+        ...(c.type === 'app' ? { whoTag: 'app' as const } : c.type === 'group' ? { whoTag: 'group' as const } : {}),
         can,
         at: c.granted_at,
         path: '/admin/corpus-grants',
@@ -147,7 +150,7 @@ export function GrantList({ options, version }: { options: Options; version: num
                       cell: (r) => (
                         <>
                           {r.who}
-                          {r.whoIsApp && <span class="dim"> (app)</span>}
+                          {r.whoTag && <span class="dim"> ({r.whoTag})</span>}
                         </>
                       ),
                     },

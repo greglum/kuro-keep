@@ -22,6 +22,7 @@ pub(crate) struct GrantSpec {
     #[serde(rename = "type")]
     kind: String,
     principal_id: Option<Uuid>,
+    group_id: Option<String>,
     app_id: Option<String>,
     resource_id: Option<String>,
     operation: Option<String>,
@@ -30,9 +31,11 @@ pub(crate) struct GrantSpec {
 /// A grant with exactly the fields its type uses.
 enum Grant {
     UserApp(Uuid, String),
+    GroupApp(String, String),
     Publisher(Uuid, String),
     AppResource(String, String, Operation),
     UserResource(Uuid, String, Operation),
+    GroupResource(String, String, Operation),
 }
 
 impl Grant {
@@ -61,8 +64,8 @@ impl Grant {
         Ok(match s.kind.as_str() {
             "user_app" | "publisher" => {
                 unused(
-                    s.resource_id.is_some() || s.operation.is_some(),
-                    "resource_id/operation",
+                    s.group_id.is_some() || s.resource_id.is_some() || s.operation.is_some(),
+                    "group_id/resource_id/operation",
                 )?;
                 let (p, a) = (principal()?, id(&s.app_id, "app_id")?);
                 if s.kind == "user_app" {
@@ -71,8 +74,18 @@ impl Grant {
                     Self::Publisher(p, a)
                 }
             }
+            "group_app" => {
+                unused(
+                    s.principal_id.is_some() || s.resource_id.is_some() || s.operation.is_some(),
+                    "principal_id/resource_id/operation",
+                )?;
+                Self::GroupApp(id(&s.group_id, "group_id")?, id(&s.app_id, "app_id")?)
+            }
             "app_resource" => {
-                unused(s.principal_id.is_some(), "principal_id")?;
+                unused(
+                    s.principal_id.is_some() || s.group_id.is_some(),
+                    "principal_id/group_id",
+                )?;
                 Self::AppResource(
                     id(&s.app_id, "app_id")?,
                     id(&s.resource_id, "resource_id")?,
@@ -80,25 +93,45 @@ impl Grant {
                 )
             }
             "user_resource" => {
-                unused(s.app_id.is_some(), "app_id")?;
+                unused(s.app_id.is_some() || s.group_id.is_some(), "app_id/group_id")?;
                 Self::UserResource(principal()?, id(&s.resource_id, "resource_id")?, op()?)
             }
-            _ => return Err("type must be user_app, app_resource, user_resource or publisher".into()),
+            "group_resource" => {
+                unused(
+                    s.principal_id.is_some() || s.app_id.is_some(),
+                    "principal_id/app_id",
+                )?;
+                Self::GroupResource(
+                    id(&s.group_id, "group_id")?,
+                    id(&s.resource_id, "resource_id")?,
+                    op()?,
+                )
+            }
+            _ => {
+                return Err(
+                    "type must be user_app, group_app, app_resource, user_resource, group_resource or publisher"
+                        .into(),
+                );
+            }
         })
     }
 
     fn type_name(&self) -> &'static str {
         match self {
             Self::UserApp(..) => "user_app",
+            Self::GroupApp(..) => "group_app",
             Self::Publisher(..) => "publisher",
             Self::AppResource(..) => "app_resource",
             Self::UserResource(..) => "user_resource",
+            Self::GroupResource(..) => "group_resource",
         }
     }
 
     fn resource(&self) -> Option<(&str, Operation)> {
         match self {
-            Self::AppResource(_, r, o) | Self::UserResource(_, r, o) => Some((r, *o)),
+            Self::AppResource(_, r, o) | Self::UserResource(_, r, o) | Self::GroupResource(_, r, o) => {
+                Some((r, *o))
+            }
             _ => None,
         }
     }
@@ -106,9 +139,13 @@ impl Grant {
     fn describe(&self) -> Value {
         match self {
             Self::UserApp(p, a) | Self::Publisher(p, a) => json!({ "principal_id": p, "app_id": a }),
+            Self::GroupApp(g, a) => json!({ "group_id": g, "app_id": a }),
             Self::AppResource(a, r, o) => json!({ "app_id": a, "resource_id": r, "operation": o.as_str() }),
             Self::UserResource(p, r, o) => {
                 json!({ "principal_id": p, "resource_id": r, "operation": o.as_str() })
+            }
+            Self::GroupResource(g, r, o) => {
+                json!({ "group_id": g, "resource_id": r, "operation": o.as_str() })
             }
         }
     }
@@ -125,6 +162,10 @@ impl Grant {
             (Self::UserApp(..), false) => {
                 "DELETE FROM user_app_access WHERE principal_id = $1 AND app_id = $2"
             }
+            (Self::GroupApp(..), true) => {
+                "INSERT INTO group_app_access (group_id, app_id, granted_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
+            }
+            (Self::GroupApp(..), false) => "DELETE FROM group_app_access WHERE group_id = $1 AND app_id = $2",
             (Self::Publisher(..), true) => {
                 "INSERT INTO app_publishers (principal_id, app_id, granted_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
             }
@@ -143,12 +184,20 @@ impl Grant {
             (Self::UserResource(..), false) => {
                 "DELETE FROM user_resource_grants WHERE principal_id = $1 AND resource_id = $2 AND operation = $3"
             }
+            (Self::GroupResource(..), true) => {
+                "INSERT INTO group_resource_grants (group_id, resource_id, operation, granted_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING"
+            }
+            (Self::GroupResource(..), false) => {
+                "DELETE FROM group_resource_grants WHERE group_id = $1 AND resource_id = $2 AND operation = $3"
+            }
         };
         let q = sqlx::query(sql);
         let q = match self {
             Self::UserApp(p, a) | Self::Publisher(p, a) => q.bind(*p).bind(a.as_str()),
+            Self::GroupApp(g, a) => q.bind(g.as_str()).bind(a.as_str()),
             Self::AppResource(a, r, o) => q.bind(a.as_str()).bind(r.as_str()).bind(o.as_str()),
             Self::UserResource(p, r, o) => q.bind(*p).bind(r.as_str()).bind(o.as_str()),
+            Self::GroupResource(g, r, o) => q.bind(g.as_str()).bind(r.as_str()).bind(o.as_str()),
         };
         if insert { q.bind(actor) } else { q }
     }
@@ -206,7 +255,7 @@ async fn change(
             refused(grant.type_name(), "not_found").await;
             return Err(ApiError::with_message(
                 Code::NotFound,
-                "Principal, app or resource not found.",
+                "Principal, group, app or resource not found.",
             ));
         }
         Err(e) => return Err(e.into()),
@@ -254,6 +303,7 @@ pub(crate) struct ListQuery {
     #[serde(rename = "type")]
     kind: String,
     principal_id: Option<Uuid>,
+    group_id: Option<String>,
     app_id: Option<String>,
     resource_id: Option<String>,
     limit: Option<i64>,
@@ -267,12 +317,21 @@ pub(crate) async fn list(
     Params(q): Params<ListQuery>,
 ) -> ApiResult<Json<Value>> {
     // The order is grant time, then the primary key, as each table's `<table>_granted` index has it.
-    let (table, key, has_principal, has_app, has_resource) = match q.kind.as_str() {
-        "user_app" => ("user_app_access", "principal_id, app_id", true, true, false),
-        "publisher" => ("app_publishers", "app_id, principal_id", true, true, false),
+    let (table, key, has_principal, has_group, has_app, has_resource) = match q.kind.as_str() {
+        "user_app" => (
+            "user_app_access",
+            "principal_id, app_id",
+            true,
+            false,
+            true,
+            false,
+        ),
+        "group_app" => ("group_app_access", "group_id, app_id", false, true, true, false),
+        "publisher" => ("app_publishers", "app_id, principal_id", true, false, true, false),
         "app_resource" => (
             "app_resource_grants",
             "app_id, resource_id, operation",
+            false,
             false,
             true,
             true,
@@ -282,15 +341,25 @@ pub(crate) async fn list(
             "principal_id, resource_id, operation",
             true,
             false,
+            false,
+            true,
+        ),
+        "group_resource" => (
+            "group_resource_grants",
+            "group_id, resource_id, operation",
+            false,
+            true,
+            false,
             true,
         ),
         _ => {
             return Err(ApiError::validation(
-                "type must be user_app, app_resource, user_resource or publisher",
+                "type must be user_app, group_app, app_resource, user_resource, group_resource or publisher",
             ));
         }
     };
     if (q.principal_id.is_some() && !has_principal)
+        || (q.group_id.is_some() && !has_group)
         || (q.app_id.is_some() && !has_app)
         || (q.resource_id.is_some() && !has_resource)
     {
@@ -317,15 +386,17 @@ pub(crate) async fn list(
     };
     // Only the page's rows become JSON; the rows OFFSET skips are read from the index and dropped.
     let sql = format!(
-        "SELECT to_jsonb(t) FROM (SELECT * FROM {table} WHERE true{}{}{}
-                                   ORDER BY granted_at, {key} OFFSET $4 LIMIT $5) t
+        "SELECT to_jsonb(t) FROM (SELECT * FROM {table} WHERE true{}{}{}{}
+                                   ORDER BY granted_at, {key} OFFSET $5 LIMIT $6) t
           ORDER BY granted_at, {key}",
         filter(q.principal_id.is_some(), "principal_id", 1, "uuid"),
-        filter(q.app_id.is_some(), "app_id", 2, "text"),
-        filter(q.resource_id.is_some(), "resource_id", 3, "text"),
+        filter(q.group_id.is_some(), "group_id", 2, "text"),
+        filter(q.app_id.is_some(), "app_id", 3, "text"),
+        filter(q.resource_id.is_some(), "resource_id", 4, "text"),
     );
     let items: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(q.principal_id)
+        .bind(q.group_id)
         .bind(q.app_id)
         .bind(q.resource_id)
         .bind(offset)

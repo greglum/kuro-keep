@@ -23,6 +23,7 @@ pub struct GrantBody {
     corpus: String,
     app: Option<String>,
     principal: Option<Uuid>,
+    group: Option<String>,
     document: Option<String>,
 }
 
@@ -41,7 +42,7 @@ pub struct ListQuery {
 /// page size; the cursor clause starts the index range at the cursor's resource and corpus.
 /// `who` is aliased in every arm so each arm's `ORDER BY principal_id` names the uuid column
 /// (index order), not the text output column a bare `principal_id::text` would be named.
-const ARMS: [(&str, &str, &str, &str); 3] = [
+const ARMS: [(&str, &str, &str, &str); 4] = [
     (
         "app",
         "app_id",
@@ -59,6 +60,15 @@ const ARMS: [(&str, &str, &str, &str); 3] = [
                 jsonb_build_object('type', 'user', 'resource', resource_id, 'corpus', corpus,
                                    'principal', principal_id, 'granted_at', granted_at)
            FROM user_corpus_grants WHERE {resource} AND {after} ORDER BY resource_id, corpus, principal_id",
+    ),
+    (
+        "group",
+        "group_id",
+        "''",
+        "SELECT resource_id, corpus, 'group', group_id AS who, '',
+                jsonb_build_object('type', 'group', 'resource', resource_id, 'corpus', corpus,
+                                   'group', group_id, 'granted_at', granted_at)
+           FROM group_corpus_grants WHERE {resource} AND {after} ORDER BY resource_id, corpus, group_id",
     ),
     (
         "document",
@@ -173,34 +183,62 @@ async fn change(
     let db = &state.kernel.db;
     let result = async {
         let (r, c) = (&b.resource, &b.corpus);
-        let q = match (b.kind.as_str(), &b.app, b.principal, &b.document, add) {
-            ("app", Some(app), None, None, true) => sqlx::query(
+        if add {
+            if !crate::search::config::is_corpus_id(c) {
+                return Err(ApiError::validation(
+                    "corpus must be 1-64 ASCII letters, digits, '-' or '_'",
+                )
+                .field("/corpus"));
+            }
+        } else if c.is_empty() || c.contains('\0') {
+            return Err(ApiError::validation("corpus must not be empty").field("/corpus"));
+        }
+        if let Some(g) = b.group.as_deref()
+            && !kernel::id::is_valid_id(g)
+        {
+            return Err(kernel::id::invalid_id().field("/group"));
+        }
+        let q = match (b.kind.as_str(), &b.app, b.principal, &b.group, &b.document, add) {
+            ("app", Some(app), None, None, None, true) => sqlx::query(
                 "INSERT INTO app_corpus_grants (app_id, resource_id, corpus, granted_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
             )
             .bind(app)
             .bind(r)
             .bind(c)
             .bind(actor),
-            ("app", Some(app), None, None, false) => {
+            ("app", Some(app), None, None, None, false) => {
                 sqlx::query("DELETE FROM app_corpus_grants WHERE app_id = $1 AND resource_id = $2 AND corpus = $3")
                     .bind(app)
                     .bind(r)
                     .bind(c)
             }
-            ("user", None, Some(p), None, true) => sqlx::query(
+            ("user", None, Some(p), None, None, true) => sqlx::query(
                 "INSERT INTO user_corpus_grants (principal_id, resource_id, corpus, granted_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
             )
             .bind(p)
             .bind(r)
             .bind(c)
             .bind(actor),
-            ("user", None, Some(p), None, false) => {
+            ("user", None, Some(p), None, None, false) => {
                 sqlx::query("DELETE FROM user_corpus_grants WHERE principal_id = $1 AND resource_id = $2 AND corpus = $3")
                     .bind(p)
                     .bind(r)
                     .bind(c)
             }
-            ("document", None, Some(p), Some(d), true) => sqlx::query(
+            ("group", None, None, Some(g), None, true) => sqlx::query(
+                "INSERT INTO group_corpus_grants (group_id, resource_id, corpus, granted_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(g)
+            .bind(r)
+            .bind(c)
+            .bind(actor),
+            ("group", None, None, Some(g), None, false) => {
+                sqlx::query("DELETE FROM group_corpus_grants WHERE group_id = $1 AND resource_id = $2 AND corpus = $3")
+                    .bind(g)
+                    .bind(r)
+                    .bind(c)
+            }
+            ("document", None, Some(p), None, Some(d), true) => sqlx::query(
                 "INSERT INTO document_grants (principal_id, resource_id, corpus, document_id, granted_by)
                  VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
             )
@@ -209,18 +247,27 @@ async fn change(
             .bind(c)
             .bind(d)
             .bind(actor),
-            ("document", None, Some(p), Some(d), false) => sqlx::query(
+            ("document", None, Some(p), None, Some(d), false) => sqlx::query(
                 "DELETE FROM document_grants WHERE principal_id = $1 AND resource_id = $2 AND corpus = $3 AND document_id = $4",
             )
             .bind(p)
             .bind(r)
             .bind(c)
             .bind(d),
-            _ => return Err(ApiError::validation("type must be app (with app), user (with principal) or document (with principal and document)")),
+            _ => return Err(ApiError::validation("type must be app (with app), user (with principal), group (with group) or document (with principal and document)")),
         };
         let mut tx = db.begin().await?;
-        let n = q.execute(&mut *tx).await.map_err(|_| ApiError::new(Code::NotFound))?.rows_affected();
-        let detail = json!({ "type": b.kind, "app": b.app, "principal": b.principal, "document": b.document, "changed": n });
+        let n = match q.execute(&mut *tx).await {
+            Ok(r) => r.rows_affected(),
+            Err(e)
+                if e.as_database_error()
+                    .is_some_and(|d| d.is_foreign_key_violation()) =>
+            {
+                return Err(ApiError::new(Code::NotFound));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let detail = json!({ "type": b.kind, "app": b.app, "principal": b.principal, "group": b.group, "document": b.document, "changed": n });
         audit::record(
             &mut *tx,
             Event::success(actor, ctx.id, action, ("corpus", &target), detail.clone()),
