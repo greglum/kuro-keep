@@ -275,6 +275,7 @@ async fn usage_breakdown_percentiles_prometheus_metrics_and_csv_exports() {
     let _ = json_of;
     let aud_items = aud_v["items"].as_array().expect("audit items");
     assert_eq!(aud_items.len(), 1, "{aud_v}");
+    assert_eq!(aud_items[0]["detail"]["scope"], "all", "{aud_v}");
     assert!(aud_items[0]["detail"]["filters"].is_object(), "{aud_v}");
     assert!(
         aud_items[0]["detail"]["bytes"].as_u64().unwrap_or(0) > 0,

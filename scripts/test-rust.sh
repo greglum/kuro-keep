@@ -28,7 +28,7 @@ cid=""
 tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/kurogate-test-rust.XXXXXX")
 cleanup() {
   rm -rf "$tmpdir"
-  [[ -z $cid ]] || docker rm -f "$cid" >/dev/null 2>&1 || true
+  [[ -z $cid ]] || docker rm -f -v "$cid" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP

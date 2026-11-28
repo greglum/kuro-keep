@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-28
+
+### Added
+
+- Native tool and function-calling passthrough on `POST /v1/chat/completions` (`tools`, `tool_choice`, `parallel_tool_calls`, assistant `tool_calls`, and `role: "tool"` messages) across OpenAI-compatible, Anthropic, Gemini, Bedrock, and Fixture adapters, with strict turn pairing (`ToolPairingValidator`), fail-closed `422 unsupported_capability` on unsupported providers/constraints, and token-preserving decoded JSON tool guardrails under the shared 2 MiB budget.
+- Accounted runtime document ingestion and corpus management (`migrations/2019_corpus_ingest.sql`, `/api/v1/admin/resources/{id}/documents*`, dedicated `mw_vector_writer` role, transactional outbox `corpus_ingest_jobs`, persistent `vec.ingest_receipts`, exclusive mutable-store ownership, destination-bound delete tombstones, deterministic UTF-8 chunking, and Console `CorpusIngest` UI).
+- Opt-in persistent multi-turn conversation threads per app and principal (`migrations/2020_threads.sql`, `apps.store_threads` default `false`, `apps.threads_generation` opt-out fencing, `/_mw/api/v1/threads*`, branching turns over SSE with mandatory storage PII/secret redaction, `FOR SHARE` grant locking, idempotent retry handling, pre-dispatch client-disconnect cancellation without charge, self-erasure even after opt-out or grant loss, Console `Apps` toggle, and Workbench `Threads` UI).
+- Operator latency and daily spend telemetry on `GET /api/v1/admin/usage/breakdown` (`summary`, `ok_requests`, `p50_ms`, `p95_ms`, and UTC `by_day` rollups excluding in-flight `started` rows from error counts), retained-window Prometheus duration gauges (`kurogate_request_duration_ms_sum/count`) and `kurogate_stored_threads`, plus Console `Usage` window/app filters and daily activity table.
+- CSRF-protected, SQL-bounded, audited RFC 4180 CSV metadata exports (`POST /api/v1/admin/requests/export` and `POST /api/v1/admin/audit/export`) with ASCII and full-width/Unicode spreadsheet formula-injection neutralization (`kernel::csv`), 4 MiB byte cap, `X-KuroGate-Truncated` header, and Console `Records` export controls.
+
+### Fixed
+
+- Console accessibility, contrast, keyboard focus, and 320px/1280px responsive layout across all management views: fixed initial prompt-inspect null crash and mid-save draft overwrite in `PromptsView`, removed `'none'` loader-key sentinel collisions, aligned scope/detector checkboxes, converted `Corpora` and `CorpusIngest` to responsive `<DataTable>` layouts, wrapped file inputs cleanly at 320px, and added descriptive visually-hidden row action labels.
+- Removed anonymous PostgreSQL volume leak in `scripts/test-rust.sh` (`docker rm -f -v`) and deduplicated `kernel::optional_sql` across `access` and `resources`.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added

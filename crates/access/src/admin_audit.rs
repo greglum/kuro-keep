@@ -7,7 +7,7 @@ use kernel::{
     audit::{self, Event},
     context::{Operator, RequestCtx},
     csv::{CsvWriter, MAX_EXPORT_BYTES, csv_response},
-    page_limit,
+    optional_sql as optional, page_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,17 +21,6 @@ const DEFAULT_EXPORT_LIMIT: i64 = 1000;
 const MAX_EXPORT_LIMIT: i64 = 5000;
 const EXPORT_BATCH_SIZE: i64 = 250;
 const MAX_DETAIL_CHARS: i32 = 2048;
-
-/// One optional filter as its own statement text: `present` when the caller sent it, otherwise a
-/// clause that only types the unused parameter. A shared `$n IS NULL OR ...` form lets a cached
-/// generic plan ignore the filter's index (a scan of every event for one filter's page). The
-/// same helper as `resources::admin_ledger`'s, copied: the crates share no module for it.
-/// The list also runs unprepared (`persistent(false)`), so each call is planned for its values:
-/// a generic plan guesses a filter matches 1/n of the table and walks the primary key, which
-/// reads every event when the value is rare.
-fn optional(sent: bool, present: &'static str, absent: &'static str) -> &'static str {
-    if sent { present } else { absent }
-}
 
 #[derive(Deserialize)]
 pub(crate) struct AuditQuery {

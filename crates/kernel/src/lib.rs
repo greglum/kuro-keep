@@ -115,3 +115,9 @@ pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(data.as_ref()))
 }
+
+/// Choose between a live SQL filter clause and a typed no-op placeholder so PostgreSQL plans
+/// indexed predicates instead of scanning a shared `$n IS NULL OR ...` branch.
+pub fn optional_sql(sent: bool, present: &'static str, absent: &'static str) -> &'static str {
+    if sent { present } else { absent }
+}

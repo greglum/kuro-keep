@@ -12,6 +12,7 @@ use kernel::{
     context::{Operator, RequestCtx},
     csv::{CsvWriter, MAX_EXPORT_BYTES, csv_response},
     id::{invalid_id, is_valid_id},
+    optional_sql as optional,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -23,10 +24,6 @@ const DEFAULT_DAYS: i64 = 30;
 const MAX_DAYS: i64 = 90;
 const DEFAULT_LIMIT: i64 = 1000;
 const MAX_LIMIT: i64 = 5000;
-
-fn optional(sent: bool, present: &'static str, absent: &'static str) -> &'static str {
-    if sent { present } else { absent }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

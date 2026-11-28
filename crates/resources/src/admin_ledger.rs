@@ -6,7 +6,7 @@ use kernel::{
     ApiError, ApiResult, Body, Code, Params, PathArgs,
     audit::{self, Event},
     context::{Operator, RequestCtx},
-    page_limit,
+    optional_sql as optional, page_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,13 +18,6 @@ use crate::{
     ledger::{self, Reconcile},
     state::State,
 };
-
-/// One optional filter as its own statement text: `present` when the caller sent it, otherwise a
-/// clause that only types the unused parameter. A shared `$n IS NULL OR ...` form lets a cached
-/// generic plan ignore the filter's index (a scan of every request for one app's page).
-fn optional(sent: bool, present: &'static str, absent: &'static str) -> &'static str {
-    if sent { present } else { absent }
-}
 
 #[derive(Deserialize)]
 pub struct RequestsQuery {
