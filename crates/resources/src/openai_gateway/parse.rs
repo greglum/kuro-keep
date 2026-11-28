@@ -11,10 +11,12 @@ use super::tools::{
 };
 use crate::{
     accounting::chat_input_tokens,
-    model::{Message, Role, ToolChoice, ToolDefinition},
+    model::{Message, ResponseFormat, ResponseSchema, Role, ToolChoice, ToolDefinition},
     prompts::runtime::{RenderedPrompt, load_and_render},
     state::State,
 };
+
+const MAX_RESPONSE_SCHEMA_DESC_CHARS: usize = 500;
 
 #[derive(Deserialize)]
 struct ChatCompletionBody {
@@ -39,7 +41,83 @@ struct ChatCompletionBody {
     #[serde(default)]
     parallel_tool_calls: Option<bool>,
     #[serde(default)]
+    response_format: Option<OpenAiResponseFormat>,
+    #[serde(default)]
     kurogate: Option<KuroGateExt>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum OpenAiResponseFormat {
+    Text {},
+    JsonObject {},
+    JsonSchema { json_schema: OpenAiJsonSchema },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAiJsonSchema {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    schema: Value,
+    #[serde(default)]
+    strict: Option<bool>,
+}
+
+fn parse_response_format(raw: Option<OpenAiResponseFormat>) -> ApiResult<(Option<ResponseFormat>, usize)> {
+    let Some(raw) = raw else {
+        return Ok((None, 0));
+    };
+    match raw {
+        OpenAiResponseFormat::Text {} => Ok((None, 0)),
+        OpenAiResponseFormat::JsonObject {} => Ok((Some(ResponseFormat::JsonObject), 0)),
+        OpenAiResponseFormat::JsonSchema { json_schema } => {
+            if !crate::model::tools::is_valid_tool_name(&json_schema.name) {
+                return Err(ApiError::validation(
+                    "response_format.json_schema.name must be 1 to 64 ASCII letters, digits, '_' or '-'.",
+                )
+                .field("response_format"));
+            }
+            if let Some(desc) = &json_schema.description
+                && (desc.chars().count() > MAX_RESPONSE_SCHEMA_DESC_CHARS
+                    || desc.chars().any(char::is_control))
+            {
+                return Err(ApiError::validation(format!(
+                    "response_format.json_schema.description must be at most {MAX_RESPONSE_SCHEMA_DESC_CHARS} non-control characters."
+                ))
+                .field("response_format"));
+            }
+            if json_schema.schema.get("type").and_then(Value::as_str) != Some("object") {
+                return Err(ApiError::validation(
+                    "response_format.json_schema.schema must declare a top-level object type.",
+                )
+                .field("response_format"));
+            }
+            if let Err(msg) = crate::decide::schema::check(&json_schema.schema) {
+                return Err(ApiError::validation(msg).field("response_format"));
+            }
+            let strict = json_schema.strict.unwrap_or(false);
+            if strict && !crate::decide::provider_schema::strict_eligible(&json_schema.schema) {
+                return Err(ApiError::validation(
+                    "Strict json_schema requires additionalProperties: false and every declared property in required on all objects, and items on all arrays.",
+                )
+                .field("response_format"));
+            }
+            let chars = json_schema.name.chars().count()
+                + json_schema.description.as_ref().map_or(0, |d| d.chars().count())
+                + json_schema.schema.to_string().chars().count();
+            Ok((
+                Some(ResponseFormat::JsonSchema(ResponseSchema {
+                    name: json_schema.name,
+                    description: json_schema.description,
+                    schema: json_schema.schema,
+                    strict,
+                })),
+                chars,
+            ))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -116,6 +194,7 @@ pub(super) struct ParsedChat {
     pub tools: Vec<ToolDefinition>,
     pub tool_choice: Option<ToolChoice>,
     pub parallel_tool_calls: Option<bool>,
+    pub response_format: Option<ResponseFormat>,
     pub max_tokens: u32,
     pub stream: bool,
     pub include_usage: bool,
@@ -138,6 +217,7 @@ impl ParsedChat {
             &self.messages,
             &self.tools,
             self.tool_choice.as_ref(),
+            self.response_format.as_ref(),
         )
     }
 }
@@ -225,6 +305,7 @@ pub(super) async fn parse_and_prepare(
 
     let (tools, tool_choice, tool_chars) =
         parse_tools_and_choice(raw.tools, raw.tool_choice, limits.model_max_input_chars)?;
+    let (response_format, format_chars) = parse_response_format(raw.response_format)?;
     if raw.parallel_tool_calls.is_some() && tools.is_empty() {
         return Err(
             ApiError::validation("parallel_tool_calls requires at least one tool.")
@@ -339,10 +420,11 @@ pub(super) async fn parse_and_prepare(
         })
         .sum::<usize>()
         + system.as_ref().map_or(0, |s| s.chars().count())
-        + tool_chars;
+        + tool_chars
+        + format_chars;
     if msg_chars > limits.model_max_input_chars {
         return Err(ApiError::validation(format!(
-            "Keep message and tool schema text within {} characters total.",
+            "Keep message and schema text within {} characters total.",
             limits.model_max_input_chars
         ))
         .field("messages"));
@@ -354,6 +436,7 @@ pub(super) async fn parse_and_prepare(
         tools,
         tool_choice,
         parallel_tool_calls: raw.parallel_tool_calls,
+        response_format,
         max_tokens,
         stream: raw.stream,
         include_usage: raw.stream_options.is_some_and(|o| o.include_usage),

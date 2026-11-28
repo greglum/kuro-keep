@@ -15,7 +15,7 @@ use super::{
     runtime::evaluate_output_parts_with_policies,
 };
 use crate::model::{
-    StreamMsg, ToolCall, ToolCallDelta,
+    ResponseFormat, StreamMsg, TokenBreakdown, ToolCall, ToolCallDelta,
     tools::{MAX_TOOLS, merge_tool_delta},
 };
 
@@ -27,6 +27,7 @@ pub(crate) struct OutputGuardCtx {
     pub principal_id: Uuid,
     pub api_key_id: Option<Uuid>,
     pub policies: Vec<PolicySpec>,
+    pub response_format: Option<ResponseFormat>,
 }
 
 /// Borrowed guardrail evaluation context for buffered JSON/MCP responses.
@@ -37,6 +38,7 @@ pub(crate) struct OutputGuardRef<'a> {
     pub principal_id: Uuid,
     pub api_key_id: Option<Uuid>,
     pub policies: &'a [PolicySpec],
+    pub response_format: Option<&'a ResponseFormat>,
 }
 
 /// Transport-neutral event emitted by [`guard_stream`] after applying any output policies.
@@ -48,6 +50,7 @@ pub(crate) enum GuardedEvent {
         usage_json: Value,
         input_tokens: Option<i64>,
         output_tokens: Option<i64>,
+        breakdown: TokenBreakdown,
     },
     Done {
         finish_reason: Option<&'static str>,
@@ -67,6 +70,7 @@ pub(crate) enum CollectedOutput {
         finish_reason: Option<&'static str>,
         input_tokens: i64,
         output_tokens: i64,
+        breakdown: TokenBreakdown,
     },
     Blocked(String),
     BufferLimitExceeded,
@@ -102,6 +106,7 @@ async fn evaluate_text_and_tools(
         guard.policies,
         text,
         &compacted,
+        guard.response_format,
     )
     .await
 }
@@ -185,11 +190,13 @@ pub(crate) fn guard_stream(
                     usage_json,
                     input_tokens,
                     output_tokens,
+                    breakdown,
                 } => {
                     let ev = GuardedEvent::Usage {
                         usage_json,
                         input_tokens,
                         output_tokens,
+                        breakdown,
                     };
                     if st.ctx.policies.is_empty() {
                         st.queue.push_back(ev);
@@ -214,6 +221,7 @@ pub(crate) fn guard_stream(
                             principal_id: st.ctx.principal_id,
                             api_key_id: st.ctx.api_key_id,
                             policies: &st.ctx.policies,
+                            response_format: st.ctx.response_format.as_ref(),
                         };
                         match evaluate_text_and_tools(guard, &st.accumulated, &st.accumulated_tools).await {
                             Ok(Ok((safe, safe_tools))) => {
@@ -276,6 +284,7 @@ pub(crate) async fn collect_guarded_stream(
     let mut buffered_bytes = 0usize;
     let mut input_tokens = 0i64;
     let mut output_tokens = 0i64;
+    let mut breakdown = TokenBreakdown::default();
     loop {
         let next_msg = match pending.pop_front() {
             Some(m) => Some(m),
@@ -308,10 +317,12 @@ pub(crate) async fn collect_guarded_stream(
             StreamMsg::Usage {
                 input_tokens: i,
                 output_tokens: o,
+                breakdown: b,
                 ..
             } => {
                 input_tokens = i.unwrap_or(0);
                 output_tokens = o.unwrap_or(0);
+                breakdown = b;
             }
             StreamMsg::Done { finish_reason, .. } => {
                 return match evaluate_text_and_tools(guard, &content, &tool_calls).await {
@@ -321,6 +332,7 @@ pub(crate) async fn collect_guarded_stream(
                         finish_reason,
                         input_tokens,
                         output_tokens,
+                        breakdown,
                     },
                     Ok(Err(msg)) => CollectedOutput::Blocked(msg),
                     Err(e) => CollectedOutput::GuardrailError(e),

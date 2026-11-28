@@ -10,11 +10,30 @@ use serde_json::{Value, json};
 use super::sse;
 
 /// Specialized token counts that are subsets of the normalized `ProviderEvent::Usage` totals.
+/// `Some(0)` preserves an upstream-reported zero; `None` means the provider omitted the field.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenBreakdown {
-    pub cache_read: i64,
-    pub cache_write: i64,
-    pub reasoning: i64,
+    pub cache_read: Option<i64>,
+    pub cache_write: Option<i64>,
+    pub reasoning: Option<i64>,
+}
+
+impl TokenBreakdown {
+    /// Clamp each reported subset to `[0, parent_total]` (preferring `cache_write` before
+    /// `cache_read` within `input`, matching settlement billing) while preserving presence.
+    pub fn clamp_to_totals(self, input: i64, output: i64) -> Self {
+        let input = input.max(0);
+        let output = output.max(0);
+        let cache_write = self.cache_write.map(|n| n.max(0).min(input));
+        let cw = cache_write.unwrap_or(0);
+        let cache_read = self.cache_read.map(|n| n.max(0).min(input - cw));
+        let reasoning = self.reasoning.map(|n| n.max(0).min(output));
+        Self {
+            cache_read,
+            cache_write,
+            reasoning,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,19 +102,25 @@ impl Native {
     /// Cohere's `cached_tokens` is excluded because Cohere's `billed_units.input_tokens` already
     /// reflects Cohere's post-cache billing.
     pub fn token_breakdown(&self) -> TokenBreakdown {
-        let get = |k: &str| self.usage.get(k).copied().unwrap_or(0).max(0);
-        let cache_read = get("prompt_tokens_details.cached_tokens")
-            .max(get("cache_read_input_tokens"))
-            .max(get("cachedContentTokenCount"))
-            .max(get("cacheReadInputTokens"));
-        let cache_write = get("cache_creation_input_tokens").max(get("cacheWriteInputTokens"));
-        let reasoning = get("completion_tokens_details.reasoning_tokens")
-            .max(get("output_tokens_details.thinking_tokens"))
-            .max(get("thoughtsTokenCount"));
+        let max_of = |keys: &[&str]| -> Option<i64> {
+            keys.iter()
+                .filter_map(|k| self.usage.get(k).copied())
+                .map(|n| n.max(0))
+                .max()
+        };
         TokenBreakdown {
-            cache_read,
-            cache_write,
-            reasoning,
+            cache_read: max_of(&[
+                "prompt_tokens_details.cached_tokens",
+                "cache_read_input_tokens",
+                "cachedContentTokenCount",
+                "cacheReadInputTokens",
+            ]),
+            cache_write: max_of(&["cache_creation_input_tokens", "cacheWriteInputTokens"]),
+            reasoning: max_of(&[
+                "completion_tokens_details.reasoning_tokens",
+                "output_tokens_details.thinking_tokens",
+                "thoughtsTokenCount",
+            ]),
         }
     }
 }
@@ -171,9 +196,29 @@ mod tests {
         assert_eq!(
             openai.token_breakdown(),
             TokenBreakdown {
-                cache_read: 120,
-                cache_write: 0,
-                reasoning: 45,
+                cache_read: Some(120),
+                cache_write: None,
+                reasoning: Some(45),
+            }
+        );
+
+        let openai_zero = Native::counts(
+            &json!({
+                "prompt_tokens_details": { "cached_tokens": 0 },
+                "completion_tokens_details": { "reasoning_tokens": 0 },
+            }),
+            &[
+                "prompt_tokens_details.cached_tokens",
+                "completion_tokens_details.reasoning_tokens",
+            ],
+        )
+        .expect("openai zero");
+        assert_eq!(
+            openai_zero.token_breakdown(),
+            TokenBreakdown {
+                cache_read: Some(0),
+                cache_write: None,
+                reasoning: Some(0),
             }
         );
 
@@ -193,9 +238,9 @@ mod tests {
         assert_eq!(
             anthropic.token_breakdown(),
             TokenBreakdown {
-                cache_read: 500,
-                cache_write: 300,
-                reasoning: 80,
+                cache_read: Some(500),
+                cache_write: Some(300),
+                reasoning: Some(80),
             }
         );
 

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::{
     config::Pricing,
-    model::{GenerateRequest, Message, TokenBreakdown, ToolChoice, ToolDefinition},
+    model::{GenerateRequest, Message, ResponseFormat, TokenBreakdown, ToolChoice, ToolDefinition},
 };
 
 /// Chat formatting adds tokens around each message and primes the reply. OpenAI's cookbook
@@ -138,20 +138,48 @@ fn count_chat_input(
     total
 }
 
+fn response_format_tokens<F: Fn(&str) -> i64>(fmt: Option<&ResponseFormat>, measure: F) -> i64 {
+    let Some(fmt) = fmt else {
+        return 0;
+    };
+    let wire = match fmt {
+        ResponseFormat::JsonObject => serde_json::json!({ "type": "json_object" }).to_string(),
+        ResponseFormat::JsonSchema(rs) => {
+            let mut spec = serde_json::json!({
+                "name": rs.name,
+                "schema": rs.schema,
+                "strict": rs.strict,
+            });
+            if let Some(desc) = &rs.description {
+                spec["description"] = serde_json::json!(desc);
+            }
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": spec,
+            })
+            .to_string()
+        }
+    };
+    measure(&wire).saturating_add(TOKENS_PER_MESSAGE)
+}
+
 /// Estimated input tokens for a chat request including system, messages, tool definitions,
-/// assistant tool calls, tool results (including resolved function names), and `tool_choice`.
+/// assistant tool calls, tool results (including resolved function names), `tool_choice`, and
+/// any `response_format` schema.
 pub fn chat_input_tokens(
     system: Option<&str>,
     messages: &[Message],
     tools: &[ToolDefinition],
     tool_choice: Option<&ToolChoice>,
+    response_format: Option<&ResponseFormat>,
 ) -> i64 {
     count_chat_input(system, messages, tools, tool_choice, |s| text_tokens([s]))
+        .saturating_add(response_format_tokens(response_format, |s| text_tokens([s])))
 }
 
 /// `text_bound` for a chat request as sent: each message (the system instruction is one) with
 /// its overhead, assistant tool calls, tool results (with repeated function names), serialized
-/// tool definitions, named `tool_choice`, reply priming and a decision's response schema.
+/// tool definitions, named `tool_choice`, reply priming and any structured output schema.
 pub fn request_input_bound(req: &GenerateRequest) -> i64 {
     let total = count_chat_input(
         req.system.as_deref(),
@@ -160,10 +188,7 @@ pub fn request_input_bound(req: &GenerateRequest) -> i64 {
         req.tool_choice.as_ref(),
         |s| text_bound([s]),
     );
-    let schema = req
-        .response_schema
-        .as_ref()
-        .map_or(0, |s| text_bound([s.schema.to_string().as_str()]));
+    let schema = response_format_tokens(req.response_format.as_ref(), |s| text_bound([s]));
     total.saturating_add(schema)
 }
 
@@ -193,10 +218,11 @@ pub fn reservation_cost_micros(p: &Pricing, input: i64, output: i64) -> i64 {
 pub fn settled_cost_micros(p: &Pricing, input: i64, output: i64, breakdown: TokenBreakdown) -> i64 {
     let input = input.max(0);
     let output = output.max(0);
-    let cache_write = breakdown.cache_write.max(0).min(input);
-    let cache_read = breakdown.cache_read.max(0).min(input - cache_write);
+    let clamped = breakdown.clamp_to_totals(input, output);
+    let cache_write = clamped.cache_write.unwrap_or(0);
+    let cache_read = clamped.cache_read.unwrap_or(0);
     let uncached_input = input - cache_write - cache_read;
-    let reasoning = breakdown.reasoning.max(0).min(output);
+    let reasoning = clamped.reasoning.unwrap_or(0);
     let standard_output = output - reasoning;
 
     let r_in = i128::from(p.input_micros_per_mtok);
@@ -260,9 +286,9 @@ mod tests {
             1_000_000,
             1_000_000,
             TokenBreakdown {
-                cache_read: 800_000,
-                cache_write: 100_000,
-                reasoning: 400_000,
+                cache_read: Some(800_000),
+                cache_write: Some(100_000),
+                reasoning: Some(400_000),
             },
         );
         assert_eq!(settled, 17_915_000);
@@ -271,9 +297,9 @@ mod tests {
             1_000_000,
             500_000,
             TokenBreakdown {
-                cache_read: 900_000,
-                cache_write: 900_000,
-                reasoning: 900_000,
+                cache_read: Some(900_000),
+                cache_write: Some(900_000),
+                reasoning: Some(900_000),
             },
         );
         assert_eq!(clamped, 13_405_000);
@@ -290,7 +316,7 @@ mod tests {
             messages: vec![Message::text(Role::User, "Weather?")],
             max_tokens: 32,
             request_hash: "h".into(),
-            response_schema: None,
+            response_format: None,
             provider_options: None,
             tools: vec![ToolDefinition {
                 name: "get_weather".into(),
@@ -301,7 +327,7 @@ mod tests {
             tool_choice: None,
             parallel_tool_calls: None,
         };
-        let base_est = super::chat_input_tokens(None, &base_req.messages, &base_req.tools, None);
+        let base_est = super::chat_input_tokens(None, &base_req.messages, &base_req.tools, None, None);
         let base_bound = super::request_input_bound(&base_req);
 
         let named = Some(ToolChoice::Named {
@@ -311,8 +337,13 @@ mod tests {
             tool_choice: named.clone(),
             ..base_req
         };
-        let named_est =
-            super::chat_input_tokens(None, &with_named.messages, &with_named.tools, named.as_ref());
+        let named_est = super::chat_input_tokens(
+            None,
+            &with_named.messages,
+            &with_named.tools,
+            named.as_ref(),
+            None,
+        );
         let named_bound = super::request_input_bound(&with_named);
         assert!(named_est > base_est, "named tool_choice must raise estimate");
         assert!(
@@ -365,6 +396,16 @@ mod tests {
         assert!(
             par_bound >= named_bound + 2 * ("get_weather".len() as i64) + "sig1".len() as i64,
             "parallel tool results and thought signature must be counted in bound"
+        );
+        let base_bound_before = super::request_input_bound(&parallel_req);
+        let with_json_obj = GenerateRequest {
+            response_format: Some(crate::model::ResponseFormat::JsonObject),
+            ..parallel_req
+        };
+        let delta = super::request_input_bound(&with_json_obj) - base_bound_before;
+        assert!(
+            delta >= r#"{"type":"json_object"}"#.len() as i64,
+            "unresolved bound must cover serialized json_object overhead (delta={delta})"
         );
     }
 }

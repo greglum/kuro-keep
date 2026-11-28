@@ -90,20 +90,38 @@ pub(crate) async fn load_policies(
     Ok(rows.into_iter().filter_map(PolicyRow::into_spec).collect())
 }
 
+/// Aggregate hits by `(policy_id, rule_kind, action)`, summing `match_count` so one
+/// request/response stage writes one audit/lockout row per rule across all inspected parts.
+pub(super) fn aggregate_hits(hits: &[RuleHit]) -> Vec<RuleHit> {
+    let mut out: Vec<RuleHit> = Vec::new();
+    for h in hits {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|e| e.policy_id == h.policy_id && e.rule_kind == h.rule_kind && e.action == h.action)
+        {
+            existing.match_count = existing.match_count.saturating_add(h.match_count);
+        } else {
+            out.push(h.clone());
+        }
+    }
+    out
+}
+
 pub(crate) async fn record_hits_and_enforce_locks(
     db: &PgPool,
     hctx: HitContext<'_>,
     policies: &[PolicySpec],
     hits: &[RuleHit],
 ) -> ApiResult<()> {
-    if hits.is_empty() {
+    let aggregated = aggregate_hits(hits);
+    if aggregated.is_empty() {
         return Ok(());
     }
     let policy_map: HashMap<&str, &PolicySpec> = policies.iter().map(|p| (p.id.as_str(), p)).collect();
     let mut tx = db.begin().await?;
     let mut touched_policies = HashSet::new();
 
-    for hit in hits {
+    for hit in &aggregated {
         let count = i32::try_from(hit.match_count).unwrap_or(i32::MAX).max(1);
         sqlx::query(
             "INSERT INTO guardrail_hits
@@ -219,9 +237,10 @@ pub(crate) async fn record_hits_and_enforce_locks(
     Ok(())
 }
 
-/// Check active lockouts and evaluate input policies on `system`, `messages`, and `tools` in place.
+/// Check active lockouts and evaluate input policies on `system`, `messages`, `tools`, and any
+/// `response_format` schema in place under one shared `MAX_EVAL_BYTES` budget.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn evaluate_input(
+pub(crate) async fn evaluate_input_with_format(
     db: &PgPool,
     request_id: Uuid,
     app_id: &str,
@@ -230,6 +249,7 @@ pub(crate) async fn evaluate_input(
     system: &mut Option<String>,
     messages: &mut [Message],
     tools: &mut [ToolDefinition],
+    response_format: Option<&mut crate::model::ResponseFormat>,
 ) -> ApiResult<()> {
     check_lock(db, principal_id, app_id).await?;
     let policies = load_policies(db, Some(app_id), EvalStage::Input).await?;
@@ -253,6 +273,42 @@ pub(crate) async fn evaluate_input(
 
     if blocked_msg.is_none() && !tools.is_empty() {
         evaluate_tool_definitions(&policies, tools, &mut remaining, &mut all_hits, &mut blocked_msg);
+    }
+
+    if blocked_msg.is_none()
+        && let Some(crate::model::ResponseFormat::JsonSchema(rs)) = response_format
+    {
+        evaluate_immutable_text(
+            &policies,
+            EvalStage::Input,
+            &rs.name,
+            &mut remaining,
+            &mut all_hits,
+            &mut blocked_msg,
+            "response_format schema name violated a guardrail policy.",
+        );
+        if blocked_msg.is_none()
+            && let Some(desc) = rs.description.as_mut()
+        {
+            let out = evaluate_text_bounded(&policies, EvalStage::Input, desc, remaining);
+            remaining = remaining.saturating_sub(out.text.len());
+            *desc = out.text;
+            all_hits.extend(out.hits);
+            if out.blocked {
+                blocked_msg = out.block_message;
+            }
+        }
+        if blocked_msg.is_none() {
+            crate::guardrails::tool_json::evaluate_json_value(
+                &policies,
+                EvalStage::Input,
+                &mut rs.schema,
+                false,
+                &mut remaining,
+                &mut all_hits,
+                &mut blocked_msg,
+            );
+        }
     }
 
     if blocked_msg.is_none() {
@@ -315,8 +371,35 @@ pub(crate) async fn evaluate_input(
     Ok(())
 }
 
-/// Evaluate pre-loaded output policies across response text and any tool-call arguments in one
-/// shared `MAX_EVAL_BYTES` budget, recording hits and rolling lockouts once per response.
+/// Check active lockouts and evaluate input policies on `system`, `messages`, and `tools` in place.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_input(
+    db: &PgPool,
+    request_id: Uuid,
+    app_id: &str,
+    principal_id: Uuid,
+    api_key_id: Option<Uuid>,
+    system: &mut Option<String>,
+    messages: &mut [Message],
+    tools: &mut [ToolDefinition],
+) -> ApiResult<()> {
+    evaluate_input_with_format(
+        db,
+        request_id,
+        app_id,
+        principal_id,
+        api_key_id,
+        system,
+        messages,
+        tools,
+        None,
+    )
+    .await
+}
+
+/// Evaluate pre-loaded output policies across response text (decoded as JSON when
+/// `response_format` is active) and any tool-call arguments in one shared `MAX_EVAL_BYTES` budget,
+/// recording hits and rolling lockouts once per response.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_output_parts_with_policies(
     db: &PgPool,
@@ -327,6 +410,7 @@ pub(crate) async fn evaluate_output_parts_with_policies(
     policies: &[PolicySpec],
     text: &str,
     tool_calls: &[crate::model::ToolCall],
+    response_format: Option<&crate::model::ResponseFormat>,
 ) -> ApiResult<Result<(String, Vec<crate::model::ToolCall>), String>> {
     if policies.is_empty() {
         return Ok(Ok((text.to_owned(), tool_calls.to_vec())));
@@ -335,12 +419,25 @@ pub(crate) async fn evaluate_output_parts_with_policies(
     let mut all_hits = Vec::new();
     let mut blocked_msg: Option<String> = None;
 
-    let text_out = evaluate_text_bounded(policies, EvalStage::Output, text, remaining);
-    remaining = remaining.saturating_sub(text_out.text.len());
-    all_hits.extend(text_out.hits);
-    if text_out.blocked {
-        blocked_msg = text_out.block_message;
-    }
+    let safe_text = if let Some(fmt) = response_format {
+        crate::guardrails::structured_json::evaluate_structured_output(
+            policies,
+            text,
+            fmt,
+            !tool_calls.is_empty(),
+            &mut remaining,
+            &mut all_hits,
+            &mut blocked_msg,
+        )
+    } else {
+        let text_out = evaluate_text_bounded(policies, EvalStage::Output, text, remaining);
+        remaining = remaining.saturating_sub(text_out.text.len());
+        all_hits.extend(text_out.hits);
+        if text_out.blocked {
+            blocked_msg = text_out.block_message;
+        }
+        text_out.text
+    };
 
     let mut safe_tools = Vec::with_capacity(tool_calls.len());
     if blocked_msg.is_none() {
@@ -396,6 +493,6 @@ pub(crate) async fn evaluate_output_parts_with_policies(
     if let Some(reason) = blocked_msg {
         Ok(Err(reason))
     } else {
-        Ok(Ok((text_out.text, safe_tools)))
+        Ok(Ok((safe_text, safe_tools)))
     }
 }

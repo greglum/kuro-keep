@@ -23,7 +23,7 @@ fn bedrock_requests_build_with_retries_disabled() {
         messages: vec![Message::text(Role::User, "hello")],
         max_tokens: 64,
         request_hash: "h".into(),
-        response_schema: None,
+        response_format: None,
         provider_options: None,
         tools: Vec::new(),
         tool_choice: None,

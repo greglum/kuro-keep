@@ -46,6 +46,9 @@ impl Fixture {
         if let Some(parallel) = req.parallel_tool_calls {
             body["parallel_tool_calls"] = json!(parallel);
         }
+        if let Some(rf) = &req.response_format {
+            body["response_format"] = json!(rf);
+        }
         let resp = self.send("generate", &req.request_hash, &body).await?;
         Ok(sse::events_with(resp, sse::stream_cap(req.max_tokens), Ndjson))
     }
@@ -102,7 +105,10 @@ impl Dialect for Ndjson {
                 Some(n) => Ok(ProviderEvent::Native(n)),
                 None => return Vec::new(),
             },
-            Some("usage") => match (v["input_tokens"].as_i64(), v["output_tokens"].as_i64()) {
+            Some("usage") => match (
+                super::sse::count(&v["input_tokens"]),
+                super::sse::count(&v["output_tokens"]),
+            ) {
                 (Some(input), Some(output)) => Ok(ProviderEvent::Usage { input, output }),
                 _ => Err(ProviderError::ambiguous("fixture usage without token counts")),
             },

@@ -420,7 +420,7 @@ mod tests {
             ],
             max_tokens: 64,
             request_hash: "h".into(),
-            response_schema: None,
+            response_format: None,
             provider_options: None,
             tools: vec![ToolDefinition {
                 name: "get_weather".into(),

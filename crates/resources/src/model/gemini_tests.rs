@@ -99,7 +99,7 @@ fn maps_function_declarations_parallel_order_and_thought_signatures() {
         ],
         max_tokens: 64,
         request_hash: "h".into(),
-        response_schema: None,
+        response_format: None,
         provider_options: None,
         tools: vec![ToolDefinition {
             name: "get_weather".into(),
@@ -173,5 +173,30 @@ fn maps_function_declarations_parallel_order_and_thought_signatures() {
     assert!(
         dup.iter().any(Result::is_err),
         "duplicate functionCall must fail closed"
+    );
+}
+
+#[test]
+fn request_body_sets_object_root_schema_for_json_object_format() {
+    let req = GenerateRequest {
+        model: "gemini-2.5-flash".into(),
+        system: None,
+        messages: vec![crate::model::Message::text(Role::User, "hi")],
+        max_tokens: 32,
+        request_hash: "h".into(),
+        response_format: Some(crate::model::ResponseFormat::JsonObject),
+        provider_options: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        parallel_tool_calls: None,
+    };
+    let payload = body(&req).expect("body");
+    assert_eq!(
+        payload["generationConfig"]["responseMimeType"],
+        "application/json"
+    );
+    assert_eq!(
+        payload["generationConfig"]["responseJsonSchema"],
+        json!({ "type": "object" })
     );
 }

@@ -8,7 +8,7 @@ use serde_json::{Value, value::RawValue};
 use super::engine::{EvalStage, GuardrailAction, PolicySpec, RuleHit, evaluate_text_bounded};
 use crate::model::ToolDefinition;
 
-fn has_enforcing_policy(policies: &[PolicySpec], stage: EvalStage) -> bool {
+pub(super) fn has_enforcing_policy(policies: &[PolicySpec], stage: EvalStage) -> bool {
     policies.iter().any(|p| {
         p.enabled
             && p.stage.matches(stage)
@@ -143,10 +143,11 @@ pub(crate) fn evaluate_json_value(
 /// Scan a validated RFC 8259 JSON document by token span, evaluating decoded strings, object
 /// keys, numbers, and booleans without converting numeric literals through `f64`. Only redacted
 /// string-value spans are spliced back, so untouched numbers and keys remain byte-for-byte exact.
-fn scan_validated_json_arguments(
+pub(super) fn scan_validated_json_arguments(
     policies: &[PolicySpec],
     stage: EvalStage,
     raw: &str,
+    forbid_reserved_keys: bool,
     remaining: &mut usize,
     hits: &mut Vec<RuleHit>,
     blocked_msg: &mut Option<String>,
@@ -183,7 +184,7 @@ fn scan_validated_json_arguments(
                     return String::new();
                 };
                 if is_key {
-                    if decoded.starts_with("$serde_json::") {
+                    if forbid_reserved_keys && decoded.starts_with("$serde_json::") {
                         *blocked_msg = Some("Tool call arguments contain a reserved JSON key.".into());
                         return String::new();
                     }
@@ -268,7 +269,7 @@ pub(crate) fn evaluate_tool_arguments(
         return raw.to_owned();
     }
     if serde_json::from_str::<Box<RawValue>>(raw).is_ok() {
-        return scan_validated_json_arguments(policies, stage, raw, remaining, hits, blocked_msg);
+        return scan_validated_json_arguments(policies, stage, raw, true, remaining, hits, blocked_msg);
     }
     evaluate_immutable_text(
         policies,

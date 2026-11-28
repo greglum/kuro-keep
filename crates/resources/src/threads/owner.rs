@@ -185,6 +185,7 @@ async fn run_turn_owner(
             principal_id: owner.principal_id,
             api_key_id: None,
             policies: owner.policies,
+            response_format: None,
         },
     ));
     let mut assistant = String::new();
@@ -215,6 +216,7 @@ async fn run_turn_owner(
                 usage_json,
                 input_tokens: i,
                 output_tokens: o,
+                breakdown,
             } => {
                 input_tokens = i;
                 output_tokens = o;
@@ -222,6 +224,7 @@ async fn run_turn_owner(
                     usage_json,
                     input_tokens: i,
                     output_tokens: o,
+                    breakdown,
                 }) {
                     send_sse(&mut sse_tx, owner.stall, sse, &pre_dispatch_cancel).await;
                 }

@@ -5,14 +5,15 @@
 //! operator reconciliation (`reconcile`, with a reason, audited by the caller) resolves
 //! `unresolved`.
 
-use kernel::ApiResult;
+use kernel::{ApiResult, Code};
 use serde_json::Value;
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    accounting::{period_of, reservation_cost_micros},
+    accounting::{period_of, reservation_cost_micros, settled_cost_micros},
     config::Pricing,
+    model::TokenBreakdown,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,4 +268,66 @@ pub(crate) async fn usage_summaries(db: &PgPool, apps: &[String]) -> ApiResult<V
     .fetch_all(db)
     .await?;
     Ok(v)
+}
+
+/// How a provider call ended (generate and decide), or why the client left (generate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    Done,
+    Failed { no_charge: bool },
+    EndedEarly,
+    Disconnected,
+    SlowClient,
+    Deadline,
+    Shutdown,
+}
+
+impl End {
+    /// The ledger's terminal state after dispatch intent. Usage settles only a stream the
+    /// provider ended with `Done`, with validated non-negative token totals, even after the
+    /// client left: usage seen before a failure or deadline may not be the provider's final count.
+    /// Only the provider's own proof that nothing was sent, with nothing streamed, releases
+    /// without charge. `reason` names an unresolved end.
+    pub(crate) fn terminal(
+        self,
+        usage: Option<(i64, i64)>,
+        nothing_streamed: bool,
+        reason: Self,
+        bound: (i64, i64),
+        pricing: Option<Pricing>,
+        breakdown: TokenBreakdown,
+    ) -> Terminal {
+        let valid_usage = usage.filter(|&(i, o)| i >= 0 && o >= 0);
+        match (valid_usage, self) {
+            (Some((input, output)), Self::Done) => Terminal::Settled {
+                input,
+                output,
+                cost: pricing.map(|p| settled_cost_micros(&p, input, output, breakdown)),
+            },
+            (None, Self::Failed { no_charge: true }) if nothing_streamed => Terminal::NoCharge,
+            (usage, _) => Terminal::unresolved(reason.reason(), usage, bound, pricing),
+        }
+    }
+
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Done => "no_usage",
+            Self::Failed { .. } => "provider_error",
+            Self::EndedEarly => "stream_ended",
+            Self::Disconnected => "client_disconnect",
+            Self::SlowClient => "slow_client",
+            Self::Deadline => "deadline",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    /// Request outcome: `ok`, a stable error code, or the client-side reason.
+    pub(crate) fn outcome(self) -> &'static str {
+        match self {
+            Self::Done => "ok",
+            Self::Failed { .. } | Self::EndedEarly | Self::Deadline => Code::UpstreamFailed.as_str(),
+            Self::Shutdown => Code::Unavailable.as_str(),
+            Self::Disconnected | Self::SlowClient => self.reason(),
+        }
+    }
 }

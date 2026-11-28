@@ -142,6 +142,7 @@ pub(crate) async fn call_model_tool(
         principal_id: key.principal.id,
         api_key_id: Some(key.id),
         policies: &output_policies,
+        response_format: None,
     };
     match collect_guarded_stream(&mut rx, &mut pending, guard).await {
         CollectedOutput::Ok {

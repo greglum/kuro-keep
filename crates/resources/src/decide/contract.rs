@@ -101,6 +101,8 @@ impl DecideModel {
     pub fn response_schema(&self) -> ResponseSchema {
         let sent = provider_schema::without_max_length(&self.envelope());
         ResponseSchema {
+            name: "decision".to_owned(),
+            description: None,
             strict: provider_schema::strict_eligible(&sent),
             schema: sent,
         }

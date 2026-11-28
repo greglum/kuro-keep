@@ -221,13 +221,15 @@ fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
     {
         body["generationConfig"]["thinkingConfig"] = json!(tc);
     }
-    // Decisions: JSON output held to the schema. `responseJsonSchema` is documented on both the
-    // Gemini API and Vertex AI v1 (see DECISIONS.md). The schema arrives without `maxLength`;
-    // Gemini's copy also keeps `enum` only where Gemini documents it. The middleware enforces both.
-    if let Some(rs) = &req.response_schema {
+    // Structured output: JSON object or JSON schema (`responseJsonSchema` is documented on both
+    // the Gemini API and Vertex AI v1, see DECISIONS.md). Send an explicit object-root schema for
+    // `JsonObject` so Gemini cannot return arrays or scalars under `application/json`.
+    if let Some(rf) = &req.response_format {
         body["generationConfig"]["responseMimeType"] = json!("application/json");
-        body["generationConfig"]["responseJsonSchema"] =
-            crate::decide::provider_schema::for_gemini(&rs.schema);
+        body["generationConfig"]["responseJsonSchema"] = match rf {
+            super::ResponseFormat::JsonObject => json!({ "type": "object" }),
+            super::ResponseFormat::JsonSchema(rs) => crate::decide::provider_schema::for_gemini(&rs.schema),
+        };
     }
     Ok(body)
 }

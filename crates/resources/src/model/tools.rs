@@ -48,12 +48,13 @@ pub struct ToolCall {
     pub thought_signature: Option<String>,
 }
 
-/// Bundled optional tool parameters forwarded into `GenerateRequest`.
+/// Bundled optional tool and structured-output parameters forwarded into `GenerateRequest`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ToolParams {
     pub tools: Vec<ToolDefinition>,
     pub tool_choice: Option<ToolChoice>,
     pub parallel_tool_calls: Option<bool>,
+    pub response_format: Option<super::ResponseFormat>,
 }
 
 /// One incremental tool-call chunk streamed by a model provider.

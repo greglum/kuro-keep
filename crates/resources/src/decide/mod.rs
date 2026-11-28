@@ -164,7 +164,7 @@ async fn own(
         messages: contract::user_message(&body.input, body.context.as_deref()),
         max_tokens: d.max_tokens(state.kernel.config.limits.model_max_output_tokens),
         request_hash: t.request_hash.clone(),
-        response_schema: Some(d.response_schema()),
+        response_format: Some(crate::model::ResponseFormat::JsonSchema(d.response_schema())),
         provider_options: None,
         tools: Vec::new(),
         tool_choice: None,

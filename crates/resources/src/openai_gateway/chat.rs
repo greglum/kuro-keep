@@ -18,7 +18,8 @@ use super::{
     openai_error,
     parse::{ParsedChat, parse_and_prepare},
     stream::{
-        StreamParams, attach_routing_headers, error_from_stream_code, map_finish_reason, stream_chat_response,
+        StreamParams, attach_routing_headers, error_from_stream_code, map_finish_reason, openai_usage_json,
+        stream_chat_response,
     },
     tools::openai_tool_calls_json,
 };
@@ -27,7 +28,7 @@ use crate::{
     guardrails::{
         engine::{EvalStage, PolicySpec},
         output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
-        runtime::{evaluate_input, load_policies},
+        runtime::{evaluate_input_with_format, load_policies},
     },
     model::StreamMsg,
     paid::{self, Spec},
@@ -89,6 +90,7 @@ async fn try_target(
             parsed.parallel_tool_calls,
             parsed.has_tool_history(),
         )?;
+        capabilities::checks::check_response_format(shape, parsed.response_format.as_ref())?;
         capabilities::check_generate(m, shape, None, max_tokens)
     };
     let (paid, admitted) = match paid::admit_with_optional_key(state, &ask, headers, spec, check).await {
@@ -124,6 +126,7 @@ async fn try_target(
             tools: parsed.tools.clone(),
             tool_choice: parsed.tool_choice.clone(),
             parallel_tool_calls: parsed.parallel_tool_calls,
+            response_format: parsed.response_format.clone(),
         },
         json!({}),
         if parsed.stream { generate::BUFFER } else { 64 },
@@ -174,9 +177,20 @@ pub async fn chat_completions(
     };
     // Fingerprint the original request before input guardrails redact fields, so two distinct
     // bodies that redact to the same placeholder still trigger 409 idempotency conflict.
-    // Preserve the exact pre-upgrade 4-tuple hash for tool-free requests so in-flight keys
-    // never 409 across rollout.
-    let hash_bytes = if !parsed.uses_tools() && parsed.tool_choice.is_none() {
+    // Preserve both legacy hashes (4-tuple without tools, 7-tuple with tools) when
+    // `response_format` is absent so in-flight retries never 409 across rollout.
+    let hash_bytes = if let Some(rf) = &parsed.response_format {
+        serde_json::to_vec(&(
+            &parsed.model,
+            &parsed.system,
+            &parsed.messages,
+            &parsed.tools,
+            &parsed.tool_choice,
+            parsed.parallel_tool_calls,
+            rf,
+            parsed.max_tokens,
+        ))
+    } else if !parsed.uses_tools() && parsed.tool_choice.is_none() {
         serde_json::to_vec(&(&parsed.model, &parsed.system, &parsed.messages, parsed.max_tokens))
     } else {
         serde_json::to_vec(&(
@@ -193,7 +207,7 @@ pub async fn chat_completions(
         Ok(b) => sha256_hex(b),
         Err(e) => return openai_error(ApiError::internal(e)),
     };
-    if let Err(e) = evaluate_input(
+    if let Err(e) = evaluate_input_with_format(
         &state.kernel.db,
         ctx.id,
         &key.app_id,
@@ -202,6 +216,7 @@ pub async fn chat_completions(
         &mut parsed.system,
         &mut parsed.messages,
         &mut parsed.tools,
+        parsed.response_format.as_mut(),
     )
     .await
     {
@@ -266,6 +281,7 @@ pub async fn chat_completions(
                         principal_id: key.principal.id,
                         api_key_id: Some(key.id),
                         output_policies,
+                        response_format: parsed.response_format,
                         route_id: plan.route_id,
                         target_model: target_model.clone(),
                     });
@@ -281,6 +297,7 @@ pub async fn chat_completions(
                     cmpl_id,
                     created,
                     &output_policies,
+                    parsed.response_format.as_ref(),
                     &mut rx,
                     &mut pending,
                 )
@@ -312,6 +329,7 @@ async fn collect_json_response(
     cmpl_id: String,
     created: i64,
     output_policies: &[PolicySpec],
+    response_format: Option<&crate::model::ResponseFormat>,
     rx: &mut mpsc::Receiver<StreamMsg>,
     pending: &mut VecDeque<StreamMsg>,
 ) -> Response {
@@ -322,6 +340,7 @@ async fn collect_json_response(
         principal_id: key.principal.id,
         api_key_id: Some(key.id),
         policies: output_policies,
+        response_format,
     };
     match collect_guarded_stream(rx, pending, guard).await {
         CollectedOutput::Ok {
@@ -330,6 +349,7 @@ async fn collect_json_response(
             finish_reason,
             input_tokens,
             output_tokens,
+            breakdown,
         } => {
             let mut message = json!({
                 "role": "assistant",
@@ -357,11 +377,7 @@ async fn collect_json_response(
                     "message": message,
                     "finish_reason": mapped_finish,
                 }],
-                "usage": {
-                    "prompt_tokens": input_tokens,
-                    "completion_tokens": output_tokens,
-                    "total_tokens": input_tokens + output_tokens,
-                }
+                "usage": openai_usage_json(input_tokens, output_tokens, breakdown),
             }))
             .into_response();
             attach_routing_headers(&mut resp, route_id, target_model);

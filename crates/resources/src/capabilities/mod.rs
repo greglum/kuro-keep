@@ -5,6 +5,7 @@
 //! `GET /api/v1/admin/resources/{id}/capabilities` and to apps, per granted operation, in
 //! `GET /_mw/api/v1/app`. Contract: docs/CAPABILITIES.md.
 
+pub mod checks;
 pub mod provider_options;
 
 use axum::{Json, extract::State as AxState};

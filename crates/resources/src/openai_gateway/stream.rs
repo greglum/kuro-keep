@@ -22,8 +22,30 @@ use crate::{
         engine::PolicySpec,
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
-    model::StreamMsg,
+    model::{StreamMsg, TokenBreakdown},
 };
+
+pub(super) fn openai_usage_json(
+    input_tokens: i64,
+    output_tokens: i64,
+    breakdown: TokenBreakdown,
+) -> serde_json::Value {
+    let input = input_tokens.max(0);
+    let output = output_tokens.max(0);
+    let clamped = breakdown.clamp_to_totals(input, output);
+    let mut usage = json!({
+        "prompt_tokens": input,
+        "completion_tokens": output,
+        "total_tokens": input.saturating_add(output),
+    });
+    if let Some(cached) = clamped.cache_read {
+        usage["prompt_tokens_details"] = json!({ "cached_tokens": cached });
+    }
+    if let Some(reasoning) = clamped.reasoning {
+        usage["completion_tokens_details"] = json!({ "reasoning_tokens": reasoning });
+    }
+    usage
+}
 
 pub(super) fn map_finish_reason(r: Option<&'static str>) -> &'static str {
     match r {
@@ -54,6 +76,7 @@ pub(super) struct StreamParams {
     pub principal_id: Uuid,
     pub api_key_id: Option<Uuid>,
     pub output_policies: Vec<PolicySpec>,
+    pub response_format: Option<crate::model::ResponseFormat>,
     pub route_id: Option<String>,
     pub target_model: String,
 }
@@ -70,6 +93,7 @@ struct StreamFold {
     finished: bool,
     input_tokens: i64,
     output_tokens: i64,
+    breakdown: TokenBreakdown,
 }
 
 fn chunk_event(id: &str, model: &str, created: i64, delta: serde_json::Value, finish: Option<&str>) -> Event {
@@ -120,11 +144,7 @@ fn push_finish(st: &mut StreamFold, reason: &'static str, with_usage: bool) {
                     "created": st.created,
                     "model": st.model,
                     "choices": [],
-                    "usage": {
-                        "prompt_tokens": st.input_tokens,
-                        "completion_tokens": st.output_tokens,
-                        "total_tokens": st.input_tokens + st.output_tokens,
-                    }
+                    "usage": openai_usage_json(st.input_tokens, st.output_tokens, st.breakdown),
                 })
                 .to_string(),
             ),
@@ -159,6 +179,7 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
             principal_id: p.principal_id,
             api_key_id: p.api_key_id,
             policies: p.output_policies,
+            response_format: p.response_format,
         },
     ));
     let init = StreamFold {
@@ -173,6 +194,7 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
         finished: false,
         input_tokens: 0,
         output_tokens: 0,
+        breakdown: TokenBreakdown::default(),
     };
     let stream = futures::stream::unfold(init, |mut st| async move {
         loop {
@@ -223,10 +245,12 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
                 GuardedEvent::Usage {
                     input_tokens,
                     output_tokens,
+                    breakdown,
                     ..
                 } => {
                     st.input_tokens = input_tokens.unwrap_or(0);
                     st.output_tokens = output_tokens.unwrap_or(0);
+                    st.breakdown = breakdown;
                 }
                 GuardedEvent::Done { finish_reason, .. } => {
                     let mapped = if st.saw_tool_calls && matches!(finish_reason, None | Some("stop")) {

@@ -46,6 +46,44 @@ pub fn for_gemini(schema: &Value) -> Value {
     })
 }
 
+/// Whether any schema node declares `maxLength` (at keyword positions only; never property names
+/// or enum members). Used by `/v1/chat/completions` to fail closed rather than dropping it.
+pub fn has_max_length(schema: &Value) -> bool {
+    let Some(m) = schema.as_object() else {
+        return false;
+    };
+    if m.contains_key("maxLength") {
+        return true;
+    }
+    if let Some(Value::Object(props)) = m.get("properties")
+        && props.values().any(has_max_length)
+    {
+        return true;
+    }
+    m.get("items").is_some_and(has_max_length)
+}
+
+/// Whether any schema node declares `enum` on a non-scalar type (anything other than `string`,
+/// `number`, or `integer`). Gemini structured output documents `enum` only for those three types.
+pub fn has_non_scalar_enum(schema: &Value) -> bool {
+    let Some(m) = schema.as_object() else {
+        return false;
+    };
+    let scalar = matches!(
+        m.get("type").and_then(Value::as_str),
+        Some("string" | "number" | "integer")
+    );
+    if m.contains_key("enum") && !scalar {
+        return true;
+    }
+    if let Some(Value::Object(props)) = m.get("properties")
+        && props.values().any(has_non_scalar_enum)
+    {
+        return true;
+    }
+    m.get("items").is_some_and(has_non_scalar_enum)
+}
+
 /// Whether OpenAI's strict structured output accepts the schema: every object closed, with
 /// every declared property required, and every array declaring its `items`.
 pub fn strict_eligible(schema: &Value) -> bool {

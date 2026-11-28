@@ -91,11 +91,24 @@ fn chat_body(req: &GenerateRequest, max_completion_tokens: bool, structured: boo
     {
         body["reasoning_effort"] = json!(effort);
     }
-    if let (true, Some(rs)) = (structured, &req.response_schema) {
-        body["response_format"] = json!({
-            "type": "json_schema",
-            "json_schema": { "name": "decision", "schema": rs.schema, "strict": rs.strict },
-        });
+    if let (true, Some(rf)) = (structured, &req.response_format) {
+        body["response_format"] = match rf {
+            super::ResponseFormat::JsonObject => json!({ "type": "json_object" }),
+            super::ResponseFormat::JsonSchema(rs) => {
+                let mut js = json!({
+                    "name": rs.name,
+                    "schema": rs.schema,
+                    "strict": rs.strict,
+                });
+                if let Some(desc) = &rs.description {
+                    js["description"] = json!(desc);
+                }
+                json!({
+                    "type": "json_schema",
+                    "json_schema": js,
+                })
+            }
+        };
     }
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
@@ -217,7 +230,7 @@ mod tests {
             ],
             max_tokens: 64,
             request_hash: "h".into(),
-            response_schema: None,
+            response_format: None,
             provider_options: None,
             tools: vec![ToolDefinition {
                 name: "get_weather".into(),

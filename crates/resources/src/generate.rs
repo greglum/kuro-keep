@@ -25,7 +25,7 @@ use tokio::{sync::mpsc, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounting::{chat_tokens, request_input_bound, settled_cost_micros},
+    accounting::{chat_tokens, request_input_bound},
     capabilities::{self, ProviderOptions},
     config::ResourceConfig,
     guardrails::{
@@ -41,6 +41,8 @@ use crate::{
     requests::{self, Ask},
     state::State,
 };
+
+pub(crate) use crate::ledger::End;
 
 #[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -120,7 +122,7 @@ pub(crate) fn spawn_model_stream_with_cancel(
         messages,
         max_tokens,
         request_hash: ticket.request_hash.clone(),
-        response_schema: None,
+        response_format: tool_params.response_format,
         provider_options,
         tools: tool_params.tools,
         tool_choice: tool_params.tool_choice,
@@ -200,6 +202,7 @@ pub async fn handler(
             principal_id: app.session.principal.id,
             api_key_id: None,
             policies: output_policies,
+            response_format: None,
         },
     )
     .filter_map(|ev| async move { crate::sse::guarded_to_sse(ev).map(Ok::<_, Infallible>) });
@@ -283,66 +286,6 @@ async fn admit(
     Ok((paid, parsed, admitted))
 }
 
-/// How a provider call ended (generate and decide), or why the client left (generate).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum End {
-    Done,
-    Failed { no_charge: bool },
-    EndedEarly,
-    Disconnected,
-    SlowClient,
-    Deadline,
-    Shutdown,
-}
-
-impl End {
-    /// The ledger's terminal state after dispatch intent. Usage settles only a stream the
-    /// provider ended with `Done`, even after the client left: usage seen before a failure or
-    /// deadline may not be the provider's final count. Only the provider's own proof that nothing
-    /// was sent, with nothing streamed, releases without charge. `reason` names an unresolved end.
-    pub(crate) fn terminal(
-        self,
-        usage: Option<(i64, i64)>,
-        nothing_streamed: bool,
-        reason: Self,
-        bound: (i64, i64),
-        pricing: Option<crate::config::Pricing>,
-        breakdown: TokenBreakdown,
-    ) -> Terminal {
-        match (usage, self) {
-            (Some((input, output)), Self::Done) => Terminal::Settled {
-                input,
-                output,
-                cost: pricing.map(|p| settled_cost_micros(&p, input, output, breakdown)),
-            },
-            (None, Self::Failed { no_charge: true }) if nothing_streamed => Terminal::NoCharge,
-            (usage, _) => Terminal::unresolved(reason.reason(), usage, bound, pricing),
-        }
-    }
-
-    fn reason(self) -> &'static str {
-        match self {
-            Self::Done => "no_usage",
-            Self::Failed { .. } => "provider_error",
-            Self::EndedEarly => "stream_ended",
-            Self::Disconnected => "client_disconnect",
-            Self::SlowClient => "slow_client",
-            Self::Deadline => "deadline",
-            Self::Shutdown => "shutdown",
-        }
-    }
-
-    /// Request outcome: `ok`, a stable error code, or the client-side reason.
-    fn outcome(self) -> &'static str {
-        match self {
-            Self::Done => "ok",
-            Self::Failed { .. } | Self::EndedEarly | Self::Deadline => Code::UpstreamFailed.as_str(),
-            Self::Shutdown => Code::Unavailable.as_str(),
-            Self::Disconnected | Self::SlowClient => self.reason(),
-        }
-    }
-}
-
 enum SendErr {
     Closed,
     Stalled,
@@ -389,6 +332,7 @@ pub(crate) async fn own_stream(
                     usage_json: Terminal::NoCharge.usage(),
                     input_tokens: None,
                     output_tokens: None,
+                    breakdown: TokenBreakdown::default(),
                 },
             )
             .await;
@@ -427,13 +371,14 @@ pub(crate) async fn own_stream(
         native,
     } = drive(&state, &t, req, &tx).await;
     drop(slot);
+    let breakdown = native.token_breakdown();
     let terminal = end.terminal(
         usage,
         deltas == 0,
         client.unwrap_or(end),
         bound,
         t.model.pricing,
-        native.token_breakdown(),
+        breakdown,
     );
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
@@ -443,9 +388,13 @@ pub(crate) async fn own_stream(
     if client.is_some() {
         return;
     }
-    let (input_tokens, output_tokens) = match terminal {
-        Terminal::Settled { input, output, .. } => (Some(input), Some(output)),
-        _ => (None, None),
+    let (input_tokens, output_tokens, reported_breakdown) = match terminal {
+        Terminal::Settled { input, output, .. } => (
+            Some(input),
+            Some(output),
+            breakdown.clamp_to_totals(input, output),
+        ),
+        _ => (None, None, TokenBreakdown::default()),
     };
     let mut usage_json = terminal.usage();
     let native_json = native.to_json();
@@ -459,6 +408,7 @@ pub(crate) async fn own_stream(
             usage_json,
             input_tokens,
             output_tokens,
+            breakdown: reported_breakdown,
         },
     )
     .await

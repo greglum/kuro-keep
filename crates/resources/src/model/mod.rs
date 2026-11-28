@@ -79,6 +79,7 @@ pub(crate) enum StreamMsg {
         usage_json: Value,
         input_tokens: Option<i64>,
         output_tokens: Option<i64>,
+        breakdown: TokenBreakdown,
     },
     Done {
         finish_reason: Option<&'static str>,
@@ -130,9 +131,10 @@ pub struct GenerateRequest {
     pub max_tokens: u32,
     /// Stored request hash; the fixture records dispatches by it.
     pub request_hash: String,
-    /// A decision's answer schema. Adapters with native structured output send it (OpenAI-compatible
-    /// presets that allow it, Gemini); the others rely on the prompt.
-    pub response_schema: Option<ResponseSchema>,
+    /// Structured output constraint (`model.decide` or `/v1/chat/completions` `response_format`).
+    /// Adapters with native structured output send it (OpenAI-compatible presets that allow it,
+    /// Gemini, and the fixture); `model.decide` also enforces its contract locally.
+    pub response_format: Option<ResponseFormat>,
     /// Provider options checked at admission against the resource's capability matrix; each
     /// adapter sends only its own namespace.
     pub provider_options: Option<crate::capabilities::ProviderOptions>,
@@ -146,10 +148,21 @@ pub struct GenerateRequest {
 
 /// A JSON Schema the answer must match. `strict` is OpenAI's strict mode, set only for schemas it
 /// accepts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResponseSchema {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub schema: serde_json::Value,
     pub strict: bool,
+}
+
+/// Normalized structured output format forwarded to supporting adapters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    JsonObject,
+    JsonSchema(ResponseSchema),
 }
 
 pub struct EmbedRequest {
