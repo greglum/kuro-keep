@@ -297,4 +297,151 @@ async fn usage_breakdown_percentiles_prometheus_metrics_and_csv_exports() {
     assert_eq!(req_aud_items[0]["target_kind"], "app", "{req_aud_v}");
     assert_eq!(req_aud_items[0]["target_id"], h.app_id, "{req_aud_v}");
     assert_eq!(req_aud_items[0]["detail"]["scope"], "app", "{req_aud_v}");
+
+    // 5. Filtered request list + export parity and filter validation.
+    let (rq_ok_s, rq_ok_v) = h
+        .admin(
+            Method::GET,
+            &format!(
+                "/api/v1/admin/requests?app={}&resource={}&outcome=ok",
+                h.app_id, h.model_id
+            ),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(rq_ok_s, StatusCode::OK, "{rq_ok_v}");
+    assert_eq!(rq_ok_v["items"].as_array().expect("items").len(), 2);
+
+    let (rq_none_s, rq_none_v) = h
+        .admin(
+            Method::GET,
+            &format!(
+                "/api/v1/admin/requests?resource={}&outcome=upstream_failed",
+                h.model_id
+            ),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(rq_none_s, StatusCode::OK, "{rq_none_v}");
+    assert_eq!(rq_none_v["items"].as_array().expect("items").len(), 0);
+
+    let (rq_bad_s, _) = h
+        .admin(Method::GET, "/api/v1/admin/requests?outcome=BAD!", Value::Null)
+        .await;
+    assert_eq!(rq_bad_s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (exp_bad_s, _, _) = admin_raw(
+        &h,
+        Method::POST,
+        "/api/v1/admin/requests/export",
+        true,
+        Some(json!({ "outcome": "BAD!" })),
+    )
+    .await;
+    assert_eq!(exp_bad_s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (exp_filt_s, _, exp_filt_csv) = admin_raw(
+        &h,
+        Method::POST,
+        "/api/v1/admin/requests/export",
+        true,
+        Some(json!({ "resource": h.model_id, "outcome": "ok", "days": 7 })),
+    )
+    .await;
+    assert_eq!(exp_filt_s, StatusCode::OK, "{exp_filt_csv}");
+    assert_eq!(exp_filt_csv.lines().count(), 3, "{exp_filt_csv}");
+
+    let (req_aud_s2, req_aud_v2) = h
+        .admin(
+            Method::GET,
+            "/api/v1/admin/audit?action=requests.export&limit=1",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(req_aud_s2, StatusCode::OK);
+    let latest_export = &req_aud_v2["items"][0];
+    assert_eq!(latest_export["detail"]["scope"], "filtered", "{latest_export}");
+    assert_eq!(
+        latest_export["detail"]["filters"]["resource"], h.model_id,
+        "{latest_export}"
+    );
+    assert_eq!(
+        latest_export["detail"]["filters"]["outcome"], "ok",
+        "{latest_export}"
+    );
+
+    // Prove both resource and outcome predicates exclude non-matching rows in SQL.
+    for body in [
+        json!({ "resource": "other-model", "outcome": "ok", "days": 7 }),
+        json!({ "resource": h.model_id, "outcome": "upstream_failed", "days": 7 }),
+    ] {
+        let (ns, _, ncsv) = admin_raw(
+            &h,
+            Method::POST,
+            "/api/v1/admin/requests/export",
+            true,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(ns, StatusCode::OK, "{body}: {ncsv}");
+        assert_eq!(ncsv.lines().count(), 1, "expected header only for {body}: {ncsv}");
+    }
+
+    let (aud_bad_s, _, _) = admin_raw(
+        &h,
+        Method::POST,
+        "/api/v1/admin/audit/export",
+        true,
+        Some(json!({ "action": "x".repeat(200) })),
+    )
+    .await;
+    assert_eq!(aud_bad_s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Long (>256-char) stored target_id (e.g. refused corpus grant) stays exact-match filterable
+    // on both GET /api/v1/admin/audit and POST /api/v1/admin/audit/export.
+    let long_target = format!("{}/{}", "r".repeat(140), "c".repeat(140));
+    sqlx::query(
+        "INSERT INTO audit_events (actor_principal, action, target_kind, target_id, outcome, detail)
+         VALUES ($1, 'corpus_grant.create', 'corpus', $2, 'refused', '{}'::jsonb)",
+    )
+    .bind(h.user_id)
+    .bind(&long_target)
+    .execute(&h.db)
+    .await
+    .expect("insert long target_id");
+    let (lt_list_s, lt_list_v) = h
+        .admin(
+            Method::GET,
+            &format!("/api/v1/admin/audit?target_kind=corpus&target_id={long_target}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(lt_list_s, StatusCode::OK, "{lt_list_v}");
+    assert_eq!(lt_list_v["items"].as_array().expect("items").len(), 1);
+    let (lt_exp_s, _, lt_exp_csv) = admin_raw(
+        &h,
+        Method::POST,
+        "/api/v1/admin/audit/export",
+        true,
+        Some(json!({ "target_kind": "corpus", "target_id": long_target, "days": 7 })),
+    )
+    .await;
+    assert_eq!(lt_exp_s, StatusCode::OK, "{lt_exp_csv}");
+    assert_eq!(lt_exp_csv.lines().count(), 2, "{lt_exp_csv}");
+    let (lt_rec_s, lt_rec_v) = h
+        .admin(
+            Method::GET,
+            "/api/v1/admin/audit?action=audit.export&limit=1",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(lt_rec_s, StatusCode::OK);
+    let rec_target = lt_rec_v["items"][0]["detail"]["filters"]["target_id"]
+        .as_str()
+        .expect("bounded target_id receipt");
+    assert!(
+        rec_target.chars().count() <= 256 && rec_target.ends_with("...[truncated]"),
+        "receipt target_id must stay within 256 chars including suffix: len={} val={rec_target}",
+        rec_target.chars().count()
+    );
 }

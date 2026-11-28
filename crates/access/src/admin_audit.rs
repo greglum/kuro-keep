@@ -22,6 +22,24 @@ const MAX_EXPORT_LIMIT: i64 = 5000;
 const EXPORT_BATCH_SIZE: i64 = 250;
 const MAX_DETAIL_CHARS: i32 = 2048;
 
+fn valid_filter_token(s: &str, max_chars: usize) -> bool {
+    let len = s.chars().count();
+    (1..=max_chars).contains(&len) && !s.chars().any(char::is_control)
+}
+
+fn bound_receipt_filter(v: Option<&str>, max_chars: usize) -> Option<String> {
+    const SUFFIX: &str = "...[truncated]";
+    v.map(|s| {
+        if s.chars().count() <= max_chars {
+            s.to_owned()
+        } else {
+            let keep = max_chars.saturating_sub(SUFFIX.len());
+            let prefix: String = s.chars().take(keep).collect();
+            format!("{prefix}{SUFFIX}")
+        }
+    })
+}
+
 #[derive(Deserialize)]
 pub(crate) struct AuditQuery {
     limit: Option<i64>,
@@ -44,6 +62,23 @@ pub(crate) async fn list(
     // read every event in the retention window.
     if q.target_id.is_some() && q.target_kind.is_none() {
         return Err(ApiError::validation("target_id needs target_kind"));
+    }
+    if let Some(action) = q.action.as_deref()
+        && !valid_filter_token(action, 128)
+    {
+        return Err(ApiError::validation("action must be 1-128 printable characters.").field("action"));
+    }
+    if let Some(kind) = q.target_kind.as_deref()
+        && !valid_filter_token(kind, 64)
+    {
+        return Err(
+            ApiError::validation("target_kind must be 1-64 printable characters.").field("target_kind"),
+        );
+    }
+    if let Some(outcome) = q.outcome.as_deref()
+        && !matches!(outcome, "success" | "refused")
+    {
+        return Err(ApiError::validation("outcome must be success or refused.").field("outcome"));
     }
     let limit = page_limit(q.limit);
     let sql = format!(
@@ -120,6 +155,18 @@ pub(crate) async fn export(
 ) -> ApiResult<Response> {
     if b.target_id.is_some() && b.target_kind.is_none() {
         return Err(ApiError::validation("target_id needs target_kind").field("/target_kind"));
+    }
+    if let Some(action) = b.action.as_deref()
+        && !valid_filter_token(action, 128)
+    {
+        return Err(ApiError::validation("action must be 1-128 printable characters.").field("/action"));
+    }
+    if let Some(kind) = b.target_kind.as_deref()
+        && !valid_filter_token(kind, 64)
+    {
+        return Err(
+            ApiError::validation("target_kind must be 1-64 printable characters.").field("/target_kind"),
+        );
     }
     let days = b.days.unwrap_or(DEFAULT_EXPORT_DAYS);
     if !(1..=MAX_EXPORT_DAYS).contains(&days) {
@@ -265,7 +312,7 @@ pub(crate) async fn export(
                 "filters": {
                     "action": b.action,
                     "target_kind": b.target_kind,
-                    "target_id": b.target_id,
+                    "target_id": bound_receipt_filter(b.target_id.as_deref(), 256),
                     "actor": b.actor,
                     "outcome": b.outcome,
                 },

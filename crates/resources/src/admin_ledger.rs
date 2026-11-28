@@ -6,6 +6,7 @@ use kernel::{
     ApiError, ApiResult, Body, Code, Params, PathArgs,
     audit::{self, Event},
     context::{Operator, RequestCtx},
+    id::{invalid_id, is_valid_id},
     optional_sql as optional, page_limit,
 };
 use serde::Deserialize;
@@ -14,6 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     accounting::cost_micros,
+    admin_export::is_valid_outcome,
     config::{ResourceConfig, load_revision},
     ledger::{self, Reconcile},
     state::State,
@@ -22,6 +24,8 @@ use crate::{
 #[derive(Deserialize)]
 pub struct RequestsQuery {
     app: Option<String>,
+    resource: Option<String>,
+    outcome: Option<String>,
     limit: Option<i64>,
     cursor: Option<Uuid>,
 }
@@ -32,6 +36,24 @@ pub async fn requests(
     _op: Operator,
     Params(q): Params<RequestsQuery>,
 ) -> ApiResult<Json<Value>> {
+    if let Some(app) = q.app.as_deref()
+        && !is_valid_id(app)
+    {
+        return Err(invalid_id().field("app"));
+    }
+    if let Some(res) = q.resource.as_deref()
+        && !is_valid_id(res)
+    {
+        return Err(invalid_id().field("resource"));
+    }
+    if let Some(outcome) = q.outcome.as_deref()
+        && !is_valid_outcome(outcome)
+    {
+        return Err(
+            ApiError::validation("outcome must be 1-64 lowercase letters, digits, or underscores.")
+                .field("outcome"),
+        );
+    }
     let limit = page_limit(q.limit);
     let sql = format!(
         "SELECT q.id, jsonb_build_object(
@@ -44,13 +66,18 @@ pub async fn requests(
            FROM resource_requests q
            LEFT JOIN paid_operations p ON p.request_id = q.id
            LEFT JOIN api_keys k ON k.id = q.api_key_id
-          WHERE {} AND {}
-          ORDER BY q.id DESC LIMIT $3",
+          WHERE {} AND {} AND {} AND {}
+          ORDER BY q.id DESC LIMIT $5",
         optional(q.app.is_some(), "q.app_id = $1", "$1::text IS NULL"),
-        optional(q.cursor.is_some(), "q.id < $2", "$2::uuid IS NULL"),
+        optional(q.resource.is_some(), "q.resource_id = $2", "$2::text IS NULL"),
+        optional(q.outcome.is_some(), "q.outcome = $3", "$3::text IS NULL"),
+        optional(q.cursor.is_some(), "q.id < $4", "$4::uuid IS NULL"),
     );
     let rows: Vec<(Uuid, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .persistent(false)
         .bind(q.app)
+        .bind(q.resource)
+        .bind(q.outcome)
         .bind(q.cursor)
         .bind(limit)
         .fetch_all(&state.kernel.db)

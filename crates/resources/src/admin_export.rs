@@ -25,11 +25,21 @@ const MAX_DAYS: i64 = 90;
 const DEFAULT_LIMIT: i64 = 1000;
 const MAX_LIMIT: i64 = 5000;
 
+pub(crate) fn is_valid_outcome(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportRequestsBody {
     #[serde(default)]
     pub app: Option<String>,
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
     #[serde(default)]
     pub days: Option<i64>,
     #[serde(default)]
@@ -69,6 +79,19 @@ pub async fn export_requests(
     {
         return Err(invalid_id().field("/app"));
     }
+    if let Some(res) = b.resource.as_deref()
+        && !is_valid_id(res)
+    {
+        return Err(invalid_id().field("/resource"));
+    }
+    if let Some(outcome) = b.outcome.as_deref()
+        && !is_valid_outcome(outcome)
+    {
+        return Err(
+            ApiError::validation("outcome must be 1-64 lowercase letters, digits, or underscores.")
+                .field("/outcome"),
+        );
+    }
     let days = b.days.unwrap_or(DEFAULT_DAYS);
     if !(1..=MAX_DAYS).contains(&days) {
         return Err(ApiError::validation(format!("days must be between 1 and {MAX_DAYS}.")).field("/days"));
@@ -101,10 +124,12 @@ pub async fn export_requests(
            LEFT JOIN paid_operations p ON p.request_id = q.id
            LEFT JOIN api_keys k ON k.id = q.api_key_id
           WHERE q.started_at >= now() - ($1::bigint * interval '1 day')
-            AND {}
+            AND {} AND {} AND {}
           ORDER BY q.id DESC
-          LIMIT $3",
+          LIMIT $5",
         optional(b.app.is_some(), "q.app_id = $2", "$2::text IS NULL"),
+        optional(b.resource.is_some(), "q.resource_id = $3", "$3::text IS NULL"),
+        optional(b.outcome.is_some(), "q.outcome = $4", "$4::text IS NULL"),
     );
 
     let mut csv = CsvWriter::with_capacity(4096);
@@ -135,6 +160,8 @@ pub async fn export_requests(
             .persistent(false)
             .bind(days)
             .bind(&b.app)
+            .bind(&b.resource)
+            .bind(&b.outcome)
             .bind(limit + 1)
             .fetch(&state.kernel.db);
 
@@ -172,8 +199,10 @@ pub async fn export_requests(
         }
     }
 
+    let has_other_filters = b.resource.is_some() || b.outcome.is_some();
     let (target_kind, target_id, scope) = match b.app.as_deref() {
         Some(app) => ("app", app, "app"),
+        None if has_other_filters => ("requests", "*", "filtered"),
         None => ("requests", "*", "all"),
     };
     let bytes = csv.len();
@@ -187,6 +216,11 @@ pub async fn export_requests(
             json!({
                 "scope": scope,
                 "app_id": b.app,
+                "filters": {
+                    "app": b.app,
+                    "resource": b.resource,
+                    "outcome": b.outcome,
+                },
                 "days": days,
                 "limit": limit,
                 "rows": rows_written,
