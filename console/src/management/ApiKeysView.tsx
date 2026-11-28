@@ -1,0 +1,291 @@
+/**
+ * Virtual API key management: issue scoped `kgk_...` tokens for `/v1/*` gateway routes,
+ * show the plaintext token once on creation, and revoke active keys cleanly.
+ */
+import { useState } from 'preact/hooks';
+import { request } from '../lib/api.ts';
+import { dollars, manyIssuers, personLabel } from '../lib/format.ts';
+import { useAction, useLoad } from '../lib/hooks.ts';
+import type { ApiKey, CreatedApiKey } from '../lib/types.ts';
+import { Section } from '../components/Page.tsx';
+import { CopyButton, InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
+import { DataTable } from '../components/Table.tsx';
+import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { apiKeyStatus, buildApiKeyBody } from './apiKeyBody.ts';
+import type { Options } from './GrantForm.tsx';
+
+function ownerLabel(key: ApiKey, options: Options, many: boolean): string {
+  const person = options.principals.find((p) => p.id === key.principal_id);
+  if (person) return personLabel(person, many);
+  if (key.principal_display_name && key.principal_subject) {
+    return `${key.principal_subject} · ${key.principal_display_name}`;
+  }
+  return key.principal_subject ?? key.principal_id;
+}
+
+function limitsLabel(key: ApiKey): string {
+  const parts: string[] = [];
+  if (key.rpm_limit != null) parts.push(`${key.rpm_limit} rpm`);
+  if (key.monthly_budget_micros != null) parts.push(`${dollars(key.monthly_budget_micros)}/mo`);
+  return parts.length > 0 ? parts.join(' · ') : 'App budget';
+}
+
+export function ApiKeysView({ options }: { options: Options }) {
+  const [name, setName] = useState('');
+  const [appId, setAppId] = useState(options.apps[0]?.id ?? '');
+  const [principalId, setPrincipalId] = useState(options.principals[0]?.id ?? '');
+  const [generate, setGenerate] = useState(true);
+  const [embed, setEmbed] = useState(true);
+  const [rpm, setRpm] = useState('');
+  const [monthlyUsd, setMonthlyUsd] = useState('');
+  const [expiresDays, setExpiresDays] = useState('');
+  const [revealed, setRevealed] = useState<CreatedApiKey | null>(null);
+  const [showRevoked, setShowRevoked] = useState(false);
+
+  const many = manyIssuers(options.principals);
+  const built = buildApiKeyBody({
+    name,
+    app_id: appId,
+    principal_id: principalId,
+    generate,
+    embed,
+    rpm,
+    monthlyUsd,
+    expiresDays,
+  });
+
+  const [list, reload] = useLoad(`api-keys-${showRevoked ? 'all' : 'active'}`, (signal) =>
+    request<{ items: ApiKey[] }>('/admin/api-keys', {
+      signal,
+      query: { limit: 200, include_revoked: showRevoked ? 'true' : 'false' },
+    }),
+  );
+
+  const [createState, createKey, resetCreate] = useAction(
+    (body: Record<string, unknown>) =>
+      request<CreatedApiKey>('/admin/api-keys', { method: 'POST', body }).then((r) => {
+        setRevealed(r.data);
+        setName('');
+        return r;
+      }),
+    reload,
+  );
+
+  const [revokeState, revokeKey] = useAction(
+    (id: string) => request<ApiKey>(`/admin/api-keys/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
+    reload,
+  );
+
+  const sampleCurl = revealed
+    ? `curl ${location.origin}/v1/chat/completions \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"fixture-model","messages":[{"role":"user","content":"Hello"}]}'`
+    : '';
+
+  return (
+    <>
+      <Section title="Create API key" id="api-key-form">
+        <form
+          class="form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (built.ok) void createKey(built.body);
+          }}
+          onChange={() => {
+            if (createState.status !== 'pending') resetCreate();
+          }}
+        >
+          <p class="small">
+            Keys authenticate OpenAI-compatible <code>/v1/*</code> requests for the chosen person and app. Three-way grants still
+            apply on top of the key scopes.
+          </p>
+          <div class="form-grid">
+            <label class="field">
+              <span>Name</span>
+              <input
+                type="text"
+                maxLength={80}
+                placeholder="CI runner or SDK client"
+                value={name}
+                onInput={(e) => setName(e.currentTarget.value)}
+                required
+              />
+            </label>
+            <label class="field">
+              <span>App</span>
+              <select value={appId} onChange={(e) => setAppId(e.currentTarget.value)} required>
+                <option value="">Choose an app</option>
+                {options.apps.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.display_name} ({a.id})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label class="field">
+              <span>Person</span>
+              <select value={principalId} onChange={(e) => setPrincipalId(e.currentTarget.value)} required>
+                <option value="">Choose a person</option>
+                {options.principals.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {personLabel(p, many)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <fieldset class="field">
+              <legend>Scopes</legend>
+              <label>
+                <input type="checkbox" checked={generate} onChange={(e) => setGenerate(e.currentTarget.checked)} />
+                <span> model.generate</span>
+              </label>{' '}
+              <label>
+                <input type="checkbox" checked={embed} onChange={(e) => setEmbed(e.currentTarget.checked)} />
+                <span> model.embed</span>
+              </label>
+            </fieldset>
+            <label class="field">
+              <span>RPM limit (optional)</span>
+              <input
+                type="number"
+                min={1}
+                max={100000}
+                placeholder="Unbounded"
+                value={rpm}
+                onInput={(e) => setRpm(e.currentTarget.value)}
+              />
+            </label>
+            <label class="field">
+              <span>Monthly budget USD (optional)</span>
+              <input
+                type="number"
+                min={0}
+                max={1000000}
+                step="0.01"
+                placeholder="App budget"
+                value={monthlyUsd}
+                onInput={(e) => setMonthlyUsd(e.currentTarget.value)}
+              />
+            </label>
+            <label class="field">
+              <span>Expires in days (optional)</span>
+              <input
+                type="number"
+                min={1}
+                max={3650}
+                placeholder="No expiry"
+                value={expiresDays}
+                onInput={(e) => setExpiresDays(e.currentTarget.value)}
+              />
+            </label>
+          </div>
+          {!built.ok && name.trim() !== '' && <p class="small">{built.error}</p>}
+          <div class="form-actions">
+            <SubmitButton busy={createState.status === 'pending'} disabled={!built.ok}>
+              Create key
+            </SubmitButton>
+          </div>
+          <ActionStatus state={createState} pending="Creating key" success={() => <p>Created API key.</p>} />
+        </form>
+        {revealed && (
+          <div class="notice notice-ok" role="region" aria-label="Created API key token">
+            <p class="notice-title">Copy this key now. It is shown only once.</p>
+            <p>
+              <code>{revealed.token}</code> <CopyButton text={revealed.token} label="Copy key" />{' '}
+              <button type="button" class="button button-small button-quiet" onClick={() => setRevealed(null)}>
+                Dismiss
+              </button>
+            </p>
+            <pre>{sampleCurl}</pre>
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="Issued keys"
+        panel={false}
+        aside={
+          <label class="small">
+            <input type="checkbox" checked={showRevoked} onChange={(e) => setShowRevoked(e.currentTarget.checked)} />
+            <span> Show revoked</span>
+          </label>
+        }
+      >
+        <ActionStatus state={revokeState} pending="Revoking key" />
+        <Show load={list} label="Loading API keys" retry={reload}>
+          {(page) =>
+            page.items.length === 0 ? (
+              <Empty>
+                <p>No API keys have been issued yet.</p>
+              </Empty>
+            ) : (
+              <DataTable
+                label="API keys table"
+                rows={page.items}
+                rowKey={(k) => k.id}
+                columns={[
+                  {
+                    label: 'Name',
+                    head: true,
+                    wrap: true,
+                    cell: (k) => (
+                      <>
+                        {k.name}{' '}
+                        <code>{k.key_prefix}</code>
+                      </>
+                    ),
+                  },
+                  {
+                    label: 'App',
+                    cell: (k) => k.app_id,
+                  },
+                  {
+                    label: 'Person',
+                    wrap: true,
+                    cell: (k) => ownerLabel(k, options, many),
+                  },
+                  {
+                    label: 'Scopes',
+                    cell: (k) => k.scopes.join(', '),
+                  },
+                  {
+                    label: 'Limits',
+                    cell: (k) => limitsLabel(k),
+                  },
+                  {
+                    label: 'Last used',
+                    cell: (k) => (k.last_used_at ? <Time value={k.last_used_at} /> : <span class="dim">Never</span>),
+                  },
+                  {
+                    label: 'Status',
+                    cell: (k) => {
+                      const status = apiKeyStatus(k);
+                      const cls = status === 'Active' ? 'badge badge-ok' : 'badge';
+                      return <span class={cls}>{status}</span>;
+                    },
+                  },
+                  {
+                    label: 'Actions',
+                    actions: true,
+                    hiddenLabel: true,
+                    cell: (k) =>
+                      k.revoked_at ? null : (
+                        <span class="actions">
+                          <InlineConfirm
+                            label="Revoke"
+                            confirm="Revoke key"
+                            busy={revokeState.status === 'pending'}
+                            onConfirm={() => void revokeKey(k.id)}
+                          >
+                            Calls using {k.key_prefix} stop immediately.
+                          </InlineConfirm>
+                        </span>
+                      ),
+                  },
+                ]}
+              />
+            )
+          }
+        </Show>
+      </Section>
+    </>
+  );
+}

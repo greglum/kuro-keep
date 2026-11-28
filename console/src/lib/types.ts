@@ -166,6 +166,27 @@ export interface Grant {
   granted_at?: string;
 }
 
+export interface ApiKey {
+  id: string;
+  name: string;
+  key_prefix: string;
+  principal_id: string;
+  principal_subject?: string;
+  principal_display_name?: string | null;
+  app_id: string;
+  scopes: string[];
+  rpm_limit?: number | null;
+  monthly_budget_micros?: number | null;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  last_used_at?: string | null;
+  created_at: string;
+}
+
+export interface CreatedApiKey extends ApiKey {
+  token: string;
+}
+
 /** One request's metadata. `outcome` is `ok` or an error code such as `forbidden`. */
 export interface RequestRecord {
   id: string;

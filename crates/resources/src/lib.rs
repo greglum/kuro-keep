@@ -22,6 +22,7 @@ mod generate;
 mod ledger;
 mod loader;
 mod model;
+mod openai_gateway;
 pub mod openapi;
 mod paid;
 mod requests;
@@ -155,6 +156,9 @@ fn router(state: state::State) -> Router<Kernel> {
         )
         .route(&format!("{app}/requests/{{id}}"), get(app_api::request_status))
         .route(&format!("{app}/usage"), get(app_api::usage))
+        .route("/v1/models", get(openai_gateway::models))
+        .route("/v1/chat/completions", post(openai_gateway::chat_completions))
+        .route("/v1/embeddings", post(openai_gateway::embeddings))
         .with_state(state)
 }
 

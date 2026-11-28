@@ -11,10 +11,10 @@ Change it in the same commit as any behavior it describes.
 
 | Path | Owns |
 | --- | --- |
-| `crates/kernel` | Config, errors, DB pool, request context, origin resolution, JSON/query/path extractors, audit writer, the three-grant `authorize` check |
-| `crates/access` | OIDC login, sessions, CSRF, operator/publisher roles, grant and app administration API, audit reads |
+| `crates/kernel` | Config, errors, DB pool, request context, origin resolution, `api_key`, audit writer, the three-grant `authorize` check |
+| `crates/access` | OIDC login, sessions, CSRF, virtual API keys (`/api/v1/admin/api-keys*` and bearer layer for `/v1/*`), operator/publisher roles, grant and app administration API, audit reads |
 | `crates/releases` | Artifact staging, validation, activation, rollback, release-pinned serving, public egress guard |
-| `crates/resources` | SQL, vector and model resources, admission/accounting, SSE, reconciliation, app resource API |
+| `crates/resources` | SQL, vector and model resources, admission/accounting, SSE, OpenAI `/v1/*` gateway (`models`, `chat/completions`, `embeddings`), reconciliation, app resource API |
 | `crates/server` | Binary: router assembly, startup checks, bounded shutdown, health/readiness, CLI |
 | `crates/fixtures` | Binary: protocol-faithful local OIDC issuer, deterministic model provider, OpenAI-compatible provider, other model vendor doubles (`vendors`) and vector store doubles (`stores`) (dev/test only) |
 | `console/` | Portable operator console (Vite + Preact), also the Workbench app release |
@@ -32,8 +32,8 @@ path app ID must equal the resolved app or the request is `403 app_context_misma
 
 | Origin kind | Serves | Session kind |
 | --- | --- | --- |
-| `management` | Console static files at `console_base_path`; `/api/v1/admin/*`; `/auth/*` | `management` |
-| `app` | The app's active release; `/_mw/api/v1/*`; `/_mw/auth/*`; `/_r/<release>/*` | `app` (bound to that app) |
+| `management` | Console static files at `console_base_path`; `/api/v1/admin/*`; `/auth/*`; `/v1/*` (bearer API keys only) | `management` |
+| `app` | The app's active release; `/_mw/api/v1/*`; `/_mw/auth/*`; `/_r/<release>/*`; `/v1/*` (bearer API keys pinned to that app) | `app` (bound to that app) |
 | `preview` | Read-only rendering of a selected release for operators | `preview` (bound to operator) |
 
 Platform paths on app origins live under `/_mw/` and `/_r/`. They never fall through to the

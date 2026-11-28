@@ -59,6 +59,7 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `GET /admin/resources/{id}/corpora` | operator | pgvector: `{items: [{id, title, embedding_resource, embedding_model, model_version, dimension, documents, chunks}]}`. Store and managed resources: `{items: [{id, title, embedding_resource, embedding_model, model_version, dimension, collection, filters}]}`, with no counts (the store owns its documents) |
 | `GET /admin/corpus-grants?resource=`; `POST, DELETE` `{type, resource, corpus, app?, principal?, document?}` | operator | `type` `app` needs `app`; `user` needs `principal`; `document` needs `principal` and `document`. Paged in (resource, corpus, type, grantee, document) order; list items carry the same fields plus `granted_at`; changes answer `{type, app, principal, document, changed}` |
 | `GET /admin/principals`; `PATCH /admin/principals/{id}` `{is_operator}` | operator | Items `{id, issuer, subject, display_name, is_operator, last_login_at}`; the last operator cannot be removed |
+| `GET, POST /admin/api-keys`; `POST /admin/api-keys/{id}/revoke` | operator | Virtual API keys (`kgk_...`) bound to a principal and app (`rpm_limit?`, `monthly_budget_micros?`, `expires_in_days?`); create returns plaintext `token` once |
 | `GET /admin/grants?type=&principal_id=&app_id=&resource_id=`; `POST, DELETE` `{type, principal_id?, app_id?, resource_id?, operation?}` | operator | `type`: `user_app` and `publisher` take `principal_id, app_id`; `app_resource` takes `app_id, resource_id, operation`; `user_resource` takes `principal_id, resource_id, operation`. Create answers `201 {created: true}` or `200 {created: false}`; delete answers `204` or `404` |
 | `GET /admin/requests?app=` | operator | Items `{id, app_id, release, principal_id, resource_id, resource_revision, operation, outcome, started_at, duration_ms, billing_state, native_finish_reason}`, newest first |
 | `GET /admin/usage?app=` | operator | `{items}`, one usage summary per app |
@@ -87,6 +88,15 @@ Also on app origins: `/_mw/auth/login|callback|logout` (logout answers as on the
 origin). Public apps never need a session to read files. Every origin answers `GET /healthz`
 (process up) and `GET /readyz` (database reachable, migrations current, artifact directory
 present), with no auth and no detail.
+
+OpenAI-compatible gateway on management and app origins, prefix `/v1` (`Authorization: Bearer kgk_...`,
+never browser cookies; `404` on preview origins; errors use OpenAI JSON format):
+
+| Route | Scope | Purpose |
+| --- | --- | --- |
+| `GET /v1/models` | `model.generate` or `model.embed` | List enabled model resources granted to the key's principal and app |
+| `POST /v1/chat/completions` | `model.generate` | OpenAI chat completions (`stream: false` JSON or `stream: true` SSE with `stream_options.include_usage`), attributed to the API key with optional RPM and monthly budget enforcement |
+| `POST /v1/embeddings` | `model.embed` | OpenAI embeddings (`input` string or array), attributed to the API key |
 
 Preview origin: `GET /_preview/{token}` exchanges a one-time token (60 s, single use, bound to the
 operator principal, app and release) for a preview session, then serves only that release's files.

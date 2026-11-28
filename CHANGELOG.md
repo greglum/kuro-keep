@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Virtual API keys (`api_keys` table, `/api/v1/admin/api-keys*` CRUD + revocation, one-time `kgk_...` plaintext token display, per-key scopes, RPM limits, expiry, and monthly microdollar spend attribution on `resource_requests.api_key_id`).
+- OpenAI-compatible gateway endpoints (`GET /v1/models`, `POST /v1/chat/completions` sync + SSE streaming with `stream_options.include_usage`, `POST /v1/embeddings`) authenticated via bearer keys (`api_key_layer`) on management and app origins.
+- API keys management tab and one-time token modal/notice inside Console Access view (`console/src/management/ApiKeysView.tsx`).
 - Standalone KuroGate repository extracted from the initial middleware core (`MIT OR Apache-2.0`).
 - `KUROGATE_CONFIG` environment variable support (with `MIDDLEWARE_CONFIG` fallback for compatibility).
 - `deploy/compose.quickstart.yaml` for 60-second local demo launches using published container images.

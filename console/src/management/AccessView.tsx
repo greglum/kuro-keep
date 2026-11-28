@@ -14,14 +14,16 @@ import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show } from '../components/State.tsx';
 import { GrantForm, type Options } from './GrantForm.tsx';
 import { GrantList } from './GrantList.tsx';
+import { ApiKeysView } from './ApiKeysView.tsx';
 
 const SECTIONS = [
   { id: 'grants', label: 'Grants' },
+  { id: 'keys', label: 'API keys' },
   { id: 'people', label: 'People' },
 ];
 
 export function AccessView({ route }: { route: string[] }) {
-  const section = route[0] === 'people' ? 'people' : 'grants';
+  const section = route[0] === 'people' ? 'people' : route[0] === 'keys' ? 'keys' : 'grants';
   const preset = route[0] === 'grant' ? route[1] : undefined;
   const [version, setVersion] = useState(0);
   const [options, reloadOptions] = useLoad('access-options', async (signal) => {
@@ -60,8 +62,14 @@ export function AccessView({ route }: { route: string[] }) {
                   The console reads at most 10,000 people, apps and resources, and more exist. Some may be missing from the form.
                 </p>
               )}
-              <GrantForm key={preset ?? ''} options={opts} preset={preset} onDone={() => setVersion((v) => v + 1)} />
-              <GrantList options={opts} version={version} />
+              {section === 'keys' ? (
+                <ApiKeysView options={opts} />
+              ) : (
+                <>
+                  <GrantForm key={preset ?? ''} options={opts} preset={preset} onDone={() => setVersion((v) => v + 1)} />
+                  <GrantList options={opts} version={version} />
+                </>
+              )}
             </>
           )}
         </Show>

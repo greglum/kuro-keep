@@ -4,6 +4,8 @@
 mod admin_apps;
 mod admin_audit;
 mod admin_grants;
+mod api_key_auth;
+mod api_keys;
 mod login;
 mod oidc;
 pub mod openapi;
@@ -20,6 +22,7 @@ use axum::{
 use kernel::Kernel;
 
 pub use admin_apps::ensure_app;
+pub use api_key_auth::{ApiKeyAuthState, api_key_layer};
 pub use principals::bootstrap_operator;
 pub use session::{clear_session_cookie, create_session, session_cookie, session_layer};
 
@@ -63,6 +66,11 @@ pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
         .route("/api/v1/me", get(principals::me))
         .route("/api/v1/admin/principals", get(principals::list))
         .route("/api/v1/admin/principals/{id}", patch(principals::update))
+        .route(
+            "/api/v1/admin/api-keys",
+            get(api_keys::list).post(api_keys::create),
+        )
+        .route("/api/v1/admin/api-keys/{id}/revoke", post(api_keys::revoke))
         .route(
             "/api/v1/admin/apps",
             get(admin_apps::list).post(admin_apps::create),

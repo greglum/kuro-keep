@@ -5,8 +5,8 @@ KuroGate is a Safe Rust middleware and AI/data gateway with an integrated Preact
 ## Core capabilities
 
 - **Capability-based access control (`crates/kernel`, `crates/access`)**: OIDC sign-in with PKCE and encrypted sessions, CSRF protection, per-app and per-user grants, and fail-closed `authorize` checks on every route and resource call.
-- **LLM & data gateway (`crates/resources`)**: Multi-provider model adapters (OpenAI, Anthropic, Google Gemini, AWS Bedrock, Cohere), vector stores (`pgvector`, Qdrant, Chroma, Milvus, Pinecone, Weaviate, Elasticsearch, Redis), managed search (Azure AI Search, Bedrock Knowledge Bases, Vertex AI Search), and a read-only SQL broker with lexical `SELECT`/`WITH` validation across Postgres, MySQL, and MSSQL.
-- **Ledger & safety rails (`crates/resources`)**: Idempotent microdollar reservations, per-app and global monthly spend ceilings, rate limits, private-network egress guards, and crash-safe startup reconciliation (`unresolved` recovery for interrupted dispatches).
+- **LLM & data gateway (`crates/resources`)**: OpenAI-compatible `/v1/models`, `/v1/chat/completions` (JSON + SSE streaming), and `/v1/embeddings` backed by virtual `kgk_...` API keys, alongside multi-provider model adapters (OpenAI, Anthropic, Google Gemini, AWS Bedrock, Cohere), vector stores (`pgvector`, Qdrant, Chroma, Milvus, Pinecone, Weaviate, Elasticsearch, Redis), managed search (Azure AI Search, Bedrock Knowledge Bases, Vertex AI Search), and a read-only SQL broker with lexical `SELECT`/`WITH` validation across Postgres, MySQL, and MSSQL.
+- **Ledger & safety rails (`crates/resources`)**: Idempotent microdollar reservations, per-key RPM and monthly spend ceilings, per-app and global monthly spend ceilings, rate limits, private-network egress guards, and crash-safe startup reconciliation (`unresolved` recovery for interrupted dispatches).
 - **Frontend release hosting (`crates/releases`)**: Content-addressed archive staging (`kurogate pack`), atomic activation via compare-and-set, instant rollback, and immutable asset headers.
 - **Operator console & workbench (`console/`)**: Built-in Vite + Preact web console for managing apps, grants, connections, resources, unresolved operations, usage, and live resource testing.
 - **Memory safe by policy**: Workspace `unsafe_code = "forbid"`, Clippy denies `unwrap_used`, `todo`, and `dbg_macro`.
@@ -33,6 +33,17 @@ Once healthy:
 - Deterministic fixture model server: `http://127.0.0.1:9091`
 
 See [docs/LOCAL-DEMO.md](docs/LOCAL-DEMO.md) for the full walkthrough and end-to-end verification suite.
+
+### Calling the OpenAI-compatible gateway
+
+Issue a scoped virtual API key (`kgk_...`) in the console under Access -> API keys, then point any OpenAI SDK or `curl` at `/v1`:
+
+```bash
+curl http://console.localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer kgk_..." \
+  -H "Content-Type: application/json" \
+  -d '{"model":"fixture-model","messages":[{"role":"user","content":"Hello KuroGate"}]}'
+```
 
 ## Workspace layout
 

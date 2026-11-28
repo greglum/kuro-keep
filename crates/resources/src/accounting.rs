@@ -183,6 +183,8 @@ pub struct Reserve<'a> {
     /// A fixed price for the whole operation (a managed search's per-query price), used instead
     /// of token pricing.
     pub flat_cost_micros: Option<i64>,
+    pub api_key_id: Option<Uuid>,
+    pub key_monthly_budget_micros: Option<i64>,
 }
 
 pub enum Reservation {
@@ -305,6 +307,15 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
     if let Some(ceiling) = kernel.config.limits.model_monthly_cost_micros {
         deployment_ceiling(conn, period, est_cost.unwrap_or(0), ceiling).await?;
     }
+    if let (Some(key_id), Some(key_cap)) = (r.api_key_id, r.key_monthly_budget_micros) {
+        let Some(cost) = est_cost else {
+            return Err(ApiError::with_message(
+                Code::Unavailable,
+                "Pricing is not configured for this model, so the API key's monthly spend limit cannot be enforced.",
+            ));
+        };
+        api_key_budget(conn, period, key_id, cost, key_cap).await?;
+    }
     sqlx::query(
         "INSERT INTO paid_operations
            (request_id, app_id, principal_id, resource_id, resource_revision, operation, period, state,
@@ -359,6 +370,44 @@ async fn deployment_ceiling(conn: &mut PgConnection, period: Date, cost: i64, ce
 
 /// Advisory lock key for `deployment_ceiling`.
 const CEILING_LOCK: i64 = 0x6d77_6365_696c; // "mwceil"
+
+/// Enforce an optional per-key monthly microdollar ceiling serialized per key.
+async fn api_key_budget(
+    conn: &mut PgConnection,
+    period: Date,
+    key_id: Uuid,
+    cost: i64,
+    key_cap: i64,
+) -> ApiResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('api_key:' || $1::text)::bigint)")
+        .bind(key_id)
+        .execute(&mut *conn)
+        .await?;
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(
+             CASE WHEN o.state = 'settled' THEN COALESCE(o.cost_micros, 0)
+                  ELSE COALESCE(o.est_cost_micros, 0)
+             END
+         ), 0)::bigint
+           FROM paid_operations o
+           JOIN resource_requests q ON q.id = o.request_id
+          WHERE q.api_key_id = $1
+            AND ((o.state = 'settled' AND o.period = $2)
+                 OR o.state IN ('reserved', 'dispatched', 'unresolved'))",
+    )
+    .bind(key_id)
+    .bind(period)
+    .fetch_one(&mut *conn)
+    .await?;
+    if used.saturating_add(cost) > key_cap {
+        return Err(ApiError::with_message(
+            Code::AllowanceExhausted,
+            "The API key's monthly spend limit is used up.",
+        )
+        .fix("Wait for the monthly reset or raise this key's monthly budget."));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

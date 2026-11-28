@@ -140,6 +140,8 @@ pub async fn handler(
         principal: app.session.principal.id,
         resource: &resource,
         op: Operation::ModelEmbed,
+        api_key_id: None,
+        key_monthly_budget_micros: None,
     };
     match embed(&state, &ask, &headers, &body).await {
         Ok(r) => r,

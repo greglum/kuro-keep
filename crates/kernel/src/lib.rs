@@ -1,6 +1,7 @@
 //! Shared foundation for every middleware crate: configuration, errors, request context,
 //! authorization and audit. Kept small; behavior lives in the owning crates.
 
+pub mod api_key;
 pub mod audit;
 pub mod authz;
 pub mod config;

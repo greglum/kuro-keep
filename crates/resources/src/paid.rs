@@ -277,6 +277,8 @@ async fn reserve_with(
         est_output: i64::from(max_tokens),
         pricing: model.pricing,
         flat_cost_micros: None,
+        api_key_id: ask.api_key_id,
+        key_monthly_budget_micros: ask.key_monthly_budget_micros,
     };
     Ok(match reserve(conn, r, &state.kernel).await? {
         Reservation::Duplicate { request_id, state } => Paid::Duplicate { request_id, state },
@@ -301,12 +303,43 @@ pub async fn admit(
     spec: Spec<'_>,
     check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
 ) -> ApiResult<(Paid, Admitted)> {
-    let queue = gate(state)?;
     let key = key(state, headers)?;
+    admit_with_key(state, ask, &key, spec, check).await
+}
+
+/// Same as `admit`, synthesizing a per-request idempotency key when no `Idempotency-Key` header
+/// is present (used by OpenAI-compatible gateway routes).
+pub async fn admit_with_optional_key(
+    state: &State,
+    ask: &Ask<'_>,
+    headers: &HeaderMap,
+    spec: Spec<'_>,
+    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
+) -> ApiResult<(Paid, Admitted)> {
+    let key = if headers.contains_key("idempotency-key") {
+        key(state, headers)?
+    } else {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        IdemKey {
+            raw: format!("v1.{now}.{}", ask.ctx.id.simple()),
+            issued: now,
+        }
+    };
+    admit_with_key(state, ask, &key, spec, check).await
+}
+
+async fn admit_with_key(
+    state: &State,
+    ask: &Ask<'_>,
+    key: &IdemKey,
+    spec: Spec<'_>,
+    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
+) -> ApiResult<(Paid, Admitted)> {
+    let queue = gate(state)?;
     let route = route(state, ask, &spec, check).await?;
     let mut tx = state.kernel.db.begin().await?;
     let admitted = requests::admit_in(&mut tx, ask).await?;
-    let paid = reserve_with(&mut tx, state, ask, Some(&admitted), &key, spec, route, queue).await?;
+    let paid = reserve_with(&mut tx, state, ask, Some(&admitted), key, spec, route, queue).await?;
     tx.commit().await?;
     Ok((paid, admitted))
 }

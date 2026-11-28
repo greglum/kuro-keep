@@ -74,6 +74,8 @@ pub async fn handler(
         principal: app.session.principal.id,
         resource: &resource,
         op: Operation::ModelDecide,
+        api_key_id: None,
+        key_monthly_budget_micros: None,
     };
     match decide(&state, &ask, &headers, &body).await {
         Ok(r) => r,

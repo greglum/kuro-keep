@@ -50,9 +50,29 @@ pub struct GenerateBody {
     pub provider_options: Option<ProviderOptions>,
 }
 
+/// Structured stream item emitted by `own_stream` so `/_mw/*` and `/v1/chat/completions` share
+/// one tracked owner, dispatch, disconnect-draining, and ledger reconciliation pipeline.
+#[derive(Debug)]
+pub(crate) enum StreamMsg {
+    Start(serde_json::Value),
+    Delta(String),
+    Usage {
+        usage_json: serde_json::Value,
+        input_tokens: Option<i64>,
+        output_tokens: Option<i64>,
+    },
+    Done {
+        finish_reason: Option<&'static str>,
+        native: Option<serde_json::Value>,
+    },
+    Error {
+        code: &'static str,
+    },
+}
+
 /// Events buffered per client. A full buffer for longer than `stall` stops sending to that
 /// client; the provider stream is still read to its end so usage settles.
-const BUFFER: usize = 16;
+pub(crate) const BUFFER: usize = 16;
 
 #[utoipa::path(post, path = "/_mw/api/v1/models/{resource}/generate", tag = "models", params(("resource" = String, Path), ("Idempotency-Key" = String, Header, description = "v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = GenerateBody, responses((status = 200, description = "Server-sent events: start, delta*, usage (with native), then done (finish_reason, native) or error", content_type = "text/event-stream", body = String), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn handler(
@@ -69,6 +89,8 @@ pub async fn handler(
         principal: app.session.principal.id,
         resource: &resource,
         op: Operation::ModelGenerate,
+        api_key_id: None,
+        key_monthly_budget_micros: None,
     };
     let (paid, parsed, admitted) = match admit(&state, &ask, &headers, &body).await {
         Ok(v) => v,
@@ -91,16 +113,18 @@ pub async fn handler(
         response_schema: None,
         provider_options: parsed.provider_options,
     };
-    let (tx, rx) = mpsc::channel::<Event>(BUFFER);
+    let (tx, rx) = mpsc::channel::<StreamMsg>(BUFFER);
     let start = json!({
         "request_id": ticket.request_id,
         "model": model,
         "release": admitted.release,
         "resource_revision": ticket.revision,
     });
-    state.tracker.spawn(own(state.clone(), ticket, req, start, tx));
+    state
+        .tracker
+        .spawn(own_stream(state.clone(), ticket, req, start, tx));
     let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|e| (Ok::<_, Infallible>(e), rx))
+        rx.recv().await.map(|msg| (Ok::<_, Infallible>(to_sse(msg)), rx))
     });
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
@@ -108,6 +132,28 @@ pub async fn handler(
     resp.headers_mut()
         .insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
     resp
+}
+
+fn to_sse(msg: StreamMsg) -> Event {
+    match msg {
+        StreamMsg::Start(v) => event("start", v),
+        StreamMsg::Delta(text) => event("delta", json!({ "text": text })),
+        StreamMsg::Usage { usage_json, .. } => event("usage", usage_json),
+        StreamMsg::Done {
+            finish_reason,
+            native,
+        } => {
+            let mut done = json!({});
+            if let Some(r) = finish_reason {
+                done["finish_reason"] = json!(r);
+            }
+            if let Some(n) = native {
+                done["native"] = n;
+            }
+            event("done", done)
+        }
+        StreamMsg::Error { code } => event("error", json!({ "code": code })),
+    }
 }
 
 async fn admit(
@@ -233,8 +279,8 @@ enum SendErr {
     Stalled,
 }
 
-async fn send(state: &State, tx: &mpsc::Sender<Event>, ev: Event) -> Result<(), SendErr> {
-    match tokio::time::timeout(state.stall, tx.send(ev)).await {
+async fn send(state: &State, tx: &mpsc::Sender<StreamMsg>, msg: StreamMsg) -> Result<(), SendErr> {
+    match tokio::time::timeout(state.stall, tx.send(msg)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(SendErr::Closed),
         Err(_) => Err(SendErr::Stalled),
@@ -242,22 +288,31 @@ async fn send(state: &State, tx: &mpsc::Sender<Event>, ev: Event) -> Result<(), 
 }
 
 /// The owner: dispatch, stream, then record the terminal state exactly once.
-async fn own(
+pub(crate) async fn own_stream(
     state: State,
     t: Ticket,
     req: GenerateRequest,
     start: serde_json::Value,
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::Sender<StreamMsg>,
 ) {
     let db = &state.kernel.db;
     let id = t.request_id;
-    let _ = send(&state, &tx, event("start", start)).await;
+    let _ = send(&state, &tx, StreamMsg::Start(start)).await;
     // A client already gone (or leaving while queued) releases before dispatch intent.
     let slot = match paid::dispatch(&state, &t, tx.closed()).await {
         Ok(slot) => slot,
         Err(code) => {
-            let _ = send(&state, &tx, event("usage", Terminal::NoCharge.usage())).await;
-            let _ = send(&state, &tx, event("error", json!({ "code": code.as_str() }))).await;
+            let _ = send(
+                &state,
+                &tx,
+                StreamMsg::Usage {
+                    usage_json: Terminal::NoCharge.usage(),
+                    input_tokens: None,
+                    output_tokens: None,
+                },
+            )
+            .await;
+            let _ = send(&state, &tx, StreamMsg::Error { code: code.as_str() }).await;
             return;
         }
     };
@@ -279,24 +334,35 @@ async fn own(
     if client.is_some() {
         return;
     }
-    let mut usage = terminal.usage();
+    let (input_tokens, output_tokens) = match terminal {
+        Terminal::Settled { input, output, .. } => (Some(input), Some(output)),
+        _ => (None, None),
+    };
+    let mut usage_json = terminal.usage();
     let native_json = native.to_json();
     if let Some(n) = &native_json {
-        usage["native"] = n.clone();
+        usage_json["native"] = n.clone();
     }
-    if send(&state, &tx, event("usage", usage)).await.is_ok() {
+    if send(
+        &state,
+        &tx,
+        StreamMsg::Usage {
+            usage_json,
+            input_tokens,
+            output_tokens,
+        },
+    )
+    .await
+    .is_ok()
+    {
         let last = match end {
-            End::Done => {
-                let mut done = json!({});
-                if let Some(r) = native.normalized() {
-                    done["finish_reason"] = json!(r);
-                }
-                if let Some(n) = native_json {
-                    done["native"] = n;
-                }
-                event("done", done)
-            }
-            other => event("error", json!({ "code": other.outcome() })),
+            End::Done => StreamMsg::Done {
+                finish_reason: native.normalized(),
+                native: native_json,
+            },
+            other => StreamMsg::Error {
+                code: other.outcome(),
+            },
         };
         let _ = send(&state, &tx, last).await;
     }
@@ -316,7 +382,7 @@ struct Driven {
 /// Stream the provider's answer to the client. When the client leaves or stops reading, nothing
 /// more is sent, but the provider is still read until it ends or the deadline passes: many
 /// providers report usage only at the end, and the ledger must record what was billed.
-async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sender<Event>) -> Driven {
+async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sender<StreamMsg>) -> Driven {
     let mut out = Driven {
         usage: None,
         end: End::EndedEarly,
@@ -368,7 +434,7 @@ async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sende
             Some(Ok(ProviderEvent::Delta(text))) => {
                 out.deltas += 1;
                 if out.client.is_none() {
-                    match send(state, tx, event("delta", json!({ "text": text }))).await {
+                    match send(state, tx, StreamMsg::Delta(text)).await {
                         Ok(()) => {}
                         Err(SendErr::Closed) => out.client = Some(End::Disconnected),
                         Err(SendErr::Stalled) => out.client = Some(End::SlowClient),

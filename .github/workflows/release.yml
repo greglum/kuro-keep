@@ -36,13 +36,18 @@ jobs:
           repo_lc=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           owner_lc=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
           schema=$(find migrations -type f -name '*.sql' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16)
+          quay_enabled=false
+          if [[ -n $QUAY_IMAGE && -n $QUAY_USERNAME && -n $QUAY_TOKEN ]]; then
+            quay_enabled=true
+          fi
           {
             echo "owner_lc=$owner_lc"
             echo "primary_image=ghcr.io/$repo_lc"
             echo "schema=$schema"
+            echo "quay_enabled=$quay_enabled"
             echo "images<<EOF"
             echo "ghcr.io/$repo_lc"
-            if [[ -n $QUAY_IMAGE && -n $QUAY_USERNAME && -n $QUAY_TOKEN ]]; then
+            if [[ $quay_enabled == true ]]; then
               echo "$QUAY_IMAGE"
             fi
             echo "EOF"
@@ -59,7 +64,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: docker/login-action@v3
-        if: ${{ (github.event_name == 'push' || inputs.push) && vars.QUAY_IMAGE != '' && secrets.QUAY_USERNAME != '' && secrets.QUAY_TOKEN != '' }}
+        if: ${{ (github.event_name == 'push' || inputs.push) && steps.info.outputs.quay_enabled == 'true' }}
         with:
           registry: quay.io
           username: ${{ secrets.QUAY_USERNAME }}

@@ -175,6 +175,10 @@ fn csrf_ok(ctx: &RequestCtx, session: &Session, headers: &HeaderMap) -> bool {
 /// Middleware: attach `Option<Session>` to every request and enforce CSRF on mutations that
 /// carry a session. Must run inside `kernel::context::resolve_origin`.
 pub async fn session_layer(State(kernel): State<Kernel>, mut req: Request, next: Next) -> Response {
+    if req.uri().path().starts_with("/v1/") {
+        req.extensions_mut().insert(None::<Session>);
+        return next.run(req).await;
+    }
     let Some(ctx) = req.extensions().get::<RequestCtx>().cloned() else {
         return ApiError::internal("session layer ran before origin resolution").into_response();
     };

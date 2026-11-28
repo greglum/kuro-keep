@@ -26,6 +26,8 @@ pub struct Ask<'a> {
     pub principal: Uuid,
     pub resource: &'a str,
     pub op: Operation,
+    pub api_key_id: Option<Uuid>,
+    pub key_monthly_budget_micros: Option<i64>,
 }
 
 /// Authorize, check the revision's capabilities and record the request row, inside `conn`'s
@@ -39,8 +41,8 @@ pub async fn admit_in(conn: &mut PgConnection, ask: &Ask<'_>) -> ApiResult<Admit
     let release = snapshot.active_release.clone();
     sqlx::query(
         "INSERT INTO resource_requests
-           (id, app_id, release, principal_id, resource_id, resource_revision, operation, outcome)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'started')",
+           (id, app_id, release, principal_id, resource_id, resource_revision, operation, outcome, api_key_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'started', $8)",
     )
     .bind(ask.ctx.id)
     .bind(ask.app)
@@ -49,6 +51,7 @@ pub async fn admit_in(conn: &mut PgConnection, ask: &Ask<'_>) -> ApiResult<Admit
     .bind(ask.resource)
     .bind(snapshot.resource_revision)
     .bind(ask.op.as_str())
+    .bind(ask.api_key_id)
     .execute(&mut *conn)
     .await?;
     Ok(Admitted {
@@ -77,8 +80,8 @@ pub async fn admit(db: &PgPool, ask: &Ask<'_>) -> ApiResult<Admitted> {
 pub async fn refused(db: &PgPool, ask: &Ask<'_>, e: ApiError) -> ApiError {
     let recorded = sqlx::query(
         "INSERT INTO resource_requests
-           (id, app_id, principal_id, resource_id, operation, outcome, finished_at, duration_ms)
-         VALUES ($1, $2, $3, $4, $5, $6, now(), 0)
+           (id, app_id, principal_id, resource_id, operation, outcome, finished_at, duration_ms, api_key_id)
+         VALUES ($1, $2, $3, $4, $5, $6, now(), 0, $7)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(ask.ctx.id)
@@ -87,6 +90,7 @@ pub async fn refused(db: &PgPool, ask: &Ask<'_>, e: ApiError) -> ApiError {
     .bind(ask.resource)
     .bind(ask.op.as_str())
     .bind(e.code.as_str())
+    .bind(ask.api_key_id)
     .execute(db)
     .await;
     if let Err(err) = recorded {

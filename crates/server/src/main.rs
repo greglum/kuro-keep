@@ -111,6 +111,10 @@ pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle), String> {
     // session or CSRF refusals, then admission, then sessions.
     let router = bounded
         .merge(releases.upload)
+        .layer(middleware::from_fn_with_state(
+            access::ApiKeyAuthState::new(kernel.clone()),
+            access::api_key_layer,
+        ))
         .layer(middleware::from_fn(origin_paths::guard))
         .layer(middleware::from_fn_with_state(
             kernel.clone(),
