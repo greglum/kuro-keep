@@ -8,7 +8,7 @@ import { useAction, useLoad } from '../lib/hooks.ts';
 import type { App, Corpus, CorpusDocument, Resource } from '../lib/types.ts';
 import { ActionStatus, Announce, Show } from '../components/State.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
-import { TableRegion } from '../components/Table.tsx';
+import { DataTable } from '../components/Table.tsx';
 import {
   ingestSuccessMessage,
   keyForSubmit,
@@ -83,49 +83,55 @@ export function CorpusIngest({
               page.items.length === 0 ? (
                 <p class="dim">No documents in {activeCorpus}.</p>
               ) : (
-                <TableRegion label={`Documents in ${activeCorpus}`}>
-                  <table>
-                    <thead>
-                      <tr>
-                        <th scope="col">Document</th>
-                        <th scope="col">Source</th>
-                        <th scope="col">Visibility</th>
-                        <th scope="col">Chunks</th>
-                        {hasWriter && <th scope="col">Actions</th>}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {page.items.map((d) => (
-                        <tr key={d.id}>
-                          <th scope="row">
-                            {d.title} <code class="dim">{d.id}</code>
-                          </th>
-                          <td>
-                            <code>{d.source_ref}</code>
-                          </td>
-                          <td>{d.visibility}</td>
-                          <td>{d.chunks}</td>
-                          {hasWriter && (
-                            <td>
-                              <InlineConfirm
-                                label={
-                                  <>
-                                    Delete<span class="visually-hidden"> {d.title}</span>
-                                  </>
-                                }
-                                confirm="Delete"
-                                busy={delState.status === 'pending'}
-                                onConfirm={() => void runDelete(d)}
-                              >
-                                Removes chunks and document grants.
-                              </InlineConfirm>
-                            </td>
-                          )}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </TableRegion>
+                <DataTable
+                  label={`Documents in ${activeCorpus}`}
+                  rows={page.items}
+                  rowKey={(d) => d.id}
+                  columns={[
+                    {
+                      label: 'Document',
+                      head: true,
+                      wrap: true,
+                      cell: (d) => (
+                        <>
+                          {d.title} <code class="dim">{d.id}</code>
+                        </>
+                      ),
+                    },
+                    {
+                      label: 'Source',
+                      wrap: true,
+                      cell: (d) => <code>{d.source_ref}</code>,
+                    },
+                    { label: 'Visibility', cell: (d) => d.visibility },
+                    { label: 'Chunks', cell: (d) => String(d.chunks) },
+                    ...(hasWriter
+                      ? [
+                          {
+                            label: 'Actions',
+                            actions: true,
+                            hiddenLabel: true,
+                            cell: (d: CorpusDocument) => (
+                              <span class="actions">
+                                <InlineConfirm
+                                  label={
+                                    <>
+                                      Delete<span class="visually-hidden"> {d.title}</span>
+                                    </>
+                                  }
+                                  confirm="Delete"
+                                  busy={delState.status === 'pending'}
+                                  onConfirm={() => void runDelete(d)}
+                                >
+                                  Removes chunks and document grants.
+                                </InlineConfirm>
+                              </span>
+                            ),
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
               )
             }
           </Show>
@@ -150,19 +156,22 @@ export function CorpusIngest({
           </div>
           <Announce text={notice} />
           {showIngest && (
-            <IngestForm
-              resourceId={resourceId}
-              corpora={corpora}
-              defaultCorpus={activeCorpus}
-              onDone={(res) => {
-                setSelectedCorpus(res.corpus);
-                setShowIngest(false);
-                setNotice(ingestSuccessMessage(res, activeCorpus, res.document_id));
-                reloadDocs();
-                onChanged();
-              }}
-              onCancel={() => setShowIngest(false)}
-            />
+            <div class="card-form">
+              <h4 class="card-form-title">Ingest document</h4>
+              <IngestForm
+                resourceId={resourceId}
+                corpora={corpora}
+                defaultCorpus={activeCorpus}
+                onDone={(res) => {
+                  setSelectedCorpus(res.corpus);
+                  setShowIngest(false);
+                  setNotice(ingestSuccessMessage(res, activeCorpus, res.document_id));
+                  reloadDocs();
+                  onChanged();
+                }}
+                onCancel={() => setShowIngest(false)}
+              />
+            </div>
           )}
         </div>
       ) : (

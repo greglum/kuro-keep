@@ -31,7 +31,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
   );
 
   const [rows, reload] = useLoad<ListPage<PrincipalBudgetRow>>(
-    `principal-budgets-${appId || 'none'}`,
+    appId === '' ? 'principal-budgets:empty' : `principal-budgets:app:${appId}`,
     (signal) =>
       appId
         ? request<ListPage<PrincipalBudgetRow>>(`/admin/budgets/${encodeURIComponent(appId)}/principals`, { signal })
@@ -69,129 +69,137 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
 
   return (
     <Section title="Per-user monthly allowances" panel={false}>
-      <p class="small">
-        Optional per-person monthly caps enforced inside the app allowance. Users without an override share the app limit.
-      </p>
-      <form
-        class="form"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!canSave) return;
-          void saveCap({
-            principalId,
-            token_limit: parsedTokens,
-            cost_limit_micros: parsedUsd == null ? null : Math.round(parsedUsd * 1_000_000),
-          });
-        }}
-        onChange={() => {
-          if (saveState.status !== 'pending') resetSave();
-        }}
-      >
-        <div class="form-grid">
-          <label class="field">
-            <span>App</span>
-            <select value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
-              {apps.map((id) => (
-                <option key={id} value={id}>
-                  {id}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label class="field">
-            <span>Person</span>
-            <select value={principalId} onChange={(e) => setPrincipalId(e.currentTarget.value)} required>
-              <option value="">Choose a person</option>
-              {people.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {personLabel(p, many)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label class="field">
-            <span>Tokens per month</span>
-            <input
-              type="number"
-              min={0}
-              step={1}
-              required
-              value={tokenLimit}
-              onInput={(e) => setTokenLimit(e.currentTarget.value)}
-            />
-          </label>
-          <label class="field">
-            <span>Spending per month, USD (optional)</span>
-            <input
-              type="number"
-              min={0}
-              step="0.01"
-              inputMode="decimal"
-              placeholder="No spend cap"
-              value={costUsd}
-              onInput={(e) => setCostUsd(e.currentTarget.value)}
-            />
-          </label>
+      <div class="stack">
+        <div class="panel">
+          <p class="small">
+            Optional per-person monthly caps enforced inside the app allowance. Users without an override share the app limit.
+          </p>
+          <form
+            class="form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!canSave) return;
+              void saveCap({
+                principalId,
+                token_limit: parsedTokens,
+                cost_limit_micros: parsedUsd == null ? null : Math.round(parsedUsd * 1_000_000),
+              });
+            }}
+            onChange={() => {
+              if (saveState.status !== 'pending') resetSave();
+            }}
+          >
+            <div class="form-grid-2">
+              <label class="field">
+                <span>App</span>
+                <select value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
+                  {apps.map((id) => (
+                    <option key={id} value={id}>
+                      {id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label class="field">
+                <span>Person</span>
+                <select value={principalId} onChange={(e) => setPrincipalId(e.currentTarget.value)} required>
+                  <option value="">Choose a person</option>
+                  {people.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {personLabel(p, many)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label class="field">
+                <span>Tokens per month</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  required
+                  value={tokenLimit}
+                  onInput={(e) => setTokenLimit(e.currentTarget.value)}
+                />
+              </label>
+              <label class="field">
+                <span>Spending per month, USD (optional)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  inputMode="decimal"
+                  placeholder="No spend cap"
+                  value={costUsd}
+                  onInput={(e) => setCostUsd(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+            <div class="form-actions">
+              <SubmitButton busy={saveState.status === 'pending'} disabled={!canSave}>
+                Save user allowance
+              </SubmitButton>
+            </div>
+            <ActionStatus state={saveState} pending="Saving user allowance" success={() => <p>Saved user allowance.</p>} />
+          </form>
         </div>
-        <div class="form-actions">
-          <SubmitButton busy={saveState.status === 'pending'} disabled={!canSave}>
-            Save user allowance
-          </SubmitButton>
-        </div>
-        <ActionStatus state={saveState} pending="Saving user allowance" success={() => <p>Saved user allowance.</p>} />
-      </form>
-      <ActionStatus state={deleteState} pending="Removing user allowance" />
-      <Show load={rows} label="Loading per-user allowances" retry={reload}>
-        {(page) =>
-          page.items.length === 0 ? (
-            <Empty>
-              <p>No per-user overrides set for {appId}.</p>
-            </Empty>
-          ) : (
-            <DataTable
-              label={`Per-user allowances for ${appId}`}
-              rows={page.items}
-              rowKey={(r) => r.principal_id}
-              columns={[
-                {
-                  label: 'Person',
-                  head: true,
-                  cell: (r) =>
-                    r.principal_display_name && r.principal_subject
-                      ? `${r.principal_subject} · ${r.principal_display_name}`
-                      : (r.principal_subject ?? r.principal_id),
-                },
-                {
-                  label: 'Charged',
-                  cell: (r) =>
-                    r.cost_limit_micros == null
-                      ? `${dollars(r.settled_cost_micros)} (no limit)`
-                      : `${dollars(r.settled_cost_micros)} of ${dollars(r.cost_limit_micros)}`,
-                },
-                {
-                  label: 'Tokens',
-                  cell: (r) => `${count(tokensUsed(r))} of ${count(r.token_limit)}`,
-                },
-                {
-                  label: 'Actions',
-                  actions: true,
-                  hiddenLabel: true,
-                  cell: (r) => (
-                    <InlineConfirm
-                      label="Remove"
-                      confirm="Remove override"
-                      busy={deleteState.status === 'pending'}
-                      onConfirm={() => void removeCap(r.principal_id)}
-                    >
-                      This user falls back to the {appId} app allowance.
-                    </InlineConfirm>
-                  ),
-                },
-              ]}
-            />
-          )
-        }
-      </Show>
+        <ActionStatus state={deleteState} pending="Removing user allowance" />
+        <Show load={rows} label="Loading per-user allowances" retry={reload}>
+          {(page) =>
+            page.items.length === 0 ? (
+              <Empty>
+                <p>No per-user overrides set for {appId}.</p>
+              </Empty>
+            ) : (
+              <DataTable
+                label={`Per-user allowances for ${appId}`}
+                rows={page.items}
+                rowKey={(r) => r.principal_id}
+                columns={[
+                  {
+                    label: 'Person',
+                    head: true,
+                    cell: (r) =>
+                      r.principal_display_name && r.principal_subject
+                        ? `${r.principal_subject} · ${r.principal_display_name}`
+                        : (r.principal_subject ?? r.principal_id),
+                  },
+                  {
+                    label: 'Charged',
+                    cell: (r) =>
+                      r.cost_limit_micros == null
+                        ? `${dollars(r.settled_cost_micros)} (no limit)`
+                        : `${dollars(r.settled_cost_micros)} of ${dollars(r.cost_limit_micros)}`,
+                  },
+                  {
+                    label: 'Tokens',
+                    cell: (r) => `${count(tokensUsed(r))} of ${count(r.token_limit)}`,
+                  },
+                  {
+                    label: 'Actions',
+                    actions: true,
+                    hiddenLabel: true,
+                    cell: (r) => (
+                      <InlineConfirm
+                        label={
+                          <>
+                            Remove<span class="visually-hidden"> override for {r.principal_subject ?? r.principal_id}</span>
+                          </>
+                        }
+                        confirm="Remove override"
+                        busy={deleteState.status === 'pending'}
+                        onConfirm={() => void removeCap(r.principal_id)}
+                      >
+                        This user falls back to the {appId} app allowance.
+                      </InlineConfirm>
+                    ),
+                  },
+                ]}
+              />
+            )
+          }
+        </Show>
+      </div>
     </Section>
   );
 }

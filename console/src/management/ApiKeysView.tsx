@@ -143,39 +143,41 @@ export function ApiKeysView({ options }: { options: Options }) {
                 ))}
               </select>
             </label>
-            <fieldset class="field">
-              <legend>Scopes</legend>
-              <div class="actions">
-                <label class="check">
-                  <input type="checkbox" checked={generate} onChange={(e) => setGenerate(e.currentTarget.checked)} />
-                  <span>model.generate</span>
-                </label>
-                <label class="check">
-                  <input type="checkbox" checked={embed} onChange={(e) => setEmbed(e.currentTarget.checked)} />
-                  <span>model.embed</span>
-                </label>
-                <label class="check">
-                  <input type="checkbox" checked={sqlQuery} onChange={(e) => setSqlQuery(e.currentTarget.checked)} />
-                  <span>sql.query</span>
-                </label>
-                <label class="check">
-                  <input
-                    type="checkbox"
-                    checked={searchQuery}
-                    onChange={(e) => setSearchQuery(e.currentTarget.checked)}
-                  />
-                  <span>search.query</span>
-                </label>
-                <label class="check">
-                  <input
-                    type="checkbox"
-                    checked={vectorSearch}
-                    onChange={(e) => setVectorSearch(e.currentTarget.checked)}
-                  />
-                  <span>vector.search</span>
-                </label>
-              </div>
-            </fieldset>
+          </div>
+          <fieldset class="field">
+            <legend>Scopes</legend>
+            <div class="check-group">
+              <label class="check">
+                <input type="checkbox" checked={generate} onChange={(e) => setGenerate(e.currentTarget.checked)} />
+                <span>model.generate</span>
+              </label>
+              <label class="check">
+                <input type="checkbox" checked={embed} onChange={(e) => setEmbed(e.currentTarget.checked)} />
+                <span>model.embed</span>
+              </label>
+              <label class="check">
+                <input type="checkbox" checked={sqlQuery} onChange={(e) => setSqlQuery(e.currentTarget.checked)} />
+                <span>sql.query</span>
+              </label>
+              <label class="check">
+                <input
+                  type="checkbox"
+                  checked={searchQuery}
+                  onChange={(e) => setSearchQuery(e.currentTarget.checked)}
+                />
+                <span>search.query</span>
+              </label>
+              <label class="check">
+                <input
+                  type="checkbox"
+                  checked={vectorSearch}
+                  onChange={(e) => setVectorSearch(e.currentTarget.checked)}
+                />
+                <span>vector.search</span>
+              </label>
+            </div>
+          </fieldset>
+          <div class="form-grid-2">
             <label class="field">
               <span>RPM limit (optional)</span>
               <input
@@ -239,11 +241,11 @@ export function ApiKeysView({ options }: { options: Options }) {
                 Dismiss
               </button>
             </p>
-            <pre>{sampleCurl}</pre>
+            <pre class="code-block">{sampleCurl}</pre>
             <p class="small">
               MCP endpoint: <CopyButton text={sampleMcpCurl} label="Copy MCP command" />
             </p>
-            <pre>{sampleMcpCurl}</pre>
+            <pre class="code-block">{sampleMcpCurl}</pre>
           </div>
         )}
       </Section>
@@ -252,9 +254,9 @@ export function ApiKeysView({ options }: { options: Options }) {
         title="Issued keys"
         panel={false}
         aside={
-          <label class="small">
+          <label class="check small">
             <input type="checkbox" checked={showRevoked} onChange={(e) => setShowRevoked(e.currentTarget.checked)} />
-            <span> Show revoked</span>
+            <span>Show revoked</span>
           </label>
         }
       >
@@ -319,7 +321,11 @@ export function ApiKeysView({ options }: { options: Options }) {
                       k.revoked_at ? null : (
                         <span class="actions">
                           <InlineConfirm
-                            label="Revoke"
+                            label={
+                              <>
+                                Revoke<span class="visually-hidden"> {k.name}</span>
+                              </>
+                            }
                             confirm="Revoke key"
                             busy={revokeState.status === 'pending'}
                             onConfirm={() => void revokeKey(k.id)}

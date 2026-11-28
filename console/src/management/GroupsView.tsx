@@ -32,7 +32,7 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   );
 
   const [members, reloadMembers] = useLoad<ListPage<GroupMember>>(
-    `group-members-${selectedId || 'none'}`,
+    selectedId === '' ? 'group-members:empty' : `group-members:id:${selectedId}`,
     (signal) =>
       selectedId
         ? request<ListPage<GroupMember>>(`/admin/groups/${encodeURIComponent(selectedId)}/members`, { signal })
@@ -209,9 +209,14 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
                           }}
                         >
                           {selectedId === g.id ? 'Hide' : 'Manage'}
+                          <span class="visually-hidden"> {g.id}</span>
                         </button>
                         <InlineConfirm
-                          label="Delete"
+                          label={
+                            <>
+                              Delete<span class="visually-hidden"> {g.id}</span>
+                            </>
+                          }
                           confirm="Delete group"
                           busy={deleteState.status === 'pending'}
                           onConfirm={() => void deleteGroup(g.id)}
@@ -230,85 +235,91 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
 
       {selectedId && (
         <Section title={`Manage group ${selectedId}`}>
-          <h3>Members</h3>
-          <form
-            class="form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (memberId) void addMember({ groupId: selectedId, principalId: memberId });
-            }}
-            onChange={() => {
-              if (addMemberState.status !== 'pending') resetAddMember();
-            }}
-          >
-            <div class="form-row">
-              <label class="field">
-                <span>Add person</span>
-                <select value={memberId} onChange={(e) => setMemberId(e.currentTarget.value)} required>
-                  <option value="">Choose a person</option>
-                  {options.principals.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {personLabel(p, many)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <div class="form-actions">
-              <SubmitButton busy={addMemberState.status === 'pending'} disabled={!memberId}>
-                Add member
-              </SubmitButton>
-            </div>
-            {addMemberGroup === selectedId && (
-              <ActionStatus state={addMemberState} pending="Adding member" success={() => <p>Added member.</p>} />
-            )}
-          </form>
-          {removeMemberGroup === selectedId && <ActionStatus state={removeMemberState} pending="Removing member" />}
-          <Show load={members} label="Loading members" retry={reloadMembers}>
-            {(page) =>
-              page.items.length === 0 ? (
-                <Empty>
-                  <p>No members in {selectedId} yet.</p>
-                </Empty>
-              ) : (
-                <DataTable
-                  label={`Members of ${selectedId}`}
-                  rows={page.items}
-                  rowKey={(m) => m.principal_id}
-                  columns={[
-                    {
-                      label: 'Person',
-                      head: true,
-                      cell: (m) => (m.display_name ? `${m.subject} · ${m.display_name}` : m.subject),
-                    },
-                    {
-                      label: 'Source',
-                      cell: (m) => <span class="badge">{m.source === 'oidc' ? 'OIDC' : 'Manual'}</span>,
-                    },
-                    { label: 'Added', cell: (m) => <Time value={m.added_at} /> },
-                    {
-                      label: 'Actions',
-                      actions: true,
-                      hiddenLabel: true,
-                      cell: (m) => (
-                        <InlineConfirm
-                          label="Remove"
-                          confirm="Remove member"
-                          busy={removeMemberState.status === 'pending'}
-                          onConfirm={() => void removeMember({ groupId: selectedId, principalId: m.principal_id })}
-                        >
-                          Group grants stop applying to {m.subject} immediately.
-                        </InlineConfirm>
-                      ),
-                    },
-                  ]}
-                />
-              )
-            }
-          </Show>
+          <div class="stack">
+            <h3>Members</h3>
+            <form
+              class="form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (memberId) void addMember({ groupId: selectedId, principalId: memberId });
+              }}
+              onChange={() => {
+                if (addMemberState.status !== 'pending') resetAddMember();
+              }}
+            >
+              <div class="form-row">
+                <label class="field">
+                  <span>Add person</span>
+                  <select value={memberId} onChange={(e) => setMemberId(e.currentTarget.value)} required>
+                    <option value="">Choose a person</option>
+                    {options.principals.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {personLabel(p, many)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <div class="form-actions">
+                <SubmitButton busy={addMemberState.status === 'pending'} disabled={!memberId}>
+                  Add member
+                </SubmitButton>
+              </div>
+              {addMemberGroup === selectedId && (
+                <ActionStatus state={addMemberState} pending="Adding member" success={() => <p>Added member.</p>} />
+              )}
+            </form>
+            {removeMemberGroup === selectedId && <ActionStatus state={removeMemberState} pending="Removing member" />}
+            <Show load={members} label="Loading members" retry={reloadMembers}>
+              {(page) =>
+                page.items.length === 0 ? (
+                  <Empty>
+                    <p>No members in {selectedId} yet.</p>
+                  </Empty>
+                ) : (
+                  <DataTable
+                    label={`Members of ${selectedId}`}
+                    rows={page.items}
+                    rowKey={(m) => m.principal_id}
+                    columns={[
+                      {
+                        label: 'Person',
+                        head: true,
+                        cell: (m) => (m.display_name ? `${m.subject} · ${m.display_name}` : m.subject),
+                      },
+                      {
+                        label: 'Source',
+                        cell: (m) => <span class="badge">{m.source === 'oidc' ? 'OIDC' : 'Manual'}</span>,
+                      },
+                      { label: 'Added', cell: (m) => <Time value={m.added_at} /> },
+                      {
+                        label: 'Actions',
+                        actions: true,
+                        hiddenLabel: true,
+                        cell: (m) => (
+                          <InlineConfirm
+                            label={
+                              <>
+                                Remove<span class="visually-hidden"> {m.subject}</span>
+                              </>
+                            }
+                            confirm="Remove member"
+                            busy={removeMemberState.status === 'pending'}
+                            onConfirm={() => void removeMember({ groupId: selectedId, principalId: m.principal_id })}
+                          >
+                            Group grants stop applying to {m.subject} immediately.
+                          </InlineConfirm>
+                        ),
+                      },
+                    ]}
+                  />
+                )
+              }
+            </Show>
 
-          <h3>Grant access to {selectedId}</h3>
-          <div class="form-grid">
+            <div class="card-form stack">
+              <h3>Grant access to {selectedId}</h3>
+              <div class="form-grid form-grid-top">
             <form
               class="form"
               onSubmit={(e) => {
@@ -381,10 +392,12 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
                 </SubmitButton>
               </div>
             </form>
+              </div>
+              {grantGroup === selectedId && (
+                <ActionStatus state={grantState} pending="Granting" success={() => <p>Saved group grant.</p>} />
+              )}
+            </div>
           </div>
-          {grantGroup === selectedId && (
-            <ActionStatus state={grantState} pending="Granting" success={() => <p>Saved group grant.</p>} />
-          )}
         </Section>
       )}
     </>

@@ -50,19 +50,23 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
   const [listLoad, reloadList] = useLoad('prompts-list', (signal) =>
     request<{ items: PromptSummary[] }>('/admin/prompts', { signal, query: { limit: 200 } }),
   );
-  const [detailLoad, reloadDetail] = useLoad(`prompt-detail-${selectedId ?? 'none'}`, (signal) =>
-    selectedId
-      ? request<PromptDetail>(`/admin/prompts/${encodeURIComponent(selectedId)}`, { signal }).then((r) => {
-          const latest = r.data.revisions[0];
-          if (latest) {
-            setRevSys(latest.system_template);
-            setRevUsr(latest.user_template);
-            setRevModel(latest.default_model ?? '');
-            setRevMaxTokens(latest.default_max_tokens != null ? String(latest.default_max_tokens) : '');
-          }
-          return r;
-        })
-      : Promise.resolve({ data: null as unknown as PromptDetail, requestId: '' }),
+  const [detailLoad, reloadDetail] = useLoad<PromptDetail | null>(
+    selectedId === null ? 'prompt-detail:empty' : `prompt-detail:id:${selectedId}`,
+    (signal) =>
+      selectedId
+        ? request<PromptDetail>(`/admin/prompts/${encodeURIComponent(selectedId)}`, { signal }).then((r) => {
+            if (selectedIdRef.current === selectedId) {
+              const latest = r.data.revisions[0];
+              if (latest) {
+                setRevSys(latest.system_template);
+                setRevUsr(latest.user_template);
+                setRevModel(latest.default_model ?? '');
+                setRevMaxTokens(latest.default_max_tokens != null ? String(latest.default_max_tokens) : '');
+              }
+            }
+            return r;
+          })
+        : Promise.resolve({ data: null, requestId: '' }),
   );
 
   const builtCreate = buildPromptBody({
@@ -139,9 +143,9 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
   const [reviseState, publishRev] = useAction(
     ({ pid, body }: { pid: string; body: Record<string, unknown> }) =>
       request<PromptDetail>(`/admin/prompts/${encodeURIComponent(pid)}`, { method: 'PUT', body }),
-    () => {
+    (saved) => {
       reloadList();
-      reloadDetail();
+      if (saved.id === selectedIdRef.current) reloadDetail();
     },
   );
   const [toggleState, togglePrompt] = useAction(
@@ -216,9 +220,11 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                         <button
                           type="button"
                           class="button button-small"
-                          onClick={() => selectPrompt(p.id)}
+                          aria-pressed={selectedId === p.id}
+                          onClick={() => selectPrompt(selectedId === p.id ? null : p.id)}
                         >
-                          Inspect / Edit
+                          {selectedId === p.id ? 'Close' : 'Inspect / Edit'}
+                          <span class="visually-hidden"> {p.id}</span>
                         </button>
                         <button
                           type="button"
@@ -226,9 +232,14 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                           onClick={() => void togglePrompt({ pid: p.id, enabled: !p.enabled })}
                         >
                           {p.enabled ? 'Disable' : 'Enable'}
+                          <span class="visually-hidden"> {p.id}</span>
                         </button>
                         <InlineConfirm
-                          label="Delete"
+                          label={
+                            <>
+                              Delete<span class="visually-hidden"> {p.id}</span>
+                            </>
+                          }
                           confirm="Delete prompt"
                           busy={deleteState.status === 'pending'}
                           onConfirm={() => void deletePrompt(p.id)}
@@ -249,7 +260,10 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
         <Section title={`Prompt ${selectedId}`}>
           <Show load={detailLoad} label="Loading prompt revisions" retry={reloadDetail}>
             {(detail) => {
-              const activeVars = detail?.revisions?.[0]?.variables ?? [];
+              if (!detail || detail.id !== selectedId) {
+                return <p class="state">Loading prompt revisions...</p>;
+              }
+              const activeVars = detail.revisions[0]?.variables ?? [];
               return (
                 <>
                   <form
@@ -295,7 +309,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                   </form>
 
                   <form
-                    class="form"
+                    class="form card-form"
                     onSubmit={(e) => {
                       e.preventDefault();
                       void runRender(selectedId);
@@ -335,22 +349,24 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                       <p class="small">
                         Rendered version <code>v{rendered.version}</code>
                       </p>
-                      {rendered.system && (
-                        <dl class="kv">
-                          <dt>System</dt>
-                          <dd>
-                            <pre class="code-block">{rendered.system}</pre>
-                          </dd>
-                        </dl>
-                      )}
-                      {rendered.user && (
-                        <dl class="kv">
-                          <dt>User</dt>
-                          <dd>
-                            <pre class="code-block">{rendered.user}</pre>
-                          </dd>
-                        </dl>
-                      )}
+                      <dl class="facts">
+                        {rendered.system && (
+                          <div>
+                            <dt>System</dt>
+                            <dd>
+                              <pre class="code-block">{rendered.system}</pre>
+                            </dd>
+                          </div>
+                        )}
+                        {rendered.user && (
+                          <div>
+                            <dt>User</dt>
+                            <dd>
+                              <pre class="code-block">{rendered.user}</pre>
+                            </dd>
+                          </div>
+                        )}
+                      </dl>
                     </div>
                   )}
 

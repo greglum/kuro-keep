@@ -199,9 +199,14 @@ export function GuardrailsView() {
                           onClick={() => void togglePolicy({ pid: p.id, enabled: !p.enabled })}
                         >
                           {p.enabled ? 'Disable' : 'Enable'}
+                          <span class="visually-hidden"> {p.id}</span>
                         </button>
                         <InlineConfirm
-                          label="Delete"
+                          label={
+                            <>
+                              Delete<span class="visually-hidden"> {p.id}</span>
+                            </>
+                          }
                           confirm="Delete policy"
                           busy={deleteState.status === 'pending'}
                           onConfirm={() => void deletePolicy(p.id)}
@@ -279,7 +284,7 @@ export function GuardrailsView() {
 
           <fieldset class="field">
             <legend>Built-in detectors</legend>
-            <div class="actions">
+            <div class="check-group">
               {ALL_PII.map((k) => (
                 <label class="check" key={k.id}>
                   <input
@@ -416,14 +421,14 @@ export function GuardrailsView() {
           </div>
         </form>
         {evalResult && (
-          <div class="panel">
+          <div class="notice">
             <p>
               <span class={evalResult.blocked ? 'badge badge-bad' : evalResult.redacted ? 'badge' : 'badge badge-ok'}>
                 {evalResult.blocked ? 'Blocked' : evalResult.redacted ? 'Redacted' : 'Allowed'}
               </span>
               {evalResult.block_message && <span> {evalResult.block_message}</span>}
             </p>
-            <pre>{evalResult.text}</pre>
+            <pre class="code-block">{evalResult.text}</pre>
             {evalResult.hits.length > 0 && (
               <p class="small">
                 Hits: {evalResult.hits.map((h) => `${h.policy_id} (${h.rule_kind} x${h.match_count})`).join(', ')}

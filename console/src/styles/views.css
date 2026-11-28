@@ -13,6 +13,13 @@
 .group {
   margin-bottom: calc(var(--stack-y) * 1.5);
 }
+.stack {
+  display: grid;
+  gap: 1rem;
+}
+.stack > * {
+  min-width: 0;
+}
 .section-head {
   display: flex;
   flex-wrap: wrap;

@@ -108,7 +108,7 @@ td time {
   }
   .dtable td[data-label] {
     display: grid;
-    grid-template-columns: 6.5rem 1fr;
+    grid-template-columns: 6.5rem minmax(0, 1fr);
     gap: 0.75rem;
   }
   .dtable td[data-label]::before {

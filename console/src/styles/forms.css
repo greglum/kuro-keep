@@ -82,8 +82,13 @@
   align-items: end;
 }
 .form-grid-2 {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
   align-items: end;
+}
+.form-grid-top {
+  align-items: start;
 }
 .form-grid-2 > p,
 .form-grid-2 > .action-status,
@@ -159,6 +164,19 @@ input[type='radio'] {
   align-items: center;
   gap: 0.625rem;
   min-height: 2.75rem;
+}
+.check-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.125rem 1.25rem;
+}
+input[type='file'] {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  font-size: 0.875rem;
 }
 .form-actions {
   display: flex;

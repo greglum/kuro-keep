@@ -132,9 +132,14 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                           onClick={() => void toggleRoute(r)}
                         >
                           {r.enabled ? 'Disable' : 'Enable'}
+                          <span class="visually-hidden"> {r.id}</span>
                         </button>{' '}
                         <InlineConfirm
-                          label="Delete"
+                          label={
+                            <>
+                              Delete<span class="visually-hidden"> {r.id}</span>
+                            </>
+                          }
                           confirm="Delete route"
                           busy={deleteState.status === 'pending'}
                           onConfirm={() => void deleteRoute(r.id)}

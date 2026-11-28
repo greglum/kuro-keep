@@ -8,7 +8,7 @@ import { useAction, useLoad } from '../lib/hooks.ts';
 import { credentialsOf, type Connection, type Corpus, type Resource } from '../lib/types.ts';
 import { ActionStatus, Announce, Show } from '../components/State.tsx';
 import { InlineConfirm } from '../components/Controls.tsx';
-import { TableRegion } from '../components/Table.tsx';
+import { DataTable } from '../components/Table.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
 import { ModelResourceForm } from './ModelResourceForm.tsx';
 import { SqlResourceForm } from './SqlResourceForm.tsx';
@@ -259,32 +259,37 @@ function Corpora({
                 resource settings.
               </p>
             ) : (
-              <TableRegion label={`Corpora in ${resourceId}`}>
-                <table>
-                  <thead>
-                    <tr>
-                      <th scope="col">Corpus</th>
-                      <th scope="col">Embedding model</th>
-                      <th scope="col">Dimension</th>
-                      <th scope="col">Documents or collection</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {page.items.map((c) => (
-                      <tr key={c.id}>
-                        <th scope="row">
-                          {c.title ?? c.id} {c.title && <code class="dim">{c.id}</code>}
-                        </th>
-                        <td>
-                          <code>{c.embedding_model}</code> <span class="dim">{c.model_version}</span>
-                        </td>
-                        <td>{c.dimension}</td>
-                        <td>{c.documents ?? (c.collection ? <code>{c.collection}</code> : '')}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </TableRegion>
+              <DataTable
+                label={`Corpora in ${resourceId}`}
+                rows={page.items}
+                rowKey={(c) => c.id}
+                columns={[
+                  {
+                    label: 'Corpus',
+                    head: true,
+                    wrap: true,
+                    cell: (c) => (
+                      <>
+                        {c.title ?? c.id} {c.title && <code class="dim">{c.id}</code>}
+                      </>
+                    ),
+                  },
+                  {
+                    label: 'Embedding model',
+                    wrap: true,
+                    cell: (c) => (
+                      <>
+                        <code>{c.embedding_model}</code> <span class="dim">{c.model_version}</span>
+                      </>
+                    ),
+                  },
+                  { label: 'Dimension', cell: (c) => String(c.dimension) },
+                  {
+                    label: 'Documents or collection',
+                    cell: (c) => c.documents ?? (c.collection ? <code>{c.collection}</code> : ''),
+                  },
+                ]}
+              />
             )}
             {isPgvector && (
               <CorpusIngest resourceId={resourceId} corpora={page.items} hasWriter={hasWriter} onChanged={reload} />
