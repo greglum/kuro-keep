@@ -152,18 +152,21 @@ mod tests {
 
         // 1. Occupy the sole ordinary permit cleanly via /work.
         let r_work = router.clone();
-        let work_task = tokio::spawn(async move {
+        let mut work_task = tokio::spawn(async move {
             send(
                 &r_work,
                 Request::builder().uri("/work").body(Body::empty()).expect("req"),
             )
             .await
         });
-        work_in_rx.await.expect("work entered");
+        tokio::select! {
+            res = work_in_rx => res.expect("work entered"),
+            early = &mut work_task => panic!("work finished before entering handler: {early:?}"),
+        }
 
         // 2. First credential-free GET /healthz claims the reserved permit and pauses at the barrier.
         let r_probe = router.clone();
-        let probe_task = tokio::spawn(async move {
+        let mut probe_task = tokio::spawn(async move {
             send(
                 &r_probe,
                 Request::builder()
@@ -173,7 +176,10 @@ mod tests {
             )
             .await
         });
-        probe_in_rx.await.expect("probe 1 entered");
+        tokio::select! {
+            res = probe_in_rx => res.expect("probe 1 entered"),
+            early = &mut probe_task => panic!("probe 1 finished before entering handler: {early:?}"),
+        }
 
         // 3. A second concurrent GET /healthz fails immediately with 503 overloaded.
         let (s2, _, b2) = send(
@@ -383,13 +389,14 @@ mod tests {
         );
         assert!(hk.contains_key("content-security-policy"));
 
-        // 3. Probe carrying a session cookie is rejected at admission (never reaches session DB lookup).
+        // 3. Probe carrying a session cookie (`mw_session` when `dev_insecure_cookies` is set) is
+        // rejected at admission and never reaches session DB lookup.
         let (sc, hc, bc) = send(
             &router,
             Request::builder()
                 .uri("/healthz")
                 .header(header::HOST, "console.localhost")
-                .header(header::COOKIE, "__Host-mw_session=abc")
+                .header(header::COOKIE, "mw_session=abc")
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -420,7 +427,7 @@ mod tests {
             Some("nosniff")
         );
 
-        // 5. Gateway route under saturation keeps OpenAI error shape + request id.
+        // 5. Gateway route under saturation keeps OpenAI error shape, request id, and app baseline headers.
         let (sg, hg, bg) = send(
             &router,
             Request::builder()
@@ -436,5 +443,9 @@ mod tests {
         assert_eq!(vg["error"]["type"], "service_unavailable");
         assert_eq!(vg["error"]["code"], "overloaded");
         assert!(hg.contains_key("x-mw-request-id"));
+        assert_eq!(
+            hg.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
     }
 }
