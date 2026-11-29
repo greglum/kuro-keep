@@ -145,6 +145,7 @@ fn is_lower_hex(bytes: &[u8]) -> bool {
 }
 
 fn parse_traceparent(raw: &str) -> Option<([u8; 16], [u8; 8], bool)> {
+    let raw = raw.trim_matches([' ', '\t']);
     let b = raw.as_bytes();
     if b.len() != TRACEPARENT_LEN || b[2] != b'-' || b[35] != b'-' || b[52] != b'-' {
         return None;
@@ -210,7 +211,7 @@ fn parse_tracestate(headers: &HeaderMap) -> Option<String> {
     let mut joined = String::new();
     for (idx, val) in headers.get_all("tracestate").iter().enumerate() {
         let s = val.to_str().ok()?;
-        if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        if s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
             return None;
         }
         let extra = usize::from(idx > 0) + s.len();
@@ -229,7 +230,7 @@ fn parse_tracestate(headers: &HeaderMap) -> Option<String> {
     let mut kept: Vec<&str> = Vec::new();
     let mut member_count = 0usize;
     for raw_member in joined.split(',') {
-        let member = raw_member.trim_matches(' ');
+        let member = raw_member.trim_matches([' ', '\t']);
         if member.is_empty() {
             continue;
         }
@@ -288,6 +289,12 @@ mod tests {
         assert_eq!(ctx2.trace_id_hex(), TRACE_ID);
         assert!(!ctx2.sampled);
         assert!(ctx2.traceparent().ends_with("-00"));
+
+        let ows_padded = format!(" \t00-{TRACE_ID}-{PARENT_ID}-01\t ");
+        let ctx3 = TraceContext::from_headers(&headers_with(&[("traceparent", &ows_padded)]));
+        assert_eq!(ctx3.trace_id_hex(), TRACE_ID);
+        assert_eq!(ctx3.parent_span_id_hex().as_deref(), Some(PARENT_ID));
+        assert!(ctx3.sampled);
     }
 
     #[test]
@@ -300,7 +307,9 @@ mod tests {
         let zero_trace = format!("00-{}-{PARENT_ID}-01", "0".repeat(32));
         let zero_parent = format!("00-{TRACE_ID}-{}-01", "0".repeat(16));
         let bad_dash = format!("00_{TRACE_ID}-{PARENT_ID}-01");
-        let leading_ws = format!(" {valid}");
+        let internal_ws = format!("00-{TRACE_ID}- {}-01", &PARENT_ID[1..]);
+        let non_ows_nl = format!("{valid}\n");
+        let non_ows_vtab = format!("\x0b{valid}");
 
         for case in [
             too_long.as_str(),
@@ -311,7 +320,7 @@ mod tests {
             zero_trace.as_str(),
             zero_parent.as_str(),
             bad_dash.as_str(),
-            leading_ws.as_str(),
+            internal_ws.as_str(),
         ] {
             let h = headers_with(&[("traceparent", case), ("tracestate", "congo=1")]);
             let ctx = TraceContext::from_headers(&h);
@@ -320,6 +329,8 @@ mod tests {
             assert!(!ctx.sampled, "{case}");
             assert_eq!(ctx.tracestate, None, "{case}");
         }
+        assert_eq!(parse_traceparent(&non_ows_nl), None);
+        assert_eq!(parse_traceparent(&non_ows_vtab), None);
 
         // Duplicate traceparent headers are rejected per W3C section 3.2.4.
         let dup = headers_with(&[
@@ -342,11 +353,11 @@ mod tests {
         let orphan = headers_with(&[("tracestate", "rojo=1")]);
         assert_eq!(TraceContext::from_headers(&orphan).tracestate, None);
 
-        // Multiple headers joined, spaces trimmed, duplicate keys keep first, tenant keys allowed.
+        // Multiple headers joined, spaces and tabs trimmed at list boundaries, duplicate keys keep first.
         let multi = headers_with(&[
             ("traceparent", &valid_tp),
-            ("tracestate", " congo=first , 1a@vendor-1=ok "),
-            ("tracestate", "congo=second,rojo=two"),
+            ("tracestate", " congo=first\t ,\t1a@vendor-1=ok "),
+            ("tracestate", "congo=second,\trojo=two\t"),
         ]);
         let ctx = TraceContext::from_headers(&multi);
         assert_eq!(ctx.trace_id_hex(), TRACE_ID);
@@ -385,6 +396,8 @@ mod tests {
             "a=val=extra",
             "a=",
             "a=val\twith_tab",
+            "a=\tval",
+            "bad\tkey=1",
         ] {
             let h = headers_with(&[("traceparent", &valid_tp), ("tracestate", bad)]);
             let ctx = TraceContext::from_headers(&h);

@@ -345,7 +345,7 @@ mod tests {
     /// it never starts serving) and `migrate` under none.
     #[tokio::test]
     async fn a_bounded_migration_run_stops_at_its_bound() {
-        let url = kernel::env::env_var("KUROGATE_TEST_DATABASE_URL", "MW_TEST_DATABASE_URL", None)
+        let url = kernel::env::env_var("MW_TEST_DATABASE_URL", "KUROGATE_TEST_DATABASE_URL", None)
             .unwrap_or_else(|| "postgres://postgres:dev@127.0.0.1:55432/mw_server".into());
         kernel::test_db::create_database(&url, false).await;
         drop_tables(&url).await;

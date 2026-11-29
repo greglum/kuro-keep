@@ -112,55 +112,6 @@ fn directional_env_candidates(name: &str) -> Vec<String> {
     vec![name.to_owned()]
 }
 
-fn host_env_candidates(name: &str) -> Vec<String> {
-    const TABLE: &[(&str, [&str; 2])] = &[
-        ("KUROGATE_", ["MW_", "MIDDLEWARE_"]),
-        ("MW_", ["KUROGATE_", "MIDDLEWARE_"]),
-        ("MIDDLEWARE_", ["KUROGATE_", "MW_"]),
-    ];
-    for (prefix, alts) in TABLE {
-        if let Some(rest) = name.strip_prefix(prefix)
-            && !rest.is_empty()
-        {
-            return vec![
-                name.to_owned(),
-                format!("{}{rest}", alts[0]),
-                format!("{}{rest}", alts[1]),
-            ];
-        }
-    }
-    vec![name.to_owned()]
-}
-
-fn resolve_with_candidates(
-    r: &SecretRef,
-    candidates: &[String],
-    mut lookup: impl FnMut(&str) -> Result<String, std::env::VarError>,
-) -> Result<Secret, SecretUnavailable> {
-    let value = match r {
-        SecretRef::Env(_) => {
-            let mut found = None;
-            for name in candidates {
-                match lookup(name) {
-                    Ok(v) => {
-                        found = Some(v);
-                        break;
-                    }
-                    Err(std::env::VarError::NotPresent) => continue,
-                    Err(std::env::VarError::NotUnicode(_)) => break,
-                }
-            }
-            found
-        }
-        SecretRef::File(p) => read_small_file(p),
-    };
-    value
-        .as_deref()
-        .and_then(trimmed)
-        .map(|v| Secret(v.to_owned()))
-        .ok_or_else(|| SecretUnavailable(r.clone()))
-}
-
 impl SecretRef {
     /// Blocking but bounded (an environment lookup or one small file read). Async code calls
     /// `resolve_blocking_pool`, which runs this on the blocking pool.
@@ -173,45 +124,36 @@ impl SecretRef {
     /// back so resource scoping remains isolated. Explicit empty primary values fail closed.
     pub fn resolve_with(
         &self,
-        lookup: impl FnMut(&str) -> Result<String, std::env::VarError>,
+        mut lookup: impl FnMut(&str) -> Result<String, std::env::VarError>,
     ) -> Result<Secret, SecretUnavailable> {
-        let candidates = match self {
-            Self::Env(n) => directional_env_candidates(n),
-            Self::File(_) => Vec::new(),
+        let value = match self {
+            Self::Env(n) => {
+                let mut found = None;
+                for name in directional_env_candidates(n) {
+                    match lookup(&name) {
+                        Ok(v) => {
+                            found = Some(v);
+                            break;
+                        }
+                        Err(std::env::VarError::NotPresent) => continue,
+                        Err(std::env::VarError::NotUnicode(_)) => break,
+                    }
+                }
+                found
+            }
+            Self::File(p) => read_small_file(p),
         };
-        resolve_with_candidates(self, &candidates, lookup)
+        value
+            .as_deref()
+            .and_then(trimmed)
+            .map(|v| Secret(v.to_owned()))
+            .ok_or_else(|| SecretUnavailable(self.clone()))
     }
 
     /// `resolve` on Tokio's blocking pool, so a slow file system never stalls a runtime worker.
     pub async fn resolve_blocking_pool(&self) -> Result<Secret, SecretUnavailable> {
         let r = self.clone();
         tokio::task::spawn_blocking(move || r.resolve())
-            .await
-            .unwrap_or_else(|_| Err(SecretUnavailable(self.clone())))
-    }
-
-    /// Host-level config secret resolution across `KUROGATE_*`, `MW_*`, and `MIDDLEWARE_*`
-    /// compatibility aliases. Never use this for scoped resource or connection secrets.
-    pub fn resolve_host(&self) -> Result<Secret, SecretUnavailable> {
-        self.resolve_host_with(|k| std::env::var(k))
-    }
-
-    /// Injectable-lookup variant of [`Self::resolve_host`] for unit tests.
-    pub fn resolve_host_with(
-        &self,
-        lookup: impl FnMut(&str) -> Result<String, std::env::VarError>,
-    ) -> Result<Secret, SecretUnavailable> {
-        let candidates = match self {
-            Self::Env(n) => host_env_candidates(n),
-            Self::File(_) => Vec::new(),
-        };
-        resolve_with_candidates(self, &candidates, lookup)
-    }
-
-    /// `resolve_host` on Tokio's blocking pool.
-    pub async fn resolve_host_blocking_pool(&self) -> Result<Secret, SecretUnavailable> {
-        let r = self.clone();
-        tokio::task::spawn_blocking(move || r.resolve_host())
             .await
             .unwrap_or_else(|_| Err(SecretUnavailable(self.clone())))
     }
@@ -293,48 +235,5 @@ mod tests {
                 .expose(),
             "postgres://mw"
         );
-    }
-
-    #[test]
-    fn resolve_host_with_supports_bidirectional_host_aliases_and_fails_closed_on_empty() {
-        for (ref_name, vars, want) in [
-            (
-                "MW_DATABASE_URL",
-                vec![
-                    ("KUROGATE_DATABASE_URL", "postgres://kuro"),
-                    ("MIDDLEWARE_DATABASE_URL", "postgres://legacy"),
-                ],
-                Some("postgres://kuro"),
-            ),
-            (
-                "MW_DATABASE_URL",
-                vec![("MIDDLEWARE_DATABASE_URL", "postgres://legacy")],
-                Some("postgres://legacy"),
-            ),
-            (
-                "MIDDLEWARE_DATABASE_URL",
-                vec![
-                    ("KUROGATE_DATABASE_URL", "postgres://kuro"),
-                    ("MW_DATABASE_URL", "postgres://mw"),
-                ],
-                Some("postgres://kuro"),
-            ),
-            (
-                "MIDDLEWARE_DATABASE_URL",
-                vec![("MW_DATABASE_URL", "postgres://mw")],
-                Some("postgres://mw"),
-            ),
-            (
-                "MIDDLEWARE_DATABASE_URL",
-                vec![
-                    ("MIDDLEWARE_DATABASE_URL", ""),
-                    ("KUROGATE_DATABASE_URL", "postgres://kuro"),
-                ],
-                None,
-            ),
-        ] {
-            let got = env_ref(ref_name).resolve_host_with(lookup_from(&vars));
-            assert_eq!(got.as_ref().ok().map(Secret::expose), want, "{ref_name} {vars:?}");
-        }
     }
 }

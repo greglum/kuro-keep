@@ -91,7 +91,7 @@ impl Kernel {
     pub async fn connect(config: Config) -> Result<Self, String> {
         let url = config
             .database_url
-            .resolve_host_blocking_pool()
+            .resolve_blocking_pool()
             .await
             .map_err(|e| e.to_string())?;
         let options = url

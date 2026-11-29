@@ -13,7 +13,7 @@ Non-secret configuration lookups in `crates/kernel/src/env.rs` treat unset or wh
 | Config file path | `--config`, `KUROGATE_CONFIG`, `MW_CONFIG`, `MIDDLEWARE_CONFIG` | Required for server/DB CLI commands | `crates/server/src/main.rs` |
 | Log filter | `KUROGATE_LOG`, `MW_LOG`, `RUST_LOG` | `"info"` | `crates/server/src/telemetry.rs` |
 | Runtime environment | `KUROGATE_ENV`, `MW_ENV`, `MIDDLEWARE_ENV` | Unset (non-production) | `crates/kernel/src/env.rs` |
-| Server test DB URL | `KUROGATE_TEST_DATABASE_URL`, `MW_TEST_DATABASE_URL` | Local test default | `crates/server/src/main.rs` |
+| Server test DB URL | `MW_TEST_DATABASE_URL`, `KUROGATE_TEST_DATABASE_URL` | Runner-assigned URL first; local test default | `crates/server/src/main.rs` |
 
 ## Production runtime environment check
 
@@ -21,8 +21,7 @@ Non-secret configuration lookups in `crates/kernel/src/env.rs` treat unset or wh
 
 ## Secret reference resolution
 
-`SecretRef` (`crates/kernel/src/secret.rs`) resolves `env:NAME` and `file:/absolute/path` references:
+`SecretRef` (`crates/kernel/src/secret.rs`) resolves `env:NAME` and `file:/absolute/path` references via `SecretRef::resolve` and `SecretRef::resolve_blocking_pool`:
 
 - **Fail-closed empty primaries**: If a primary environment variable is present with an empty value (such as `""` or trailing newline only), resolution fails closed instead of falling back to aliases. Only `NotPresent` falls back.
-- **Scoped references (`SecretRef::resolve`)**: Directional fallback applies only to `env:KUROGATE_*` references (`KUROGATE_*` -> `MW_*` -> `MIDDLEWARE_*`). References starting with `env:MW_*` stay isolated to the exact `MW_*` variable so resource credentials (`crates/resources/src/sql/database_ref.rs`) and connection credentials (`env:MW_CONN_*` in `crates/resources/src/connection/secrets.rs`) cannot read host-level aliases.
-- **Host config secrets (`SecretRef::resolve_host_blocking_pool`)**: Used by `Kernel::connect` (`crates/kernel/src/lib.rs`) for `database_url`, allowing bidirectional `KUROGATE_*`, `MW_*`, and `MIDDLEWARE_*` fallback for the control database reference while preserving fail-closed empty-value behavior.
+- **Scoped directional compatibility**: Directional fallback applies only to `env:KUROGATE_*` references (`KUROGATE_*` -> `MW_*` -> `MIDDLEWARE_*`). References starting with `env:MW_*` stay isolated to the exact `MW_*` variable so resource credentials (`crates/resources/src/sql/database_ref.rs`), connection credentials (`env:MW_CONN_*` in `crates/resources/src/connection/secrets.rs`), and reserved control-secret validation (`crates/resources/src/config.rs`) share the same resolver semantics without widening host alias scope.
