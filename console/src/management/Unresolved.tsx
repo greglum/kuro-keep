@@ -18,7 +18,7 @@ import { CopyButton, SubmitButton } from '../components/Controls.tsx';
 import { ActionStatus, Announce, Empty, ErrorNotice, Show, useFieldFeedback } from '../components/State.tsx';
 import { Dialog } from '../components/Dialog.tsx';
 import { AuditHistoryLink } from './AuditTable.tsx';
-import { exactDollars, reconcileBody, type Outcome, type ReconcileBody } from './accountingBody.ts';
+import { exactDollars, MAX_COST_DOLLARS, reconcileBody, type Outcome, type ReconcileBody } from './accountingBody.ts';
 
 const IDLE: ActionState<never> = { status: 'idle' };
 
@@ -260,11 +260,29 @@ function ReconcileForm({
           <div class="form-row">
             <label class="field">
               <span>Input tokens</span>
-              <input name="input_tokens" type="number" min={0} step={1} required disabled={outcome !== 'settled'} inputMode="numeric" />
+              <input
+                name="input_tokens"
+                type="number"
+                min={0}
+                max={Number.MAX_SAFE_INTEGER}
+                step={1}
+                required
+                disabled={outcome !== 'settled'}
+                inputMode="numeric"
+              />
             </label>
             <label class="field">
               <span>Output tokens</span>
-              <input name="output_tokens" type="number" min={0} step={1} required disabled={outcome !== 'settled'} inputMode="numeric" />
+              <input
+                name="output_tokens"
+                type="number"
+                min={0}
+                max={Number.MAX_SAFE_INTEGER}
+                step={1}
+                required
+                disabled={outcome !== 'settled'}
+                inputMode="numeric"
+              />
             </label>
             <label class="field">
               <span>Charged, US dollars</span>
@@ -273,6 +291,7 @@ function ReconcileForm({
                 name="cost"
                 type="number"
                 min={0}
+                max={MAX_COST_DOLLARS}
                 step={0.000001}
                 disabled={outcome !== 'settled'}
                 inputMode="decimal"
@@ -337,6 +356,9 @@ function ReviewFacts({ op, body }: { op: PaidOperation; body: Readonly<Reconcile
     ['App', op.app_id],
     ['Operation', `${op.operation} on ${op.resource_id}`],
     ['Request ID', op.request_id],
+    ['Caller ID', op.principal_id ?? 'Unknown'],
+    ['Reserved', when(op.reserved_at) || 'Unknown'],
+    ['Dispatch recorded', when(op.dispatched_at) || 'Unknown'],
     [
       'Estimated hold, as loaded',
       [
@@ -354,7 +376,7 @@ function ReviewFacts({ op, body }: { op: PaidOperation; body: Readonly<Reconcile
       [
         'Charge',
         body.cost_micros !== undefined
-          ? `${exactDollars(body.cost_micros)}, exactly as entered`
+          ? exactDollars(body.cost_micros)
           : `Left blank. The server prices it from ${revision}, or uses the held cost estimate if that revision sets no price. A model with special cache or reasoning rates needs an entered amount.`,
       ],
     );

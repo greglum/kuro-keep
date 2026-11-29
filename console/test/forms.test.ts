@@ -6,7 +6,7 @@ import { resourceConfig } from '../src/management/resourceConfig.ts';
 import { modelConfig } from '../src/management/modelConfig.ts';
 import { sqlSettings, emptyOperation } from '../src/management/sqlConfig.ts';
 import { labelRow } from '../src/management/decideContract.ts';
-import { budgetBody, reconcileBody } from '../src/management/accountingBody.ts';
+import { budgetBody, exactDollars, reconcileBody } from '../src/management/accountingBody.ts';
 import { ingestSuccessMessage, keyForSubmit, shouldClearKeyOnError } from '../src/management/corpusIngest.ts';
 
 const form = (fields: Record<string, string>) => {
@@ -218,6 +218,9 @@ test('money forms: a blank cost is no limit or the resource rates, and dollars b
   assert.deepEqual(reconcileBody('released_no_charge', filled), { to: 'released_no_charge', reason: 'checked the usage page' });
   const free = reconcileBody('settled', form({ reason: 'r', input_tokens: '1', output_tokens: '2', cost: '0' }));
   assert.equal(free.cost_micros, 0, 'an entered $0 is an exact amount, not a blank');
+  assert.equal(exactDollars(0), '$0.00');
+  assert.equal(exactDollars(12_345), '$0.012345');
+  assert.equal(exactDollars(8_589_934_592_000_001), '$8589934592.000001');
 });
 
 test('corpus ingest retains idempotency key across unchanged retries unless key itself is rejected', () => {

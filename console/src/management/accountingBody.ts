@@ -1,6 +1,5 @@
 /**
- * Request bodies for the two money forms: an app's allowance (Usage) and the reconcile of an
- * unresolved charge (Unresolved). Dollars typed in a form become micros here; a blank cost means
+ * Amounts for allowances and reconciliation. Dollars typed in a form become micros here. A blank cost means
  * "no limit" for an allowance. On settlement, the server handles a blank cost.
  */
 import type { Budget } from '../lib/types.ts';
@@ -17,16 +16,23 @@ export interface ReconcileBody {
 }
 
 const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
-const micros = (dollars: string) => Math.round(Number(dollars) * 1_000_000);
+// Keep converted amounts within the integer range the Console can send exactly as JSON.
+export const MAX_COST_DOLLARS = Math.floor(Number.MAX_SAFE_INTEGER / 1_000_000);
+export const usdToMicros = (dollars: number) => Math.round(dollars * 1_000_000);
 
 /** Every micro of an amount, for a review before money is recorded: at least cents, never rounded. */
-export const exactDollars = (value: number) => `$${(value / 1_000_000).toFixed(6).replace(/0{1,4}$/, '')}`;
+export function exactDollars(value: number): string {
+  const amount = Math.abs(value);
+  const fraction = amount % 1_000_000;
+  const whole = (amount - fraction) / 1_000_000;
+  return `${value < 0 ? '-' : ''}$${whole}.${String(fraction).padStart(6, '0').replace(/0{1,4}$/, '')}`;
+}
 
 export function budgetBody(f: FormData): Pick<Budget, 'token_limit' | 'cost_limit_micros' | 'max_concurrent'> {
   const cost = text(f, 'cost');
   return {
     token_limit: Number(f.get('token_limit')),
-    cost_limit_micros: cost === '' ? null : micros(cost),
+    cost_limit_micros: cost === '' ? null : usdToMicros(Number(cost)),
     max_concurrent: Number(f.get('max_concurrent')),
   };
 }
@@ -38,7 +44,7 @@ export function reconcileBody(outcome: Outcome, f: FormData): ReconcileBody {
     body.input_tokens = Number(f.get('input_tokens'));
     body.output_tokens = Number(f.get('output_tokens'));
     const cost = text(f, 'cost');
-    if (cost !== '') body.cost_micros = micros(cost);
+    if (cost !== '') body.cost_micros = usdToMicros(Number(cost));
   }
   return body;
 }
