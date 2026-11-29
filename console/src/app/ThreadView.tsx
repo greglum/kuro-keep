@@ -12,7 +12,7 @@ import { Loading, Show } from '../components/State.tsx';
 import { positiveInt } from './calls.ts';
 import { MaxTokens, ModelSelect } from './GeneratePanel.tsx';
 import { StreamView } from './StreamView.tsx';
-import { branchMessages } from './threadTree.ts';
+import { resolveBranch } from './threadTree.ts';
 
 interface ThreadViewProps {
   threadId: string;
@@ -66,6 +66,8 @@ export function ThreadView({
   );
 
   const detail = detailLoad.status === 'ok' && detailLoad.data.id === threadId ? detailLoad.data : null;
+  const resolved = detail ? resolveBranch(detail.messages, branchParentId) : { messages: [], parentId: null };
+  const activeBranchParentId = resolved.parentId;
   const chosenModel =
     turnModelChoice && detail && turnModelChoice.threadId === detail.id
       ? turnModelChoice.model
@@ -89,7 +91,7 @@ export function ThreadView({
         resource: activeModel,
         content: text,
         max_tokens: tokens,
-        ...(branchParentId ? { parent_id: branchParentId } : {}),
+        ...(activeBranchParentId ? { parent_id: activeBranchParentId } : {}),
       },
       ctrl.signal,
       (next) => {
@@ -129,7 +131,7 @@ export function ThreadView({
       <Show load={detailLoad} label="Loading thread" retry={reloadDetail}>
         {(loaded) => {
           if (loaded.id !== threadId) return <Loading label="Loading thread" />;
-          const visible = branchMessages(loaded.messages, branchParentId);
+          const visible = resolved.messages;
           return (
             <div class="stack">
               <div class="section-head">
@@ -139,8 +141,8 @@ export function ThreadView({
                     type="button"
                     class="button button-small"
                     onClick={() => {
-                      if (!busy && stream.phase !== 'idle') {
-                        if (stream.phase === 'cancelled') setBranchParentId(null);
+                      if (!busy && stream.phase === 'cancelled') {
+                        setBranchParentId(null);
                         setStream(idleStream);
                         setStreamNotice('');
                       }
@@ -150,7 +152,7 @@ export function ThreadView({
                   >
                     Refresh thread
                   </button>
-                  {branchParentId && (
+                  {activeBranchParentId && (
                     <button type="button" class="button button-small" onClick={() => setBranchParentId(null)}>
                       Return to latest branch
                     </button>
@@ -178,10 +180,10 @@ export function ThreadView({
                           <button
                             type="button"
                             class="button button-small thread-branch-btn"
-                            aria-pressed={branchParentId === m.id}
-                            onClick={() => setBranchParentId(branchParentId === m.id ? null : m.id)}
+                            aria-pressed={activeBranchParentId === m.id}
+                            onClick={() => setBranchParentId(activeBranchParentId === m.id ? null : m.id)}
                           >
-                            {branchParentId === m.id ? 'Branching here' : 'Branch from here'}
+                            {activeBranchParentId === m.id ? 'Branching here' : 'Branch from here'}
                             <span class="visually-hidden"> (message {idx + 1})</span>
                           </button>
                         )}
@@ -200,7 +202,7 @@ export function ThreadView({
                 }}
               >
                 <label class="field">
-                  <span>{branchParentId ? 'Next message on selected branch' : 'Message'}</span>
+                  <span>{activeBranchParentId ? 'Next message on selected branch' : 'Message'}</span>
                   <textarea
                     rows={4}
                     required

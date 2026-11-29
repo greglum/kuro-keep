@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ThreadMessage } from '../src/lib/types.ts';
-import { branchMessages } from '../src/app/threadTree.ts';
+import { branchMessages, resolveBranch } from '../src/app/threadTree.ts';
 
 function msg(id: string, parent_id: string | null, seq: number): ThreadMessage {
   return {
@@ -71,5 +71,28 @@ test('branchMessages guards against parent cycles', () => {
   assert.deepEqual(
     branchMessages([self], 'self').map((m) => m.id),
     ['self'],
+  );
+});
+
+test('resolveBranch synchronizes missing leaf parentId with fallback branch', () => {
+  assert.deepEqual(resolveBranch([], 'm1'), { messages: [], parentId: null });
+
+  const m1 = msg('m1', null, 0);
+  const m2 = msg('m2', 'm1', 1);
+  const m3 = msg('m3', 'm2', 2);
+  const m4 = msg('m4', 'm2', 3);
+
+  const onBranch = resolveBranch([m1, m2, m3, m4], 'm3');
+  assert.equal(onBranch.parentId, 'm3');
+  assert.deepEqual(
+    onBranch.messages.map((m) => m.id),
+    ['m1', 'm2', 'm3'],
+  );
+
+  const missing = resolveBranch([m1, m2, m4], 'm3');
+  assert.equal(missing.parentId, null);
+  assert.deepEqual(
+    missing.messages.map((m) => m.id),
+    ['m1', 'm2', 'm4'],
   );
 });

@@ -3,12 +3,12 @@
  * Manages thread creation, list selection, deletion focus handoff, and per-thread draft storage,
  * delegating active thread viewing and turn streaming to `<ThreadView />`.
  */
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { AppResource, ThreadDetail, ThreadSummary } from '../lib/types.ts';
 import { InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
-import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, Show } from '../components/State.tsx';
 import { modelChoices, ModelSelect } from './GeneratePanel.tsx';
 import { ThreadView } from './ThreadView.tsx';
 
@@ -22,7 +22,14 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
   const [newModel, setNewModel] = useState(models[0]?.id ?? '');
   const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>({});
   const draftsRef = useRef<Record<string, string>>({});
-  const [deletedNotice, setDeletedNotice] = useState('');
+  const [deletedNotice, setDeletedNotice] = useState<{ id: number; text: string; focus: boolean } | null>(null);
+  const deleteNoticeSeqRef = useRef(0);
+  const noticeRef = useRef<HTMLParagraphElement>(null);
+  const detailWrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (deletedNotice?.focus) noticeRef.current?.focus();
+  }, [deletedNotice]);
 
   const [threadsLoad, reloadThreads] = useLoad('workbench-threads', (signal) =>
     request<{ items: ThreadSummary[]; next_cursor: string | null }>('/threads', { signal, query: { limit: 50 } }),
@@ -37,13 +44,13 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
     selectionGenRef.current += 1;
     selectedIdRef.current = nextId;
     setSelectedId(nextId);
-    setDeletedNotice('');
+    setDeletedNotice(null);
   };
 
   const [createState, createThread, resetCreate] = useAction(
     (body: { title: string; system_prompt?: string; default_model?: string }) => {
       const gen = selectionGenRef.current;
-      setDeletedNotice('');
+      setDeletedNotice(null);
       return request<ThreadDetail>('/threads', { method: 'POST', body }).then((r) => {
         setTitle('');
         setSystemPrompt('');
@@ -56,14 +63,26 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
 
   const [deleteState, deleteThread] = useAction(
     (t: ThreadSummary) => {
-      setDeletedNotice('');
+      setDeletedNotice(null);
       return request(`/threads/${encodeURIComponent(t.id)}`, { method: 'DELETE' }).then((r) => {
         const nextDrafts = { ...draftsRef.current };
         delete nextDrafts[t.id];
         draftsRef.current = nextDrafts;
         setDraftsByThread(nextDrafts);
-        if (selectedIdRef.current === t.id) selectThread(null);
-        setDeletedNotice(`Deleted thread "${t.title}".`);
+        const active = document.activeElement;
+        const deletedSelected = selectedIdRef.current === t.id;
+        const focusInDeletedRow =
+          active instanceof Element && active.closest('li[data-thread-id]')?.getAttribute('data-thread-id') === t.id;
+        const focusInDeletedDetail =
+          deletedSelected && active instanceof Node && (detailWrapRef.current?.contains(active) ?? false);
+        const focusLostToBody = !active || active === document.body;
+        const focus = focusInDeletedRow || focusInDeletedDetail || focusLostToBody;
+        if (deletedSelected) selectThread(null);
+        setDeletedNotice({
+          id: ++deleteNoticeSeqRef.current,
+          text: `Deleted thread "${t.title}".`,
+          focus,
+        });
         return r;
       });
     },
@@ -142,7 +161,13 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
 
       <div>
         <ActionStatus state={deleteState} pending="Deleting thread" />
-        <Announce text={deletedNotice} />
+        <div aria-live="polite">
+          {deletedNotice && (
+            <p key={deletedNotice.id} ref={noticeRef} class="notice notice-ok" tabIndex={-1}>
+              {deletedNotice.text}
+            </p>
+          )}
+        </div>
       </div>
       <Show load={threadsLoad} label="Loading threads" retry={reloadThreads}>
         {(page) =>
@@ -153,7 +178,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
           ) : (
             <ul class="rows rows-panel">
               {page.items.map((t) => (
-                <li key={t.id}>
+                <li key={t.id} data-thread-id={t.id}>
                   <button
                     type="button"
                     class="row-main thread-row-btn"
@@ -185,16 +210,18 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
       </Show>
 
       {selectedId && (
-        <ThreadView
-          threadId={selectedId}
-          models={models}
-          draft={draftsByThread[selectedId] ?? ''}
-          draftsRef={draftsRef}
-          selectedIdRef={selectedIdRef}
-          selectionGenRef={selectionGenRef}
-          onDraftChange={setDraftFor}
-          onReloadThreads={reloadThreads}
-        />
+        <div ref={detailWrapRef}>
+          <ThreadView
+            threadId={selectedId}
+            models={models}
+            draft={draftsByThread[selectedId] ?? ''}
+            draftsRef={draftsRef}
+            selectedIdRef={selectedIdRef}
+            selectionGenRef={selectionGenRef}
+            onDraftChange={setDraftFor}
+            onReloadThreads={reloadThreads}
+          />
+        </div>
       )}
     </div>
   );
