@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use crate::{
     Shared,
-    app_origin::{IMMUTABLE, is_platform, pinned, redirect, serve_key},
+    app_origin::{IMMUTABLE, is_platform, pinned, prepare_key, redirect},
     files::{self, plain},
     headers,
     manifest::Manifest,
@@ -305,13 +305,18 @@ async fn file(
     let cache = pinned.map(|_| IMMUTABLE);
     let metered = pinned.unwrap_or(false);
     // `preview_policy` replaces cache-control with `no-store` on every preview response.
-    let Some(planned) = serve_key(st, &parts.method, &parts.headers, m, key, cache, false).await else {
+    let Some(prepared) = prepare_key(st, &parts.method, &parts.headers, m, key, cache, false) else {
         return Err(ctx.err(Code::NotFound));
     };
-    if metered && !st.egress.try_consume(&m.app, planned.body_bytes).await {
-        return Err(ctx.err(Code::EgressBudgetExhausted).fix("This site reached its monthly transfer budget; try again next month or ask an operator to raise it."));
-    }
-    let mut r = planned.response;
+    let lease = if metered {
+        let Some(lease) = st.egress.try_reserve(&m.app, prepared.body_bytes()).await else {
+            return Err(ctx.err(Code::EgressBudgetExhausted).fix("This site reached its monthly transfer budget; try again next month or ask an operator to raise it."));
+        };
+        Some(lease)
+    } else {
+        None
+    };
+    let mut r = prepared.into_response(lease).await;
     headers::release_tag(&mut r, &m.app, &m.release);
     Ok(r)
 }

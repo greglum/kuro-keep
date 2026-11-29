@@ -92,6 +92,27 @@ pub fn app_baseline(h: &mut HeaderMap) {
     }
 }
 
+/// Fail-closed preview fallback for responses that never reach `preview::serve` (such as health
+/// probes, wrong-origin 404s, admission 503s, and request timeouts). Non-overwriting so
+/// `preview_policy` keeps its frame-ancestors and cross-origin rules intact.
+const PREVIEW_BASELINE: [(&str, &str); 6] = [
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+    ("x-robots-tag", "noindex"),
+    ("cache-control", "no-store"),
+    (
+        "content-security-policy",
+        "default-src 'none'; frame-ancestors 'none'",
+    ),
+    ("cross-origin-resource-policy", "same-origin"),
+];
+
+pub fn preview_baseline(h: &mut HeaderMap) {
+    for (name, value) in PREVIEW_BASELINE {
+        h.entry(name).or_insert(HeaderValue::from_static(value));
+    }
+}
+
 pub fn set(response: &mut Response, name: &'static str, value: &str) {
     if let Ok(v) = HeaderValue::from_str(value) {
         response.headers_mut().insert(name, v);

@@ -1,7 +1,8 @@
 //! Fixed security headers on every management-origin response: console files, `/api/v1` and
 //! `/auth`. App-origin responses, `/_mw/*` and refusals included, get a small baseline that the
-//! app's operator-set `header_policy` can replace (`releases::headers::app_baseline`); the preview
-//! origin has its own policy (`releases::headers::preview_policy`).
+//! app's operator-set `header_policy` can replace (`releases::headers::app_baseline`). Preview
+//! responses that bypass `releases::preview::serve` (such as health checks, wrong-origin 404s,
+//! admission 503s, and timeouts) get `releases::headers::preview_baseline` plus HSTS when TLS is on.
 
 use std::sync::Arc;
 
@@ -13,7 +14,13 @@ use axum::{
 };
 use kernel::{Config, config::OriginKind, context::RequestCtx};
 
-pub type Policy = Arc<Vec<(HeaderName, HeaderValue)>>;
+#[derive(Clone)]
+pub struct Policy {
+    management: Arc<Vec<(HeaderName, HeaderValue)>>,
+    hsts: Option<HeaderValue>,
+}
+
+const HSTS_VALUE: &str = "max-age=63072000; includeSubDomains";
 
 /// The header set for this deployment. The console frames only the preview origin, connects
 /// only to its own origin, and is never framed itself. A value that is not a valid header (a
@@ -44,32 +51,46 @@ pub fn policy(config: &Config) -> Result<Policy, String> {
             "camera=(), microphone=(), geolocation=()".to_owned(),
         ),
     ];
-    if config.secure_cookies() {
-        headers.push((
-            "strict-transport-security",
-            "max-age=63072000; includeSubDomains".to_owned(),
-        ));
-    }
-    let headers = headers
+    let hsts = if config.secure_cookies() {
+        headers.push(("strict-transport-security", HSTS_VALUE.to_owned()));
+        Some(HeaderValue::from_static(HSTS_VALUE))
+    } else {
+        None
+    };
+    let management = headers
         .into_iter()
         .map(|(k, v)| {
             HeaderValue::from_str(&v)
                 .map(|v| (HeaderName::from_static(k), v))
-                .map_err(|_| format!("management header {k} is not a valid header value; check the preview origin's public_url"))
+                .map_err(|_| {
+                    format!(
+                        "management header {k} is not a valid header value; check the preview origin's public_url"
+                    )
+                })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok(Arc::new(headers))
+    Ok(Policy {
+        management: Arc::new(management),
+        hsts,
+    })
 }
 
 fn secure(kind: Option<OriginKind>, policy: &Policy, h: &mut HeaderMap) {
     match kind {
         Some(OriginKind::Management) => {
-            for (name, value) in policy.iter() {
+            for (name, value) in policy.management.iter() {
                 h.insert(name.clone(), value.clone());
             }
         }
         Some(OriginKind::App) => releases::headers::app_baseline(h),
-        Some(OriginKind::Preview) | None => {}
+        Some(OriginKind::Preview) => {
+            releases::headers::preview_baseline(h);
+            if let Some(hsts) = &policy.hsts {
+                h.entry(HeaderName::from_static("strict-transport-security"))
+                    .or_insert_with(|| hsts.clone());
+            }
+        }
+        None => {}
     }
 }
 
@@ -83,17 +104,27 @@ pub async fn apply(State(policy): State<Policy>, req: Request, next: Next) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body, http::StatusCode, response::IntoResponse};
+    use serde_json::json;
+    use tower::ServiceExt;
 
     fn get<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
         h.get(name).and_then(|v| v.to_str().ok())
     }
 
+    fn test_policy(with_hsts: bool) -> Policy {
+        Policy {
+            management: Arc::new(vec![(
+                HeaderName::from_static("x-frame-options"),
+                HeaderValue::from_static("DENY"),
+            )]),
+            hsts: with_hsts.then(|| HeaderValue::from_static(HSTS_VALUE)),
+        }
+    }
+
     #[test]
     fn app_origin_gets_baseline_that_operator_policy_overrides() {
-        let policy: Policy = Arc::new(vec![(
-            HeaderName::from_static("x-frame-options"),
-            HeaderValue::from_static("DENY"),
-        )]);
+        let policy = test_policy(true);
         // `/_mw/*` and refusals reach the layer with no headers of their own.
         let mut bare = HeaderMap::new();
         secure(Some(OriginKind::App), &policy, &mut bare);
@@ -124,10 +155,115 @@ mod tests {
             "operator framing choice kept"
         );
         assert_eq!(get(&operator, "x-content-type-options"), Some("nosniff"));
+    }
 
-        // The preview origin keeps only its own policy, so the console can still frame it.
-        let mut preview = HeaderMap::new();
-        secure(Some(OriginKind::Preview), &policy, &mut preview);
-        assert!(preview.is_empty());
+    #[test]
+    fn preview_origin_gets_fail_closed_baseline_without_overwriting_preview_policy() {
+        // Short-circuited responses get the full preview baseline (plus HSTS when enabled).
+        let mut bare_tls = HeaderMap::new();
+        secure(Some(OriginKind::Preview), &test_policy(true), &mut bare_tls);
+        assert_eq!(get(&bare_tls, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(get(&bare_tls, "referrer-policy"), Some("no-referrer"));
+        assert_eq!(get(&bare_tls, "x-robots-tag"), Some("noindex"));
+        assert_eq!(get(&bare_tls, "cache-control"), Some("no-store"));
+        assert_eq!(
+            get(&bare_tls, "content-security-policy"),
+            Some("default-src 'none'; frame-ancestors 'none'")
+        );
+        assert_eq!(
+            get(&bare_tls, "cross-origin-resource-policy"),
+            Some("same-origin")
+        );
+        assert_eq!(get(&bare_tls, "strict-transport-security"), Some(HSTS_VALUE));
+
+        // When secure cookies / TLS are disabled, HSTS stays omitted.
+        let mut bare_plain = HeaderMap::new();
+        secure(Some(OriginKind::Preview), &test_policy(false), &mut bare_plain);
+        assert_eq!(get(&bare_plain, "strict-transport-security"), None);
+        assert_eq!(
+            get(&bare_plain, "content-security-policy"),
+            Some("default-src 'none'; frame-ancestors 'none'")
+        );
+
+        // Responses produced by `preview::serve` retain their framing CSP and CORP.
+        let mut served = StatusCode::OK.into_response();
+        releases::headers::preview_policy(&mut served, "https://console.example.com", false);
+        secure(
+            Some(OriginKind::Preview),
+            &test_policy(true),
+            served.headers_mut(),
+        );
+        let csp = get(served.headers(), "content-security-policy").expect("csp header");
+        assert!(csp.contains("frame-ancestors https://console.example.com;"));
+        assert!(csp.ends_with("; sandbox allow-scripts"));
+        assert_eq!(
+            get(served.headers(), "cross-origin-resource-policy"),
+            Some("cross-origin")
+        );
+        assert_eq!(
+            get(served.headers(), "strict-transport-security"),
+            Some(HSTS_VALUE)
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_short_circuits_carry_baseline_headers_through_middleware() {
+        let dir = std::env::temp_dir().join(format!("kg-preview-hdrs-{}", std::process::id()));
+        let cfg: kernel::Config = serde_json::from_value(json!({
+            "listen": "127.0.0.1:0",
+            "database_url": "env:MW_TEST_UNUSED",
+            "artifacts_dir": dir.join("artifacts"),
+            "staging_dir": dir.join("staging"),
+            "console_dir": &dir,
+            "connection_secrets_dir": &dir,
+            "dev_insecure_cookies": true,
+            "oidc": { "issuer": "http://127.0.0.1:9", "client_id": "test" },
+            "origins": [
+                { "host": "console.localhost", "kind": "management", "public_url": "http://console.localhost" },
+                { "host": "preview.localhost", "kind": "preview", "public_url": "http://preview.localhost" }
+            ]
+        }))
+        .expect("config json");
+        cfg.validate().expect("valid config");
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let kernel = kernel::Kernel {
+            config: Arc::new(cfg),
+            db,
+        };
+        let router =
+            crate::wrap_origin_layers(crate::health::router(), kernel, crate::admission::Slots::new(4))
+                .expect("wrap_origin_layers");
+
+        for (uri, want_status) in [
+            ("/healthz", StatusCode::OK),
+            ("/api/v1/me", StatusCode::NOT_FOUND),
+        ] {
+            let res = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(axum::http::header::HOST, "preview.localhost")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("router");
+            assert_eq!(res.status(), want_status, "{uri}");
+            assert_eq!(get(res.headers(), "x-content-type-options"), Some("nosniff"));
+            assert_eq!(get(res.headers(), "referrer-policy"), Some("no-referrer"));
+            assert_eq!(get(res.headers(), "x-robots-tag"), Some("noindex"));
+            assert_eq!(get(res.headers(), "cache-control"), Some("no-store"));
+            assert_eq!(
+                get(res.headers(), "content-security-policy"),
+                Some("default-src 'none'; frame-ancestors 'none'")
+            );
+            assert_eq!(
+                get(res.headers(), "cross-origin-resource-policy"),
+                Some("same-origin")
+            );
+        }
     }
 }

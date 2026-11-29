@@ -1,15 +1,23 @@
 //! One static file response: content type, ETag, conditional GET, HEAD and a single byte range.
 //! Bodies stream from disk; media is never loaded whole into memory.
 
-use std::{io::SeekFrom, path::PathBuf};
+use std::{
+    io::SeekFrom,
+    path::{Path, PathBuf},
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures::Stream;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
+
+use crate::egress::EgressLease;
 
 pub struct FileRef {
     pub disk: PathBuf,
@@ -19,10 +27,81 @@ pub struct FileRef {
     pub content_type: String,
 }
 
-/// A response ready to send plus the body bytes it will put on the wire.
-pub struct Planned {
-    pub response: Response,
-    pub body_bytes: u64,
+enum PreparedKind {
+    Ready(Response),
+    Stream {
+        status: StatusCode,
+        headers: HeaderMap,
+        disk: PathBuf,
+        start: u64,
+        len: u64,
+    },
+}
+
+/// A prepared file response with the maximum body bytes it can put on the wire.
+pub struct Prepared {
+    body_bytes: u64,
+    kind: PreparedKind,
+}
+
+impl Prepared {
+    pub fn body_bytes(&self) -> u64 {
+        self.body_bytes
+    }
+
+    pub async fn into_response(self, lease: Option<EgressLease>) -> Response {
+        match self.kind {
+            PreparedKind::Ready(response) => response,
+            PreparedKind::Stream {
+                status,
+                headers,
+                disk,
+                start,
+                len,
+            } => {
+                let body = match open_range(&disk, start, len, lease).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::error!(error = %e, "release file unreadable");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "file unavailable").into_response();
+                    }
+                };
+                let mut response = (status, headers, body).into_response();
+                // The explicit length above is the source of truth for the streamed body.
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, hv(&len.to_string()));
+                response
+            }
+        }
+    }
+}
+
+struct MeteredStream<S> {
+    inner: S,
+    lease: EgressLease,
+}
+
+impl<S> Stream for MeteredStream<S>
+where
+    S: Stream<Item = std::io::Result<Bytes>> + Unpin,
+{
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_next(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(chunk))) => this.lease.record(chunk.len() as u64),
+            Poll::Ready(None | Some(Err(_))) => this.lease.release(),
+            Poll::Pending => {}
+        }
+        poll
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
 
 pub fn content_type(path: &str) -> String {
@@ -49,6 +128,19 @@ fn etag_matches(list: &str, etag: &str) -> bool {
     list.split(',')
         .map(str::trim)
         .any(|t| t == "*" || t.trim_start_matches("W/") == etag.trim_start_matches("W/"))
+}
+
+/// RFC 9110 §13.1.5 requires strong ETag comparison for `If-Range`. Missing headers pass; duplicate,
+/// non-UTF-8, mismatched, or weak ETags fall back to serving the full representation (`200 OK`).
+fn if_range_matches(req: &HeaderMap, etag: &str) -> bool {
+    let mut values = req.get_all(header::IF_RANGE).iter();
+    let Some(first) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() || etag.starts_with("W/") {
+        return false;
+    }
+    first.to_str().ok().is_some_and(|v| v.trim() == etag)
 }
 
 enum RangeReq {
@@ -91,7 +183,7 @@ fn hv(s: &str) -> HeaderValue {
     HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static("invalid"))
 }
 
-pub async fn respond(method: &Method, req: &HeaderMap, f: &FileRef, cache_control: &str) -> Planned {
+pub fn prepare(method: &Method, req: &HeaderMap, f: &FileRef, cache_control: &str) -> Prepared {
     let mut headers = HeaderMap::new();
     headers.insert(header::ETAG, hv(&f.etag));
     headers.insert(header::CACHE_CONTROL, hv(cache_control));
@@ -102,15 +194,12 @@ pub async fn respond(method: &Method, req: &HeaderMap, f: &FileRef, cache_contro
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| etag_matches(v, &f.etag));
     if not_modified {
-        return Planned {
-            response: (StatusCode::NOT_MODIFIED, headers).into_response(),
+        return Prepared {
             body_bytes: 0,
+            kind: PreparedKind::Ready((StatusCode::NOT_MODIFIED, headers).into_response()),
         };
     }
-    let if_range_ok = req
-        .get(header::IF_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|v| v.trim() == f.etag);
+    let if_range_ok = if_range_matches(req, &f.etag);
     let range = match req.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         Some(v) if if_range_ok => parse_range(v, f.size),
         _ => RangeReq::Full,
@@ -124,49 +213,41 @@ pub async fn respond(method: &Method, req: &HeaderMap, f: &FileRef, cache_contro
         RangeReq::Unsatisfiable => {
             headers.insert(header::CONTENT_RANGE, hv(&format!("bytes */{}", f.size)));
             headers.remove(header::CONTENT_TYPE);
-            return Planned {
-                response: (StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response(),
+            return Prepared {
                 body_bytes: 0,
+                kind: PreparedKind::Ready((StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response()),
             };
         }
     };
     headers.insert(header::CONTENT_LENGTH, hv(&len.to_string()));
     if method == Method::HEAD {
-        return Planned {
-            response: (status, headers, Body::empty()).into_response(),
+        return Prepared {
             body_bytes: 0,
+            kind: PreparedKind::Ready((status, headers, Body::empty()).into_response()),
         };
     }
-    let body = match open_range(f, start, len).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::error!(error = %e, "release file unreadable");
-            return Planned {
-                response: (StatusCode::INTERNAL_SERVER_ERROR, "file unavailable").into_response(),
-                body_bytes: 0,
-            };
-        }
-    };
-    let mut response = (status, headers, body).into_response();
-    // The explicit length above is the source of truth for the streamed body.
-    response
-        .headers_mut()
-        .insert(header::CONTENT_LENGTH, hv(&len.to_string()));
-    Planned {
-        response,
+    Prepared {
         body_bytes: len,
+        kind: PreparedKind::Stream {
+            status,
+            headers,
+            disk: f.disk.clone(),
+            start,
+            len,
+        },
     }
 }
 
-async fn open_range(f: &FileRef, start: u64, len: u64) -> std::io::Result<Body> {
-    let mut file = tokio::fs::File::open(&f.disk).await?;
+async fn open_range(disk: &Path, start: u64, len: u64, lease: Option<EgressLease>) -> std::io::Result<Body> {
+    let mut file = tokio::fs::File::open(disk).await?;
     if start > 0 {
         file.seek(SeekFrom::Start(start)).await?;
     }
-    Ok(Body::from_stream(ReaderStream::with_capacity(
-        file.take(len),
-        64 * 1024,
-    )))
+    let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
+    match lease {
+        Some(lease) => Ok(Body::from_stream(MeteredStream { inner: stream, lease })),
+        None => Ok(Body::from_stream(stream)),
+    }
 }
 
 /// A small plain-text response for app and preview origins, where JSON would be wrong for
@@ -193,4 +274,85 @@ pub fn decode_path(raw: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_ref(etag: &str, size: u64) -> FileRef {
+        FileRef {
+            disk: PathBuf::from("/nonexistent"),
+            etag: etag.to_owned(),
+            size,
+            content_type: "text/plain; charset=utf-8".to_owned(),
+        }
+    }
+
+    fn prepared_status(etag: &str, headers: &HeaderMap) -> (StatusCode, u64) {
+        let f = file_ref(etag, 100);
+        let p = prepare(&Method::HEAD, headers, &f, "no-cache");
+        match p.kind {
+            PreparedKind::Ready(r) => {
+                let len = r
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .expect("content-length");
+                (r.status(), len)
+            }
+            PreparedKind::Stream { status, len, .. } => (status, len),
+        }
+    }
+
+    #[test]
+    fn if_range_enforces_strong_utf8_and_single_header_comparison() {
+        let strong = "\"abc\"";
+        let weak = "W/\"100-1\"";
+
+        let mut ok = HeaderMap::new();
+        ok.insert(header::RANGE, HeaderValue::from_static("bytes=10-19"));
+        ok.insert(header::IF_RANGE, HeaderValue::from_static(" \"abc\" "));
+        assert_eq!(prepared_status(strong, &ok), (StatusCode::PARTIAL_CONTENT, 10));
+
+        let mut mismatch = HeaderMap::new();
+        mismatch.insert(header::RANGE, HeaderValue::from_static("bytes=10-19"));
+        mismatch.insert(header::IF_RANGE, HeaderValue::from_static("\"other\""));
+        assert_eq!(prepared_status(strong, &mismatch), (StatusCode::OK, 100));
+
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(header::RANGE, HeaderValue::from_static("bytes=10-19"));
+        non_utf8.insert(
+            header::IF_RANGE,
+            HeaderValue::from_bytes(b"\"abc\"\xff").expect("valid raw header bytes"),
+        );
+        assert_eq!(prepared_status(strong, &non_utf8), (StatusCode::OK, 100));
+
+        let mut duplicate = HeaderMap::new();
+        duplicate.insert(header::RANGE, HeaderValue::from_static("bytes=10-19"));
+        duplicate.append(header::IF_RANGE, HeaderValue::from_static("\"abc\""));
+        duplicate.append(header::IF_RANGE, HeaderValue::from_static("\"abc\""));
+        assert_eq!(prepared_status(strong, &duplicate), (StatusCode::OK, 100));
+
+        let mut weak_req = HeaderMap::new();
+        weak_req.insert(header::RANGE, HeaderValue::from_static("bytes=10-19"));
+        weak_req.insert(header::IF_RANGE, HeaderValue::from_static("W/\"100-1\""));
+        assert_eq!(prepared_status(weak, &weak_req), (StatusCode::OK, 100));
+
+        let mut weak_tag_no_if_range = HeaderMap::new();
+        weak_tag_no_if_range.insert(header::RANGE, HeaderValue::from_static("bytes=10-19"));
+        assert_eq!(
+            prepared_status(weak, &weak_tag_no_if_range),
+            (StatusCode::PARTIAL_CONTENT, 10)
+        );
+
+        let mut weak_if_range_on_strong = HeaderMap::new();
+        weak_if_range_on_strong.insert(header::RANGE, HeaderValue::from_static("bytes=10-19"));
+        weak_if_range_on_strong.insert(header::IF_RANGE, HeaderValue::from_static("W/\"abc\""));
+        assert_eq!(
+            prepared_status(strong, &weak_if_range_on_strong),
+            (StatusCode::OK, 100)
+        );
+    }
 }

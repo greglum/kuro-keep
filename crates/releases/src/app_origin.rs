@@ -14,7 +14,7 @@ use kernel::{
 
 use crate::{
     Shared, db,
-    files::{self, FileRef, Planned, plain},
+    files::{self, FileRef, Prepared, plain},
     headers,
     manifest::Manifest,
     routing::{self, Route},
@@ -22,11 +22,11 @@ use crate::{
 
 pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
-/// Open one manifest file of a release. The disk path comes from the manifest key, never from
+/// Prepare one manifest file of a release. The disk path comes from the manifest key, never from
 /// the request, so a path outside the release cannot be named. A `protected` app's files are
 /// only for signed-in users with access, so a shared cache may never store them, whatever the
 /// manifest says.
-pub async fn serve_key(
+pub fn prepare_key(
     st: &Shared,
     method: &Method,
     req: &HeaderMap,
@@ -34,7 +34,7 @@ pub async fn serve_key(
     key: &str,
     cache_control: Option<&str>,
     protected: bool,
-) -> Option<Planned> {
+) -> Option<Prepared> {
     let entry = m.files.get(key)?;
     let f = FileRef {
         disk: db::release_dir(&st.kernel, &m.app, &m.release).join(key),
@@ -52,7 +52,7 @@ pub async fn serve_key(
     } else {
         cache.to_owned()
     };
-    Some(files::respond(method, req, &f, &cache).await)
+    Some(files::prepare(method, req, &f, &cache))
 }
 
 /// `cache` with any `public` or `private` directive replaced by one leading `private`; other
@@ -240,16 +240,22 @@ async fn finish(
     cache: Option<&str>,
     protected: bool,
 ) -> Response {
-    let Some(planned) = serve_key(st, &parts.method, &parts.headers, m, key, cache, protected).await else {
+    let Some(prepared) = prepare_key(st, &parts.method, &parts.headers, m, key, cache, protected) else {
         return ctx.err(Code::NotFound).into_response();
     };
     // Every public-app byte counts toward the egress budget, signed in or not.
-    if !protected && !st.egress.try_consume(&m.app, planned.body_bytes).await {
-        return ctx.err(Code::EgressBudgetExhausted)
-            .fix("This site reached its monthly transfer budget; try again next month or ask an operator to raise it.")
-            .into_response();
-    }
-    let mut response = planned.response;
+    let lease = if protected {
+        None
+    } else {
+        let Some(lease) = st.egress.try_reserve(&m.app, prepared.body_bytes()).await else {
+            return ctx
+                .err(Code::EgressBudgetExhausted)
+                .fix("This site reached its monthly transfer budget; try again next month or ask an operator to raise it.")
+                .into_response();
+        };
+        Some(lease)
+    };
+    let mut response = prepared.into_response(lease).await;
     // A file the manifest lists in `cross_origin_resource` is `cross-origin`, on a protected app
     // too (the publisher's opt-in). Every other protected file is `same-origin`, whatever the
     // operator's policy says: the browser cache is keyed by site, so a sibling app could read a

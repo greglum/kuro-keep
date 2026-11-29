@@ -54,6 +54,7 @@ pub const PREVIEW: &str = "preview.test";
 pub struct Env {
     pub kernel: Kernel,
     pub router: Router,
+    pub handle: releases::Handle,
     pub operator: Uuid,
     _dir: tempfile::TempDir,
 }
@@ -134,7 +135,7 @@ pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> 
         config: Arc::new(config),
         db,
     };
-    let routes = releases::init(kernel.clone()).await.unwrap().0;
+    let (routes, handle) = releases::init(kernel.clone()).await.expect("releases init");
     let router = routes
         .bounded
         .merge(routes.upload)
@@ -144,6 +145,7 @@ pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> 
     Env {
         kernel,
         router,
+        handle,
         operator,
         _dir: dir,
     }
@@ -218,6 +220,23 @@ impl Env {
     ) -> Reply {
         self.send_body(method, host, path, headers, Body::from(body))
             .await
+    }
+
+    pub async fn send_raw(&self, method: &str, host: &str, path: &str, headers: &[(&str, &str)]) -> Response {
+        // Built from parts so origin-form paths such as `//evil.com/` stay paths.
+        let uri = axum::http::Uri::builder()
+            .path_and_query(path)
+            .build()
+            .expect("valid uri");
+        let mut b = Request::builder().method(method).uri(uri).header("host", host);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        self.router
+            .clone()
+            .oneshot(b.body(Body::empty()).expect("request"))
+            .await
+            .expect("router response")
     }
 
     pub async fn send_body(
