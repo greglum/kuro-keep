@@ -22,6 +22,10 @@ const MAX_RULES: usize = 2_000;
 /// Most entries in `cache` and in `cross_origin_resource`. Both are scanned per request.
 const MAX_SMALL_LIST: usize = 256;
 const MAX_HEADER_VALUE: usize = 256;
+/// Longest route `from` pattern or redirect `to` target, in bytes.
+const MAX_ROUTE_PATTERN: usize = 512;
+/// Most `<param>` placeholder occurrences in a single redirect or rewrite target.
+const MAX_TARGET_PARAMS: usize = 16;
 
 /// A list that stops deserializing at its cap, so an oversized list is refused before it is
 /// built rather than counted after.
@@ -204,7 +208,10 @@ fn printable_ascii(s: &str) -> bool {
 
 /// Parameter names declared in a `from` pattern, or an error.
 fn pattern_params(from: &str) -> Result<Vec<&str>, String> {
-    if !from.starts_with('/') || from.starts_with("//") || !printable_ascii(from) || from.len() > 512 {
+    if from.len() > MAX_ROUTE_PATTERN {
+        return Err(format!("route pattern exceeds {MAX_ROUTE_PATTERN} bytes"));
+    }
+    if !from.starts_with('/') || from.starts_with("//") || !printable_ascii(from) {
         return Err(format!("route pattern {from:?} must be an absolute path"));
     }
     let mut names = Vec::new();
@@ -221,22 +228,45 @@ fn pattern_params(from: &str) -> Result<Vec<&str>, String> {
     Ok(names)
 }
 
-/// Parameters a target uses; each must be declared by the pattern.
+/// Parameters a target uses; each must be declared by the pattern, and total placeholder
+/// occurrences are bounded to prevent multi-megabyte template expansion.
 fn target_params_ok(to: &str, declared: &[&str]) -> bool {
     let mut rest = to;
+    let mut count = 0usize;
     while let Some(start) = rest.find('<') {
+        if rest[..start].contains('>') || count >= MAX_TARGET_PARAMS {
+            return false;
+        }
         let Some(end) = rest[start..].find('>') else {
             return false;
         };
         if !declared.contains(&&rest[start + 1..start + end]) {
             return false;
         }
+        count += 1;
         rest = &rest[start + end + 1..];
     }
     !rest.contains('>')
 }
 
 impl Manifest {
+    /// Enforce redirect and rewrite target bounds on loaded manifests, including releases
+    /// validated before these limits were added.
+    pub fn validate_route_bounds(&self) -> Result<(), String> {
+        for rd in &self.routing.redirects {
+            let declared = pattern_params(&rd.from)?;
+            if rd.to.len() > MAX_ROUTE_PATTERN || !target_params_ok(&rd.to, &declared) {
+                return Err("redirect target exceeds route bounds".into());
+            }
+        }
+        for rw in &self.routing.rewrites {
+            let declared = pattern_params(&rw.from)?;
+            if rw.to.len() > MAX_ROUTE_PATTERN || !target_params_ok(&rw.to, &declared) {
+                return Err("rewrite target exceeds route bounds".into());
+            }
+        }
+        Ok(())
+    }
     /// Validate the manifest itself against the app it was uploaded for. File presence and
     /// digests are compared against the archive separately (`archive.rs`).
     pub fn validate(&self, app: &str, max_path_len: usize) -> Result<(), String> {
@@ -286,6 +316,11 @@ impl Manifest {
         }
         for rd in &r.redirects {
             let declared = pattern_params(&rd.from)?;
+            if rd.to.len() > MAX_ROUTE_PATTERN {
+                return Err(format!(
+                    "redirect target must be a same-origin path within {MAX_ROUTE_PATTERN} bytes"
+                ));
+            }
             let to_ok = rd.to.starts_with('/')
                 && !rd.to.starts_with("//")
                 && printable_ascii(&rd.to)
@@ -354,3 +389,7 @@ impl Manifest {
             .map(|c| c.cache_control.as_str())
     }
 }
+
+#[cfg(test)]
+#[path = "manifest_tests.rs"]
+mod tests;
