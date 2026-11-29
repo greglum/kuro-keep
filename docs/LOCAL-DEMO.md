@@ -27,7 +27,7 @@ bootstrap operator), `user-1`, and `user-2`.
 | --- | --- |
 | `console.localhost:8080` | Management console and `/api/v1` |
 | `site.localhost:8080`, `workbench.localhost:8080`, `fixture.localhost:8080` | App releases and `/_mw/api/v1` |
-| `preview.localhost:8080` | Operator previews |
+| `pv-<label>.preview.localhost:8080` | Operator previews on individually minted hosts |
 | `127.0.0.1:19090`, `127.0.0.1:9091` | Fixture OIDC issuer, deterministic model fixture (`GET /v1/dispatches` counts calls) |
 
 `docker compose -f deploy/compose.quickstart.yaml down -v` removes everything, data included.

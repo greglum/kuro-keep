@@ -33,6 +33,16 @@ Start from the values used by the existing release. Set `nameOverride` to the pr
 
 Render the new chart using those values and compare it with the installed manifest before running `helm upgrade`. Confirm the Deployment and StatefulSet names, selectors, PostgreSQL service name, secret references, and claim names match. If any storage or selector identity must change, use a new release and restore the backups before switching traffic.
 
+## Preview ingress
+
+If you use previews, configure wildcard routing before upgrading. Keep the base preview host,
+such as `preview.example.test`, in `config.origins` with kind `preview`. Minted previews open on
+individual subdomains. Reserve `*.preview.example.test` for previews and point its wildcard DNS
+record at the ingress controller. Add the quoted wildcard to `ingress.hosts` with path `/` and
+include it in `ingress.tls` with a Secret containing a trusted wildcard certificate. If you use
+an external ingress, route the same wildcard to the Kurokeep Service and forward the original
+Host header. Render the chart to check the wildcard rule and TLS hosts before upgrading.
+
 ## Key values
 
 - `serviceAccount.create` / `serviceAccount.name` / `serviceAccount.automountServiceAccountToken`

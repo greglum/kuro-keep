@@ -28,5 +28,11 @@ Before applying:
    remains accepted as a legacy alias).
 4. `kubectl apply -k deploy`
 
+If you use previews, configure wildcard routing before upgrading. Keep the base preview host,
+such as `preview.example.test`, as the preview origin in the ConfigMap. Reserve
+`*.preview.example.test` for previews. Point its wildcard DNS record at the ingress controller,
+route the wildcard to the middleware Service with the original Host header, and configure a
+trusted wildcard certificate for it. Minted previews open on those subdomains.
+
 The kustomization sits in `deploy/` so its ConfigMap generator reads the same
 `deploy/postgres/initdb/10-roles.sh` that Compose mounts.

@@ -431,8 +431,7 @@ async fn consume(
     tx.commit().await?;
     let mut r = redirect("/", 302);
     headers::set(&mut r, "set-cookie", &mode.set_cookie(&st.kernel.config, &access));
-    // Previews share storage under `allow-same-origin`, so clear storage and cache on open.
-    // Cookies are not cleared: the preview cookie is set on this same response.
+    // Clear browser storage and cache on the minted origin while keeping the new preview cookie.
     headers::set(&mut r, "clear-site-data", "\"storage\", \"cache\"");
     Ok((r, (top_level, corp)))
 }
