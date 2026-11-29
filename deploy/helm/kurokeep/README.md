@@ -41,7 +41,19 @@ individual subdomains. Reserve `*.preview.example.test` for previews and point i
 record at the ingress controller. Add the quoted wildcard to `ingress.hosts` with path `/` and
 include it in `ingress.tls` with a Secret containing a trusted wildcard certificate. If you use
 an external ingress, route the same wildcard to the Kurokeep Service and forward the original
-Host header. Render the chart to check the wildcard rule and TLS hosts before upgrading.
+Host header.
+
+Start from [preview-ingress.values.yaml](../preview-ingress.values.yaml) in the source repository.
+It is not packaged with the chart. `make helm-lint` renders it and checks the wildcard route, TLS
+host and Secret. Copy its `ingress` block into your values and replace the example hosts and Secret
+names. Keep every host you already serve, because Helm replaces lists. Then render your values from
+a checkout to check the rules and TLS hosts before upgrading:
+
+```bash
+helm template kurokeep deploy/helm/kurokeep \
+  --show-only templates/ingress.yaml \
+  -f your-values.yaml
+```
 
 ## Key values
 

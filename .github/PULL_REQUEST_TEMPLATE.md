@@ -7,7 +7,7 @@
 - [ ] `make check` passed locally
 - [ ] `make audit` passed (if `Cargo.toml` / `Cargo.lock` or `package*.json` changed)
 - [ ] Packaging/deployment checks (`make helm-lint`, `make compose-config`, `make test-probes`) passed (if `deploy/` or `scripts/` changed)
-- [ ] Matching docs under `docs/` (and `docs/ARCHITECTURE.md` / `docs/HTTP-ROUTES.md` / `docs/HTTP-ROUTES-APP.md`) updated
+- [ ] Matching docs under `docs/` (and `docs/ARCHITECTURE.md` / `docs/HTTP-ROUTES.md` / `docs/HTTP-ROUTES-APP.md`) updated; for changed operator behavior, install, upgrade, and demo guides outside the diff checked too
 
 ## Invariants check
 
