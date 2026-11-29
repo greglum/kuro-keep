@@ -114,6 +114,7 @@ impl ManifestCache {
         let Some(manifest) = load().await? else {
             return Ok(None);
         };
+        manifest.validate_route_bounds().map_err(ApiError::internal)?;
         let bytes = estimated_bytes(&manifest);
         let manifest = Arc::new(manifest);
         lock(&self.inner).insert(key.clone(), manifest.clone(), bytes);
@@ -285,7 +286,6 @@ pub async fn can_publish(kernel: &Kernel, principal: uuid::Uuid, app: &str) -> R
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -328,17 +328,29 @@ mod tests {
                     let b = cache
                         .get_or_load(key("b"), || async { Ok(Some(manifest("b"))) })
                         .await;
-                    assert_eq!(b.unwrap().unwrap().release, "b");
+                    assert_eq!(b.expect("load b").expect("manifest b present").release, "b");
                     let absent = cache.get_or_load(key("gone"), || async { Ok(None) }).await;
-                    assert!(absent.unwrap().is_none());
+                    assert!(absent.expect("absent manifest lookup succeeds").is_none());
                     open.add_permits(1);
                 }
             )
         });
         let (first, second, ()) = joined.await.expect("a load waited on another release");
         assert_eq!(count.load(Ordering::SeqCst), 1, "one load for both misses");
-        assert_eq!(first.unwrap().unwrap().release, "a");
-        assert_eq!(second.unwrap().unwrap().release, "a");
+        assert_eq!(
+            first
+                .expect("first miss loads")
+                .expect("first manifest present")
+                .release,
+            "a"
+        );
+        assert_eq!(
+            second
+                .expect("second miss loads")
+                .expect("second manifest present")
+                .release,
+            "a"
+        );
         assert!(lock(&cache.flights).is_empty());
     }
 
@@ -361,5 +373,66 @@ mod tests {
         c.insert("e", 6, 101);
         assert_eq!((c.get(&"e"), c.get(&"d"), c.total), (None, Some(5), 10));
         assert_eq!(c.entries.len(), c.order.len());
+    }
+
+    #[tokio::test]
+    async fn rejects_stored_manifest_exceeding_route_bounds_without_caching() {
+        let cache = ManifestCache::default();
+        let legacy_repeated: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "app": "app",
+            "release": "old-repeat",
+            "base": "/_r/old-repeat/",
+            "entry": "index.html",
+            "files": {},
+            "routing": {
+                "redirects": [{"from": "/<a>", "to": "/<a>".repeat(17), "status": 302}],
+                "rewrites": []
+            }
+        }))
+        .expect("deserialize legacy repeated redirect manifest");
+        let key_repeat = ("app".to_owned(), "old-repeat".to_owned());
+        let err = cache
+            .get_or_load(key_repeat.clone(), || async { Ok(Some(legacy_repeated)) })
+            .await
+            .expect_err("legacy manifest with 17 placeholders must be rejected on load");
+        assert_eq!(err.code, kernel::Code::Internal);
+        assert!(
+            cache.cached(&key_repeat).is_none(),
+            "rejected manifest must not cache"
+        );
+
+        let legacy_long: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "app": "app",
+            "release": "old-long",
+            "base": "/_r/old-long/",
+            "entry": "index.html",
+            "files": {},
+            "routing": {
+                "redirects": [{"from": "/old", "to": format!("/{}", "a".repeat(512)), "status": 301}],
+                "rewrites": []
+            }
+        }))
+        .expect("deserialize legacy long redirect manifest");
+        let key_long = ("app".to_owned(), "old-long".to_owned());
+        let err = cache
+            .get_or_load(key_long.clone(), || async { Ok(Some(legacy_long)) })
+            .await
+            .expect_err("legacy manifest over 512-byte target must be rejected on load");
+        assert_eq!(err.code, kernel::Code::Internal);
+        assert!(
+            cache.cached(&key_long).is_none(),
+            "rejected manifest must not cache"
+        );
+
+        let valid_key = ("app".to_owned(), "valid".to_owned());
+        let loaded = cache
+            .get_or_load(valid_key.clone(), || async { Ok(Some(manifest("valid"))) })
+            .await
+            .expect("valid stored manifest loads")
+            .expect("manifest is present");
+        assert_eq!(loaded.release, "valid");
+        assert!(cache.cached(&valid_key).is_some());
     }
 }
