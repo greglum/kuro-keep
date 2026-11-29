@@ -39,6 +39,17 @@ async fn guardrails_and_prompts_end_to_end() {
     assert_eq!(ev["blocked"], false);
     assert_eq!(ev["redacted"], true);
     assert!(ev["text"].as_str().expect("txt").contains("[REDACTED:SSN]"));
+    for (app_id, redacted) in [(Value::Null, true), (json!("another-app"), false)] {
+        let (status, evaluation) = h
+            .admin(
+                Method::POST,
+                "/api/v1/admin/guardrails/evaluate",
+                json!({ "app_id": app_id, "stage": "input", "text": "SSN 123-45-6789" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "eval scope {app_id}: {evaluation}");
+        assert_eq!(evaluation["redacted"], redacted, "eval scope {app_id}");
+    }
     let pre_hits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guardrail_hits WHERE app_id = $1")
         .bind(&h.app_id)
         .fetch_one(&h.db)
@@ -87,10 +98,22 @@ async fn guardrails_and_prompts_end_to_end() {
         .expect("paid after");
     assert_eq!(paid_after, paid_before, "blocked requests spend zero budget");
 
+    let (disabled, _) = h
+        .admin(
+            Method::PATCH,
+            "/api/v1/admin/guardrails/anti-inject",
+            json!({ "enabled": false }),
+        )
+        .await;
+    assert_eq!(disabled, StatusCode::OK);
     let (ls, lb) = h
         .chat(json!({ "model": h.model_id, "messages": [{ "role": "user", "content": "Benign hello" }] }))
         .await;
-    assert_eq!(ls, StatusCode::FORBIDDEN);
+    assert_eq!(
+        ls,
+        StatusCode::FORBIDDEN,
+        "disabling a policy must leave its active lock in place"
+    );
     assert_eq!(json_of(&lb)["error"]["code"], "guardrail_locked");
 
     let (lks, lkv) = h
