@@ -192,3 +192,60 @@ fn validate_route_bounds_rejects_legacy_oversized_or_repeated_rules() {
         .validate_route_bounds()
         .expect("valid manifest should pass route bounds check");
 }
+
+#[test]
+fn oversized_route_patterns_return_bounded_diagnostics() {
+    let long_from = format!("/{}", "a".repeat(10_000));
+    let long_redirect: Manifest = serde_json::from_value(serde_json::json!({
+        "schema": 1,
+        "app": "app",
+        "release": "r1",
+        "base": "/_r/r1/",
+        "entry": "index.html",
+        "files": {},
+        "routing": {
+            "redirects": [{"from": long_from, "to": "/next", "status": 301}],
+            "rewrites": []
+        }
+    }))
+    .expect("deserialize oversized redirect from manifest");
+    let err = long_redirect
+        .validate_route_bounds()
+        .expect_err("10KB redirect from must fail");
+    assert!(err.len() < 128, "diagnostic too long: {}", err.len());
+    assert!(!err.contains(&"a".repeat(64)));
+
+    let long_rewrite: Manifest = serde_json::from_value(serde_json::json!({
+        "schema": 1,
+        "app": "app",
+        "release": "r1",
+        "base": "/_r/r1/",
+        "entry": "index.html",
+        "files": {},
+        "routing": {
+            "redirects": [],
+            "rewrites": [{"from": long_from, "to": "index.html"}]
+        }
+    }))
+    .expect("deserialize oversized rewrite from manifest");
+    let err = long_rewrite
+        .validate_route_bounds()
+        .expect_err("10KB rewrite from must fail");
+    assert!(err.len() < 128, "diagnostic too long: {}", err.len());
+    assert!(!err.contains(&"a".repeat(64)));
+
+    let long_to = format!("/{}", "a".repeat(10_000));
+    let bad_to = base_manifest(
+        vec![Redirect {
+            from: "/old".to_owned(),
+            to: long_to,
+            status: 301,
+        }],
+        Vec::new(),
+    );
+    let err = bad_to
+        .validate("app", 512)
+        .expect_err("10KB redirect target must fail");
+    assert!(err.len() < 128, "diagnostic too long: {}", err.len());
+    assert!(!err.contains(&"a".repeat(64)));
+}

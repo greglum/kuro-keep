@@ -208,11 +208,10 @@ fn printable_ascii(s: &str) -> bool {
 
 /// Parameter names declared in a `from` pattern, or an error.
 fn pattern_params(from: &str) -> Result<Vec<&str>, String> {
-    if !from.starts_with('/')
-        || from.starts_with("//")
-        || !printable_ascii(from)
-        || from.len() > MAX_ROUTE_PATTERN
-    {
+    if from.len() > MAX_ROUTE_PATTERN {
+        return Err(format!("route pattern exceeds {MAX_ROUTE_PATTERN} bytes"));
+    }
+    if !from.starts_with('/') || from.starts_with("//") || !printable_ascii(from) {
         return Err(format!("route pattern {from:?} must be an absolute path"));
     }
     let mut names = Vec::new();
@@ -317,9 +316,13 @@ impl Manifest {
         }
         for rd in &r.redirects {
             let declared = pattern_params(&rd.from)?;
+            if rd.to.len() > MAX_ROUTE_PATTERN {
+                return Err(format!(
+                    "redirect target must be a same-origin path within {MAX_ROUTE_PATTERN} bytes"
+                ));
+            }
             let to_ok = rd.to.starts_with('/')
                 && !rd.to.starts_with("//")
-                && rd.to.len() <= MAX_ROUTE_PATTERN
                 && printable_ascii(&rd.to)
                 && !rd.to.contains(['#', '\\'])
                 && target_params_ok(&rd.to, &declared);
