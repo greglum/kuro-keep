@@ -37,6 +37,7 @@ use crate::{
     app_origin::{IMMUTABLE, is_platform, pinned, redirect, serve_key},
     files::{self, plain},
     headers,
+    manifest::Manifest,
     routing::{self, Route},
 };
 
@@ -213,6 +214,16 @@ async fn consume(st: &Shared, ctx: &RequestCtx, token: &str) -> Result<Response,
     Ok(r)
 }
 
+fn apply_preview_policy(response: &mut Response, management_url: &str, top_level: bool) {
+    headers::preview_policy(response, management_url.trim_end_matches('/'), top_level);
+}
+
+fn apply_pinned_cors(response: &mut Response, metered: bool) {
+    if metered {
+        headers::set(response, "access-control-allow-origin", "*");
+    }
+}
+
 pub async fn serve(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Response {
     let mut response = match inner(st, ctx, parts).await {
         Ok(r) => r,
@@ -222,7 +233,7 @@ pub async fn serve(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Response {
         .headers
         .get("sec-fetch-dest")
         .is_some_and(|v| v.as_bytes() == b"document");
-    headers::preview_policy(
+    apply_preview_policy(
         &mut response,
         &st.kernel.config.management_origin().public_url,
         top_level,
@@ -259,8 +270,11 @@ async fn inner(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Result<Response,
         let Some(app) = app else {
             return Err(ctx.err(Code::Forbidden));
         };
-        let mut r = file(st, ctx, parts, &app, release, key, Some(metered)).await?;
-        headers::set(&mut r, "access-control-allow-origin", "*");
+        let Some(m) = st.manifests.get(&st.kernel, &app, release).await? else {
+            return Err(ctx.err(Code::NotFound));
+        };
+        let mut r = file(st, ctx, parts, &m, key, Some(metered)).await?;
+        apply_pinned_cors(&mut r, metered);
         return Ok(r);
     }
     let Some((app, release)) = access else {
@@ -274,7 +288,7 @@ async fn inner(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Result<Response,
     };
     match routing::resolve(&m, &path, parts.uri.query()) {
         Route::Redirect { location, status } => Ok(redirect(&location, status)),
-        Route::File(key) => file(st, ctx, parts, &app, &release, &key, None).await,
+        Route::File(key) => file(st, ctx, parts, &m, &key, None).await,
         Route::Missing => Ok(plain(StatusCode::NOT_FOUND, "Not found.")),
     }
 }
@@ -283,25 +297,80 @@ async fn file(
     st: &Shared,
     ctx: &RequestCtx,
     parts: &Parts,
-    app: &str,
-    release: &str,
+    m: &Manifest,
     key: &str,
     // `Some(metered)` for a release-pinned `/_r/` file, `None` for a routed path.
     pinned: Option<bool>,
 ) -> Result<Response, ApiError> {
     let cache = pinned.map(|_| IMMUTABLE);
     let metered = pinned.unwrap_or(false);
-    let Some(m) = st.manifests.get(&st.kernel, app, release).await? else {
-        return Err(ctx.err(Code::NotFound));
-    };
     // `preview_policy` replaces cache-control with `no-store` on every preview response.
-    let Some(planned) = serve_key(st, &parts.method, &parts.headers, &m, key, cache, false).await else {
+    let Some(planned) = serve_key(st, &parts.method, &parts.headers, m, key, cache, false).await else {
         return Err(ctx.err(Code::NotFound));
     };
-    if metered && !st.egress.try_consume(app, planned.body_bytes).await {
+    if metered && !st.egress.try_consume(&m.app, planned.body_bytes).await {
         return Err(ctx.err(Code::EgressBudgetExhausted).fix("This site reached its monthly transfer budget; try again next month or ask an operator to raise it."));
     }
     let mut r = planned.response;
-    headers::release_tag(&mut r, app, release);
+    headers::release_tag(&mut r, &m.app, &m.release);
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_policy_trims_trailing_slash_from_frame_ancestors() {
+        let mut framed = StatusCode::OK.into_response();
+        apply_preview_policy(&mut framed, "https://console.example.com/", false);
+        let csp = framed
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .expect("csp header");
+        assert!(
+            csp.contains("frame-ancestors https://console.example.com;"),
+            "{csp}"
+        );
+        assert!(!csp.contains("https://console.example.com/;"), "{csp}");
+        assert!(csp.ends_with("; sandbox allow-scripts"), "{csp}");
+
+        let mut top = StatusCode::OK.into_response();
+        apply_preview_policy(&mut top, "https://console.example.com///", true);
+        let top_csp = top
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .expect("csp header");
+        assert!(
+            top_csp.contains("frame-ancestors https://console.example.com;"),
+            "{top_csp}"
+        );
+        assert!(
+            top_csp.ends_with("; sandbox allow-scripts allow-same-origin"),
+            "{top_csp}"
+        );
+    }
+
+    #[test]
+    fn pinned_cors_applies_only_to_cookieless_metered_responses() {
+        let mut cookieless = StatusCode::OK.into_response();
+        apply_pinned_cors(&mut cookieless, true);
+        assert_eq!(
+            cookieless
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        let mut cookie_authed = StatusCode::OK.into_response();
+        apply_pinned_cors(&mut cookie_authed, false);
+        assert!(
+            !cookie_authed
+                .headers()
+                .contains_key("access-control-allow-origin")
+        );
+    }
 }
