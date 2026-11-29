@@ -119,18 +119,22 @@ fn write_archive_preserves_existing_out_and_cleans_temp_on_failure() {
     fs::write(&out, b"existing-good-archive").expect("write existing archive");
     fs::write(build.join("index.html"), b"<html>world</html>").expect("mutate index.html");
 
+    let dir_entries = |p: &Path| -> std::collections::BTreeSet<std::ffi::OsString> {
+        fs::read_dir(p)
+            .expect("read tmpdir")
+            .map(|e| e.expect("dir entry").file_name())
+            .collect()
+    };
+    let before = dir_entries(tmp.path());
+
     let err = write_archive(&root_fd, &manifest, &manifest_bytes, &out).expect_err("reject modified bytes");
     assert!(err.contains("digest changed"), "{err}");
     assert_eq!(
         fs::read(&out).expect("read preserved archive"),
         b"existing-good-archive"
     );
-    let leftovers: Vec<_> = fs::read_dir(tmp.path())
-        .expect("read tmpdir")
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
-        .collect();
-    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    let after = dir_entries(tmp.path());
+    assert_eq!(after, before, "leftover or missing entries after failed pack");
 }
 
 #[test]
