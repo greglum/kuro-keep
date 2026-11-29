@@ -374,13 +374,8 @@ impl Bedrock {
                         no_charge_proof: first && err.no_charge_proof,
                     }
                 })?;
-            let v: Value = serde_json::from_slice(out.body().as_ref())
-                .map_err(|_| ProviderError::ambiguous("invalid bedrock embedding body"))?;
-            let vec: Vec<f32> = serde_json::from_value(v["embedding"].clone())
-                .map_err(|_| ProviderError::ambiguous("invalid bedrock embedding"))?;
-            tokens += v["inputTextTokenCount"]
-                .as_i64()
-                .ok_or_else(|| ProviderError::ambiguous("embedding without token count"))?;
+            let (vec, item_tokens) = parse_embed_item(out.body().as_ref())?;
+            tokens = accumulate_embed_tokens(tokens, item_tokens)?;
             vectors.push(vec);
         }
         Ok(EmbedResult {
@@ -389,6 +384,27 @@ impl Bedrock {
             native: Native::default(),
         })
     }
+}
+
+fn parse_embed_item(body: &[u8]) -> Result<(Vec<f32>, i64), ProviderError> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|_| ProviderError::ambiguous("invalid bedrock embedding body"))?;
+    let vec: Vec<f32> = serde_json::from_value(v["embedding"].clone())
+        .map_err(|_| ProviderError::ambiguous("invalid bedrock embedding"))?;
+    let count = v["inputTextTokenCount"]
+        .as_i64()
+        .filter(|t| *t >= 0)
+        .ok_or_else(|| ProviderError::ambiguous("embedding without valid token count"))?;
+    Ok((vec, count))
+}
+
+fn accumulate_embed_tokens(total: i64, item: i64) -> Result<i64, ProviderError> {
+    if item < 0 {
+        return Err(ProviderError::ambiguous("negative embedding token count"));
+    }
+    total
+        .checked_add(item)
+        .ok_or_else(|| ProviderError::ambiguous("embedding token count overflow"))
 }
 
 #[cfg(test)]

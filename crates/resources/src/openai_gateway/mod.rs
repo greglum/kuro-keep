@@ -15,6 +15,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 pub use chat::chat_completions;
 use kernel::{
     ApiError, Code, api_key::ApiKeyAuth, authz::Operation, context::RequestCtx, id::is_valid_id, sha256_hex,
@@ -178,7 +179,24 @@ enum EmbedInput {
     Many(Vec<String>),
 }
 
-/// `POST /v1/embeddings`: OpenAI-compatible embeddings endpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmbedEncoding {
+    Float,
+    Base64,
+}
+
+fn encode_embedding_base64(vec: &[f32]) -> Result<String, ApiError> {
+    let mut bytes = Vec::with_capacity(vec.len().saturating_mul(4));
+    for &f in vec {
+        if !f.is_finite() {
+            return Err(ApiError::new(Code::UpstreamFailed));
+        }
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    Ok(B64.encode(bytes))
+}
+
+/// `POST /v1/embeddings`: OpenAI-compatible embeddings endpoint (`float` or IEEE 754 LE `base64`).
 pub async fn embeddings(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -199,16 +217,16 @@ pub async fn embeddings(
     if !is_valid_id(&parsed.model) {
         return openai_error(ApiError::validation("Invalid model resource id.").field("model"));
     }
-    if parsed
-        .encoding_format
-        .as_deref()
-        .is_some_and(|fmt| fmt != "float")
-    {
-        return openai_error(
-            ApiError::validation("Only float encoding_format is supported.").field("encoding_format"),
-        );
-    }
-    let inputs = match parsed.input {
+    let encoding = match parsed.encoding_format.as_deref() {
+        None | Some("float") => EmbedEncoding::Float,
+        Some("base64") => EmbedEncoding::Base64,
+        Some(_) => {
+            return openai_error(
+                ApiError::validation("encoding_format must be float or base64.").field("encoding_format"),
+            );
+        }
+    };
+    let mut inputs = match parsed.input {
         EmbedInput::Single(s) => vec![s],
         EmbedInput::Many(v) => v,
     };
@@ -237,12 +255,56 @@ pub async fn embeddings(
         key_monthly_budget_micros: key.monthly_budget_micros,
         key_tpm_limit: key.tpm_limit,
     };
-    let input_bytes = match serde_json::to_vec(&(&parsed.model, &inputs)) {
+    // Fingerprint original unredacted inputs; preserve legacy 2-tuple hash for default float
+    // requests without explicit dimensions so in-flight retries never 409 across rollout.
+    let input_bytes = if encoding == EmbedEncoding::Float && parsed.dimensions.is_none() {
+        serde_json::to_vec(&(&parsed.model, &inputs))
+    } else {
+        let fmt = match encoding {
+            EmbedEncoding::Float => "float",
+            EmbedEncoding::Base64 => "base64",
+        };
+        serde_json::to_vec(&(&parsed.model, &inputs, parsed.dimensions, fmt))
+    };
+    let input_bytes = match input_bytes {
         Ok(b) => b,
         Err(e) => {
             return openai_error(requests::refused(&state.kernel.db, &ask, ApiError::internal(e)).await);
         }
     };
+    // Authorize before evaluating guardrails so an unauthorized caller cannot probe policies
+    // or accumulate hits/lockouts; paid::admit_with_optional_key re-checks inside its reservation tx.
+    let mut auth_conn = match state.kernel.db.acquire().await {
+        Ok(c) => c,
+        Err(e) => {
+            return openai_error(requests::refused(&state.kernel.db, &ask, ApiError::from(e)).await);
+        }
+    };
+    if let Err(e) = kernel::authz::authorize(
+        &mut auth_conn,
+        ask.principal,
+        ask.app,
+        ask.resource,
+        Operation::ModelEmbed,
+    )
+    .await
+    {
+        drop(auth_conn);
+        return openai_error(requests::refused(&state.kernel.db, &ask, e).await);
+    }
+    drop(auth_conn);
+    if let Err(e) = crate::guardrails::runtime::evaluate_input_texts(
+        &state.kernel.db,
+        ctx.id,
+        &key.app_id,
+        key.principal.id,
+        Some(key.id),
+        &mut inputs,
+    )
+    .await
+    {
+        return openai_error(requests::refused(&state.kernel.db, &ask, e).await);
+    }
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelEmbed,
@@ -267,19 +329,26 @@ pub async fn embeddings(
     };
     match embed::run(&state, ticket, inputs, EmbedPurpose::Document, true).await {
         Ok(out) => {
-            let data: Vec<_> = out
-                .result
-                .vectors
-                .into_iter()
-                .enumerate()
-                .map(|(index, embedding)| {
-                    json!({
-                        "object": "embedding",
-                        "embedding": embedding,
-                        "index": index,
-                    })
-                })
-                .collect();
+            let mut data = Vec::with_capacity(out.result.vectors.len());
+            for (index, embedding) in out.result.vectors.into_iter().enumerate() {
+                let encoded = match encoding {
+                    EmbedEncoding::Float => {
+                        if !embedding.iter().all(|f| f.is_finite()) {
+                            return openai_error(ApiError::new(Code::UpstreamFailed));
+                        }
+                        json!(embedding)
+                    }
+                    EmbedEncoding::Base64 => match encode_embedding_base64(&embedding) {
+                        Ok(s) => json!(s),
+                        Err(e) => return openai_error(e),
+                    },
+                };
+                data.push(json!({
+                    "object": "embedding",
+                    "embedding": encoded,
+                    "index": index,
+                }));
+            }
             let tokens = out.result.input_tokens;
             Json(json!({
                 "object": "list",

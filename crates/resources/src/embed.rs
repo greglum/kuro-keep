@@ -94,19 +94,38 @@ async fn own(
         request_hash: t.request_hash.clone(),
         purpose,
     };
-    let result = tokio::select! {
+    let raw = tokio::select! {
         r = t.provider.embed(req) => r.map_err(|e| (e.no_charge_proof, "provider_error")),
         _ = sleep_until(t.deadline) => Err((false, "deadline")),
         _ = state.shutdown.cancelled() => Err((false, "shutdown")),
     };
-    let terminal = match &result {
-        Ok(r) => Terminal::Settled {
-            input: r.input_tokens,
-            output: 0,
-            cost: t.model.pricing.map(|p| cost_micros(&p, r.input_tokens, 0)),
-        },
-        Err((true, _)) => Terminal::NoCharge,
-        Err((false, reason)) => Terminal::unresolved(reason, None, bound, t.model.pricing),
+    let (result, terminal) = match raw {
+        Ok(r) if r.input_tokens < 0 => (
+            Err(()),
+            Terminal::unresolved("invalid_usage", None, bound, t.model.pricing),
+        ),
+        Ok(r) if !r.vectors.iter().all(|v| v.iter().all(|f| f.is_finite())) => (
+            Err(()),
+            Terminal::unresolved(
+                "invalid_response",
+                Some((r.input_tokens, 0)),
+                bound,
+                t.model.pricing,
+            ),
+        ),
+        Ok(r) => {
+            let terminal = Terminal::Settled {
+                input: r.input_tokens,
+                output: 0,
+                cost: t.model.pricing.map(|p| cost_micros(&p, r.input_tokens, 0)),
+            };
+            (Ok(r), terminal)
+        }
+        Err((true, _)) => (Err(()), Terminal::NoCharge),
+        Err((false, reason)) => (
+            Err(()),
+            Terminal::unresolved(reason, None, bound, t.model.pricing),
+        ),
     };
     if ledger::finish(db, id, terminal).await.is_err() {
         tracing::error!(request_id = %id, "could not record terminal state");
@@ -151,7 +170,7 @@ pub async fn handler(
 }
 
 async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) -> ApiResult<Response> {
-    let parsed: EmbedBody = crate::body::parse(body, "embed")?;
+    let mut parsed: EmbedBody = crate::body::parse(body, "embed")?;
     let chars: usize = parsed.inputs.iter().map(|s| s.chars().count()).sum();
     let limits = &state.kernel.config.limits;
     if parsed.inputs.is_empty()
@@ -166,10 +185,30 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
                 limits.model_max_input_chars
             )));
     }
+    let raw_input_hash = input_hash(&parsed)?;
+    // Authorize before evaluating guardrails so an unauthorized caller cannot probe policies
+    // or accumulate hits/lockouts against an app; paid::admit re-checks inside the reservation tx.
+    kernel::authz::authorize(
+        &mut *state.kernel.db.acquire().await?,
+        ask.principal,
+        ask.app,
+        ask.resource,
+        Operation::ModelEmbed,
+    )
+    .await?;
+    crate::guardrails::runtime::evaluate_input_texts(
+        &state.kernel.db,
+        ask.ctx.id,
+        ask.app,
+        ask.principal,
+        ask.api_key_id,
+        &mut parsed.inputs,
+    )
+    .await?;
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelEmbed,
-        input_hash: input_hash(&parsed)?,
+        input_hash: raw_input_hash,
         input_tokens: text_tokens(parsed.inputs.iter().map(String::as_str)),
         max_tokens: 0,
         idempotency_scope: None,

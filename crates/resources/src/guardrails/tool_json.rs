@@ -31,7 +31,7 @@ pub(crate) fn evaluate_immutable_text(
         return;
     }
     let out = evaluate_text_bounded(policies, stage, text, *remaining);
-    *remaining = remaining.saturating_sub(out.text.len());
+    *remaining = remaining.saturating_sub(text.len().max(out.text.len()));
     hits.extend(out.hits);
     if out.blocked {
         *blocked_msg = out
@@ -63,7 +63,7 @@ pub(crate) fn evaluate_json_value(
                 return;
             }
             let out = evaluate_text_bounded(policies, stage, s, *remaining);
-            *remaining = remaining.saturating_sub(out.text.len());
+            *remaining = remaining.saturating_sub(s.len().max(out.text.len()));
             hits.extend(out.hits);
             if out.blocked {
                 *blocked_msg = out
@@ -199,7 +199,7 @@ pub(super) fn scan_validated_json_arguments(
                     );
                 } else if !decoded.is_empty() {
                     let out = evaluate_text_bounded(policies, stage, &decoded, *remaining);
-                    *remaining = remaining.saturating_sub(out.text.len());
+                    *remaining = remaining.saturating_sub(decoded.len().max(out.text.len()));
                     hits.extend(out.hits);
                     if out.blocked {
                         *blocked_msg = out
@@ -311,8 +311,9 @@ pub(crate) fn evaluate_tool_definitions(
             return;
         }
         if let Some(desc) = t.description.as_mut() {
+            let orig_len = desc.len();
             let out = evaluate_text_bounded(policies, EvalStage::Input, desc, *remaining);
-            *remaining = remaining.saturating_sub(out.text.len());
+            *remaining = remaining.saturating_sub(orig_len.max(out.text.len()));
             hits.extend(out.hits);
             if out.blocked {
                 *blocked_msg = out

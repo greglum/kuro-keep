@@ -257,97 +257,14 @@ pub(crate) async fn evaluate_input_with_format(
         return Ok(());
     }
 
-    let mut all_hits = Vec::new();
-    let mut blocked_msg: Option<String> = None;
-    let mut remaining = MAX_EVAL_BYTES;
-
-    if let Some(sys) = system.as_mut() {
-        let out = evaluate_text_bounded(&policies, EvalStage::Input, sys, remaining);
-        remaining = remaining.saturating_sub(out.text.len());
-        *sys = out.text;
-        all_hits.extend(out.hits);
-        if out.blocked {
-            blocked_msg = out.block_message;
-        }
-    }
-
-    if blocked_msg.is_none() && !tools.is_empty() {
-        evaluate_tool_definitions(&policies, tools, &mut remaining, &mut all_hits, &mut blocked_msg);
-    }
-
-    if blocked_msg.is_none()
-        && let Some(crate::model::ResponseFormat::JsonSchema(rs)) = response_format
-    {
-        evaluate_immutable_text(
-            &policies,
-            EvalStage::Input,
-            &rs.name,
-            &mut remaining,
-            &mut all_hits,
-            &mut blocked_msg,
-            "response_format schema name violated a guardrail policy.",
-        );
-        if blocked_msg.is_none()
-            && let Some(desc) = rs.description.as_mut()
-        {
-            let out = evaluate_text_bounded(&policies, EvalStage::Input, desc, remaining);
-            remaining = remaining.saturating_sub(out.text.len());
-            *desc = out.text;
-            all_hits.extend(out.hits);
-            if out.blocked {
-                blocked_msg = out.block_message;
-            }
-        }
-        if blocked_msg.is_none() {
-            crate::guardrails::tool_json::evaluate_json_value(
-                &policies,
-                EvalStage::Input,
-                &mut rs.schema,
-                false,
-                &mut remaining,
-                &mut all_hits,
-                &mut blocked_msg,
-            );
-        }
-    }
-
-    if blocked_msg.is_none() {
-        'msgs: for msg in messages.iter_mut() {
-            let out = evaluate_text_bounded(&policies, EvalStage::Input, &msg.content, remaining);
-            remaining = remaining.saturating_sub(out.text.len());
-            msg.content = out.text;
-            all_hits.extend(out.hits);
-            if out.blocked {
-                blocked_msg = out.block_message;
-                break 'msgs;
-            }
-            for tc in &mut msg.tool_calls {
-                evaluate_immutable_text(
-                    &policies,
-                    EvalStage::Input,
-                    &tc.name,
-                    &mut remaining,
-                    &mut all_hits,
-                    &mut blocked_msg,
-                    "Tool call name violated a guardrail policy.",
-                );
-                if blocked_msg.is_some() {
-                    break 'msgs;
-                }
-                tc.arguments = evaluate_tool_arguments(
-                    &policies,
-                    EvalStage::Input,
-                    &tc.arguments,
-                    &mut remaining,
-                    &mut all_hits,
-                    &mut blocked_msg,
-                );
-                if blocked_msg.is_some() {
-                    break 'msgs;
-                }
-            }
-        }
-    }
+    let (all_hits, blocked_msg) = evaluate_input_parts(
+        &policies,
+        system,
+        messages,
+        tools,
+        response_format,
+        MAX_EVAL_BYTES,
+    );
 
     if !all_hits.is_empty() {
         record_hits_and_enforce_locks(
@@ -369,6 +286,112 @@ pub(crate) async fn evaluate_input_with_format(
         return Err(ApiError::with_message(Code::ValidationFailed, reason).field("guardrail"));
     }
     Ok(())
+}
+
+fn evaluate_input_parts(
+    policies: &[PolicySpec],
+    system: &mut Option<String>,
+    messages: &mut [Message],
+    tools: &mut [ToolDefinition],
+    response_format: Option<&mut crate::model::ResponseFormat>,
+    max_bytes: usize,
+) -> (Vec<RuleHit>, Option<String>) {
+    let mut all_hits = Vec::new();
+    let mut blocked_msg: Option<String> = None;
+    let mut remaining = max_bytes;
+
+    if let Some(sys) = system.as_mut() {
+        let orig_len = sys.len();
+        let out = evaluate_text_bounded(policies, EvalStage::Input, sys, remaining);
+        remaining = remaining.saturating_sub(orig_len.max(out.text.len()));
+        *sys = out.text;
+        all_hits.extend(out.hits);
+        if out.blocked {
+            blocked_msg = out.block_message;
+        }
+    }
+
+    if blocked_msg.is_none() && !tools.is_empty() {
+        evaluate_tool_definitions(policies, tools, &mut remaining, &mut all_hits, &mut blocked_msg);
+    }
+
+    if blocked_msg.is_none()
+        && let Some(crate::model::ResponseFormat::JsonSchema(rs)) = response_format
+    {
+        evaluate_immutable_text(
+            policies,
+            EvalStage::Input,
+            &rs.name,
+            &mut remaining,
+            &mut all_hits,
+            &mut blocked_msg,
+            "response_format schema name violated a guardrail policy.",
+        );
+        if blocked_msg.is_none()
+            && let Some(desc) = rs.description.as_mut()
+        {
+            let orig_len = desc.len();
+            let out = evaluate_text_bounded(policies, EvalStage::Input, desc, remaining);
+            remaining = remaining.saturating_sub(orig_len.max(out.text.len()));
+            *desc = out.text;
+            all_hits.extend(out.hits);
+            if out.blocked {
+                blocked_msg = out.block_message;
+            }
+        }
+        if blocked_msg.is_none() {
+            crate::guardrails::tool_json::evaluate_json_value(
+                policies,
+                EvalStage::Input,
+                &mut rs.schema,
+                false,
+                &mut remaining,
+                &mut all_hits,
+                &mut blocked_msg,
+            );
+        }
+    }
+
+    if blocked_msg.is_none() {
+        'msgs: for msg in messages.iter_mut() {
+            let orig_len = msg.content.len();
+            let out = evaluate_text_bounded(policies, EvalStage::Input, &msg.content, remaining);
+            remaining = remaining.saturating_sub(orig_len.max(out.text.len()));
+            msg.content = out.text;
+            all_hits.extend(out.hits);
+            if out.blocked {
+                blocked_msg = out.block_message;
+                break 'msgs;
+            }
+            for tc in &mut msg.tool_calls {
+                evaluate_immutable_text(
+                    policies,
+                    EvalStage::Input,
+                    &tc.name,
+                    &mut remaining,
+                    &mut all_hits,
+                    &mut blocked_msg,
+                    "Tool call name violated a guardrail policy.",
+                );
+                if blocked_msg.is_some() {
+                    break 'msgs;
+                }
+                tc.arguments = evaluate_tool_arguments(
+                    policies,
+                    EvalStage::Input,
+                    &tc.arguments,
+                    &mut remaining,
+                    &mut all_hits,
+                    &mut blocked_msg,
+                );
+                if blocked_msg.is_some() {
+                    break 'msgs;
+                }
+            }
+        }
+    }
+
+    (all_hits, blocked_msg)
 }
 
 /// Check active lockouts and evaluate input policies on `system`, `messages`, and `tools` in place.
@@ -395,6 +418,69 @@ pub(crate) async fn evaluate_input(
         None,
     )
     .await
+}
+
+fn evaluate_texts_in_memory(
+    policies: &[PolicySpec],
+    texts: &mut [String],
+    max_bytes: usize,
+) -> (Vec<RuleHit>, Option<String>) {
+    let mut remaining = max_bytes;
+    let mut all_hits = Vec::new();
+    let mut blocked_msg: Option<String> = None;
+
+    for text in texts.iter_mut() {
+        let orig_len = text.len();
+        let out = evaluate_text_bounded(policies, EvalStage::Input, text, remaining);
+        remaining = remaining.saturating_sub(orig_len.max(out.text.len()));
+        *text = out.text;
+        all_hits.extend(out.hits);
+        if out.blocked {
+            blocked_msg = out.block_message;
+            break;
+        }
+    }
+    (all_hits, blocked_msg)
+}
+
+/// Evaluate input guardrails across a batch of plain texts (e.g. embedding inputs) under the
+/// shared `MAX_EVAL_BYTES` budget, enforcing active rolling lockouts, redacting in place, and
+/// recording aggregated hits once per rule.
+pub(crate) async fn evaluate_input_texts(
+    db: &PgPool,
+    request_id: Uuid,
+    app_id: &str,
+    principal_id: Uuid,
+    api_key_id: Option<Uuid>,
+    texts: &mut [String],
+) -> ApiResult<()> {
+    check_lock(db, principal_id, app_id).await?;
+    let policies = load_policies(db, Some(app_id), EvalStage::Input).await?;
+    if policies.is_empty() {
+        return Ok(());
+    }
+    let (all_hits, blocked_msg) = evaluate_texts_in_memory(&policies, texts, MAX_EVAL_BYTES);
+
+    if !all_hits.is_empty() {
+        record_hits_and_enforce_locks(
+            db,
+            HitContext {
+                request_id,
+                app_id,
+                principal_id,
+                api_key_id,
+                stage: EvalStage::Input,
+            },
+            &policies,
+            &all_hits,
+        )
+        .await?;
+    }
+
+    if let Some(reason) = blocked_msg {
+        return Err(ApiError::validation(reason).field("guardrail"));
+    }
+    Ok(())
 }
 
 /// Evaluate pre-loaded output policies across response text (decoded as JSON when
@@ -431,7 +517,7 @@ pub(crate) async fn evaluate_output_parts_with_policies(
         )
     } else {
         let text_out = evaluate_text_bounded(policies, EvalStage::Output, text, remaining);
-        remaining = remaining.saturating_sub(text_out.text.len());
+        remaining = remaining.saturating_sub(text.len().max(text_out.text.len()));
         all_hits.extend(text_out.hits);
         if text_out.blocked {
             blocked_msg = text_out.block_message;
@@ -496,3 +582,7 @@ pub(crate) async fn evaluate_output_parts_with_policies(
         Ok(Ok((safe_text, safe_tools)))
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;

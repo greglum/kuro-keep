@@ -67,3 +67,18 @@ fn bedrock_requests_build_with_retries_disabled() {
         "document conversion failure happens before dispatch"
     );
 }
+
+#[test]
+fn bedrock_embed_rejects_negative_and_overflowing_token_counts() {
+    let neg = br#"{"embedding":[1.0,2.0],"inputTextTokenCount":-5}"#;
+    let err = parse_embed_item(neg).expect_err("negative token count must fail");
+    assert!(!err.no_charge_proof);
+
+    let ok = br#"{"embedding":[1.0,2.0],"inputTextTokenCount":12}"#;
+    let (vec, count) = parse_embed_item(ok).expect("valid embed item");
+    assert_eq!(vec, vec![1.0_f32, 2.0_f32]);
+    assert_eq!(count, 12);
+
+    assert!(accumulate_embed_tokens(i64::MAX, 1).is_err());
+    assert!(accumulate_embed_tokens(10, -1).is_err());
+}
