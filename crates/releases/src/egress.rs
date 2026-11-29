@@ -1,14 +1,13 @@
 //! Public egress guard: static bytes served for public apps, and cookieless preview files, per
-//! app per UTC calendar month. Counting is an in-memory atomic; totals are loaded from
-//! `public_egress` on first use and flushed back every 15 seconds and on shutdown
-//! (`Handle::flush`). One serving instance owns the counters, so a flush writes the total.
+//! app per UTC calendar month. Reservations track `in_flight` bytes before streaming; only bytes
+//! yielded to the HTTP body advance `served`, and dropping an aborted stream refunds unyielded
+//! `in_flight` bytes. Totals are loaded from `public_egress` on first use and flushed back every
+//! 15 seconds and on shutdown (`Handle::flush`). One serving instance owns the counters, so a
+//! flush writes `served`.
 
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -18,9 +17,59 @@ use time::{Date, OffsetDateTime};
 pub const FLUSH_EVERY: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
+struct CounterState {
+    served: u64,
+    in_flight: u64,
+    flushed: u64,
+}
+
+#[derive(Default)]
 struct Counter {
-    total: AtomicU64,
-    flushed: AtomicU64,
+    state: Mutex<CounterState>,
+}
+
+/// Active capacity lease for one streamed public response.
+pub struct EgressLease {
+    counter: Arc<Counter>,
+    remaining: u64,
+}
+
+impl EgressLease {
+    /// Account for `bytes` yielded to the HTTP body stream, shifting up to `remaining` from
+    /// `in_flight` to `served`.
+    pub fn record(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let released = bytes.min(self.remaining);
+        self.remaining -= released;
+        let mut st = match self.counter.state.lock() {
+            Ok(st) => st,
+            Err(e) => e.into_inner(),
+        };
+        st.in_flight = st.in_flight.saturating_sub(released);
+        st.served = st.served.saturating_add(bytes);
+    }
+
+    /// Release any unyielded `in_flight` bytes back to the app's budget.
+    pub fn release(&mut self) {
+        if self.remaining == 0 {
+            return;
+        }
+        let released = self.remaining;
+        self.remaining = 0;
+        let mut st = match self.counter.state.lock() {
+            Ok(st) => st,
+            Err(e) => e.into_inner(),
+        };
+        st.in_flight = st.in_flight.saturating_sub(released);
+    }
+}
+
+impl Drop for EgressLease {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 pub struct Egress {
@@ -63,40 +112,48 @@ impl Egress {
             .entry(key)
             .or_insert_with(|| {
                 Arc::new(Counter {
-                    total: AtomicU64::new(stored),
-                    flushed: AtomicU64::new(stored),
+                    state: Mutex::new(CounterState {
+                        served: stored,
+                        in_flight: 0,
+                        flushed: stored,
+                    }),
                 })
             })
             .clone())
     }
 
-    /// Reserve `bytes` for an anonymous response. False means the month's budget is spent.
-    /// A database failure fails closed for public traffic.
-    pub async fn try_consume(&self, app: &str, bytes: u64) -> bool {
+    fn reserve_in(&self, counter: &Arc<Counter>, bytes: u64) -> Option<EgressLease> {
+        let Ok(mut st) = counter.state.lock() else {
+            tracing::error!("egress counter lock poisoned");
+            return None;
+        };
+        let used = st.served.checked_add(st.in_flight)?;
+        let next = used.checked_add(bytes)?;
+        if next > self.budget {
+            return None;
+        }
+        st.in_flight = st.in_flight.saturating_add(bytes);
+        Some(EgressLease {
+            counter: Arc::clone(counter),
+            remaining: bytes,
+        })
+    }
+
+    /// Reserve `bytes` of in-flight capacity for an anonymous response. `None` means the month's
+    /// budget is spent or the database is unavailable (fails closed).
+    pub async fn try_reserve(&self, app: &str, bytes: u64) -> Option<EgressLease> {
         let counter = match self.counter(app, current_month()).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!(error = %e, "egress counter unavailable");
-                return false;
+                return None;
             }
         };
-        let mut current = counter.total.load(Ordering::Relaxed);
-        loop {
-            let next = current.saturating_add(bytes);
-            if next > self.budget {
-                return false;
-            }
-            match counter
-                .total
-                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(seen) => current = seen,
-            }
-        }
+        self.reserve_in(&counter, bytes)
     }
 
-    /// Persist every changed counter and drop finished months once written.
+    /// Persist every changed counter (`served` bytes only) and drop finished months once written
+    /// and drained of in-flight streams. Lock order is strictly `self.counters -> counter.state`.
     pub async fn flush(&self) {
         let month = current_month();
         let snapshot: Vec<((String, Date), Arc<Counter>)> = match self.counters.read() {
@@ -104,8 +161,11 @@ impl Egress {
             Err(_) => return,
         };
         for ((app, m), c) in snapshot {
-            let total = c.total.load(Ordering::Relaxed);
-            if total != c.flushed.load(Ordering::Relaxed) {
+            let (served, flushed) = match c.state.lock() {
+                Ok(st) => (st.served, st.flushed),
+                Err(_) => continue,
+            };
+            if served != flushed {
                 let written = sqlx::query(
                     "INSERT INTO public_egress (app_id, month, bytes) VALUES ($1, $2, $3)
                      ON CONFLICT (app_id, month) DO UPDATE
@@ -113,11 +173,15 @@ impl Egress {
                 )
                 .bind(&app)
                 .bind(m)
-                .bind(i64::try_from(total).unwrap_or(i64::MAX))
+                .bind(i64::try_from(served).unwrap_or(i64::MAX))
                 .execute(&self.db)
                 .await;
                 match written {
-                    Ok(_) => c.flushed.store(total, Ordering::Relaxed),
+                    Ok(_) => {
+                        if let Ok(mut st) = c.state.lock() {
+                            st.flushed = st.flushed.max(served);
+                        }
+                    }
                     Err(e) => {
                         tracing::error!(error = %e, "egress flush failed");
                         continue;
@@ -127,7 +191,13 @@ impl Egress {
             if m < month
                 && let Ok(mut map) = self.counters.write()
             {
-                map.remove(&(app, m));
+                let evict = c
+                    .state
+                    .lock()
+                    .is_ok_and(|st| st.in_flight == 0 && st.served == st.flushed);
+                if evict {
+                    map.remove(&(app, m));
+                }
             }
         }
     }
@@ -144,5 +214,84 @@ impl Egress {
                 e.flush().await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    fn test_egress(budget: u64) -> (Egress, Arc<Counter>) {
+        let db = PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let egress = Egress::new(db, budget);
+        let counter = Arc::new(Counter::default());
+        (egress, counter)
+    }
+
+    fn state(counter: &Counter) -> (u64, u64, u64) {
+        let st = counter.state.lock().expect("state lock");
+        (st.served, st.in_flight, st.flushed)
+    }
+
+    #[tokio::test]
+    async fn aborted_lease_refunds_all_in_flight_without_burning_served() {
+        let (egress, counter) = test_egress(100);
+        for _ in 0..10 {
+            let lease = egress.reserve_in(&counter, 80).expect("within budget");
+            assert_eq!(state(&counter), (0, 80, 0));
+            drop(lease);
+            assert_eq!(state(&counter), (0, 0, 0));
+        }
+        assert!(egress.reserve_in(&counter, 100).is_some());
+    }
+
+    #[tokio::test]
+    async fn partial_record_commits_only_yielded_bytes_and_refunds_remainder() {
+        let (egress, counter) = test_egress(100);
+        let mut lease = egress.reserve_in(&counter, 80).expect("within budget");
+        lease.record(30);
+        assert_eq!(state(&counter), (30, 50, 0));
+        drop(lease);
+        assert_eq!(state(&counter), (30, 0, 0));
+
+        // Remaining budget is 70 bytes.
+        assert!(egress.reserve_in(&counter, 71).is_none());
+        let mut second = egress.reserve_in(&counter, 70).expect("fits remaining 70");
+        second.record(70);
+        drop(second);
+        assert_eq!(state(&counter), (100, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn concurrent_in_flight_cap_blocks_excess_until_dropped() {
+        let (egress, counter) = test_egress(100);
+        let first = egress.reserve_in(&counter, 60).expect("first fits");
+        assert!(egress.reserve_in(&counter, 50).is_none());
+        let mut second = egress.reserve_in(&counter, 40).expect("second fits");
+        assert_eq!(state(&counter), (0, 100, 0));
+        drop(first);
+        assert_eq!(state(&counter), (0, 40, 0));
+        second.record(40);
+        drop(second);
+        assert_eq!(state(&counter), (40, 0, 0));
+        assert!(egress.reserve_in(&counter, 60).is_some());
+    }
+
+    #[tokio::test]
+    async fn overflow_and_over_record_preserve_accounting_invariants() {
+        let (egress, counter) = test_egress(u64::MAX);
+        let mut lease_a = egress.reserve_in(&counter, 20).expect("lease a");
+        let lease_b = egress.reserve_in(&counter, 50).expect("lease b");
+        assert!(egress.reserve_in(&counter, u64::MAX).is_none());
+        // Over-recording lease A must not consume lease B's in_flight allocation.
+        lease_a.record(35);
+        assert_eq!(state(&counter), (35, 50, 0));
+        drop(lease_a);
+        assert_eq!(state(&counter), (35, 50, 0));
+        drop(lease_b);
+        assert_eq!(state(&counter), (35, 0, 0));
     }
 }

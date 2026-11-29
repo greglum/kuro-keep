@@ -85,7 +85,7 @@ pub async fn serve(kernel: &Kernel, ctx: &RequestCtx, parts: &Parts) -> Response
     } else {
         "no-cache"
     };
-    files::respond(&parts.method, &parts.headers, &f, cache)
+    files::prepare(&parts.method, &parts.headers, &f, cache)
+        .into_response(None)
         .await
-        .response
 }
