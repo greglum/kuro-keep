@@ -443,6 +443,72 @@ fn evaluate_texts_in_memory(
     (all_hits, blocked_msg)
 }
 
+/// Deferred non-blocking guardrail hits recorded only once an idempotent caller wins reservation.
+pub(crate) struct PendingInputHits {
+    policies: Vec<PolicySpec>,
+    hits: Vec<RuleHit>,
+}
+
+impl PendingInputHits {
+    pub(crate) async fn record(
+        self,
+        db: &PgPool,
+        request_id: Uuid,
+        app_id: &str,
+        principal_id: Uuid,
+        api_key_id: Option<Uuid>,
+    ) -> ApiResult<()> {
+        if self.hits.is_empty() {
+            return Ok(());
+        }
+        record_hits_and_enforce_locks(
+            db,
+            HitContext {
+                request_id,
+                app_id,
+                principal_id,
+                api_key_id,
+                stage: EvalStage::Input,
+            },
+            &self.policies,
+            &self.hits,
+        )
+        .await
+    }
+}
+
+/// Evaluate input guardrails across plain texts, recording hits immediately on block and
+/// returning non-blocking hits for the caller to commit only after winning idempotency admission.
+pub(crate) async fn prepare_input_texts(
+    db: &PgPool,
+    request_id: Uuid,
+    app_id: &str,
+    principal_id: Uuid,
+    api_key_id: Option<Uuid>,
+    texts: &mut [String],
+) -> ApiResult<PendingInputHits> {
+    check_lock(db, principal_id, app_id).await?;
+    let policies = load_policies(db, Some(app_id), EvalStage::Input).await?;
+    if policies.is_empty() {
+        return Ok(PendingInputHits {
+            policies,
+            hits: Vec::new(),
+        });
+    }
+    let (all_hits, blocked_msg) = evaluate_texts_in_memory(&policies, texts, MAX_EVAL_BYTES);
+    let pending = PendingInputHits {
+        policies,
+        hits: all_hits,
+    };
+    if let Some(reason) = blocked_msg {
+        pending
+            .record(db, request_id, app_id, principal_id, api_key_id)
+            .await?;
+        return Err(ApiError::validation(reason).field("guardrail"));
+    }
+    Ok(pending)
+}
+
 /// Evaluate input guardrails across a batch of plain texts (e.g. embedding inputs) under the
 /// shared `MAX_EVAL_BYTES` budget, enforcing active rolling lockouts, redacting in place, and
 /// recording aggregated hits once per rule.
@@ -454,33 +520,10 @@ pub(crate) async fn evaluate_input_texts(
     api_key_id: Option<Uuid>,
     texts: &mut [String],
 ) -> ApiResult<()> {
-    check_lock(db, principal_id, app_id).await?;
-    let policies = load_policies(db, Some(app_id), EvalStage::Input).await?;
-    if policies.is_empty() {
-        return Ok(());
-    }
-    let (all_hits, blocked_msg) = evaluate_texts_in_memory(&policies, texts, MAX_EVAL_BYTES);
-
-    if !all_hits.is_empty() {
-        record_hits_and_enforce_locks(
-            db,
-            HitContext {
-                request_id,
-                app_id,
-                principal_id,
-                api_key_id,
-                stage: EvalStage::Input,
-            },
-            &policies,
-            &all_hits,
-        )
-        .await?;
-    }
-
-    if let Some(reason) = blocked_msg {
-        return Err(ApiError::validation(reason).field("guardrail"));
-    }
-    Ok(())
+    let pending = prepare_input_texts(db, request_id, app_id, principal_id, api_key_id, texts).await?;
+    pending
+        .record(db, request_id, app_id, principal_id, api_key_id)
+        .await
 }
 
 /// Evaluate pre-loaded output policies across response text (decoded as JSON when

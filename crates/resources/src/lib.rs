@@ -287,6 +287,7 @@ fn router(state: state::State) -> Router<Kernel> {
         .route(&format!("{app}/requests/{{id}}"), get(app_api::request_status))
         .route(&format!("{app}/usage"), get(app_api::usage))
         .route("/v1/models", get(openai_gateway::models))
+        .route("/v1/models/{model}", get(openai_gateway::get_model))
         .route("/v1/chat/completions", post(openai_gateway::chat_completions))
         .route("/v1/embeddings", post(openai_gateway::embeddings))
         .route("/mcp", post(mcp::handle))

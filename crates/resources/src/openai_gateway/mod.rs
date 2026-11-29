@@ -11,7 +11,7 @@ mod tools;
 use axum::{
     Json,
     body::Bytes,
-    extract::State as AxState,
+    extract::{Path, State as AxState, rejection::PathRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -90,29 +90,27 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
     resp
 }
 
-/// `GET /v1/models`: list enabled model resources accessible by this API key.
-pub async fn models(AxState(state): AxState<State>, _ctx: RequestCtx, key: ApiKeyAuth) -> Response {
+async fn discover_models(state: &State, key: &ApiKeyAuth) -> Result<Vec<serde_json::Value>, ApiError> {
     let ops: Vec<&'static str> = [Operation::ModelGenerate, Operation::ModelEmbed]
         .into_iter()
         .filter(|op| key.allows(*op))
         .map(Operation::as_str)
         .collect();
     if ops.is_empty() {
-        return Json(json!({ "object": "list", "data": [] })).into_response();
+        return Ok(Vec::new());
     }
-    let mut conn = match state.kernel.db.acquire().await {
-        Ok(c) => c,
-        Err(e) => return openai_error(ApiError::from(e)),
-    };
-    let rows = match crate::app_api::granted_resources(&mut conn, &key.app_id, key.principal.id).await {
-        Ok(r) => r,
-        Err(e) => return openai_error(e),
-    };
+    let mut conn = state.kernel.db.acquire().await?;
+    let rows = crate::app_api::granted_resources(&mut conn, &key.app_id, key.principal.id).await?;
     drop(conn);
 
     let items: Vec<_> = rows
         .into_iter()
-        .filter(|r| r.kind == "model" && r.operations.iter().any(|op| ops.contains(&op.as_str())))
+        .filter(|r| {
+            r.kind == "model"
+                && ops
+                    .iter()
+                    .any(|op| r.operations.iter().any(|g| g == op) && r.capabilities.iter().any(|c| c == op))
+        })
         .collect();
 
     let mut seen: std::collections::HashSet<String> = items.iter().map(|r| r.id.clone()).collect();
@@ -141,25 +139,56 @@ pub async fn models(AxState(state): AxState<State>, _ctx: RequestCtx, key: ApiKe
         })
         .collect();
     if key.allows(Operation::ModelGenerate) && !gen_ids.is_empty() {
-        match crate::routing::runtime::list_authorized_routes(&state.kernel.db, &key.app_id, &gen_ids).await {
-            Ok(routes) => {
-                for r in routes {
-                    if seen.insert(r.id.clone()) {
-                        data.push(json!({
-                            "id": r.id,
-                            "object": "model",
-                            "created": r.created,
-                            "owned_by": "kurogate-route",
-                            "route_strategy": r.strategy,
-                            "capabilities": ["model.generate"],
-                        }));
-                    }
-                }
+        let routes =
+            crate::routing::runtime::list_authorized_routes(&state.kernel.db, &key.app_id, &gen_ids).await?;
+        for r in routes {
+            if seen.insert(r.id.clone()) {
+                data.push(json!({
+                    "id": r.id,
+                    "object": "model",
+                    "created": r.created,
+                    "owned_by": "kurogate-route",
+                    "route_strategy": r.strategy,
+                    "capabilities": ["model.generate"],
+                }));
             }
-            Err(e) => return openai_error(e),
         }
     }
-    Json(json!({ "object": "list", "data": data })).into_response()
+    Ok(data)
+}
+
+/// `GET /v1/models`: list enabled model resources and route aliases accessible by this API key.
+pub async fn models(AxState(state): AxState<State>, _ctx: RequestCtx, key: ApiKeyAuth) -> Response {
+    match discover_models(&state, &key).await {
+        Ok(data) => Json(json!({ "object": "list", "data": data })).into_response(),
+        Err(e) => openai_error(e),
+    }
+}
+
+/// `GET /v1/models/{model}`: retrieve one authorized model resource or route alias by ID.
+/// Unknown, invalid, disabled, or ungranted IDs all answer 404 to avoid leaking model existence.
+pub async fn get_model(
+    AxState(state): AxState<State>,
+    _ctx: RequestCtx,
+    key: ApiKeyAuth,
+    model: Result<Path<String>, PathRejection>,
+) -> Response {
+    let Ok(Path(model)) = model else {
+        return openai_error(ApiError::with_message(Code::NotFound, "Model not found."));
+    };
+    if !is_valid_id(&model) {
+        return openai_error(ApiError::with_message(Code::NotFound, "Model not found."));
+    }
+    match discover_models(&state, &key).await {
+        Ok(data) => match data
+            .into_iter()
+            .find(|m| m["id"].as_str() == Some(model.as_str()))
+        {
+            Some(item) => Json(item).into_response(),
+            None => openai_error(ApiError::with_message(Code::NotFound, "Model not found.")),
+        },
+        Err(e) => openai_error(e),
+    }
 }
 
 #[derive(Deserialize)]

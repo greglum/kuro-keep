@@ -13,6 +13,8 @@
 #[cfg(test)]
 mod console_parity;
 mod contract;
+#[cfg(test)]
+mod guardrail_recheck_tests;
 pub mod provider_schema;
 pub mod schema;
 
@@ -84,7 +86,7 @@ pub async fn handler(
 }
 
 async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) -> ApiResult<Response> {
-    let parsed: DecideBody = crate::body::parse(body, "decide")?;
+    let mut parsed: DecideBody = crate::body::parse(body, "decide")?;
     let chars = parsed.input.chars().count() + parsed.context.as_ref().map_or(0, |c| c.chars().count());
     let max = state.kernel.config.limits.model_max_input_chars;
     if parsed.input.trim().is_empty() || chars > max {
@@ -94,10 +96,67 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
                 "Send a non-empty input; input and context together within {max} characters."
             )));
     }
+    let key = paid::key(state, headers)?;
+    let raw_input_hash = sha256_hex(serde_json::to_vec(&parsed).map_err(ApiError::internal)?);
+    // Authorize and check existing idempotency keys BEFORE evaluating guardrails so unauthorized
+    // callers record zero hits/locks and identical retries never re-count hits or lock out callers.
+    let (expected_hash, existing) = {
+        let mut auth_conn = state.kernel.db.acquire().await?;
+        let snap = kernel::authz::authorize(
+            &mut auth_conn,
+            ask.principal,
+            ask.app,
+            ask.resource,
+            Operation::ModelDecide,
+        )
+        .await?;
+        let (_, _, caps) =
+            crate::config::load_revision(&mut auth_conn, ask.resource, snap.resource_revision).await?;
+        if !caps.iter().any(|c| c == Operation::ModelDecide.as_str()) {
+            return Err(ApiError::new(Code::UnsupportedCapability));
+        }
+        let expected_hash = crate::accounting::request_hash(
+            &key,
+            Operation::ModelDecide.as_str(),
+            &raw_input_hash,
+            ask.resource,
+            snap.resource_revision,
+        );
+        let existing =
+            crate::accounting::lookup_duplicate(&mut auth_conn, ask.app, ask.principal, &key, &expected_hash)
+                .await?;
+        (expected_hash, existing)
+    };
+    if let Some((orig_id, billing_state)) = existing {
+        requests::admit(&state.kernel.db, ask).await?;
+        return Ok(paid::duplicate(&state.kernel.db, ask.ctx.id, orig_id, &billing_state).await);
+    }
+    let mut texts = Vec::with_capacity(if parsed.context.is_some() { 2 } else { 1 });
+    texts.push(parsed.input.clone());
+    if let Some(ctx_text) = &parsed.context {
+        texts.push(ctx_text.clone());
+    }
+    let pending_hits =
+        match prepare_or_recheck_duplicate(&state.kernel.db, ask, &key, &expected_hash, &mut texts).await? {
+            Ok(p) => p,
+            Err(duplicate) => return Ok(duplicate),
+        };
+    parsed.input = texts.remove(0);
+    if parsed.context.is_some() {
+        parsed.context = texts.into_iter().next();
+    }
+    let post_chars = parsed.input.chars().count() + parsed.context.as_ref().map_or(0, |c| c.chars().count());
+    if parsed.input.trim().is_empty() || post_chars > max {
+        return Err(ApiError::validation("input is empty or too long after redaction")
+            .field("/input")
+            .fix(format!(
+                "Send a non-empty input; input and context together within {max} characters."
+            )));
+    }
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelDecide,
-        input_hash: sha256_hex(serde_json::to_vec(&parsed).map_err(ApiError::internal)?),
+        input_hash: raw_input_hash,
         // The request the provider gets: the wrapped user message here, plus the system
         // instruction and response schema added at reservation (`paid::reserve_in`).
         input_tokens: chat_tokens(
@@ -110,12 +169,21 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         idempotency_scope: None,
         failover_from: None,
     };
-    let (paid, _) = paid::admit(state, ask, headers, spec, |_, _| Ok(())).await?;
+    let (paid, _) = paid::admit_with_key(state, ask, &key, spec, |_, _| Ok(())).await?;
     let ticket = match paid.ticket(&state.kernel.db, ask.ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return Ok(*duplicate),
     };
     let id = ticket.request_id;
+    // Commit non-blocking guardrail hits only after winning the unique idempotency reservation,
+    // so concurrent first attempts with the same key record at most one hit row.
+    if let Err(e) = pending_hits
+        .record(&state.kernel.db, id, ask.app, ask.principal, ask.api_key_id)
+        .await
+    {
+        paid::release(&state.kernel.db, id, Code::Unavailable, "unavailable").await;
+        return Err(e);
+    }
     let (result, terminal, native) = run(state, ticket, parsed).await?;
     let mut usage = terminal.usage();
     let mut body = json!({ "request_id": id, "result": result });
@@ -127,6 +195,43 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
     }
     body["usage"] = usage;
     Ok(Json(body).into_response())
+}
+
+/// Evaluate input guardrails for `decide`; if `check_lock` fails because a concurrent first
+/// attempt with the same `Idempotency-Key` just committed its hit and activated a lock, recheck
+/// `idempotency_keys` and return the verified duplicate receipt instead of a lockout error.
+async fn prepare_or_recheck_duplicate(
+    db: &sqlx::PgPool,
+    ask: &Ask<'_>,
+    key: &crate::accounting::IdemKey,
+    expected_hash: &str,
+    texts: &mut [String],
+) -> ApiResult<Result<crate::guardrails::runtime::PendingInputHits, Response>> {
+    match crate::guardrails::runtime::prepare_input_texts(
+        db,
+        ask.ctx.id,
+        ask.app,
+        ask.principal,
+        ask.api_key_id,
+        texts,
+    )
+    .await
+    {
+        Ok(p) => Ok(Ok(p)),
+        Err(e) if e.code == Code::Forbidden && e.field.as_deref() == Some("guardrail_lock") => {
+            let recheck = {
+                let mut conn = db.acquire().await?;
+                crate::accounting::lookup_duplicate(&mut conn, ask.app, ask.principal, key, expected_hash)
+                    .await?
+            };
+            if let Some((orig_id, billing_state)) = recheck {
+                requests::admit(db, ask).await?;
+                return Ok(Err(paid::duplicate(db, ask.ctx.id, orig_id, &billing_state).await));
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Spawn the owner and wait for it. Dropping this future cancels the owner only before dispatch.
