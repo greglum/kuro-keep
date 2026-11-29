@@ -5,7 +5,7 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -148,6 +148,102 @@ pub fn extract(archive: &Path, dest: &Path, app: &str, limits: &Limits) -> Resul
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Dir,
+}
+
+/// Tracks normalized paths by case-folded key across regular files, explicit directories, and
+/// implicit ancestor directories so case-only collisions and file/directory conflicts are rejected
+/// before any filesystem write.
+fn fold_case_key(path: &str) -> String {
+    if path.is_ascii() {
+        return path.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        // Latin small dotless i stays distinct from ASCII 'I'/'i' under Unicode default case folding.
+        if ch == '\u{0131}' {
+            out.push('\u{0131}');
+            continue;
+        }
+        for u1 in ch.to_uppercase() {
+            for l1 in u1.to_lowercase() {
+                for u2 in l1.to_uppercase() {
+                    out.extend(u2.to_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+struct SeenPaths {
+    entries: HashMap<String, (String, EntryKind)>,
+    dirs: usize,
+    max_dirs: usize,
+}
+
+impl SeenPaths {
+    fn new(max_dirs: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            dirs: 0,
+            max_dirs,
+        }
+    }
+
+    fn record_dir(&mut self, path: &str) -> Result<(), Reject> {
+        let key = fold_case_key(path);
+        match self.entries.get(&key) {
+            Some((existing, EntryKind::Dir)) if existing == path => Ok(()),
+            Some((existing, EntryKind::File)) if existing == path => {
+                Err(format!("archive path {path:?} is both a file and a directory"))
+            }
+            Some(_) => Err(format!("archive path {path:?} differs from another only by case")),
+            None => {
+                if self.dirs + 1 > self.max_dirs {
+                    return Err("archive has more directories than the file limit".into());
+                }
+                self.dirs += 1;
+                self.entries.insert(key, (path.to_owned(), EntryKind::Dir));
+                Ok(())
+            }
+        }
+    }
+
+    fn record_ancestors(&mut self, path: &str) -> Result<(), Reject> {
+        for (idx, _) in path.match_indices('/') {
+            self.record_dir(&path[..idx])?;
+        }
+        Ok(())
+    }
+
+    fn record_dir_entry(&mut self, path: &str) -> Result<(), Reject> {
+        self.record_ancestors(path)?;
+        self.record_dir(path)
+    }
+
+    fn record_file(&mut self, path: &str) -> Result<(), Reject> {
+        let key = fold_case_key(path);
+        match self.entries.get(&key) {
+            Some((existing, EntryKind::File)) if existing == path => {
+                Err(format!("archive contains {path:?} more than once"))
+            }
+            Some((existing, EntryKind::Dir)) if existing == path => {
+                Err(format!("archive path {path:?} is both a file and a directory"))
+            }
+            Some(_) => Err(format!("archive path {path:?} differs from another only by case")),
+            None => {
+                self.record_ancestors(path)?;
+                self.entries.insert(key, (path.to_owned(), EntryKind::File));
+                Ok(())
+            }
+        }
+    }
+}
+
 /// `extract`, with a failed write into `dest` stored in `write_error` (its returned reason is
 /// then a placeholder never shown).
 fn unpack(
@@ -183,8 +279,7 @@ fn unpack(
     });
     let mut seen_entries = 0usize;
     let mut files: BTreeMap<String, FileEntry> = BTreeMap::new();
-    let mut lower: HashSet<String> = HashSet::new();
-    let mut dirs: HashSet<String> = HashSet::new();
+    let mut seen = SeenPaths::new(limits.max_files);
     let mut unpacked: u64 = 0;
     for entry in tar.entries().map_err(io_reject)? {
         let mut entry = entry.map_err(io_reject)?;
@@ -204,13 +299,7 @@ fn unpack(
             return Err("archive contains an empty path".into());
         };
         if kind.is_dir() {
-            if files.contains_key(&path) {
-                return Err(format!("archive path {path:?} is both a file and a directory"));
-            }
-            dirs.insert(path);
-            if dirs.len() > limits.max_files {
-                return Err("archive has more directories than the file limit".into());
-            }
+            seen.record_dir_entry(&path)?;
             continue;
         }
         if kind != tar::EntryType::Regular {
@@ -218,26 +307,7 @@ fn unpack(
                 "archive entry {path:?} is not a regular file (links and devices are refused)"
             ));
         }
-        if files.contains_key(&path) {
-            return Err(format!("archive contains {path:?} more than once"));
-        }
-        if !lower.insert(path.to_lowercase()) {
-            return Err(format!("archive path {path:?} differs from another only by case"));
-        }
-        if dirs.contains(&path) {
-            return Err(format!("archive path {path:?} is both a file and a directory"));
-        }
-        let mut ancestor = path.as_str();
-        while let Some((parent, _)) = ancestor.rsplit_once('/') {
-            if files.contains_key(parent) {
-                return Err(format!("archive path {parent:?} is both a file and a directory"));
-            }
-            dirs.insert(parent.to_owned());
-            ancestor = parent;
-        }
-        if dirs.len() > limits.max_files {
-            return Err("archive has more directories than the file limit".into());
-        }
+        seen.record_file(&path)?;
         if files.len() + 1 > limits.max_files {
             return Err("archive has more files than the limit".into());
         }
@@ -365,48 +435,5 @@ pub fn make_read_only(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
-    use super::{ExtractError, Limits, extract, normalize};
-
-    /// A destination the server cannot write is its own fault, never "could not be read".
-    #[test]
-    fn a_failed_destination_write_is_not_an_archive_rejection() {
-        let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join("a.tar");
-        let mut tar = tar::Builder::new(std::fs::File::create(&archive).unwrap());
-        let mut header = tar::Header::new_gnu();
-        header.set_size(2);
-        header.set_cksum();
-        tar.append_data(&mut header, "a.txt", &b"hi"[..]).unwrap();
-        tar.finish().unwrap();
-        let dest = dir.path().join("dest");
-        std::fs::create_dir(&dest).unwrap();
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let limits = Limits {
-            max_files: 10,
-            max_unpacked: 1024,
-            max_path_len: 255,
-        };
-        let got = extract(&archive, &dest, "app", &limits);
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(got, Err(ExtractError::Write(_))));
-    }
-
-    #[test]
-    fn normalize_refuses_traversal_and_absolute_paths() {
-        let parent = Err("archive contains a parent-directory path".to_owned());
-        assert_eq!(normalize(b"../evil", 255), parent);
-        assert_eq!(normalize(b"a/../b", 255), parent);
-        assert_eq!(
-            normalize(b"/abs", 255),
-            Err("archive contains an absolute path".to_owned())
-        );
-        assert_eq!(normalize(b"./a//./b.js", 255), Ok(Some("a/b.js".to_owned())));
-        // A name past the filesystem's per-name limit is an archive fault, not a write error.
-        let long = format!("{}/x.js", "a".repeat(256));
-        assert!(normalize(long.as_bytes(), 512).is_err());
-    }
-}
+#[path = "archive_tests.rs"]
+mod tests;

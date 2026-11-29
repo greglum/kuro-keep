@@ -20,6 +20,7 @@ mod receive;
 mod reserve;
 mod retention;
 mod routing;
+mod stage;
 mod upload;
 
 use std::sync::Arc;
@@ -39,6 +40,8 @@ use kernel::{
 
 pub use app_origin::is_platform;
 use egress::Egress;
+#[doc(hidden)]
+pub use stage::mark_validated;
 
 pub(crate) struct Shared {
     pub kernel: Kernel,
@@ -142,6 +145,8 @@ pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> 
     admin::app_head(kernel, app).await
 }
 
+const INTERRUPTED_REASON: &str = "upload interrupted by a restart";
+
 /// Uploads interrupted by a restart never finished validation. Their staging files go, and their
 /// rows are closed so the id is free unless the artifact directory already exists. Both happen
 /// under the staging lock, waiting for a `release-stage` CLI upload already in progress, so a
@@ -150,7 +155,7 @@ pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> 
 async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
     let dir = &kernel.config.staging_dir;
     let path = dir.clone();
-    let _lock = tokio::task::spawn_blocking(move || upload::lock_staging(&path, true))
+    let _lock = tokio::task::spawn_blocking(move || stage::lock_staging(&path, true))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
@@ -164,31 +169,48 @@ async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
         };
         removed.map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
     }
-    // A crash between moving a staged tree into artifacts/ and marking it validated leaves that
-    // directory behind, and it would block every later upload of the same release id. A staged
-    // row's directory belongs to it alone (the unique index allows one non-rejected row per id).
-    let staged: Vec<(String, String)> = sqlx::query_as(
-        "SELECT app_id, release_id FROM releases WHERE state = 'staged' AND release_id IS NOT NULL",
+    // Commit the claim before deleting any artifact files: `reason IS NOT NULL` permanently
+    // blocks a delayed `stage.rs` validation (`WHERE state = 'staged' AND reason IS NULL`),
+    // while keeping `state = 'staged'` still holds `releases_app_release` so no new upload can
+    // reuse `(app_id, release_id)` until directory removal succeeds and the row becomes
+    // `rejected`. A crash or I/O error mid-cleanup leaves the row claimed for the next startup
+    // to retry.
+    sqlx::query("UPDATE releases SET reason = $1 WHERE state = 'staged' AND reason IS NULL")
+        .bind(INTERRUPTED_REASON)
+        .execute(&kernel.db)
+        .await
+        .map_err(|e| format!("cannot claim interrupted uploads: {e}"))?;
+    let claimed: Vec<(uuid::Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT upload_id, app_id, release_id FROM releases \
+         WHERE state = 'staged' AND reason = $1 ORDER BY upload_id",
     )
+    .bind(INTERRUPTED_REASON)
     .fetch_all(&kernel.db)
     .await
     .map_err(|e| format!("cannot list interrupted uploads: {e}"))?;
-    for (app, release) in staged {
-        let target = db::release_dir(kernel, &app, &release);
-        match tokio::fs::remove_dir_all(&target).await {
-            Ok(()) => tracing::warn!(
-                app,
-                release,
-                "removed the files of an upload interrupted by a restart"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
+    for (upload_id, app, release) in claimed {
+        if let Some(release) = release {
+            let target = db::release_dir(kernel, &app, &release);
+            match tokio::fs::remove_dir_all(&target).await {
+                Ok(()) => tracing::warn!(
+                    app,
+                    release,
+                    "removed the files of an upload interrupted by a restart"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
+            }
         }
-    }
-    sqlx::query("UPDATE releases SET state = 'rejected', reason = 'upload interrupted by a restart' WHERE state = 'staged'")
+        sqlx::query(
+            "UPDATE releases SET state = 'rejected' \
+             WHERE upload_id = $1 AND state = 'staged' AND reason = $2",
+        )
+        .bind(upload_id)
+        .bind(INTERRUPTED_REASON)
         .execute(&kernel.db)
         .await
-        .map_err(|e| format!("cannot close interrupted uploads: {e}"))?;
+        .map_err(|e| format!("cannot close interrupted upload {upload_id}: {e}"))?;
+    }
     Ok(())
 }
 
