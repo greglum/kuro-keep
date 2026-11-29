@@ -7,6 +7,7 @@ pub mod authz;
 pub mod config;
 pub mod context;
 pub mod csv;
+pub mod env;
 pub mod error;
 pub mod extract;
 pub mod id;
@@ -15,6 +16,7 @@ pub mod ratelimit;
 pub mod secret;
 #[cfg(feature = "test-support")]
 pub mod test_db;
+pub mod trace;
 
 use std::sync::Arc;
 

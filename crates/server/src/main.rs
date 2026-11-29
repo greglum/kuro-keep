@@ -6,6 +6,7 @@ mod health;
 mod management_headers;
 mod openapi;
 mod origin_paths;
+mod telemetry;
 mod write_stall;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
@@ -33,18 +34,12 @@ fn usage() -> ! {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    telemetry::init_tracing();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (config_flag, args) = cli::split_flag(&args, "--config").unwrap_or_else(|e| fail(e));
     let config_path = config_flag
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("KUROGATE_CONFIG").map(PathBuf::from))
-        .or_else(|| std::env::var_os("MIDDLEWARE_CONFIG").map(PathBuf::from));
+        .or_else(|| kernel::env::env_path("KUROGATE_CONFIG", "MW_CONFIG", Some("MIDDLEWARE_CONFIG")));
     let Some(command) = args.first().cloned() else {
         usage()
     };
@@ -55,6 +50,7 @@ async fn main() {
         return cli::verify_backup(&args[1..]).unwrap_or_else(|e| fail(e));
     }
     let config = Config::load(&config_path.unwrap_or_else(|| usage())).unwrap_or_else(|e| fail(e));
+    telemetry::validate_runtime_env(&config).unwrap_or_else(|e| fail(e));
     if command == "check-config" {
         println!("config ok");
         return;
@@ -137,6 +133,7 @@ pub(crate) fn wrap_origin_layers(
             management_headers::policy(&kernel.config)?,
             management_headers::apply,
         ))
+        .layer(middleware::from_fn(telemetry::access_log))
         .layer(middleware::from_fn_with_state(kernel.clone(), resolve_origin))
         .with_state(kernel))
 }
@@ -348,8 +345,8 @@ mod tests {
     /// it never starts serving) and `migrate` under none.
     #[tokio::test]
     async fn a_bounded_migration_run_stops_at_its_bound() {
-        let url = std::env::var("MW_TEST_DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_server".into());
+        let url = kernel::env::env_var("MW_TEST_DATABASE_URL", "KUROGATE_TEST_DATABASE_URL", None)
+            .unwrap_or_else(|| "postgres://postgres:dev@127.0.0.1:55432/mw_server".into());
         kernel::test_db::create_database(&url, false).await;
         drop_tables(&url).await;
         let db = PgPool::connect(&url).await.unwrap();

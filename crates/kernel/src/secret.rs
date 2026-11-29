@@ -99,12 +99,48 @@ fn read_small_file(path: &str) -> Option<String> {
     (value.len() as u64 <= MAX_FILE_BYTES).then_some(value)
 }
 
+fn directional_env_candidates(name: &str) -> Vec<String> {
+    if let Some(rest) = name.strip_prefix("KUROGATE_")
+        && !rest.is_empty()
+    {
+        return vec![
+            name.to_owned(),
+            format!("MW_{rest}"),
+            format!("MIDDLEWARE_{rest}"),
+        ];
+    }
+    vec![name.to_owned()]
+}
+
 impl SecretRef {
     /// Blocking but bounded (an environment lookup or one small file read). Async code calls
     /// `resolve_blocking_pool`, which runs this on the blocking pool.
     pub fn resolve(&self) -> Result<Secret, SecretUnavailable> {
+        self.resolve_with(|k| std::env::var(k))
+    }
+
+    /// Resolve a secret using `lookup`, applying directional fallback only for `KUROGATE_*`
+    /// references (`KUROGATE_<X>` -> `MW_<X>` -> `MIDDLEWARE_<X>`). `MW_*` references never fall
+    /// back so resource scoping remains isolated. Explicit empty primary values fail closed.
+    pub fn resolve_with(
+        &self,
+        mut lookup: impl FnMut(&str) -> Result<String, std::env::VarError>,
+    ) -> Result<Secret, SecretUnavailable> {
         let value = match self {
-            Self::Env(n) => std::env::var(n).ok(),
+            Self::Env(n) => {
+                let mut found = None;
+                for name in directional_env_candidates(n) {
+                    match lookup(&name) {
+                        Ok(v) => {
+                            found = Some(v);
+                            break;
+                        }
+                        Err(std::env::VarError::NotPresent) => continue,
+                        Err(std::env::VarError::NotUnicode(_)) => break,
+                    }
+                }
+                found
+            }
             Self::File(p) => read_small_file(p),
         };
         value
@@ -125,7 +161,21 @@ impl SecretRef {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashMap, env::VarError};
+
     use super::*;
+
+    fn env_ref(name: &str) -> SecretRef {
+        SecretRef::try_from(format!("env:{name}")).expect("env ref")
+    }
+
+    fn lookup_from(map: &[(&str, &str)]) -> impl FnMut(&str) -> Result<String, VarError> {
+        let table: HashMap<String, String> = map
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k| table.get(k).cloned().ok_or(VarError::NotPresent)
+    }
 
     #[test]
     fn device_and_directory_files_are_refused_without_reading() {
@@ -133,5 +183,57 @@ mod tests {
             let r = SecretRef::try_from(path.to_owned()).expect("ref");
             assert!(r.resolve().is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn resolve_with_is_directional_and_fails_closed_on_empty_primary() {
+        let kuro = env_ref("KUROGATE_DB_URL");
+        for (vars, want) in [
+            (
+                vec![
+                    ("KUROGATE_DB_URL", "postgres://primary\n"),
+                    ("MW_DB_URL", "postgres://compat"),
+                ],
+                Some("postgres://primary"),
+            ),
+            (
+                vec![
+                    ("MW_DB_URL", "postgres://compat"),
+                    ("MIDDLEWARE_DB_URL", "postgres://legacy"),
+                ],
+                Some("postgres://compat"),
+            ),
+            (
+                vec![("MIDDLEWARE_DB_URL", "postgres://legacy")],
+                Some("postgres://legacy"),
+            ),
+            (
+                vec![("KUROGATE_DB_URL", ""), ("MW_DB_URL", "postgres://compat")],
+                None,
+            ),
+            (
+                vec![("MW_DB_URL", "\n"), ("MIDDLEWARE_DB_URL", "postgres://legacy")],
+                None,
+            ),
+        ] {
+            let got = kuro.resolve_with(lookup_from(&vars));
+            assert_eq!(got.as_ref().ok().map(Secret::expose), want, "{vars:?}");
+        }
+
+        // Strict sandbox: env:MW_* never falls back to KUROGATE_* or MIDDLEWARE_*.
+        let mw = env_ref("MW_FACTS_READER_URL");
+        assert!(
+            mw.resolve_with(lookup_from(&[
+                ("KUROGATE_FACTS_READER_URL", "postgres://kuro"),
+                ("MIDDLEWARE_FACTS_READER_URL", "postgres://legacy"),
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            mw.resolve_with(lookup_from(&[("MW_FACTS_READER_URL", "postgres://mw")]))
+                .expect("exact mw")
+                .expose(),
+            "postgres://mw"
+        );
     }
 }
