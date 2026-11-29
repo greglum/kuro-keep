@@ -77,6 +77,7 @@ async fn oidc_group_sync_reconciles_precreated_groups_without_touching_manual_or
         )
         .await;
     assert_eq!(add.status, 201, "add manual: {:?}", add.body);
+    assert_eq!(add.body["promoted_from_oidc"], false);
 
     // Login 2: ID token omits the groups claim completely -> stale oidc membership is revoked,
     // while manual membership is preserved.
@@ -110,6 +111,7 @@ async fn oidc_group_sync_reconciles_precreated_groups_without_touching_manual_or
         .await;
     assert_eq!(promote.status, 200, "promote oidc->manual: {:?}", promote.body);
     assert_eq!(promote.body["changed"], true);
+    assert_eq!(promote.body["promoted_from_oidc"], true);
 
     let (url4, binding4) = e.start(&e.mgmt).await;
     let cb4 = e.authorize(&url4, "user-1").await;

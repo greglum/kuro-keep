@@ -214,20 +214,26 @@ pub(crate) async fn remove(
         return Err(invalid_id());
     }
     let mut tx = st.kernel.db.begin().await?;
-    // Delete group_app_access before groups (which cascades to group_members) so lock order
-    // matches threads::guard::lock_app_access_in (group_app_access -> group_members).
+    // Lock the parent group row first so foreign-key checks serialize concurrent grant and
+    // member inserts behind this deletion. Then delete group_app_access before deleting the
+    // group (which cascades to group_members), preserving the strict
+    // groups -> group_app_access -> group_members lock order shared with
+    // threads::guard::lock_app_access_in.
+    let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM groups WHERE id = $1 FOR UPDATE")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if exists.is_none() {
+        return Err(ApiError::new(Code::NotFound));
+    }
     sqlx::query("DELETE FROM group_app_access WHERE group_id = $1")
         .bind(&id)
         .execute(&mut *tx)
         .await?;
-    let n = sqlx::query("DELETE FROM groups WHERE id = $1")
+    sqlx::query("DELETE FROM groups WHERE id = $1")
         .bind(&id)
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if n == 0 {
-        return Err(ApiError::new(Code::NotFound));
-    }
+        .await?;
     audit::record(
         &mut *tx,
         Event::success(
@@ -390,9 +396,13 @@ pub(crate) async fn add_member(
     };
     Ok((
         status,
-        Json(
-            json!({ "group_id": id, "principal_id": body.principal_id, "created": created, "changed": changed }),
-        ),
+        Json(json!({
+            "group_id": id,
+            "principal_id": body.principal_id,
+            "created": created,
+            "changed": changed,
+            "promoted_from_oidc": promoted,
+        })),
     ))
 }
 
