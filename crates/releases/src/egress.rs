@@ -35,20 +35,20 @@ pub struct EgressLease {
 }
 
 impl EgressLease {
-    /// Account for `bytes` yielded to the HTTP body stream, shifting up to `remaining` from
-    /// `in_flight` to `served`.
+    /// Account for `bytes` yielded to the HTTP body stream, shifting at most `remaining` bytes
+    /// from `in_flight` to `served` so `served + in_flight` stays bounded by the reserved budget.
     pub fn record(&mut self, bytes: u64) {
-        if bytes == 0 {
+        let accounted = bytes.min(self.remaining);
+        if accounted == 0 {
             return;
         }
-        let released = bytes.min(self.remaining);
-        self.remaining -= released;
+        self.remaining -= accounted;
         let mut st = match self.counter.state.lock() {
             Ok(st) => st,
             Err(e) => e.into_inner(),
         };
-        st.in_flight = st.in_flight.saturating_sub(released);
-        st.served = st.served.saturating_add(bytes);
+        st.in_flight = st.in_flight.saturating_sub(accounted);
+        st.served = st.served.saturating_add(accounted);
     }
 
     /// Release any unyielded `in_flight` bytes back to the app's budget.
@@ -92,36 +92,6 @@ impl Egress {
         }
     }
 
-    async fn counter(&self, app: &str, month: Date) -> Result<Arc<Counter>, sqlx::Error> {
-        let key = (app.to_owned(), month);
-        if let Some(c) = self.counters.read().ok().and_then(|m| m.get(&key).cloned()) {
-            return Ok(c);
-        }
-        let stored: Option<i64> =
-            sqlx::query_scalar("SELECT bytes FROM public_egress WHERE app_id = $1 AND month = $2")
-                .bind(app)
-                .bind(month)
-                .fetch_optional(&self.db)
-                .await?;
-        let stored = stored.unwrap_or(0).max(0) as u64;
-        let mut map = self
-            .counters
-            .write()
-            .map_err(|_| sqlx::Error::Protocol("egress lock poisoned".into()))?;
-        Ok(map
-            .entry(key)
-            .or_insert_with(|| {
-                Arc::new(Counter {
-                    state: Mutex::new(CounterState {
-                        served: stored,
-                        in_flight: 0,
-                        flushed: stored,
-                    }),
-                })
-            })
-            .clone())
-    }
-
     fn reserve_in(&self, counter: &Arc<Counter>, bytes: u64) -> Option<EgressLease> {
         let Ok(mut st) = counter.state.lock() else {
             tracing::error!("egress counter lock poisoned");
@@ -142,14 +112,74 @@ impl Egress {
     /// Reserve `bytes` of in-flight capacity for an anonymous response. `None` means the month's
     /// budget is spent or the database is unavailable (fails closed).
     pub async fn try_reserve(&self, app: &str, bytes: u64) -> Option<EgressLease> {
-        let counter = match self.counter(app, current_month()).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!(error = %e, "egress counter unavailable");
+        self.try_reserve_for_month(app, current_month(), bytes).await
+    }
+
+    /// Perform lookup and `reserve_in` under the `counters` map lock so month-rollover eviction
+    /// cannot remove a counter before a caller reserves against it.
+    async fn try_reserve_for_month(&self, app: &str, month: Date, bytes: u64) -> Option<EgressLease> {
+        let key = (app.to_owned(), month);
+        {
+            let Ok(map) = self.counters.read() else {
+                tracing::error!("egress lock poisoned");
                 return None;
+            };
+            if let Some(counter) = map.get(&key) {
+                return self.reserve_in(counter, bytes);
             }
+        }
+        let stored: Option<i64> =
+            match sqlx::query_scalar("SELECT bytes FROM public_egress WHERE app_id = $1 AND month = $2")
+                .bind(app)
+                .bind(month)
+                .fetch_optional(&self.db)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(error = %e, "egress counter unavailable");
+                    return None;
+                }
+            };
+        let stored = stored.unwrap_or(0).max(0) as u64;
+        let Ok(mut map) = self.counters.write() else {
+            tracing::error!("egress lock poisoned");
+            return None;
         };
+        let counter = map
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(Counter {
+                    state: Mutex::new(CounterState {
+                        served: stored,
+                        in_flight: 0,
+                        flushed: stored,
+                    }),
+                })
+            })
+            .clone();
         self.reserve_in(&counter, bytes)
+    }
+
+    fn evict_if_finished(&self, app: &str, month: Date, counter: &Arc<Counter>) -> bool {
+        let Ok(mut map) = self.counters.write() else {
+            return false;
+        };
+        let key = (app.to_owned(), month);
+        let Some(current) = map.get(&key) else {
+            return false;
+        };
+        if !Arc::ptr_eq(current, counter) {
+            return false;
+        }
+        let idle = counter
+            .state
+            .lock()
+            .is_ok_and(|st| st.in_flight == 0 && st.served == st.flushed);
+        if idle {
+            map.remove(&key);
+        }
+        idle
     }
 
     /// Persist every changed counter (`served` bytes only) and drop finished months once written
@@ -188,16 +218,8 @@ impl Egress {
                     }
                 }
             }
-            if m < month
-                && let Ok(mut map) = self.counters.write()
-            {
-                let evict = c
-                    .state
-                    .lock()
-                    .is_ok_and(|st| st.in_flight == 0 && st.served == st.flushed);
-                if evict {
-                    map.remove(&(app, m));
-                }
+            if m < month {
+                self.evict_if_finished(&app, m, &c);
             }
         }
     }
@@ -221,6 +243,7 @@ impl Egress {
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+    use time::Month;
 
     fn test_egress(budget: u64) -> (Egress, Arc<Counter>) {
         let db = PgPoolOptions::new()
@@ -282,16 +305,55 @@ mod tests {
 
     #[tokio::test]
     async fn overflow_and_over_record_preserve_accounting_invariants() {
-        let (egress, counter) = test_egress(u64::MAX);
+        let (egress, counter) = test_egress(70);
         let mut lease_a = egress.reserve_in(&counter, 20).expect("lease a");
-        let lease_b = egress.reserve_in(&counter, 50).expect("lease b");
-        assert!(egress.reserve_in(&counter, u64::MAX).is_none());
-        // Over-recording lease A must not consume lease B's in_flight allocation.
+        let mut lease_b = egress.reserve_in(&counter, 50).expect("lease b");
+        // Over-recording lease A caps both debit and credit at remaining (20), keeping total <= 70.
         lease_a.record(35);
-        assert_eq!(state(&counter), (35, 50, 0));
+        assert_eq!(state(&counter), (20, 50, 0));
         drop(lease_a);
-        assert_eq!(state(&counter), (35, 50, 0));
+        assert_eq!(state(&counter), (20, 50, 0));
+        lease_b.record(50);
         drop(lease_b);
-        assert_eq!(state(&counter), (35, 0, 0));
+        assert_eq!(state(&counter), (70, 0, 0));
+        assert!(egress.reserve_in(&counter, 1).is_none());
+
+        let (max_egress, max_counter) = test_egress(u64::MAX);
+        let _held = max_egress.reserve_in(&max_counter, 20).expect("held");
+        assert!(max_egress.reserve_in(&max_counter, u64::MAX).is_none());
+    }
+
+    #[tokio::test]
+    async fn month_rollover_eviction_waits_for_in_flight_and_flush() {
+        let (egress, counter) = test_egress(100);
+        let past_month = Date::from_calendar_date(2020, Month::January, 1).expect("valid date");
+        {
+            let mut map = egress.counters.write().expect("write counters");
+            map.insert(("app-1".to_owned(), past_month), Arc::clone(&counter));
+        }
+
+        let mut lease = egress
+            .try_reserve_for_month("app-1", past_month, 60)
+            .await
+            .expect("cached month counter");
+        assert!(!egress.evict_if_finished("app-1", past_month, &counter));
+
+        lease.record(25);
+        drop(lease);
+        assert_eq!(state(&counter), (25, 0, 0));
+        assert!(!egress.evict_if_finished("app-1", past_month, &counter));
+
+        {
+            let mut st = counter.state.lock().expect("state lock");
+            st.flushed = st.served;
+        }
+        assert!(egress.evict_if_finished("app-1", past_month, &counter));
+        assert!(
+            !egress
+                .counters
+                .read()
+                .expect("read counters")
+                .contains_key(&("app-1".to_owned(), past_month))
+        );
     }
 }

@@ -9,12 +9,16 @@ use http_body_util::BodyExt;
 use support::{Env, app_host, env_with, release, unique};
 
 const BLOB_BYTES: usize = 100 * 1024;
+static SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn payload() -> Vec<u8> {
     (0..BLOB_BYTES).map(|i| (i % 251) as u8).collect()
 }
 
 async fn setup(budget: u64) -> (Env, String, String) {
+    // Serialize `releases::init` startup cleanup and fixture upload across parallel tests
+    // sharing one per-binary database.
+    let _guard = SETUP_LOCK.lock().await;
     let app = unique("eg");
     let e = env_with(&[(&app, "public")], |l| {
         l.upload_unpacked_bytes = 512 * 1024;
