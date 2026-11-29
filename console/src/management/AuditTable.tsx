@@ -2,6 +2,7 @@ import { useRef, useState } from 'preact/hooks';
 import { downloadCsv, nextCursor, requestAll } from '../lib/api.ts';
 import { manyIssuers, personLabel, short } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
+import { href } from '../lib/router.ts';
 import type { AuditEvent, Principal } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
@@ -14,6 +15,8 @@ import {
   EXPORT_WINDOWS,
   hasAuditFilters,
   type AuditFilters,
+  type AuditTarget,
+  type AuditTargetKind,
   type ExportDays,
 } from './recordFilters.ts';
 import { EXPORT_LIMIT, LIMIT, exportNotice, parseDays, usePaged } from './Records.tsx';
@@ -22,12 +25,21 @@ function outcomeBadge(outcome: AuditEvent['outcome']) {
   return outcome === 'success' ? <span class="badge badge-ok">Succeeded</span> : <span class="badge badge-off">Refused</span>;
 }
 
-export function AuditTable() {
-  const [filters, setFilters] = useState<AuditFilters>(EMPTY_AUDIT_FILTERS);
-  const [actionDraft, setActionDraft] = useState('');
+export function AuditHistoryLink({ kind, id, label = id }: { kind: AuditTargetKind; id: string; label?: string }) {
+  return (
+    <a class="button button-small button-quiet" href={href('operations', 'audit', kind, id)}>
+      Audit history<span class="visually-hidden"> for {label}</span>
+    </a>
+  );
+}
+
+export function AuditTable({ target }: { target: AuditTarget }) {
+  const [filters, setFilters] = useState<AuditFilters>({ ...EMPTY_AUDIT_FILTERS, ...target });
+  const [draft, setDraft] = useState({ action: '', targetId: target.targetId });
   const [exportDays, setExportDays] = useState<ExportDays>(30);
   const outcomeSelectRef = useRef<HTMLSelectElement | null>(null);
   const actionInputRef = useRef<HTMLInputElement | null>(null);
+  const targetInputRef = useRef<HTMLInputElement | null>(null);
   const { load, reload, pager, resetPaging } = usePaged<AuditEvent>(
     '/admin/audit',
     buildAuditQuery(filters, undefined, LIMIT),
@@ -43,10 +55,12 @@ export function AuditTable() {
   const all = people.status === 'ok' ? people.data.items : [];
   const many = manyIssuers(all);
   const names = new Map(all.map((p) => [p.id, personLabel(p, many)]));
-  const effectiveFilters: AuditFilters = { ...filters, action: actionDraft.trim() };
+  const draftFilters = { action: draft.action.trim(), targetId: draft.targetId.trim() };
+  const effectiveFilters = { ...filters, ...draftFilters };
   const filtered = hasAuditFilters(filters);
   const exportFiltered = hasAuditFilters(effectiveFilters);
-  const actionPending = actionDraft.trim() !== filters.action;
+  const targetPending = draftFilters.targetId !== filters.targetId;
+  const filterPending = targetPending || draftFilters.action !== filters.action;
 
   const update = (patch: Partial<AuditFilters>) => {
     setFilters((prev) => ({ ...prev, ...patch }));
@@ -62,8 +76,8 @@ export function AuditTable() {
         aria-label="Filter audit events"
         onSubmit={(e) => {
           e.preventDefault();
-          update({ action: actionDraft.trim() });
-          actionInputRef.current?.focus();
+          update(draftFilters);
+          (targetPending ? targetInputRef : actionInputRef).current?.focus();
         }}
       >
         <div class="form-grid">
@@ -81,7 +95,13 @@ export function AuditTable() {
           </label>
           <label class="field">
             <span>Target kind</span>
-            <select value={filters.targetKind} onChange={(e) => update({ targetKind: e.currentTarget.value })}>
+            <select
+              value={filters.targetKind}
+              onChange={(e) => {
+                setDraft({ ...draft, targetId: '' });
+                update({ targetKind: e.currentTarget.value, targetId: '' });
+              }}
+            >
               <option value="">All target kinds</option>
               {AUDIT_TARGET_KINDS.map((k) => (
                 <option key={k} value={k}>
@@ -89,6 +109,19 @@ export function AuditTable() {
                 </option>
               ))}
             </select>
+          </label>
+          <label class="field">
+            <span>Target ID</span>
+            <input
+              ref={targetInputRef}
+              type="text"
+              name="target_id"
+              autocomplete="off"
+              spellcheck={false}
+              disabled={!filters.targetKind}
+              value={draft.targetId}
+              onInput={(e) => setDraft({ ...draft, targetId: e.currentTarget.value })}
+            />
           </label>
           <label class="field">
             <span>Who</span>
@@ -108,8 +141,8 @@ export function AuditTable() {
               type="text"
               maxLength={128}
               placeholder="e.g. grant.create"
-              value={actionDraft}
-              onInput={(e) => setActionDraft(e.currentTarget.value)}
+              value={draft.action}
+              onInput={(e) => setDraft({ ...draft, action: e.currentTarget.value })}
             />
           </label>
           <label class="field">
@@ -124,9 +157,9 @@ export function AuditTable() {
           </label>
         </div>
         <div class="form-actions">
-          {actionPending && (
+          {filterPending && (
             <button type="submit" class="button button-small">
-              Apply action filter
+              Apply filters
             </button>
           )}
           <button
@@ -135,7 +168,7 @@ export function AuditTable() {
             aria-disabled={exportState.status === 'pending' || undefined}
             onClick={() => {
               if (exportState.status === 'pending') return;
-              if (actionPending) update({ action: actionDraft.trim() });
+              if (filterPending) update(draftFilters);
               setNotice('');
               void runExport(buildAuditExportBody(effectiveFilters, exportDays, EXPORT_LIMIT));
             }}
@@ -146,12 +179,12 @@ export function AuditTable() {
                 ? `Export filtered CSV (${exportDays}d)`
                 : `Export CSV (${exportDays}d)`}
           </button>
-          {(filtered || actionDraft.trim()) && (
+          {(filtered || filterPending) && (
             <button
               type="button"
               class="button button-small button-quiet"
               onClick={() => {
-                setActionDraft('');
+                setDraft({ action: '', targetId: '' });
                 setFilters(EMPTY_AUDIT_FILTERS);
                 resetPaging();
                 setNotice('');
@@ -171,7 +204,7 @@ export function AuditTable() {
             {page.items.length === 0 ? (
               <Empty>
                 <p>
-                  {filtered ? 'No audit events match the current filters.' : 'No audit events in the retention window.'}
+                  {filtered ? 'No retained audit events match the current filters.' : 'No audit events in the retention window.'}
                 </p>
               </Empty>
             ) : (

@@ -17,6 +17,7 @@ import { Section } from '../components/Page.tsx';
 import { CopyButton, SubmitButton } from '../components/Controls.tsx';
 import { ActionStatus, Announce, Empty, ErrorNotice, Show, useFieldFeedback } from '../components/State.tsx';
 import { Dialog } from '../components/Dialog.tsx';
+import { AuditHistoryLink } from './AuditTable.tsx';
 import { exactDollars, reconcileBody, type Outcome, type ReconcileBody } from './accountingBody.ts';
 
 const IDLE: ActionState<never> = { status: 'idle' };
@@ -35,21 +36,22 @@ export function UnresolvedPanel() {
     openRef.current = open;
   });
   // `late`: it finished while another row's form was open, so it is announced without taking focus.
-  const [done, setDone] = useState({ text: '', late: false });
+  const [done, setDone] = useState<{ id: string; text: string; late: boolean } | null>(null);
   // Settled here, or refused as no longer unresolved: hidden at once, so a stale list can never offer
   // them again while it reloads.
   const [gone, setGone] = useState<string[]>([]);
   // Kept here, not in the form, so closing and reopening a row cannot send it again.
   const [sending, setSending] = useState<string[]>([]);
   const [conflicts, setConflicts] = useState<Record<string, ApiError | undefined>>({});
+  const history = done && <AuditHistoryLink kind="paid_operation" id={done.id} label={tail(done.id)} />;
   return (
     <Section title="Unresolved charges" panel={false}>
       <p class="small">
         These were sent to a provider, but the outcome was lost (a restart, a dropped connection, missing usage). Each reserved
         amount counts against its app’s allowance until you check the provider’s records and settle it here.
       </p>
-      <Announce text={done.late ? '' : done.text} />
-      <div aria-live="polite">{done.late && <p class="notice notice-ok">{done.text}</p>}</div>
+      <Announce text={done && !done.late ? done.text : ''}>{history}</Announce>
+      <div aria-live="polite">{done?.late && <p class="notice notice-ok">{done.text} {history}</p>}</div>
       <Show load={list} label="Loading unresolved operations" retry={reload}>
         {(page) => {
           const items = page.items.filter((op) => !gone.includes(op.request_id));
@@ -117,6 +119,7 @@ export function UnresolvedPanel() {
                         </span>
                       </button>
                       <CopyButton text={op.request_id} label="Copy request ID" detail={tail(op.request_id)} />
+                      <AuditHistoryLink kind="paid_operation" id={op.request_id} label={tail(op.request_id)} />
                     </div>
                     {open === op.request_id && (
                       <ReconcileForm
@@ -132,13 +135,14 @@ export function UnresolvedPanel() {
                           setOpen(null);
                           reload();
                         }}
-                        onDone={(state) => {
+                        onDone={({ request_id, state }) => {
                           // A late answer closes only its own row, never a form opened since.
                           const late = openRef.current !== null && openRef.current !== op.request_id;
                           setOpen((current) => (current === op.request_id ? null : current));
                           setGone((g) => [...g, op.request_id]);
                           setDone({
-                            text: `${op.operation} for ${op.app_id}, request ${tail(op.request_id)}, ${resultText(state)}.`,
+                            id: request_id,
+                            text: `${op.operation} for ${op.app_id}, request ${tail(request_id)}, ${resultText(state)}.`,
                             late,
                           });
                           reload();
@@ -156,6 +160,11 @@ export function UnresolvedPanel() {
   );
 }
 
+interface ReconcileResult {
+  request_id: string;
+  state: string;
+}
+
 function ReconcileForm({
   op,
   sending,
@@ -171,7 +180,7 @@ function ReconcileForm({
   conflict: ApiError | undefined;
   onConflict: (error: ApiError) => void;
   onReload: () => void;
-  onDone: (state: string) => void;
+  onDone: (result: ReconcileResult) => void;
 }) {
   const [outcome, setOutcome] = useState<Outcome>('settled');
   // The exact request under review. Confirm sends this object; the inputs are not read again.
@@ -182,7 +191,7 @@ function ReconcileForm({
     async (body: Readonly<ReconcileBody>) => {
       onSending(true);
       try {
-        return await request<{ request_id: string; state: string }>(
+        return await request<ReconcileResult>(
           `/admin/operations/${encodeURIComponent(op.request_id)}/reconcile`,
           { method: 'POST', body },
         );
@@ -194,7 +203,7 @@ function ReconcileForm({
         onSending(false);
       }
     },
-    (data) => onDone(data.state),
+    onDone,
   );
   // A refusal shows in the form once the dialog has closed: a field behind a modal cannot take focus.
   const shown: typeof state = review ? IDLE : state;

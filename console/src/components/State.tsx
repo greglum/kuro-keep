@@ -31,7 +31,7 @@ export function SignInLink({ label = 'Sign in', primary = true }: { label?: stri
  * goes away with it (a form that closes, a row that moves), so focus lands on the result instead
  * of the page body.
  */
-export function Announce({ text }: { text: string }) {
+export function Announce({ text, children }: { text: string; children?: ComponentChildren }) {
   const ref = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
     if (text) ref.current?.focus();
@@ -40,7 +40,7 @@ export function Announce({ text }: { text: string }) {
     <div aria-live="polite">
       {text && (
         <p ref={ref} class="notice notice-ok" tabIndex={-1}>
-          {text}
+          {text} {children}
         </p>
       )}
     </div>

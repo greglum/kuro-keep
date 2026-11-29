@@ -4,6 +4,7 @@ import { useAction } from '../lib/hooks.ts';
 import type { App, GuardrailAction, GuardrailPolicy, GuardrailStage, PiiKind } from '../lib/types.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
+import { AuditHistoryLink } from './AuditTable.tsx';
 import { buildGuardrailBody } from './guardrailBody.ts';
 
 const ALL_PII: Array<{ id: PiiKind; label: string }> = [
@@ -234,7 +235,10 @@ export function GuardrailPolicyForm({ apps, reloadAll }: { apps: App[]; reloadAl
             'id', 'display_name', 'app_id', 'priority', 'rules',
             ...(regexPattern ? [`${regexRule}/name`, `${regexRule}/pattern`, `${regexRule}/replacement`] : []),
             ...(enableHitLimit ? ['/hit_limit/max_hits', '/hit_limit/window_minutes', '/hit_limit/lock_minutes', '/hit_limit/message'] : []),
-          ]} pending="Creating policy" />
+          ]}
+          pending="Creating policy"
+          success={(policy) => <p>Policy created. <AuditHistoryLink kind="guardrail_policy" id={policy.id} /></p>}
+        />
         <div class="form-actions">
           <SubmitButton busy={createState.status === 'pending'} disabled={!built.ok}>
             Create policy
