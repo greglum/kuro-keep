@@ -9,7 +9,6 @@ import { asApiError } from '../lib/loadState.ts';
 import type {
   App,
   PromptDetail,
-  PromptRenderResult,
   PromptRevision,
   PromptSummary,
   PromptVariable,
@@ -18,14 +17,9 @@ import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show } from '../components/State.tsx';
-import {
-  buildRenderBody,
-  buildRevisionBody,
-  extractAllPlaceholders,
-  resolveRenderTarget,
-  type RenderTarget,
-} from './promptBody.ts';
+import { buildRevisionBody, extractAllPlaceholders } from './promptBody.ts';
 import { CreatePromptForm } from './CreatePromptForm.tsx';
+import { PromptRenderPreview } from './PromptRenderPreview.tsx';
 import { PromptRevisionHistory } from './PromptRevisionHistory.tsx';
 
 interface RestoreNotice {
@@ -55,11 +49,6 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
   const publishSeqRef = useRef(0);
   const [reviseState, setReviseState] = useState<ActionState<PromptDetail>>({ status: 'idle' });
 
-  const renderSeqRef = useRef(0);
-  const renderAbortRef = useRef<AbortController | null>(null);
-  const [renderState, setRenderState] = useState<ActionState<PromptRenderResult>>({ status: 'idle' });
-  useEffect(() => () => renderAbortRef.current?.abort(), []);
-
   const [revSys, setRevSys] = useState('');
   const [revUsr, setRevUsr] = useState('');
   const [revModel, setRevModel] = useState('');
@@ -75,10 +64,6 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
       revSysRef.current?.focus();
     }
   }, [restoreSeq]);
-
-  const [renderVars, setRenderVars] = useState<Record<string, string>>({});
-  const [renderVer, setRenderVer] = useState('');
-  const [rendered, setRendered] = useState<PromptRenderResult | null>(null);
 
   const [appsLoad] = useLoad('prompt-apps', (signal) => requestAll<App>('/admin/apps', { signal }));
   const apps = appsLoad.status === 'ok' ? appsLoad.data.items : [];
@@ -123,44 +108,14 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
     hydrateDraftForRef.current = null;
   };
 
-  const runRender = async (pid: string, target: RenderTarget) => {
-    if (renderAbortRef.current || target.invalid) return;
-    const ctrl = new AbortController();
-    renderAbortRef.current = ctrl;
-    const seq = ++renderSeqRef.current;
-    setRenderState({ status: 'pending' });
-    try {
-      const r = await request<PromptRenderResult>(`/admin/prompts/${encodeURIComponent(pid)}/render`, {
-        method: 'POST',
-        signal: ctrl.signal,
-        body: buildRenderBody(target, renderVars),
-      });
-      if (ctrl.signal.aborted || selectedIdRef.current !== pid || renderSeqRef.current !== seq) return;
-      setRendered(r.data);
-      setRenderState({ status: 'ok', data: r.data, requestId: r.requestId });
-    } catch (err) {
-      if (ctrl.signal.aborted || selectedIdRef.current !== pid || renderSeqRef.current !== seq) return;
-      setRenderState({ status: 'error', error: asApiError(err) });
-    } finally {
-      if (renderAbortRef.current === ctrl) renderAbortRef.current = null;
-    }
-  };
-
   const selectPrompt = (nextId: string | null) => {
-    renderAbortRef.current?.abort();
-    renderAbortRef.current = null;
     selectedIdRef.current = nextId;
-    renderSeqRef.current += 1;
     draftGenRef.current += 1;
     publishSeqRef.current += 1;
     hydrateDraftForRef.current = nextId ? { promptId: nextId, gen: draftGenRef.current } : null;
     setSelectedId(nextId);
     setRevBaseVars([]);
     setRevBasePlaceholders([]);
-    setRendered(null);
-    setRenderVer('');
-    setRenderVars({});
-    setRenderState({ status: 'idle' });
     setReviseState({ status: 'idle' });
     setRestoreNotice(null);
   };
@@ -319,8 +274,6 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
               if (!detail || detail.id !== selectedId) {
                 return <p class="state">Loading prompt revisions...</p>;
               }
-              const renderTarget = resolveRenderTarget(detail.revisions, renderVer);
-              const activeVars = renderTarget.revision?.variables ?? [];
               return (
                 <>
                   <form
@@ -392,79 +345,6 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                     </div>
                   </form>
 
-                  <form
-                    class="form card-form"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void runRender(selectedId, renderTarget);
-                    }}
-                  >
-                    <h3>Render preview</h3>
-                    <div class="form-grid">
-                      <label class="field">
-                        <span>Version (blank = latest)</span>
-                        <input
-                          value={renderVer}
-                          onInput={(e) => setRenderVer(e.currentTarget.value)}
-                          inputMode="numeric"
-                        />
-                      </label>
-                      {activeVars.map((v) => (
-                        <label key={v.name} class="field">
-                          <span>
-                            {v.name}{' '}
-                            {v.default !== undefined && v.default !== null
-                              ? `(default: ${v.default})`
-                              : v.required
-                                ? '(required)'
-                                : '(optional)'}
-                          </span>
-                          <input
-                            value={Object.hasOwn(renderVars, v.name) ? (renderVars[v.name] ?? '') : ''}
-                            onInput={(e) => {
-                              const nextVal = e.currentTarget.value;
-                              setRenderVars((prev) =>
-                                Object.fromEntries([...Object.entries(prev), [v.name, nextVal]]),
-                              );
-                            }}
-                          />
-                        </label>
-                      ))}
-                    </div>
-                    {renderTarget.invalid && <p class="small">Version must be a positive integer.</p>}
-                    <ActionStatus state={renderState} pending="Rendering" />
-                    <div class="form-actions">
-                      <SubmitButton busy={renderState.status === 'pending'} disabled={renderTarget.invalid}>
-                        Render prompt
-                      </SubmitButton>
-                    </div>
-                  </form>
-                  {rendered && (
-                    <div class="group">
-                      <p class="small">
-                        Rendered version <code>v{rendered.version}</code>
-                      </p>
-                      <dl class="facts">
-                        {rendered.system && (
-                          <div>
-                            <dt>System</dt>
-                            <dd>
-                              <pre class="code-block">{rendered.system}</pre>
-                            </dd>
-                          </div>
-                        )}
-                        {rendered.user && (
-                          <div>
-                            <dt>User</dt>
-                            <dd>
-                              <pre class="code-block">{rendered.user}</pre>
-                            </dd>
-                          </div>
-                        )}
-                      </dl>
-                    </div>
-                  )}
-
                   <PromptRevisionHistory
                     promptId={detail.id}
                     currentVersion={detail.current_version}
@@ -475,6 +355,15 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
               );
             }}
           </Show>
+          <PromptRenderPreview
+            key={selectedId}
+            promptId={selectedId}
+            revisions={
+              detailLoad.status === 'ok' && detailLoad.data && detailLoad.data.id === selectedId
+                ? detailLoad.data.revisions
+                : null
+            }
+          />
         </Section>
       )}
 

@@ -191,7 +191,9 @@ pub async fn turn(
     .await
     {
         Ok(Some((orig_id, billing_state))) => {
-            let _ = requests::admit(&state.kernel.db, &ask).await;
+            if let Err(e) = requests::admit(&state.kernel.db, &ask).await {
+                return e.into_response();
+            }
             return paid::duplicate(&state.kernel.db, ctx.id, orig_id, &billing_state).await;
         }
         Ok(None) => {}
@@ -398,7 +400,9 @@ async fn refuse_or_duplicate(
 ) -> Response {
     match recheck_duplicate(state, app_id, principal_id, key, expected_hash).await {
         Ok(Some((orig_id, billing_state))) => {
-            let _ = requests::admit(&state.kernel.db, ask).await;
+            if let Err(e) = requests::admit(&state.kernel.db, ask).await {
+                return e.into_response();
+            }
             paid::duplicate(&state.kernel.db, ctx_id, orig_id, &billing_state).await
         }
         Err(conflict) => requests::refused(&state.kernel.db, ask, conflict)

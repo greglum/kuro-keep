@@ -33,7 +33,7 @@ use crate::{
         output::{OutputGuardCtx, guard_stream},
         runtime::load_policies,
     },
-    ledger::{self, Terminal},
+    ledger::{self, End, Terminal},
     model::{
         GenerateRequest, Message, Native, ProviderEvent, Role, StreamMsg, TokenBreakdown, tools::ToolParams,
     },
@@ -41,8 +41,6 @@ use crate::{
     requests::{self, Ask},
     state::State,
 };
-
-pub(crate) use crate::ledger::End;
 
 #[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
