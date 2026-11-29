@@ -2,8 +2,12 @@
 
 use std::collections::HashSet;
 
-use kernel::ApiResult;
+use kernel::{
+    ApiResult, Code,
+    authz::{Operation, authorize},
+};
 use sqlx::{PgPool, types::Json};
+use uuid::Uuid;
 
 use super::{RouteStrategy, RouteTarget};
 
@@ -29,9 +33,14 @@ struct RouteRow {
     created: i64,
 }
 
-pub(crate) async fn resolve_candidates(
+/// Resolve candidate model targets for `requested` (a route alias or direct resource ID),
+/// retaining only targets authorized for `(principal_id, app_id, ModelGenerate)` BEFORE
+/// applying weighted primary selection so ungranted targets never skew weights or trigger
+/// input guardrails.
+pub(crate) async fn resolve_authorized_candidates(
     db: &PgPool,
     app_id: &str,
+    principal_id: Uuid,
     requested: &str,
 ) -> ApiResult<CandidatePlan> {
     let row: Option<(String, Json<Vec<RouteTarget>>)> = sqlx::query_as(
@@ -46,26 +55,55 @@ pub(crate) async fn resolve_candidates(
     .fetch_optional(db)
     .await?;
 
-    let Some((strategy_str, Json(targets))) = row else {
-        return Ok(CandidatePlan {
-            route_id: None,
-            targets: vec![requested.to_owned()],
-        });
+    let (route_id, strategy, raw_targets) = match row {
+        Some((strategy_str, Json(targets))) if !targets.is_empty() => (
+            Some(requested.to_owned()),
+            RouteStrategy::parse(&strategy_str).unwrap_or(RouteStrategy::Failover),
+            targets,
+        ),
+        _ => (
+            None,
+            RouteStrategy::Failover,
+            vec![RouteTarget {
+                resource_id: requested.to_owned(),
+                weight: 100,
+            }],
+        ),
     };
-    if targets.is_empty() {
+
+    let mut authorized = Vec::with_capacity(raw_targets.len());
+    {
+        let mut conn = db.acquire().await?;
+        for t in raw_targets {
+            match authorize(
+                &mut conn,
+                principal_id,
+                app_id,
+                &t.resource_id,
+                Operation::ModelGenerate,
+            )
+            .await
+            {
+                Ok(_) => authorized.push(t),
+                Err(e) if e.code == Code::Forbidden => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if authorized.is_empty() {
         return Ok(CandidatePlan {
-            route_id: None,
-            targets: vec![requested.to_owned()],
+            route_id,
+            targets: Vec::new(),
         });
     }
 
-    let ordered = match RouteStrategy::parse(&strategy_str).unwrap_or(RouteStrategy::Failover) {
-        RouteStrategy::Failover => targets.into_iter().map(|t| t.resource_id).collect(),
-        RouteStrategy::Weighted => order_weighted(&targets, rand::random::<u64>()),
+    let ordered = match strategy {
+        RouteStrategy::Failover => authorized.into_iter().map(|t| t.resource_id).collect(),
+        RouteStrategy::Weighted => order_weighted(&authorized, rand::random::<u64>()),
     };
 
     Ok(CandidatePlan {
-        route_id: Some(requested.to_owned()),
+        route_id,
         targets: ordered,
     })
 }

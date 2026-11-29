@@ -63,6 +63,30 @@ pub(crate) async fn call_model_tool(
             limits.model_max_input_chars
         )));
     }
+    let ask = Ask {
+        ctx,
+        app: &key.app_id,
+        principal: key.principal.id,
+        resource,
+        op: Operation::ModelGenerate,
+        api_key_id: Some(key.id),
+        key_monthly_budget_micros: key.monthly_budget_micros,
+        key_tpm_limit: key.tpm_limit,
+    };
+    // Authorize before evaluating guardrails so an unauthorized caller cannot probe policies
+    // or accumulate hits/lockouts; paid::admit_with_optional_key re-checks inside its tx.
+    {
+        let mut auth_conn = match state.kernel.db.acquire().await {
+            Ok(c) => c,
+            Err(e) => return api_err_to_tool_or_rpc(kernel::ApiError::from(e)),
+        };
+        if let Err(e) =
+            kernel::authz::authorize(&mut auth_conn, ask.principal, ask.app, ask.resource, ask.op).await
+        {
+            drop(auth_conn);
+            return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &ask, e).await);
+        }
+    }
     let hash_bytes = serde_json::to_vec(&(resource, &system, &messages, max_tokens))
         .map_err(|e| RpcErr::internal(format!("hash serialization failed: {e}")))?;
     if let Err(e) = evaluate_input(
@@ -77,23 +101,12 @@ pub(crate) async fn call_model_tool(
     )
     .await
     {
-        return api_err_to_tool_or_rpc(e);
+        return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &ask, e).await);
     }
 
     let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
         Ok(p) => p,
         Err(e) => return api_err_to_tool_or_rpc(e),
-    };
-
-    let ask = Ask {
-        ctx,
-        app: &key.app_id,
-        principal: key.principal.id,
-        resource,
-        op: Operation::ModelGenerate,
-        api_key_id: Some(key.id),
-        key_monthly_budget_micros: key.monthly_budget_micros,
-        key_tpm_limit: key.tpm_limit,
     };
     let spec = Spec {
         resource,

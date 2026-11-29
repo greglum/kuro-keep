@@ -159,11 +159,7 @@ pub async fn handler(
         key_monthly_budget_micros: None,
         key_tpm_limit: None,
     };
-    let output_policies = match load_policies(&state.kernel.db, Some(&app.app_id), EvalStage::Output).await {
-        Ok(p) => p,
-        Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
-    };
-    let (paid, parsed, admitted) = match admit(&state, &ask, &headers, &body).await {
+    let (paid, parsed, admitted, output_policies) = match admit(&state, &ask, &headers, &body).await {
         Ok(v) => v,
         Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
     };
@@ -214,7 +210,12 @@ async fn admit(
     ask: &Ask<'_>,
     headers: &HeaderMap,
     body: &Bytes,
-) -> ApiResult<(paid::Paid, GenerateBody, requests::Admitted)> {
+) -> ApiResult<(
+    paid::Paid,
+    GenerateBody,
+    requests::Admitted,
+    Vec<crate::guardrails::engine::PolicySpec>,
+)> {
     let limits = &state.kernel.config.limits;
     let mut parsed: GenerateBody = crate::body::parse(body, "generate")?;
     let chars: usize = parsed
@@ -253,6 +254,19 @@ async fn admit(
             )));
     }
     let raw_input_hash = sha256_hex(serde_json::to_vec(&parsed).map_err(ApiError::internal)?);
+    // Authorize before evaluating guardrails so an unauthorized caller cannot probe policies
+    // or accumulate hits/lockouts against an app; paid::admit re-checks inside the reservation tx.
+    {
+        let mut auth_conn = state.kernel.db.acquire().await?;
+        kernel::authz::authorize(
+            &mut auth_conn,
+            ask.principal,
+            ask.app,
+            ask.resource,
+            Operation::ModelGenerate,
+        )
+        .await?;
+    }
     crate::guardrails::runtime::evaluate_input(
         &state.kernel.db,
         ask.ctx.id,
@@ -264,6 +278,7 @@ async fn admit(
         &mut [],
     )
     .await?;
+    let output_policies = load_policies(&state.kernel.db, Some(ask.app), EvalStage::Output).await?;
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelGenerate,
@@ -283,7 +298,7 @@ async fn admit(
     let check =
         |m: &crate::config::ModelConfig, shape| capabilities::check_generate(m, shape, options, max_tokens);
     let (paid, admitted) = paid::admit(state, ask, headers, spec, check).await?;
-    Ok((paid, parsed, admitted))
+    Ok((paid, parsed, admitted, output_policies))
 }
 
 enum SendErr {

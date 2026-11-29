@@ -48,8 +48,8 @@ Bind a stored prompt template (`POST /api/v1/admin/prompts`) to a `/v1/chat/comp
 
 Create virtual aliases under Console -> **Resources -> Routing** (or `POST /api/v1/admin/routes`):
 
-- `failover`: attempts targets in declared order. When an admission gate returns `503`/`429` or an upstream fails before emitting output tokens, the failed hold is released without charge and the gateway falls through to the next granted target.
-- `weighted`: selects a primary target proportional to its weight and falls back through remaining targets in order.
+- `failover`: attempts granted targets in declared order. Failover advances to the next granted target only when no charge can occur: admission `unavailable` (`503`) or `overloaded` (`429` concurrency/saturation; quota and budget `429` limits terminate immediately), pre-reservation `unsupported_capability` (`400`, such as missing `tools` or `response_format` support), or a pre-output stream error (`upstream_failed`, `overloaded`, or `unavailable`) with proof of no charge (`no_charge`), releasing any unused hold before retrying.
+- `weighted`: selects a primary granted target proportional to its weight and falls back through remaining granted targets under the same no-charge retry rules.
 
 Responses include `x-kurogate-model` (the resource that served the completion) and `x-kurogate-route` (when resolved via a route alias).
 

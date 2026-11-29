@@ -96,7 +96,10 @@ async fn try_target(
     let (paid, admitted) = match paid::admit_with_optional_key(state, &ask, headers, spec, check).await {
         Ok(v) => v,
         Err(e) => {
-            let retryable = matches!(e.code, Code::Unavailable | Code::Overloaded);
+            // Capability mismatches fail before any reservation or upstream dispatch; on a route
+            // alias, fall through to the next authorized target that supports the requested options.
+            let retryable = matches!(e.code, Code::Unavailable | Code::Overloaded)
+                || (route_scope.is_some() && e.code == Code::UnsupportedCapability);
             let resp = openai_error(requests::refused(&state.kernel.db, &ask, e).await);
             return if retryable {
                 DispatchOutcome::Retry {
@@ -207,6 +210,85 @@ pub async fn chat_completions(
         Ok(b) => sha256_hex(b),
         Err(e) => return openai_error(ApiError::internal(e)),
     };
+    // Resolve and authorize candidate targets BEFORE evaluating input guardrails so an
+    // unauthorized caller cannot probe policies or accumulate hits/lockouts against an app;
+    // paid::admit_with_optional_key still re-authorizes inside its reservation transaction.
+    let plan = match routing::runtime::resolve_authorized_candidates(
+        &state.kernel.db,
+        &key.app_id,
+        key.principal.id,
+        &parsed.model,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return openai_error(e),
+    };
+    if plan.targets.is_empty() {
+        let ask = Ask {
+            ctx: &ctx,
+            app: &key.app_id,
+            principal: key.principal.id,
+            resource: &parsed.model,
+            op: Operation::ModelGenerate,
+            api_key_id: Some(key.id),
+            key_monthly_budget_micros: key.monthly_budget_micros,
+            key_tpm_limit: key.tpm_limit,
+        };
+        return openai_error(requests::refused(&state.kernel.db, &ask, ApiError::new(Code::Forbidden)).await);
+    }
+
+    let route_scope = plan.route_id.as_deref().map(|r| format!("route:{r}"));
+    if let Some(scope) = route_scope.as_deref()
+        && headers.contains_key("idempotency-key")
+    {
+        let ask = Ask {
+            ctx: &ctx,
+            app: &key.app_id,
+            principal: key.principal.id,
+            resource: &plan.targets[0],
+            op: Operation::ModelGenerate,
+            api_key_id: Some(key.id),
+            key_monthly_budget_micros: key.monthly_budget_micros,
+            key_tpm_limit: key.tpm_limit,
+        };
+        let idem_key = match paid::key(&state, &headers) {
+            Ok(k) => k,
+            Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+        };
+        let expected_hash = crate::accounting::request_hash(
+            &idem_key,
+            Operation::ModelGenerate.as_str(),
+            &raw_input_hash,
+            scope,
+            0,
+        );
+        let lookup = {
+            let mut conn = match state.kernel.db.acquire().await {
+                Ok(c) => c,
+                Err(e) => return openai_error(ApiError::from(e)),
+            };
+            crate::accounting::lookup_duplicate(
+                &mut conn,
+                &key.app_id,
+                key.principal.id,
+                &idem_key,
+                &expected_hash,
+            )
+            .await
+        };
+        match lookup {
+            Ok(Some((orig_id, billing_state))) => {
+                if let Err(e) = requests::admit(&state.kernel.db, &ask).await {
+                    return openai_error(e);
+                }
+                return paid::duplicate(&state.kernel.db, ctx.id, orig_id, &billing_state).await;
+            }
+            Ok(None) => {}
+            Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+        }
+    }
+
     if let Err(e) = evaluate_input_with_format(
         &state.kernel.db,
         ctx.id,
@@ -220,19 +302,23 @@ pub async fn chat_completions(
     )
     .await
     {
-        return openai_error(e);
+        let ask = Ask {
+            ctx: &ctx,
+            app: &key.app_id,
+            principal: key.principal.id,
+            resource: &plan.targets[0],
+            op: Operation::ModelGenerate,
+            api_key_id: Some(key.id),
+            key_monthly_budget_micros: key.monthly_budget_micros,
+            key_tpm_limit: key.tpm_limit,
+        };
+        return openai_error(requests::refused(&state.kernel.db, &ask, e).await);
     }
 
-    let plan = match routing::runtime::resolve_candidates(&state.kernel.db, &key.app_id, &parsed.model).await
-    {
-        Ok(p) => p,
-        Err(e) => return openai_error(e),
-    };
     let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
         Ok(p) => p,
         Err(e) => return openai_error(e),
     };
-    let route_scope = plan.route_id.as_deref().map(|r| format!("route:{r}"));
 
     let mut last_err: Option<Response> = None;
     let mut failover_from: Option<Uuid> = None;
