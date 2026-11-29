@@ -114,7 +114,10 @@ never became `unresolved`, so `unresolved_reason` stays null. A `reserved` row n
 committed dispatch intent, so nothing was sent: the release is exact, and the row stops counting
 against `max_concurrent` and the app's allowance. The owner
 task that dispatched an operation may still settle it once with provider-reported usage after it
-was marked `unresolved`. Otherwise only an operator reconciliation (with a reason, audited) moves
-`unresolved` to `settled` (cost derived from the recorded revision's pricing when omitted) or
-`released_no_charge`.
+was marked `unresolved`. Otherwise only an audited operator reconciliation with a reason moves
+`unresolved` to `settled` or `released_no_charge`. When settling with no cost entered, the server
+uses the recorded resource revision's standard token rates or managed search price per query.
+When neither applies, it uses the recorded estimate if available. Models with specialized cache
+or reasoning rates require an explicit cost. Entering zero records a zero cost with the reported
+token counts. A no-charge release releases the hold without token counts or a cost.
 

@@ -1,14 +1,26 @@
 /**
  * Request bodies for the two money forms: an app's allowance (Usage) and the reconcile of an
  * unresolved charge (Unresolved). Dollars typed in a form become micros here; a blank cost means
- * "no limit" for an allowance and "price at the resource's rates" for a settled charge.
+ * "no limit" for an allowance. On settlement, the server handles a blank cost.
  */
 import type { Budget } from '../lib/types.ts';
 
 export type Outcome = 'settled' | 'released_no_charge';
 
+/** What the reconcile route accepts. A release carries no usage; a blank cost is left out. */
+export interface ReconcileBody {
+  to: Outcome;
+  reason: string;
+  input_tokens?: number;
+  output_tokens?: number;
+  cost_micros?: number;
+}
+
 const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
 const micros = (dollars: string) => Math.round(Number(dollars) * 1_000_000);
+
+/** Every micro of an amount, for a review before money is recorded: at least cents, never rounded. */
+export const exactDollars = (value: number) => `$${(value / 1_000_000).toFixed(6).replace(/0{1,4}$/, '')}`;
 
 export function budgetBody(f: FormData): Pick<Budget, 'token_limit' | 'cost_limit_micros' | 'max_concurrent'> {
   const cost = text(f, 'cost');
@@ -20,13 +32,13 @@ export function budgetBody(f: FormData): Pick<Budget, 'token_limit' | 'cost_limi
 }
 
 /** A release sends no usage: the reserved amount is returned, not charged. */
-export function reconcileBody(outcome: Outcome, f: FormData): Record<string, unknown> {
-  const body: Record<string, unknown> = { to: outcome, reason: text(f, 'reason') };
+export function reconcileBody(outcome: Outcome, f: FormData): ReconcileBody {
+  const body: ReconcileBody = { to: outcome, reason: text(f, 'reason') };
   if (outcome === 'settled') {
-    body['input_tokens'] = Number(f.get('input_tokens'));
-    body['output_tokens'] = Number(f.get('output_tokens'));
+    body.input_tokens = Number(f.get('input_tokens'));
+    body.output_tokens = Number(f.get('output_tokens'));
     const cost = text(f, 'cost');
-    if (cost !== '') body['cost_micros'] = micros(cost);
+    if (cost !== '') body.cost_micros = micros(cost);
   }
   return body;
 }
