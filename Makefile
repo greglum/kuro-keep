@@ -9,7 +9,7 @@ VOLTA_BIN := $(HOME)/.volta/bin
 MISE_NODE_BIN := $(HOME)/.local/share/mise/installs/node/$(NODE_VERSION)/bin
 ARGS ?=
 
-.PHONY: check test test-rust console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint compose-config audit docker-build quickstart demo
+.PHONY: check test test-rust console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint compose-config audit deny docker-build quickstart demo
 
 check: fmt-check clippy test-rust test-console check-docs check-shell
 
@@ -72,6 +72,9 @@ compose-config:
 
 audit:
 	cargo audit
+
+deny:
+	cargo deny check advisories bans licenses sources
 
 docker-build:
 	docker build -f deploy/Dockerfile -t kurogate:dev .
