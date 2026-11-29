@@ -1,6 +1,8 @@
 //! Full-stack integration tests for Guardrails Pipeline (PII redaction, block + rolling lockouts,
 //! cross-chunk output redaction/blocking across OpenAI, App generate, and MCP) and Prompt Registry.
 
+#[path = "guardrails_and_prompts/audited_delete.rs"]
+mod audited_delete;
 mod gp_support;
 
 use axum::http::{Method, StatusCode};
@@ -427,4 +429,7 @@ async fn guardrails_and_prompts_end_to_end() {
         ))
         .await;
     assert_eq!(ls, StatusCode::OK, "legacy kgk_ key should remain valid");
+
+    // 8. Admin deletes are audited atomically and cascade.
+    audited_delete::assert_audited_deletes(&h).await;
 }
