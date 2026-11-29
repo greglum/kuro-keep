@@ -30,3 +30,17 @@ export function resolveBranch(
 export function branchMessages(messages: ThreadMessage[], leafId: string | null): ThreadMessage[] {
   return resolveBranch(messages, leafId).messages;
 }
+
+/**
+ * Determine whether the current thread's live/settled reply or notice belongs to the active
+ * thread. Rendering outside `<Show>` ensures a 404 or failed detail refresh does not hide an
+ * unsaved reply while preventing stale output from showing after switching threads.
+ */
+export function shouldShowThreadStream(
+  streamThreadId: string,
+  activeThreadId: string,
+  phase: string,
+  notice: string,
+): boolean {
+  return streamThreadId === activeThreadId && (phase !== 'idle' || notice.length > 0);
+}

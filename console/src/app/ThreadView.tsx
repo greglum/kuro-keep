@@ -12,7 +12,7 @@ import { Loading, Show } from '../components/State.tsx';
 import { positiveInt } from './calls.ts';
 import { MaxTokens, ModelSelect } from './GeneratePanel.tsx';
 import { StreamView } from './StreamView.tsx';
-import { resolveBranch } from './threadTree.ts';
+import { resolveBranch, shouldShowThreadStream } from './threadTree.ts';
 
 interface ThreadViewProps {
   threadId: string;
@@ -39,6 +39,7 @@ export function ThreadView({
   const [maxTokens, setMaxTokens] = useState('512');
   const [branchParentId, setBranchParentId] = useState<string | null>(null);
   const [stream, setStream] = useState<StreamState>(idleStream);
+  const [streamThreadId, setStreamThreadId] = useState<string>(threadId);
   const [streamNotice, setStreamNotice] = useState('');
   const ctrlRef = useRef<AbortController | null>(null);
 
@@ -57,6 +58,7 @@ export function ThreadView({
     ctrl?.abort();
     setTurnModelChoice(null);
     setBranchParentId(null);
+    setStreamThreadId(threadId);
     setStream(idleStream);
     setStreamNotice('');
   }, [threadId]);
@@ -83,6 +85,7 @@ export function ThreadView({
     if (!tid || tid !== threadId || !text || busy || ctrlRef.current) return;
     const ctrl = new AbortController();
     ctrlRef.current = ctrl;
+    setStreamThreadId(tid);
     setStreamNotice('');
     const tokens = positiveInt(maxTokens, 512, 16, 4096);
     const finalState = await streamThreadTurn(
@@ -233,16 +236,20 @@ export function ThreadView({
                   )}
                 </div>
               </form>
-              {streamNotice && (
-                <div class="notice notice-warn" role="status">
-                  <p>{streamNotice}</p>
-                </div>
-              )}
-              {stream.phase !== 'idle' && <StreamView s={stream} label="Current reply" />}
             </div>
           );
         }}
       </Show>
+      {shouldShowThreadStream(streamThreadId, threadId, stream.phase, streamNotice) && (
+        <>
+          {streamNotice && (
+            <div class="notice notice-warn" role="status">
+              <p>{streamNotice}</p>
+            </div>
+          )}
+          {stream.phase !== 'idle' && <StreamView s={stream} label="Current reply" />}
+        </>
+      )}
     </div>
   );
 }

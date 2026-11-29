@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ThreadMessage } from '../src/lib/types.ts';
-import { branchMessages, resolveBranch } from '../src/app/threadTree.ts';
+import { branchMessages, resolveBranch, shouldShowThreadStream } from '../src/app/threadTree.ts';
 
 function msg(id: string, parent_id: string | null, seq: number): ThreadMessage {
   return {
@@ -95,4 +95,12 @@ test('resolveBranch synchronizes missing leaf parentId with fallback branch', ()
     missing.messages.map((m) => m.id),
     ['m1', 'm2', 'm4'],
   );
+});
+
+test('shouldShowThreadStream preserves unsaved reply for active thread and hides across thread switches', () => {
+  assert.equal(shouldShowThreadStream('t1', 't1', 'done', 'not saved'), true);
+  assert.equal(shouldShowThreadStream('t1', 't1', 'done', ''), true);
+  assert.equal(shouldShowThreadStream('t1', 't1', 'idle', 'notice only'), true);
+  assert.equal(shouldShowThreadStream('t1', 't1', 'idle', ''), false);
+  assert.equal(shouldShowThreadStream('t1', 't2', 'done', 'not saved'), false);
 });
