@@ -397,6 +397,8 @@ export async function a11yJourney(browser, task, axeSource, shots) {
         if (target.name.startsWith("workbench-")) {
           const heading = target.name === "workbench-empty" ? "Nothing granted yet" : "Workbench";
           await page.getByRole("heading", { name: heading, exact: true }).waitFor();
+          if (target.name !== "workbench-empty")
+            await page.waitForFunction(() => document.title.endsWith(" · Kurokeep"));
         } else {
           await page.waitForLoadState("networkidle");
         }
