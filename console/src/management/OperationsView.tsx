@@ -1,6 +1,7 @@
 import { Page, Section, SubNav } from '../components/Page.tsx';
 import { GuardrailsView } from './GuardrailsView.tsx';
-import { AuditTable, RequestsTable } from './Records.tsx';
+import { AuditTable } from './AuditTable.tsx';
+import { RequestsTable } from './Records.tsx';
 import { UsagePanel } from './Usage.tsx';
 import { UnresolvedPanel } from './Unresolved.tsx';
 
