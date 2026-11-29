@@ -6,6 +6,7 @@ use kernel::{
     ApiError, ApiResult, Body, Code, Params, PathArgs,
     audit::{self, Event},
     context::{Operator, RequestCtx},
+    id::{invalid_id, is_valid_id},
     page_limit,
 };
 use serde::Deserialize;
@@ -39,6 +40,29 @@ pub(crate) async fn refused(
     let detail = json!({ "code": e.code.as_str() });
     audit::refused(db, actor, ctx.id, action, target, detail).await;
     e
+}
+
+/// Delete the row that `sql` selects by `$1 = id`, auditing success in the same transaction.
+pub(crate) async fn delete_audited(
+    state: &State,
+    ctx: &RequestCtx,
+    actor: Uuid,
+    id: String,
+    sql: &'static str,
+    (action, target_kind): (&str, &str),
+) -> ApiResult<Json<Value>> {
+    if !is_valid_id(&id) {
+        return Err(invalid_id());
+    }
+    let mut tx = state.kernel.db.begin().await?;
+    let done = sqlx::query(sql).bind(&id).execute(&mut *tx).await?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::new(Code::NotFound));
+    }
+    let target = (target_kind, id.as_str());
+    audit::record(&mut *tx, Event::success(actor, ctx.id, action, target, json!({}))).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "deleted": true, "id": id })))
 }
 
 /// A `resources` insert failure: a `CHECK` violation (`23514`: the id or kind rule in SQL, both
