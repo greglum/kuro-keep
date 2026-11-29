@@ -95,10 +95,7 @@ fn encode_return_to_str(raw: &str) -> String {
         && candidate.len() <= 2048
         && candidate.bytes().all(|b| (0x21..0x7f).contains(&b));
     if safe {
-        let encoded: String = url::form_urlencoded::byte_serialize(candidate.as_bytes()).collect();
-        if encoded.len() <= 2048 {
-            return encoded;
-        }
+        return url::form_urlencoded::byte_serialize(candidate.as_bytes()).collect();
     }
     "%2F".to_owned()
 }
@@ -307,15 +304,26 @@ mod tests {
 
     #[test]
     fn return_to_falls_back_to_root_when_unsafe_or_over_limit() {
-        let exact_max = format!("/{}", "a".repeat(2045));
+        // A 2,048-byte normalized deep link with query expands past 2,048 bytes when form-encoded
+        // (`/` -> `%2F`, `?` -> `%3F`, `=` -> `%3D`), so length must be checked before encoding to
+        // match `access::login::valid_return_to`.
+        let exact_max = format!("/report?q={}", "a".repeat(2038));
+        assert_eq!(exact_max.len(), 2048);
         let exact_uri = axum::http::Uri::builder()
             .path_and_query(exact_max.as_str())
             .build()
             .expect("valid exact uri");
         let exact_encoded = encode_return_to_str(exact_uri.path_and_query().map_or("/", |p| p.as_str()));
-        assert_eq!(exact_encoded.len(), 2048);
+        assert!(exact_encoded.len() > 2048);
+        assert_ne!(exact_encoded, "%2F");
+        let query = format!("return_to={exact_encoded}");
+        let decoded = url::form_urlencoded::parse(query.as_bytes())
+            .find(|(k, _)| k == "return_to")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(decoded.as_deref(), Some(exact_max.as_str()));
 
-        let too_long = format!("/{}", "a".repeat(2046));
+        let too_long = format!("/report?q={}", "a".repeat(2039));
+        assert_eq!(too_long.len(), 2049);
         let long_uri = axum::http::Uri::builder()
             .path_and_query(too_long.as_str())
             .build()
