@@ -66,6 +66,8 @@ public_url = "https://workbench.example.test"
 login = true
 
 [[origins]]
+# This is the base name. Preview URLs use subdomains; configure wildcard DNS and TLS
+# for *.preview.example.test at the proxy. See docs/OPERATIONS.md.
 host = "preview.example.test"
 kind = "preview"
 public_url = "https://preview.example.test"
