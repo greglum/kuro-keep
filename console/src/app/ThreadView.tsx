@@ -1,0 +1,246 @@
+/**
+ * Active conversation thread view: header, refresh, branching transcript, and serialized turn
+ * composer with its own model selection synced from `detail.default_model`.
+ */
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { request } from '../lib/api.ts';
+import { useLoad } from '../lib/hooks.ts';
+import { idleStream, streamThreadTurn, type StreamState } from '../lib/stream.ts';
+import type { AppResource, ThreadDetail } from '../lib/types.ts';
+import { SubmitButton, submitOnModEnter, Time } from '../components/Controls.tsx';
+import { Loading, Show } from '../components/State.tsx';
+import { positiveInt } from './calls.ts';
+import { MaxTokens, ModelSelect } from './GeneratePanel.tsx';
+import { StreamView } from './StreamView.tsx';
+import { branchMessages } from './threadTree.ts';
+
+interface ThreadViewProps {
+  threadId: string;
+  models: AppResource[];
+  draft: string;
+  draftsRef: { current: Record<string, string> };
+  selectedIdRef: { current: string | null };
+  selectionGenRef: { current: number };
+  onDraftChange: (threadId: string, next: string) => void;
+  onReloadThreads: () => void;
+}
+
+export function ThreadView({
+  threadId,
+  models,
+  draft,
+  draftsRef,
+  selectedIdRef,
+  selectionGenRef,
+  onDraftChange,
+  onReloadThreads,
+}: ThreadViewProps) {
+  const [turnModelChoice, setTurnModelChoice] = useState<{ threadId: string; model: string } | null>(null);
+  const [maxTokens, setMaxTokens] = useState('512');
+  const [branchParentId, setBranchParentId] = useState<string | null>(null);
+  const [stream, setStream] = useState<StreamState>(idleStream);
+  const [streamNotice, setStreamNotice] = useState('');
+  const ctrlRef = useRef<AbortController | null>(null);
+
+  useEffect(
+    () => () => {
+      const ctrl = ctrlRef.current;
+      ctrlRef.current = null;
+      ctrl?.abort();
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const ctrl = ctrlRef.current;
+    ctrlRef.current = null;
+    ctrl?.abort();
+    setTurnModelChoice(null);
+    setBranchParentId(null);
+    setStream(idleStream);
+    setStreamNotice('');
+  }, [threadId]);
+
+  const [detailLoad, reloadDetail] = useLoad<ThreadDetail>(`thread-detail:id:${threadId}`, (signal) =>
+    request<ThreadDetail>(`/threads/${encodeURIComponent(threadId)}`, { signal }),
+  );
+
+  const detail = detailLoad.status === 'ok' && detailLoad.data.id === threadId ? detailLoad.data : null;
+  const chosenModel =
+    turnModelChoice && detail && turnModelChoice.threadId === detail.id
+      ? turnModelChoice.model
+      : (detail?.default_model ?? '');
+  const activeModel = models.some((m) => m.id === chosenModel) ? chosenModel : (models[0]?.id ?? '');
+  const busy = stream.phase === 'streaming';
+
+  const sendTurn = async () => {
+    const tid = selectedIdRef.current;
+    const gen = selectionGenRef.current;
+    const submittedRaw = tid ? (draftsRef.current[tid] ?? '') : '';
+    const text = submittedRaw.trim();
+    if (!tid || tid !== threadId || !text || busy || ctrlRef.current) return;
+    const ctrl = new AbortController();
+    ctrlRef.current = ctrl;
+    setStreamNotice('');
+    const tokens = positiveInt(maxTokens, 512, 16, 4096);
+    const finalState = await streamThreadTurn(
+      tid,
+      {
+        resource: activeModel,
+        content: text,
+        max_tokens: tokens,
+        ...(branchParentId ? { parent_id: branchParentId } : {}),
+      },
+      ctrl.signal,
+      (next) => {
+        if (ctrlRef.current === ctrl && selectedIdRef.current === tid && selectionGenRef.current === gen) {
+          setStream(next);
+        }
+      },
+    );
+    const stillCurrent =
+      ctrlRef.current === ctrl && selectedIdRef.current === tid && selectionGenRef.current === gen;
+    if (ctrlRef.current === ctrl) ctrlRef.current = null;
+    if (!stillCurrent) return;
+    if (finalState.phase === 'done') {
+      onReloadThreads();
+      if (finalState.persisted === false) {
+        setStream(finalState);
+        setStreamNotice(
+          'This reply completed and settled, but it was not saved to the thread ' +
+            '(thread storage may have been disabled or the thread deleted).',
+        );
+      } else {
+        if ((draftsRef.current[tid] ?? '') === submittedRaw) onDraftChange(tid, '');
+        setBranchParentId(null);
+        setStream(idleStream);
+        reloadDetail();
+      }
+    } else if (finalState.phase === 'cancelled') {
+      setStreamNotice(
+        'Stopped viewing the live stream. If generation already started, it finishes and saves in the background. ' +
+          'Refresh the thread to see it.',
+      );
+    }
+  };
+
+  return (
+    <div class="card-form stack">
+      <Show load={detailLoad} label="Loading thread" retry={reloadDetail}>
+        {(loaded) => {
+          if (loaded.id !== threadId) return <Loading label="Loading thread" />;
+          const visible = branchMessages(loaded.messages, branchParentId);
+          return (
+            <div class="stack">
+              <div class="section-head">
+                <h3>{loaded.title}</h3>
+                <span class="actions">
+                  <button
+                    type="button"
+                    class="button button-small"
+                    onClick={() => {
+                      if (!busy && stream.phase !== 'idle') {
+                        if (stream.phase === 'cancelled') setBranchParentId(null);
+                        setStream(idleStream);
+                        setStreamNotice('');
+                      }
+                      onReloadThreads();
+                      reloadDetail();
+                    }}
+                  >
+                    Refresh thread
+                  </button>
+                  {branchParentId && (
+                    <button type="button" class="button button-small" onClick={() => setBranchParentId(null)}>
+                      Return to latest branch
+                    </button>
+                  )}
+                </span>
+              </div>
+              {loaded.system_prompt && (
+                <p class="small">
+                  System instruction: <code>{loaded.system_prompt}</code>
+                </p>
+              )}
+              {visible.length === 0 ? (
+                <p class="dim">No messages yet. Send the first message below.</p>
+              ) : (
+                <ol class="thread-transcript">
+                  {visible.map((m, idx) => (
+                    <li key={m.id} class={`thread-msg thread-msg-${m.role}`}>
+                      <div class="thread-msg-head">
+                        <strong>{m.role === 'user' ? 'You' : (m.resource_id ?? 'Assistant')}</strong>
+                        <span class="small dim">
+                          <Time value={m.created_at} />
+                          {m.output_tokens != null ? ` · ${m.output_tokens} out tokens` : ''}
+                        </span>
+                        {m.role === 'assistant' && (
+                          <button
+                            type="button"
+                            class="button button-small thread-branch-btn"
+                            aria-pressed={branchParentId === m.id}
+                            onClick={() => setBranchParentId(branchParentId === m.id ? null : m.id)}
+                          >
+                            {branchParentId === m.id ? 'Branching here' : 'Branch from here'}
+                            <span class="visually-hidden"> (message {idx + 1})</span>
+                          </button>
+                        )}
+                      </div>
+                      <div class="thread-msg-body">{m.content}</div>
+                    </li>
+                  ))}
+                </ol>
+              )}
+
+              <form
+                class="form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void sendTurn();
+                }}
+              >
+                <label class="field">
+                  <span>{branchParentId ? 'Next message on selected branch' : 'Message'}</span>
+                  <textarea
+                    rows={4}
+                    required
+                    maxLength={20000}
+                    value={draft}
+                    onInput={(e) => onDraftChange(threadId, e.currentTarget.value)}
+                    onKeyDown={submitOnModEnter}
+                    aria-describedby="thread-msg-keys"
+                  />
+                  <small id="thread-msg-keys">Ctrl+Enter or Command+Enter sends the turn.</small>
+                </label>
+                <div class="form-row">
+                  <ModelSelect
+                    models={models}
+                    value={activeModel}
+                    onChange={(next) => setTurnModelChoice({ threadId: loaded.id, model: next })}
+                  />
+                  <MaxTokens value={maxTokens} onInput={setMaxTokens} />
+                </div>
+                <div class="form-actions">
+                  <SubmitButton busy={busy} disabled={!draft.trim()}>
+                    {busy ? 'Generating...' : 'Send turn'}
+                  </SubmitButton>
+                  {busy && (
+                    <button type="button" class="button" onClick={() => ctrlRef.current?.abort()}>
+                      Stop viewing
+                    </button>
+                  )}
+                </div>
+              </form>
+              {streamNotice && (
+                <div class="notice notice-warn" role="status">
+                  <p>{streamNotice}</p>
+                </div>
+              )}
+              {stream.phase !== 'idle' && <StreamView s={stream} label="Current reply" />}
+            </div>
+          );
+        }}
+      </Show>
+    </div>
+  );
+}

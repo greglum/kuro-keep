@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { configure } from '../src/lib/api.ts';
-import { parseSse, streamGenerate } from '../src/lib/stream.ts';
+import { parseSse, streamGenerate, streamThreadTurn } from '../src/lib/stream.ts';
 
 test('parseSse splits complete events and keeps the partial one', () => {
   const { events, rest } = parseSse(
@@ -231,4 +231,77 @@ test('streamGenerate reports cancelled when Stop fires while reading a 403 error
     assert.equal(postCount, 2);
     assert.equal(res.phase, 'cancelled');
   }
+});
+
+test('parseSse holds trailing CR in streaming mode, handles CR-only lines, and joins multi-line data', () => {
+  const first = parseSse('event: delta\r\ndata: line one\r', true);
+  assert.deepEqual(first.events, []);
+  assert.equal(first.rest, 'event: delta\ndata: line one\r');
+
+  const second = parseSse(`${first.rest}\ndata: line two\r\n\r`, true);
+  assert.deepEqual(second.events, []);
+  assert.equal(second.rest, 'event: delta\ndata: line one\ndata: line two\n\r');
+
+  const third = parseSse(`${second.rest}\n`, true);
+  assert.deepEqual(third.events, [{ event: 'delta', data: 'line one\nline two' }]);
+  assert.equal(third.rest, '');
+
+  const crOnly = parseSse('event: start\rdata: {"request_id":"r1"}\r\revent: done\r\r');
+  assert.deepEqual(crOnly.events, [
+    { event: 'start', data: '{"request_id":"r1"}' },
+    { event: 'done', data: '' },
+  ]);
+  assert.equal(crOnly.rest, '');
+
+  const crSplit = parseSse('event: done\r', true);
+  assert.deepEqual(crSplit.events, []);
+  const crSplitDone = parseSse(`${crSplit.rest}\r`, true);
+  assert.deepEqual(crSplitDone.events, []);
+  assert.deepEqual(parseSse(crSplitDone.rest, false), {
+    events: [{ event: 'done', data: '' }],
+    rest: '',
+  });
+});
+
+test('streamThreadTurn handles split CRLF, CR-only EOF flush, and marks truncated done as cut_off', async (t) => {
+  configure({
+    mode: 'app',
+    apiBase: '/_mw/api/v1',
+    basePath: '/',
+    managementOrigin: '',
+    managementBasePath: '/',
+    workbench: null,
+  });
+  let chunks: string[] = [];
+  t.mock.method(globalThis, 'fetch', async () => {
+    const body = new ReadableStream({
+      start(c) {
+        for (const ch of chunks) c.enqueue(new TextEncoder().encode(ch));
+        c.close();
+      },
+    });
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const run = (sent: string[]) => {
+    chunks = sent;
+    return streamThreadTurn('t1', { resource: 'm', content: 'hi', max_tokens: 16 }, new AbortController().signal, () => {});
+  };
+
+  const splitCrlf = await run([
+    'event: start\r',
+    '\ndata: {"request_id":"r1"}\r\n\r',
+    '\nevent: delta\r\ndata: {"text":"Hi"}\r\n\r',
+    '\nevent: done\r\ndata: {"persisted":false}\r\n\r',
+    '\n',
+  ]);
+  assert.deepEqual([splitCrlf.phase, splitCrlf.text, splitCrlf.persisted], ['done', 'Hi', false]);
+
+  const crOnly = await run(['event: start\rdata: {"request_id":"r2"}\r\r', 'event: done\rdata: {"persisted":true}\r', '\r']);
+  assert.deepEqual([crOnly.phase, crOnly.requestId, crOnly.persisted], ['done', 'r2', true]);
+
+  const truncatedLf = await run(['event: start\ndata: {"request_id":"r3"}\n\n', 'event: done\ndata: {}\r\n']);
+  assert.equal(truncatedLf.phase, 'cut_off');
+
+  const truncatedCr = await run(['event: start\rdata: {"request_id":"r4"}\r\r', 'event: done\rdata: {}\r']);
+  assert.equal(truncatedCr.phase, 'cut_off');
 });
