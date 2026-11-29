@@ -306,6 +306,8 @@ export interface AuditEvent {
   target_id: string;
   outcome: 'success' | 'refused';
   request_id: string | null;
+  /** Free-form JSON metadata. Its keys depend on the action. */
+  detail?: unknown;
 }
 
 export interface Preview {

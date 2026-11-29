@@ -84,7 +84,7 @@ export function DataTable<T>({
                     class={c.actions ? 'cell-actions' : undefined}
                   >
                     {/* One wrapper, so on narrow screens the value is a single grid item beside its label. */}
-                    <span class={c.wrap ? 'cell-value cell-wrap' : 'cell-value'}>{c.cell(row)}</span>
+                    <div class={c.wrap ? 'cell-value cell-wrap' : 'cell-value'}>{c.cell(row)}</div>
                   </td>
                 ),
               )}

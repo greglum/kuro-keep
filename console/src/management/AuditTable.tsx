@@ -1,12 +1,13 @@
 import { useRef, useState } from 'preact/hooks';
 import { downloadCsv, nextCursor, requestAll } from '../lib/api.ts';
-import { manyIssuers, personLabel, short } from '../lib/format.ts';
+import { billing, manyIssuers, personLabel, short } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { AuditEvent, Principal } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
+import { exactDollars } from './accountingBody.ts';
 import {
   AUDIT_TARGET_KINDS,
   buildAuditExportBody,
@@ -23,6 +24,73 @@ import { EXPORT_LIMIT, LIMIT, exportNotice, parseDays, usePaged } from './Record
 
 function outcomeBadge(outcome: AuditEvent['outcome']) {
   return outcome === 'success' ? <span class="badge badge-ok">Succeeded</span> : <span class="badge badge-off">Refused</span>;
+}
+
+const DETAIL_LABELS = new Map([
+  ['to', 'Result'],
+  ['reason', 'Reason'],
+  ['code', 'Refusal code'],
+  ['input_tokens', 'Input tokens'],
+  ['output_tokens', 'Output tokens'],
+  ['cost_micros', 'Cost'],
+  ['token_limit', 'Token limit'],
+  ['cost_limit_micros', 'Cost limit'],
+  ['monthly_budget_micros', 'Monthly budget'],
+  ['rpm_limit', 'Requests per minute limit'],
+  ['tpm_limit', 'Tokens per minute limit'],
+]);
+/** Keys where the server's null means the allowance is uncapped. */
+const ALLOWANCES = new Set(['cost_limit_micros', 'monthly_budget_micros', 'rpm_limit', 'tpm_limit']);
+const INEXACT = 'Cannot be shown exactly';
+
+/** Parsing has already rounded a number past the safe range, so its digits are never shown. */
+function detailJson(value: unknown): string {
+  return JSON.stringify(value, (_, v: unknown) =>
+    typeof v === 'number' && Math.abs(v) > Number.MAX_SAFE_INTEGER ? INEXACT : v,
+  );
+}
+
+function detailValue(key: string, value: unknown): string {
+  if (value === null) {
+    if (ALLOWANCES.has(key)) return 'No limit';
+    return key.endsWith('_micros') || key.endsWith('_tokens') ? 'Not recorded' : 'null';
+  }
+  if (typeof value === 'number') {
+    if (key.endsWith('_micros')) return Number.isSafeInteger(value) ? exactDollars(value) : INEXACT;
+    return Math.abs(value) > Number.MAX_SAFE_INTEGER ? INEXACT : String(value);
+  }
+  if (key === 'to' && typeof value === 'string') return billing(value);
+  return typeof value === 'string' && value !== '' ? value : detailJson(value);
+}
+
+function AuditDetail({ event }: { event: AuditEvent }) {
+  const { detail } = event;
+  const record = typeof detail === 'object' && detail !== null && !Array.isArray(detail);
+  const entries: [string, unknown][] = record
+    ? Object.entries(detail)
+    : detail == null || detail === '' || (Array.isArray(detail) && detail.length === 0)
+      ? []
+      : [['value', detail]];
+  if (entries.length === 0) return <span class="dim">None</span>;
+  return (
+    <details>
+      <summary>
+        Details
+        <span class="visually-hidden">
+          {' '}
+          for {event.action} event {event.id}
+        </span>
+      </summary>
+      <dl class="facts">
+        {entries.map(([key, value]) => (
+          <div key={key}>
+            <dt>{DETAIL_LABELS.get(key) ?? key}</dt>
+            <dd>{detailValue(key, value)}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
 }
 
 export function AuditHistoryLink({ kind, id, label = id }: { kind: AuditTargetKind; id: string; label?: string }) {
@@ -233,6 +301,7 @@ export function AuditTable({ target }: { target: AuditTarget }) {
                   { label: 'Outcome', cell: (a) => outcomeBadge(a.outcome) },
                   { label: 'When', cell: (a) => <Time value={a.at} /> },
                   { label: 'Request', cell: (a) => <code title={a.request_id ?? ''}>{short(a.request_id)}</code> },
+                  { label: 'Details', wrap: true, cell: (a) => <AuditDetail event={a} /> },
                 ]}
               />
             )}
