@@ -43,11 +43,17 @@ export interface SseEvent {
   data: string;
 }
 
-/** Split a buffer into complete SSE events; returns the unparsed remainder. */
-export function parseSse(buffer: string): { events: SseEvent[]; rest: string } {
+/**
+ * Split a buffer into complete SSE events; returns the unparsed remainder.
+ * When `streaming` is true, a trailing lone `\r` stays in `rest` so a `\r\n` split across chunks
+ * is not normalized into `\n\n` early.
+ */
+export function parseSse(buffer: string, streaming = false): { events: SseEvent[]; rest: string } {
   const events: SseEvent[] = [];
-  const blocks = buffer.replace(/\r\n?/g, '\n').split('\n\n');
-  const rest = blocks.pop() ?? '';
+  const holdCr = streaming && buffer.endsWith('\r');
+  const head = holdCr ? buffer.slice(0, -1) : buffer;
+  const blocks = head.replace(/\r\n?/g, '\n').split('\n\n');
+  const rest = (blocks.pop() ?? '') + (holdCr ? '\r' : '');
   for (const block of blocks) {
     let event = 'message';
     const data: string[] = [];
@@ -178,12 +184,8 @@ async function streamSse(
     emit({ requestId: res.headers.get('x-mw-request-id') ?? '' });
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = '';
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const parsed = parseSse(buffer + value);
-      buffer = parsed.rest;
-      for (const ev of parsed.events) {
+    const apply = (events: SseEvent[]) => {
+      for (const ev of events) {
         const d = json(ev.data);
         if (ev.event === 'start')
           emit({ requestId: str(d['request_id']) || s.requestId, model: str(d['model']), release: str(d['release']) });
@@ -201,6 +203,16 @@ async function streamSse(
             error: { code: str(d['code']), message: str(d['message']) || 'The answer stopped with an error.' },
           });
       }
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) {
+        if (buffer) apply(parseSse(buffer, false).events);
+        break;
+      }
+      const parsed = parseSse(buffer + value, true);
+      buffer = parsed.rest;
+      apply(parsed.events);
     }
     if (s.phase === 'streaming') emit({ phase: 'cut_off' });
   } catch (err) {

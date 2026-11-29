@@ -2,7 +2,7 @@ import { useState } from 'preact/hooks';
 import { useAction } from '../lib/hooks.ts';
 import type { AppResource, SearchTrace, VectorMatch } from '../lib/types.ts';
 import { ActionStatus, Empty } from '../components/State.tsx';
-import { runSearch, type SearchTarget } from './calls.ts';
+import { positiveInt, runSearch, type SearchTarget } from './calls.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 
 export interface CorpusChoice extends SearchTarget {
@@ -99,6 +99,7 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
   const activeChoice = choice
     ? (choices.find((c) => key(c) === key(choice)) ?? choices[0] ?? null)
     : (choices[0] ?? null);
+  const [problem, setProblem] = useState('');
   const [state, run] = useAction((c: CorpusChoice, query: string, k: number) => runSearch(c, query, k));
   if (!activeChoice)
     return (
@@ -117,13 +118,29 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
         onSubmit={(e) => {
           e.preventDefault();
           const f = new FormData(e.currentTarget);
-          void run(activeChoice, String(f.get('q') ?? '').trim(), Number(f.get('k') ?? 5));
+          const q = String(f.get('q') ?? '').trim();
+          if (!q) {
+            setProblem('Enter a query.');
+            return;
+          }
+          setProblem('');
+          void run(activeChoice, q, positiveInt(f.get('k'), 5, 1, 20));
         }}
       >
         <div class="searchbar">
           <label class="field">
             <span>Query</span>
-            <input name="q" type="search" required maxLength={2000} autocomplete="off" enterKeyHint="search" />
+            <input
+              name="q"
+              type="search"
+              required
+              maxLength={2000}
+              autocomplete="off"
+              enterKeyHint="search"
+              onInput={() => {
+                if (problem) setProblem('');
+              }}
+            />
           </label>
           <SubmitButton busy={state.status === 'pending'}>{state.status === 'pending' ? 'Searching…' : 'Search'}</SubmitButton>
         </div>
@@ -134,6 +151,11 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
             <input name="k" type="number" min={1} max={20} step={1} defaultValue="5" />
           </label>
         </div>
+        {problem && (
+          <p class="field-error" role="alert">
+            {problem}
+          </p>
+        )}
       </form>
       <ActionStatus
         state={state}

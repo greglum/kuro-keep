@@ -5,7 +5,14 @@ import { idleStream, streamGenerate, type GenerateBody, type StreamState } from 
 export function useStream() {
   const [s, setS] = useState<StreamState>(idleStream);
   const ctrlRef = useRef<AbortController | null>(null);
-  useEffect(() => () => ctrlRef.current?.abort(), []);
+  useEffect(
+    () => () => {
+      const prev = ctrlRef.current;
+      ctrlRef.current = null;
+      prev?.abort();
+    },
+    [],
+  );
   const start = useCallback((resource: string, body: GenerateBody) => {
     ctrlRef.current?.abort();
     const c = new AbortController();
@@ -15,5 +22,11 @@ export function useStream() {
     });
   }, []);
   const cancel = useCallback(() => ctrlRef.current?.abort(), []);
-  return { s, start, cancel };
+  const reset = useCallback(() => {
+    const prev = ctrlRef.current;
+    ctrlRef.current = null;
+    prev?.abort();
+    setS(idleStream);
+  }, []);
+  return { s, start, cancel, reset };
 }

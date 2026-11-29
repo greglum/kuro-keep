@@ -4,6 +4,22 @@ import type { DecideResult, SearchQueryResult, SqlParam, SqlResult, VectorResult
 
 export type ParamValue = string | number | boolean | null;
 
+/**
+ * Parse a positive integer from form data or text state, bounded to `[min, max]`.
+ * Blank strings, non-integers, non-finite numbers, and zero or negative values return `fallback`.
+ */
+export function positiveInt(
+  raw: FormDataEntryValue | number | null | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw == null || (typeof raw !== 'string' && typeof raw !== 'number')) return fallback;
+  const n = typeof raw === 'number' ? raw : raw.trim() === '' ? Number.NaN : Number(raw.trim());
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 /** Convert form text into the declared parameter type; returns an error message or the value. */
 export function coerce(param: SqlParam, raw: FormDataEntryValue | null): { value: ParamValue } | { error: string } {
   const text = typeof raw === 'string' ? raw.trim() : '';

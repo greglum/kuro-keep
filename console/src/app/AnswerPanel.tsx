@@ -10,7 +10,7 @@ import { ApiError } from '../lib/api.ts';
 import type { AppResource, SqlResult, VectorResult } from '../lib/types.ts';
 import { Empty, ErrorNotice, RequestId } from '../components/State.tsx';
 import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
-import { readParams, runSearch, runSql } from './calls.ts';
+import { positiveInt, readParams, runSearch, runSql } from './calls.ts';
 import { formatCell, sqlChoices, SqlChoiceFields, SqlTable, type SqlChoice } from './SqlPanel.tsx';
 import { corpusChoices, CorpusSelect, Matches, type CorpusChoice } from './SearchPanel.tsx';
 import { MaxTokens, ModelSelect, modelChoices } from './GeneratePanel.tsx';
@@ -56,7 +56,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
   const [problem, setProblem] = useState('');
   const [running, setRunning] = useState(false);
   const ctrlRef = useRef<AbortController | null>(null);
-  const { s, start, cancel } = useStream();
+  const stream = useStream();
   useEffect(() => () => ctrlRef.current?.abort(), []);
 
   const activeSql = sqlChoice
@@ -81,8 +81,12 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
   const go = async (form: FormData) => {
     if (running) return;
     const question = String(form.get('question') ?? '').trim();
-    const k = Number(form.get('k') ?? 5);
-    const maxTokens = Number(form.get('max_tokens') ?? 512);
+    if (!question) {
+      setProblem('Enter a question.');
+      return;
+    }
+    const k = positiveInt(form.get('k'), 5, 1, 10);
+    const maxTokens = positiveInt(form.get('max_tokens'), 512, 16, 4096);
     let params = {};
     if (useSql && activeSql) {
       const r = readParams(form, activeSql.op.params, 'a-');
@@ -93,6 +97,8 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       params = r.params;
     }
     setProblem('');
+    setSearchStep({ status: 'idle' });
+    stream.reset();
     ctrlRef.current?.abort();
     ctrlRef.current = new AbortController();
     const signal = ctrlRef.current.signal;
@@ -129,7 +135,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
         return;
       }
       if (signal.aborted) return;
-      await start(selectedModel, {
+      await stream.start(selectedModel, {
         system: SYSTEM,
         messages: [{ role: 'user', content: compose(question, facts, activeSql?.op.name ?? '', found) }],
         max_tokens: maxTokens,
@@ -141,7 +147,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
 
   const stop = () => {
     ctrlRef.current?.abort();
-    cancel();
+    stream.cancel();
   };
 
   return (
@@ -165,6 +171,9 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
             rows={3}
             required
             maxLength={2000}
+            onInput={() => {
+              if (problem) setProblem('');
+            }}
             onKeyDown={submitOnModEnter}
             aria-describedby="answer-keys"
           />
@@ -215,16 +224,16 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
           <li class={`is-${searchStep.status}`}>
             Sources <span class="step-state">{stepWord(searchStep.status)}</span>
           </li>
-          <li class={`is-${streamWord(s.phase).cls}`}>
-            Answer <span class="step-state">{streamWord(s.phase).word}</span>
+          <li class={`is-${streamWord(stream.s.phase).cls}`}>
+            Answer <span class="step-state">{streamWord(stream.s.phase).word}</span>
           </li>
         </ol>
       )}
-      {s.phase !== 'idle' && (
+      {stream.s.phase !== 'idle' && (
         <section class="step" aria-labelledby="answer-step">
           <h3 id="answer-step">Answer</h3>
           <StreamView
-            s={s}
+            s={stream.s}
             label="Answer"
             sources={searchStep.status === 'ok' ? searchStep.data.matches.length : 0}
             sourcePrefix="answer-src"
