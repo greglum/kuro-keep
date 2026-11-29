@@ -28,6 +28,12 @@ struct Counter {
     state: Mutex<CounterState>,
 }
 
+enum ColdReserve {
+    Reserved(EgressLease),
+    Exhausted,
+    RolledOver,
+}
+
 /// Active capacity lease for one streamed public response.
 pub struct EgressLease {
     counter: Arc<Counter>,
@@ -109,23 +115,72 @@ impl Egress {
         })
     }
 
+    fn insert_and_reserve(
+        &self,
+        app: &str,
+        month: Date,
+        now_month: impl FnOnce() -> Date,
+        stored: u64,
+        bytes: u64,
+    ) -> ColdReserve {
+        let Ok(mut map) = self.counters.write() else {
+            tracing::error!("egress lock poisoned");
+            return ColdReserve::Exhausted;
+        };
+        let key = (app.to_owned(), month);
+        if let Some(counter) = map.get(&key) {
+            return match self.reserve_in(counter, bytes) {
+                Some(lease) => ColdReserve::Reserved(lease),
+                None => ColdReserve::Exhausted,
+            };
+        }
+        // Sample the current month while holding the write lock so an eviction that already
+        // ran after rollover can never be followed by a stale cold insertion.
+        if month < now_month() {
+            return ColdReserve::RolledOver;
+        }
+        let counter = Arc::new(Counter {
+            state: Mutex::new(CounterState {
+                served: stored,
+                in_flight: 0,
+                flushed: stored,
+            }),
+        });
+        let result = match self.reserve_in(&counter, bytes) {
+            Some(lease) => ColdReserve::Reserved(lease),
+            None => ColdReserve::Exhausted,
+        };
+        map.insert(key, counter);
+        result
+    }
+
     /// Reserve `bytes` of in-flight capacity for an anonymous response. `None` means the month's
     /// budget is spent or the database is unavailable (fails closed).
     pub async fn try_reserve(&self, app: &str, bytes: u64) -> Option<EgressLease> {
-        self.try_reserve_for_month(app, current_month(), bytes).await
+        for _ in 0..2 {
+            match self.try_reserve_for_month(app, current_month(), bytes).await {
+                ColdReserve::Reserved(lease) => return Some(lease),
+                ColdReserve::Exhausted => return None,
+                ColdReserve::RolledOver => continue,
+            }
+        }
+        None
     }
 
     /// Perform lookup and `reserve_in` under the `counters` map lock so month-rollover eviction
     /// cannot remove a counter before a caller reserves against it.
-    async fn try_reserve_for_month(&self, app: &str, month: Date, bytes: u64) -> Option<EgressLease> {
+    async fn try_reserve_for_month(&self, app: &str, month: Date, bytes: u64) -> ColdReserve {
         let key = (app.to_owned(), month);
         {
             let Ok(map) = self.counters.read() else {
                 tracing::error!("egress lock poisoned");
-                return None;
+                return ColdReserve::Exhausted;
             };
             if let Some(counter) = map.get(&key) {
-                return self.reserve_in(counter, bytes);
+                return match self.reserve_in(counter, bytes) {
+                    Some(lease) => ColdReserve::Reserved(lease),
+                    None => ColdReserve::Exhausted,
+                };
             }
         }
         let stored: Option<i64> =
@@ -138,27 +193,11 @@ impl Egress {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::error!(error = %e, "egress counter unavailable");
-                    return None;
+                    return ColdReserve::Exhausted;
                 }
             };
         let stored = stored.unwrap_or(0).max(0) as u64;
-        let Ok(mut map) = self.counters.write() else {
-            tracing::error!("egress lock poisoned");
-            return None;
-        };
-        let counter = map
-            .entry(key)
-            .or_insert_with(|| {
-                Arc::new(Counter {
-                    state: Mutex::new(CounterState {
-                        served: stored,
-                        in_flight: 0,
-                        flushed: stored,
-                    }),
-                })
-            })
-            .clone();
-        self.reserve_in(&counter, bytes)
+        self.insert_and_reserve(app, month, current_month, stored, bytes)
     }
 
     fn evict_if_finished(&self, app: &str, month: Date, counter: &Arc<Counter>) -> bool {
@@ -332,10 +371,10 @@ mod tests {
             map.insert(("app-1".to_owned(), past_month), Arc::clone(&counter));
         }
 
-        let mut lease = egress
-            .try_reserve_for_month("app-1", past_month, 60)
-            .await
-            .expect("cached month counter");
+        let ColdReserve::Reserved(mut lease) = egress.try_reserve_for_month("app-1", past_month, 60).await
+        else {
+            panic!("expected reserved lease for cached month counter");
+        };
         assert!(!egress.evict_if_finished("app-1", past_month, &counter));
 
         lease.record(25);
@@ -355,5 +394,53 @@ mod tests {
                 .expect("read counters")
                 .contains_key(&("app-1".to_owned(), past_month))
         );
+    }
+
+    #[tokio::test]
+    async fn cold_insert_rejects_vacant_past_month_after_rollover() {
+        let (egress, live_counter) = test_egress(100);
+        let past_month = Date::from_calendar_date(2020, Month::January, 1).expect("past month");
+        let next_month = Date::from_calendar_date(2020, Month::February, 1).expect("next month");
+
+        // Evicted / vacant past month must not be recreated from a stale DB snapshot.
+        let rolled = egress.insert_and_reserve("app-1", past_month, || next_month, 0, 50);
+        assert!(matches!(rolled, ColdReserve::RolledOver));
+        assert!(
+            !egress
+                .counters
+                .read()
+                .expect("read counters")
+                .contains_key(&("app-1".to_owned(), past_month))
+        );
+
+        // Current month inserts cleanly with the DB stored count.
+        let current = egress.insert_and_reserve("app-1", next_month, || next_month, 40, 50);
+        let ColdReserve::Reserved(lease) = current else {
+            panic!("expected current month reservation");
+        };
+        let inserted = egress
+            .counters
+            .read()
+            .expect("read counters")
+            .get(&("app-1".to_owned(), next_month))
+            .cloned()
+            .expect("current month counter present");
+        assert_eq!(state(&inserted), (40, 50, 40));
+        drop(lease);
+
+        // If a past-month entry is still live in the map (e.g., unflushed), reuse it rather than
+        // resetting from a stale stored count.
+        {
+            let mut st = live_counter.state.lock().expect("state lock");
+            st.served = 80;
+        }
+        egress
+            .counters
+            .write()
+            .expect("write counters")
+            .insert(("app-2".to_owned(), past_month), Arc::clone(&live_counter));
+        let existing = egress.insert_and_reserve("app-2", past_month, || next_month, 0, 50);
+        assert!(matches!(existing, ColdReserve::Exhausted));
+        assert_eq!(state(&live_counter), (80, 0, 0));
     }
 }
