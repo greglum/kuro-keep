@@ -15,9 +15,14 @@ use uuid::Uuid;
 
 use crate::AccessState;
 
+fn valid_cursor(c: &str) -> bool {
+    c.len() <= 64 && c.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ListQuery {
     limit: Option<i64>,
+    cursor: Option<String>,
 }
 
 #[utoipa::path(
@@ -35,9 +40,13 @@ pub(crate) async fn list(
     _op: Operator,
     Params(q): Params<ListQuery>,
 ) -> ApiResult<Json<Value>> {
+    if q.cursor.as_deref().is_some_and(|c| !valid_cursor(c)) {
+        return Err(ApiError::validation("Invalid cursor."));
+    }
     let limit = page_limit(q.limit);
-    let items: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object(
+    let mut rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT g.id,
+                jsonb_build_object(
                   'id', g.id,
                   'display_name', g.display_name,
                   'member_count', COUNT(m.principal_id),
@@ -45,14 +54,22 @@ pub(crate) async fn list(
                 )
            FROM groups g
            LEFT JOIN group_members m ON m.group_id = g.id
+          WHERE ($1::text IS NULL OR g.id > $1)
           GROUP BY g.id, g.display_name, g.created_at
           ORDER BY g.id ASC
-          LIMIT $1",
+          LIMIT $2",
     )
-    .bind(limit)
+    .bind(q.cursor)
+    .bind(limit + 1)
     .fetch_all(&st.kernel.db)
     .await?;
-    Ok(Json(json!({ "items": items })))
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        rows.pop();
+    }
+    let next_cursor: Option<String> = has_more.then(|| rows.last().map(|r| r.0.clone())).flatten();
+    let items: Vec<Value> = rows.into_iter().map(|r| r.1).collect();
+    Ok(Json(json!({ "items": items, "next_cursor": next_cursor })))
 }
 
 #[derive(Deserialize)]
@@ -197,6 +214,12 @@ pub(crate) async fn remove(
         return Err(invalid_id());
     }
     let mut tx = st.kernel.db.begin().await?;
+    // Delete group_app_access before groups (which cascades to group_members) so lock order
+    // matches threads::guard::lock_app_access_in (group_app_access -> group_members).
+    sqlx::query("DELETE FROM group_app_access WHERE group_id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     let n = sqlx::query("DELETE FROM groups WHERE id = $1")
         .bind(&id)
         .execute(&mut *tx)
@@ -220,6 +243,12 @@ pub(crate) async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct MemberListQuery {
+    limit: Option<i64>,
+    cursor: Option<Uuid>,
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/admin/groups/{id}/members",
@@ -235,6 +264,7 @@ pub(crate) async fn list_members(
     State(st): State<AccessState>,
     _op: Operator,
     PathArgs(id): PathArgs<String>,
+    Params(q): Params<MemberListQuery>,
 ) -> ApiResult<Json<Value>> {
     if !is_valid_id(&id) {
         return Err(invalid_id());
@@ -246,8 +276,10 @@ pub(crate) async fn list_members(
     if !exists {
         return Err(ApiError::new(Code::NotFound));
     }
-    let items: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object(
+    let limit = q.limit.unwrap_or(500).clamp(1, 500);
+    let mut rows: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT m.principal_id,
+                jsonb_build_object(
                   'group_id', m.group_id,
                   'principal_id', m.principal_id,
                   'issuer', p.issuer,
@@ -259,13 +291,22 @@ pub(crate) async fn list_members(
            FROM group_members m
            JOIN principals p ON p.id = m.principal_id
           WHERE m.group_id = $1
-          ORDER BY p.subject ASC, m.principal_id ASC
-          LIMIT 500",
+            AND ($2::uuid IS NULL OR m.principal_id > $2)
+          ORDER BY m.principal_id ASC
+          LIMIT $3",
     )
     .bind(&id)
+    .bind(q.cursor)
+    .bind(limit + 1)
     .fetch_all(&st.kernel.db)
     .await?;
-    Ok(Json(json!({ "items": items })))
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        rows.pop();
+    }
+    let next_cursor: Option<Uuid> = has_more.then(|| rows.last().map(|r| r.0)).flatten();
+    let items: Vec<Value> = rows.into_iter().map(|r| r.1).collect();
+    Ok(Json(json!({ "items": items, "next_cursor": next_cursor })))
 }
 
 #[derive(Deserialize)]
@@ -297,26 +338,21 @@ pub(crate) async fn add_member(
         return Err(invalid_id());
     }
     let mut tx = st.kernel.db.begin().await?;
-    let prev: Option<String> =
-        sqlx::query_scalar("SELECT source FROM group_members WHERE group_id = $1 AND principal_id = $2")
-            .bind(&id)
-            .bind(body.principal_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let res = sqlx::query(
+    let res: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
         "INSERT INTO group_members (group_id, principal_id, source, added_by)
          VALUES ($1, $2, 'manual', $3)
          ON CONFLICT (group_id, principal_id) DO UPDATE
             SET source = 'manual', added_by = $3, added_at = now()
-          WHERE group_members.source <> 'manual'",
+          WHERE group_members.source <> 'manual'
+         RETURNING (xmax = 0)",
     )
     .bind(&id)
     .bind(body.principal_id)
     .bind(actor.principal.id)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await;
-    let affected = match res {
-        Ok(r) => r.rows_affected(),
+    let row = match res {
+        Ok(r) => r,
         Err(e)
             if e.as_database_error()
                 .is_some_and(|d| d.is_foreign_key_violation()) =>
@@ -328,8 +364,12 @@ pub(crate) async fn add_member(
         }
         Err(e) => return Err(e.into()),
     };
-    let created = prev.is_none();
-    if affected > 0 {
+    let (created, changed, promoted) = match row {
+        Some(true) => (true, true, false),
+        Some(false) => (false, true, true),
+        None => (false, false, false),
+    };
+    if changed {
         audit::record(
             &mut *tx,
             Event::success(
@@ -337,7 +377,7 @@ pub(crate) async fn add_member(
                 ctx.id,
                 "group_member.add",
                 ("group", &id),
-                json!({ "principal_id": body.principal_id, "promoted_from_oidc": prev.as_deref() == Some("oidc") }),
+                json!({ "principal_id": body.principal_id, "promoted_from_oidc": promoted }),
             ),
         )
         .await?;
@@ -351,7 +391,7 @@ pub(crate) async fn add_member(
     Ok((
         status,
         Json(
-            json!({ "group_id": id, "principal_id": body.principal_id, "created": created, "changed": affected > 0 }),
+            json!({ "group_id": id, "principal_id": body.principal_id, "created": created, "changed": changed }),
         ),
     ))
 }

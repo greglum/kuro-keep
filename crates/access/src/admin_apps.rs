@@ -22,6 +22,29 @@ fn check_visibility(v: &str) -> Result<(), String> {
     }
 }
 
+fn valid_cursor(c: &str) -> bool {
+    c.len() <= 64 && c.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
+fn check_app_fields(
+    id: &str,
+    display_name: &str,
+    asset_visibility: &str,
+    header_policy: Option<&Map<String, Value>>,
+) -> Result<(), String> {
+    if !is_valid_id(id) {
+        return Err(ID_RULE.to_owned());
+    }
+    if !is_valid_display_name(display_name) {
+        return Err(DISPLAY_NAME_RULE.to_owned());
+    }
+    check_visibility(asset_visibility)?;
+    if let Some(policy) = header_policy {
+        releases::headers::check_policy(policy)?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ListQuery {
     limit: Option<i64>,
@@ -34,6 +57,9 @@ pub(crate) async fn list(
     _op: Operator,
     Params(q): Params<ListQuery>,
 ) -> ApiResult<Json<Value>> {
+    if q.cursor.as_deref().is_some_and(|c| !valid_cursor(c)) {
+        return Err(ApiError::validation("Invalid cursor."));
+    }
     let limit = page_limit(q.limit);
     let items: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id', id, 'display_name', display_name, 'enabled', enabled,
@@ -93,23 +119,20 @@ pub(crate) async fn create(
 
 /// Validate and insert one app, audited as `app.create`. The caller has authorized `actor`.
 async fn create_app(k: &Kernel, actor: Actor, app: &NewApp) -> ApiResult<()> {
-    let checked = (if is_valid_id(&app.id) {
-        Ok(())
-    } else {
-        Err(ID_RULE.to_owned())
-    })
-    .and_then(|_| {
-        if is_valid_display_name(&app.display_name) {
-            Ok(())
-        } else {
-            Err(DISPLAY_NAME_RULE.to_owned())
-        }
-    })
-    .and_then(|_| check_visibility(&app.asset_visibility))
-    .and_then(|_| releases::headers::check_policy(&app.header_policy));
+    let checked = check_app_fields(
+        &app.id,
+        &app.display_name,
+        &app.asset_visibility,
+        Some(&app.header_policy),
+    );
     if let Err(m) = checked {
+        let audit_target = if is_valid_id(&app.id) {
+            app.id.as_str()
+        } else {
+            "invalid"
+        };
         let detail = json!({ "reason": "validation_failed" });
-        audit::refused_by(&k.db, actor, "app.create", ("app", &app.id), detail).await;
+        audit::refused_by(&k.db, actor, "app.create", ("app", audit_target), detail).await;
         return Err(ApiError::validation(m));
     }
     let mut tx = k.db.begin().await?;
@@ -169,6 +192,11 @@ pub(crate) async fn update(
 
 /// Validate and apply one patch, audited as `app.update`. The caller has authorized `actor`.
 async fn update_app(k: &Kernel, actor: Actor, app: &str, patch: &AppPatch) -> ApiResult<()> {
+    if !is_valid_id(app) {
+        let detail = json!({ "reason": "validation_failed" });
+        audit::refused_by(&k.db, actor, "app.update", ("app", "invalid"), detail).await;
+        return Err(ApiError::validation(ID_RULE));
+    }
     let mut checked = Ok(());
     if let Some(n) = &patch.display_name
         && !is_valid_display_name(n)
@@ -241,29 +269,55 @@ pub async fn ensure_app(
     asset_visibility: &str,
     header_policy: Option<Map<String, Value>>,
 ) -> ApiResult<&'static str> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM apps WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&k.db)
-        .await?;
-    if !exists {
-        let app = NewApp {
-            id: id.to_owned(),
-            display_name: display_name.to_owned(),
-            asset_visibility: asset_visibility.to_owned(),
-            enabled: default_enabled(),
-            store_threads: false,
-            header_policy: header_policy.unwrap_or_default(),
-        };
-        create_app(k, Actor::Cli, &app).await?;
-        return Ok("created");
+    if let Err(m) = check_app_fields(id, display_name, asset_visibility, header_policy.as_ref()) {
+        let audit_target = if is_valid_id(id) { id } else { "invalid" };
+        let detail = json!({ "reason": "validation_failed" });
+        audit::refused_by(&k.db, Actor::Cli, "app.ensure", ("app", audit_target), detail).await;
+        return Err(ApiError::validation(m));
     }
-    let patch = AppPatch {
-        display_name: Some(display_name.to_owned()),
-        enabled: None,
-        asset_visibility: Some(asset_visibility.to_owned()),
-        store_threads: None,
-        header_policy,
+    let has_policy = header_policy.is_some();
+    let policy_json = header_policy.map(Value::Object);
+    let mut tx = k.db.begin().await?;
+    let inserted: bool = sqlx::query_scalar(
+        "INSERT INTO apps (id, display_name, enabled, asset_visibility, header_policy, store_threads)
+         VALUES ($1, $2, true, $3, COALESCE($4, '{}'::jsonb), false)
+         ON CONFLICT (id) DO UPDATE
+            SET display_name = EXCLUDED.display_name,
+                asset_visibility = EXCLUDED.asset_visibility,
+                header_policy = COALESCE($4, apps.header_policy),
+                updated_at = now()
+         RETURNING (xmax = 0)",
+    )
+    .bind(id)
+    .bind(display_name.trim())
+    .bind(asset_visibility)
+    .bind(policy_json)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (action, detail) = if inserted {
+        (
+            "app.create",
+            json!({
+                "enabled": true,
+                "asset_visibility": asset_visibility,
+                "store_threads": false,
+            }),
+        )
+    } else {
+        let mut changed = vec!["display_name", "asset_visibility"];
+        if has_policy {
+            changed.push("header_policy");
+        }
+        (
+            "app.update",
+            json!({
+                "changed": changed,
+                "enabled": Value::Null,
+                "store_threads": Value::Null,
+            }),
+        )
     };
-    update_app(k, Actor::Cli, id, &patch).await?;
-    Ok("updated")
+    audit::record(&mut *tx, Actor::Cli.success(action, ("app", id), detail)).await?;
+    tx.commit().await?;
+    Ok(if inserted { "created" } else { "updated" })
 }
