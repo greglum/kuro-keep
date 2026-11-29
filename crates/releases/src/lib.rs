@@ -20,6 +20,7 @@ mod receive;
 mod reserve;
 mod retention;
 mod routing;
+mod stage;
 mod upload;
 
 use std::sync::Arc;
@@ -150,7 +151,7 @@ pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> 
 async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
     let dir = &kernel.config.staging_dir;
     let path = dir.clone();
-    let _lock = tokio::task::spawn_blocking(move || upload::lock_staging(&path, true))
+    let _lock = tokio::task::spawn_blocking(move || stage::lock_staging(&path, true))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
