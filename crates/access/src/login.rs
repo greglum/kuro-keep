@@ -10,7 +10,7 @@ use axum::{
 };
 use kernel::{
     ApiError, ApiResult, Code, Params,
-    audit::{self, Event},
+    audit::{self, Event, Outcome},
     config::OriginKind,
     context::{RequestCtx, SessionKind},
     sha256_hex,
@@ -250,29 +250,40 @@ async fn callback_inner(
     let display = claims.name.as_deref().or(claims.email.as_deref());
     let synced_groups = st.oidc.extract_groups(&claims);
     let mut tx = st.kernel.db.begin().await?;
+    let kind = SessionKind::from(ctx.origin.kind);
+    if let Some(app) = ctx.app_id() {
+        // Check and share-lock the app before inserting a principal so a disabled app never
+        // writes and rolls back a nonexistent principal UUID into the refusal audit log.
+        let enabled: Option<bool> = sqlx::query_scalar("SELECT enabled FROM apps WHERE id = $1 FOR SHARE")
+            .bind(app)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if enabled != Some(true) {
+            let existing_principal: Option<uuid::Uuid> =
+                sqlx::query_scalar("SELECT id FROM principals WHERE issuer = $1 AND subject = $2")
+                    .bind(st.oidc.issuer())
+                    .bind(&claims.sub)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            drop(tx);
+            let event = Event {
+                actor: existing_principal,
+                action: "auth.login",
+                target_kind: "app",
+                target_id: app,
+                outcome: Outcome::Refused,
+                request_id: Some(ctx.id),
+                detail: json!({ "reason": "app_disabled" }),
+            };
+            if let Err(e) = audit::record(&st.kernel.db, event).await {
+                tracing::warn!(error = %e, action = "auth.login", "audit write failed");
+            }
+            return Err(ctx.err(Code::Forbidden));
+        }
+    }
     let principal = upsert_login(&mut tx, config, st.oidc.issuer(), &claims.sub, display).await?;
     if let Some(groups) = synced_groups {
         sync_oidc_groups(&mut tx, principal, ctx.id, &groups).await?;
-    }
-    let kind = SessionKind::from(ctx.origin.kind);
-    if let Some(app) = ctx.app_id() {
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM apps WHERE id = $1 AND enabled)")
-            .bind(app)
-            .fetch_one(&mut *tx)
-            .await?;
-        if !exists {
-            drop(tx);
-            audit::refused(
-                &st.kernel.db,
-                principal,
-                ctx.id,
-                "auth.login",
-                ("app", app),
-                json!({ "reason": "app_disabled" }),
-            )
-            .await;
-            return Err(ctx.err(Code::Forbidden));
-        }
     }
     // Signing in again on this host replaces the session the browser presented.
     if let Some(old) = read_cookie(&headers, config.cookie_name(SESSION_COOKIE)) {
