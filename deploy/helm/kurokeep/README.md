@@ -43,9 +43,9 @@ include it in `ingress.tls` with a Secret containing a trusted wildcard certific
 an external ingress, route the same wildcard to the Kurokeep Service and forward the original
 Host header.
 
-Start from [preview-ingress.values.yaml](../preview-ingress.values.yaml) in the source repository.
-It is not packaged with the chart. `make helm-lint` renders it and checks the wildcard route, TLS
-host and Secret. Copy its `ingress` block into your values and replace the example hosts and Secret
+Start from the chart's [preview ingress example](examples/preview-ingress.values.yaml).
+`make helm-lint` renders it and checks that the wildcard route and TLS host match the configured
+preview origin and that the wildcard has a TLS Secret. Copy its `ingress` block into your values and replace the example hosts and Secret
 names. Keep every host you already serve, because Helm replaces lists. Then render your values from
 a checkout to check the rules and TLS hosts before upgrading:
 

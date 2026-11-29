@@ -33,7 +33,7 @@ such as `preview.example.test`, as the preview origin in the ConfigMap. Reserve
 `*.preview.example.test` for previews. Point its wildcard DNS record at the ingress controller,
 route the wildcard to the middleware Service with the original Host header, and configure a
 trusted wildcard certificate for it. Minted previews open on those subdomains. This kustomization
-includes no Ingress. The checked [Helm example](../helm/preview-ingress.values.yaml) shows the route
+includes no Ingress. The checked [Helm example](../helm/kurokeep/examples/preview-ingress.values.yaml) shows the route
 and TLS entries your external ingress needs.
 
 The kustomization sits in `deploy/` so its ConfigMap generator reads the same
