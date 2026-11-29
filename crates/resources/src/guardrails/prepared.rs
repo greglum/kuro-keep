@@ -1,0 +1,218 @@
+//! Pre-reservation input guardrail evaluation and deferred non-blocking hit recording.
+//!
+//! Ensures input policies run only after authorization and idempotency checks, re-checks
+//! idempotency keys on `guardrail_lock` races, and commits non-blocking hits only once a caller
+//! wins the unique paid reservation.
+
+use axum::response::Response;
+use kernel::{ApiError, ApiResult, Code};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{
+    engine::{EvalStage, MAX_EVAL_BYTES, PolicySpec, RuleHit},
+    runtime::{
+        HitContext, check_lock, evaluate_input_parts, evaluate_texts_in_memory, load_policies,
+        record_hits_and_enforce_locks, record_hits_and_enforce_locks_in,
+    },
+};
+use crate::{
+    accounting::{self, IdemKey},
+    model::{Message, ResponseFormat, ToolDefinition},
+    paid,
+    requests::{self, Ask},
+};
+
+/// Deferred non-blocking guardrail hits recorded only once an idempotent caller wins reservation.
+pub(crate) struct PendingInputHits {
+    policies: Vec<PolicySpec>,
+    hits: Vec<RuleHit>,
+}
+
+impl PendingInputHits {
+    pub(crate) async fn record(
+        self,
+        db: &PgPool,
+        request_id: Uuid,
+        app_id: &str,
+        principal_id: Uuid,
+        api_key_id: Option<Uuid>,
+    ) -> ApiResult<()> {
+        if self.hits.is_empty() {
+            return Ok(());
+        }
+        record_hits_and_enforce_locks(
+            db,
+            HitContext {
+                request_id,
+                app_id,
+                principal_id,
+                api_key_id,
+                stage: EvalStage::Input,
+            },
+            &self.policies,
+            &self.hits,
+        )
+        .await
+    }
+
+    /// Persist deferred hits inside an open reservation transaction so admission and hit/lock rows
+    /// commit or roll back together atomically.
+    pub(crate) async fn record_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        request_id: Uuid,
+        app_id: &str,
+        principal_id: Uuid,
+        api_key_id: Option<Uuid>,
+    ) -> ApiResult<()> {
+        if self.hits.is_empty() {
+            return Ok(());
+        }
+        record_hits_and_enforce_locks_in(
+            tx,
+            HitContext {
+                request_id,
+                app_id,
+                principal_id,
+                api_key_id,
+                stage: EvalStage::Input,
+            },
+            &self.policies,
+            &self.hits,
+        )
+        .await
+    }
+}
+
+/// Check an `Idempotency-Key` BEFORE guardrails and verify admission on replay before returning
+/// the duplicate response.
+pub(crate) async fn check_duplicate_admitted(
+    db: &PgPool,
+    ask: &Ask<'_>,
+    key: &IdemKey,
+    expected_hash: &str,
+) -> ApiResult<Option<Response>> {
+    let existing = {
+        let mut conn = db.acquire().await?;
+        accounting::lookup_duplicate(&mut conn, ask.app, ask.principal, key, expected_hash).await?
+    };
+    let Some((orig_id, billing_state)) = existing else {
+        return Ok(None);
+    };
+    requests::admit(db, ask).await?;
+    Ok(Some(
+        paid::duplicate(db, ask.ctx.id, orig_id, &billing_state).await,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_locked(
+    db: &PgPool,
+    request_id: Uuid,
+    app_id: &str,
+    principal_id: Uuid,
+    api_key_id: Option<Uuid>,
+    recheck: Option<(&Ask<'_>, &IdemKey, &str)>,
+    eval: impl FnOnce(&[PolicySpec]) -> (Vec<RuleHit>, Option<String>),
+) -> ApiResult<Result<PendingInputHits, Response>> {
+    match check_lock(db, principal_id, app_id).await {
+        Ok(()) => {}
+        Err(e) if e.code == Code::Forbidden && e.field.as_deref() == Some("guardrail_lock") => {
+            if let Some((ask, key, expected_hash)) = recheck
+                && let Some(dup) = check_duplicate_admitted(db, ask, key, expected_hash).await?
+            {
+                return Ok(Err(dup));
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    }
+    let policies = load_policies(db, Some(app_id), EvalStage::Input).await?;
+    if policies.is_empty() {
+        return Ok(Ok(PendingInputHits {
+            policies,
+            hits: Vec::new(),
+        }));
+    }
+    let (hits, blocked_msg) = eval(&policies);
+    let pending = PendingInputHits { policies, hits };
+    if let Some(reason) = blocked_msg {
+        pending
+            .record(db, request_id, app_id, principal_id, api_key_id)
+            .await?;
+        return Err(ApiError::validation(reason).field("guardrail"));
+    }
+    Ok(Ok(pending))
+}
+
+pub(crate) async fn prepare_or_recheck_texts(
+    db: &PgPool,
+    ask: &Ask<'_>,
+    idem: Option<(&IdemKey, &str)>,
+    texts: &mut [String],
+) -> ApiResult<Result<PendingInputHits, Response>> {
+    prepare_locked(
+        db,
+        ask.ctx.id,
+        ask.app,
+        ask.principal,
+        ask.api_key_id,
+        idem.map(|(k, h)| (ask, k, h)),
+        |policies| evaluate_texts_in_memory(policies, texts, MAX_EVAL_BYTES),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_input_with_format(
+    db: &PgPool,
+    request_id: Uuid,
+    app_id: &str,
+    principal_id: Uuid,
+    api_key_id: Option<Uuid>,
+    system: &mut Option<String>,
+    messages: &mut [Message],
+    tools: &mut [ToolDefinition],
+    response_format: Option<&mut ResponseFormat>,
+) -> ApiResult<PendingInputHits> {
+    match prepare_locked(
+        db,
+        request_id,
+        app_id,
+        principal_id,
+        api_key_id,
+        None,
+        |policies| evaluate_input_parts(policies, system, messages, tools, response_format, MAX_EVAL_BYTES),
+    )
+    .await?
+    {
+        Ok(pending) => Ok(pending),
+        Err(unexpected_dup) => {
+            let _ = unexpected_dup;
+            Err(ApiError::new(Code::Unavailable))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_or_recheck_parts(
+    db: &PgPool,
+    ask: &Ask<'_>,
+    idem: Option<(&IdemKey, &str)>,
+    system: &mut Option<String>,
+    messages: &mut [Message],
+    tools: &mut [ToolDefinition],
+    response_format: Option<&mut ResponseFormat>,
+) -> ApiResult<Result<PendingInputHits, Response>> {
+    prepare_locked(
+        db,
+        ask.ctx.id,
+        ask.app,
+        ask.principal,
+        ask.api_key_id,
+        idem.map(|(k, h)| (ask, k, h)),
+        |policies| evaluate_input_parts(policies, system, messages, tools, response_format, MAX_EVAL_BYTES),
+    )
+    .await
+}

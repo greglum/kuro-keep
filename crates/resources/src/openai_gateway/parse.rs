@@ -220,6 +220,41 @@ impl ParsedChat {
             self.response_format.as_ref(),
         )
     }
+
+    pub(super) fn total_chars(&self, max_chars: usize) -> ApiResult<usize> {
+        let tool_chars =
+            crate::model::tools::validate_tools(&self.tools, self.tool_choice.as_ref(), max_chars)?;
+        let format_chars = match &self.response_format {
+            Some(ResponseFormat::JsonSchema(rs)) => {
+                rs.name.chars().count()
+                    + rs.description.as_ref().map_or(0, |d| d.chars().count())
+                    + rs.schema.to_string().chars().count()
+            }
+            _ => 0,
+        };
+        Ok(messages_total_chars(&self.messages, self.system.as_deref()) + tool_chars + format_chars)
+    }
+}
+
+fn messages_total_chars(messages: &[Message], system: Option<&str>) -> usize {
+    messages
+        .iter()
+        .map(|m| {
+            m.content.chars().count()
+                + m.tool_call_id.as_ref().map_or(0, |s| s.chars().count())
+                + m.tool_name.as_ref().map_or(0, |s| s.chars().count())
+                + m.tool_calls
+                    .iter()
+                    .map(|tc| {
+                        tc.id.chars().count()
+                            + tc.name.chars().count()
+                            + tc.arguments.chars().count()
+                            + tc.thought_signature.as_ref().map_or(0, |s| s.chars().count())
+                    })
+                    .sum::<usize>()
+        })
+        .sum::<usize>()
+        + system.as_ref().map_or(0, |s| s.chars().count())
 }
 
 /// Parse optional `x-kurogate-prompt: <id>[@<version>]` gateway header.
@@ -402,26 +437,7 @@ pub(super) async fn parse_and_prepare(
         .field("messages"));
     }
     let system = (!sys_parts.is_empty()).then(|| sys_parts.join("\n\n"));
-    let msg_chars: usize = messages
-        .iter()
-        .map(|m| {
-            m.content.chars().count()
-                + m.tool_call_id.as_ref().map_or(0, |s| s.chars().count())
-                + m.tool_name.as_ref().map_or(0, |s| s.chars().count())
-                + m.tool_calls
-                    .iter()
-                    .map(|tc| {
-                        tc.id.chars().count()
-                            + tc.name.chars().count()
-                            + tc.arguments.chars().count()
-                            + tc.thought_signature.as_ref().map_or(0, |s| s.chars().count())
-                    })
-                    .sum::<usize>()
-        })
-        .sum::<usize>()
-        + system.as_ref().map_or(0, |s| s.chars().count())
-        + tool_chars
-        + format_chars;
+    let msg_chars = messages_total_chars(&messages, system.as_deref()) + tool_chars + format_chars;
     if msg_chars > limits.model_max_input_chars {
         return Err(ApiError::validation(format!(
             "Keep message and schema text within {} characters total.",

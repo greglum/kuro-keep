@@ -186,25 +186,55 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
             )));
     }
     let raw_input_hash = input_hash(&parsed)?;
-    // Authorize before evaluating guardrails so an unauthorized caller cannot probe policies
-    // or accumulate hits/lockouts against an app; paid::admit re-checks inside the reservation tx.
-    kernel::authz::authorize(
-        &mut *state.kernel.db.acquire().await?,
-        ask.principal,
-        ask.app,
+    let key = paid::key(state, headers)?;
+    // Authorize and check existing idempotency keys BEFORE evaluating guardrails so an
+    // unauthorized caller cannot probe policies and retries never accumulate false hits or locks;
+    // paid::admit_with_key re-checks inside the reservation tx.
+    let snap = {
+        let mut auth_conn = state.kernel.db.acquire().await?;
+        kernel::authz::authorize(
+            &mut auth_conn,
+            ask.principal,
+            ask.app,
+            ask.resource,
+            Operation::ModelEmbed,
+        )
+        .await?
+    };
+    let expected_hash = crate::accounting::request_hash(
+        &key,
+        Operation::ModelEmbed.as_str(),
+        &raw_input_hash,
         ask.resource,
-        Operation::ModelEmbed,
-    )
-    .await?;
-    crate::guardrails::runtime::evaluate_input_texts(
+        snap.resource_revision,
+    );
+    if let Some(dup) =
+        crate::guardrails::prepared::check_duplicate_admitted(&state.kernel.db, ask, &key, &expected_hash)
+            .await?
+    {
+        return Ok(dup);
+    }
+    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts(
         &state.kernel.db,
-        ask.ctx.id,
-        ask.app,
-        ask.principal,
-        ask.api_key_id,
+        ask,
+        Some((&key, &expected_hash)),
         &mut parsed.inputs,
     )
-    .await?;
+    .await?
+    {
+        Ok(p) => p,
+        Err(dup) => return Ok(dup),
+    };
+    let post_chars: usize = parsed.inputs.iter().map(|s| s.chars().count()).sum();
+    if post_chars > limits.model_max_input_chars {
+        return Err(ApiError::validation("too many inputs or too much input")
+            .field("/inputs")
+            .fix(format!(
+                "Send 1 to {} inputs within {} characters in all.",
+                kernel::config::MODEL_MAX_ITEMS,
+                limits.model_max_input_chars
+            )));
+    }
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelEmbed,
@@ -213,12 +243,11 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         max_tokens: 0,
         idempotency_scope: None,
         failover_from: None,
+        pending_hits: Some(&pending_hits),
     };
     let dims = parsed.dimensions;
-    let (paid, _) = paid::admit(state, ask, headers, spec, |m, _| {
-        capabilities::check_embed(m, dims)
-    })
-    .await?;
+    let (paid, _) =
+        paid::admit_with_key(state, ask, &key, spec, |m, _| capabilities::check_embed(m, dims)).await?;
     let ticket = match paid.ticket(&state.kernel.db, ask.ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return Ok(*duplicate),

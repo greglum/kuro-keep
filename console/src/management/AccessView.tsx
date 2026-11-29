@@ -148,7 +148,7 @@ function People() {
                           <a class="button button-small" href={href('access', 'grant', p.id)}>
                             Grant access<span class="visually-hidden"> to {who}</span>
                           </a>
-                          <CopyButton text={p.id} label="Copy ID" />
+                          <CopyButton text={p.id} label="Copy ID" detail={who} />
                           <InlineConfirm
                             label={
                               <>

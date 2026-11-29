@@ -301,12 +301,10 @@ async fn read_resource(state: &State, key: &ApiKeyAuth, params: &Value) -> Resul
     };
     let parts: Vec<&str> = path.split('/').collect();
 
-    let mut conn = state
-        .kernel
-        .db
-        .acquire()
-        .await
-        .map_err(|e| RpcErr::internal(format!("database error: {e}")))?;
+    let mut conn = state.kernel.db.acquire().await.map_err(|e| {
+        tracing::warn!(error = %e, "MCP database acquire failed");
+        RpcErr::internal("Database temporarily unavailable.")
+    })?;
     let rows = granted_resources(&mut conn, &key.app_id, key.principal.id)
         .await
         .map_err(api_to_rpc)?;

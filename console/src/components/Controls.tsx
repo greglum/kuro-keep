@@ -29,12 +29,16 @@ export function CopyButton({
       <button
         type="button"
         class={`button${small ? ' button-small' : ''}`}
-        onClick={() =>
+        onClick={() => {
+          if (!navigator.clipboard?.writeText) {
+            setState('failed');
+            return;
+          }
           navigator.clipboard.writeText(text).then(
             () => setState('copied'),
             () => setState('failed'),
-          )
-        }
+          );
+        }}
       >
         {state === 'copied' ? 'Copied' : label}
         {detail && <span class="visually-hidden"> {detail}</span>}

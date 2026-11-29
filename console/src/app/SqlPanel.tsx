@@ -111,6 +111,11 @@ export function SqlParamFields({
   );
 }
 
+export function formatCell(cell: unknown): string {
+  if (cell == null) return '';
+  return typeof cell === 'object' ? JSON.stringify(cell) : String(cell);
+}
+
 export function SqlTable({ result, caption }: { result: SqlResult; caption: string }) {
   if (result.rows.length === 0)
     return (
@@ -129,8 +134,8 @@ export function SqlTable({ result, caption }: { result: SqlResult; caption: stri
           <caption class="visually-hidden">{caption}</caption>
           <thead>
             <tr>
-              {result.columns.map((c) => (
-                <th scope="col" key={c}>
+              {result.columns.map((c, i) => (
+                <th scope="col" key={`${i}:${c}`}>
                   {c}
                 </th>
               ))}
@@ -140,7 +145,7 @@ export function SqlTable({ result, caption }: { result: SqlResult; caption: stri
             {result.rows.map((row, i) => (
               <tr key={i}>
                 {row.map((cell, j) => (
-                  <td key={j}>{cell == null ? <span class="dim">null</span> : String(cell)}</td>
+                  <td key={j}>{cell == null ? <span class="dim">null</span> : formatCell(cell)}</td>
                 ))}
               </tr>
             ))}
@@ -155,9 +160,17 @@ export function SqlTable({ result, caption }: { result: SqlResult; caption: stri
 export function SqlPanel({ resources }: { resources: AppResource[] }) {
   const choices = sqlChoices(resources);
   const [choice, setChoice] = useState<SqlChoice | null>(choices[0] ?? null);
+  const activeChoice = choice
+    ? (choices.find((c) => choiceKey(c) === choiceKey(choice)) ?? choices[0] ?? null)
+    : (choices[0] ?? null);
   const [problem, setProblem] = useState('');
-  const [state, run] = useAction((c: SqlChoice, params: Record<string, ParamValue>) => runSql(c.resource, c.op.name, params));
-  if (!choice)
+  const [state, run] = useAction((c: SqlChoice, params: Record<string, ParamValue>) =>
+    runSql(c.resource, c.op.name, params).then((r) => ({
+      ...r,
+      data: { result: r.data, opName: c.op.name },
+    })),
+  );
+  if (!activeChoice)
     return (
       <Empty>
         <p>No SQL operations are granted to you through this app.</p>
@@ -171,16 +184,16 @@ export function SqlPanel({ resources }: { resources: AppResource[] }) {
         class="form"
         onSubmit={(e) => {
           e.preventDefault();
-          const r = readParams(new FormData(e.currentTarget), choice.op.params, 'p-');
+          const r = readParams(new FormData(e.currentTarget), activeChoice.op.params, 'p-');
           if ('error' in r) {
             setProblem(r.error);
             return;
           }
           setProblem('');
-          void run(choice, r.params);
+          void run(activeChoice, r.params);
         }}
       >
-        <SqlChoiceFields choices={choices} value={choice} onChange={setChoice} prefix="p-" idBase="sql" />
+        <SqlChoiceFields choices={choices} value={activeChoice} onChange={setChoice} prefix="p-" idBase="sql" />
         {problem && (
           <p class="field-error" role="alert">
             {problem}
@@ -193,8 +206,10 @@ export function SqlPanel({ resources }: { resources: AppResource[] }) {
       <ActionStatus
         state={state}
         pending="Running"
-        announce={(r) => `${r.rows.length} ${r.rows.length === 1 ? 'row' : 'rows'}${r.truncated ? ', more not shown' : ''}`}
-        success={(r) => <SqlTable result={r} caption={`Result of ${choice.op.name}`} />}
+        announce={({ result }) =>
+          `${result.rows.length} ${result.rows.length === 1 ? 'row' : 'rows'}${result.truncated ? ', more not shown' : ''}`
+        }
+        success={({ result, opName }) => <SqlTable result={result} caption={`Result of ${opName}`} />}
       />
     </>
   );

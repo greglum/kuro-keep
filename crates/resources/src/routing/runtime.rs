@@ -14,6 +14,7 @@ use super::{RouteStrategy, RouteTarget};
 #[derive(Debug, Clone)]
 pub struct CandidatePlan {
     pub route_id: Option<String>,
+    pub primary_revision: Option<i32>,
     pub targets: Vec<String>,
 }
 
@@ -72,6 +73,7 @@ pub(crate) async fn resolve_authorized_candidates(
     };
 
     let mut authorized = Vec::with_capacity(raw_targets.len());
+    let mut primary_revision = None;
     {
         let mut conn = db.acquire().await?;
         for t in raw_targets {
@@ -84,7 +86,12 @@ pub(crate) async fn resolve_authorized_candidates(
             )
             .await
             {
-                Ok(_) => authorized.push(t),
+                Ok(snap) => {
+                    if route_id.is_none() && primary_revision.is_none() {
+                        primary_revision = Some(snap.resource_revision);
+                    }
+                    authorized.push(t);
+                }
                 Err(e) if e.code == Code::Forbidden => {}
                 Err(e) => return Err(e),
             }
@@ -93,6 +100,7 @@ pub(crate) async fn resolve_authorized_candidates(
     if authorized.is_empty() {
         return Ok(CandidatePlan {
             route_id,
+            primary_revision: None,
             targets: Vec::new(),
         });
     }
@@ -104,6 +112,7 @@ pub(crate) async fn resolve_authorized_candidates(
 
     Ok(CandidatePlan {
         route_id,
+        primary_revision,
         targets: ordered,
     })
 }

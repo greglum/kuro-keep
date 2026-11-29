@@ -28,7 +28,8 @@ use crate::{
     guardrails::{
         engine::{EvalStage, PolicySpec},
         output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
-        runtime::{evaluate_input_with_format, load_policies},
+        prepared::{PendingInputHits, check_duplicate_admitted, prepare_or_recheck_parts},
+        runtime::load_policies,
     },
     model::StreamMsg,
     paid::{self, Spec},
@@ -50,56 +51,66 @@ enum DispatchOutcome {
     Duplicate(Response),
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TargetParams<'a> {
+    ctx: &'a RequestCtx,
+    key: &'a ApiKeyAuth,
+    headers: &'a HeaderMap,
+    parsed: &'a ParsedChat,
+    raw_input_hash: &'a str,
+    target_model: &'a str,
+    route_scope: Option<&'a str>,
+    failover_from: Option<Uuid>,
+    idem_key: Option<&'a crate::accounting::IdemKey>,
+}
+
 async fn try_target(
     state: &State,
-    ctx: &RequestCtx,
-    key: &ApiKeyAuth,
-    headers: &HeaderMap,
-    parsed: &ParsedChat,
-    raw_input_hash: &str,
-    target_model: &str,
-    route_scope: Option<&str>,
-    failover_from: Option<Uuid>,
+    p: TargetParams<'_>,
+    pending_hits: &mut Option<PendingInputHits>,
 ) -> DispatchOutcome {
     let ask = Ask {
-        ctx,
-        app: &key.app_id,
-        principal: key.principal.id,
-        resource: target_model,
+        ctx: p.ctx,
+        app: &p.key.app_id,
+        principal: p.key.principal.id,
+        resource: p.target_model,
         op: Operation::ModelGenerate,
-        api_key_id: Some(key.id),
-        key_monthly_budget_micros: key.monthly_budget_micros,
-        key_tpm_limit: key.tpm_limit,
+        api_key_id: Some(p.key.id),
+        key_monthly_budget_micros: p.key.monthly_budget_micros,
+        key_tpm_limit: p.key.tpm_limit,
     };
     let spec = Spec {
-        resource: target_model,
+        resource: p.target_model,
         op: Operation::ModelGenerate,
-        input_hash: raw_input_hash.to_owned(),
-        input_tokens: parsed.estimated_input_tokens(),
-        max_tokens: parsed.max_tokens,
-        idempotency_scope: route_scope,
-        failover_from,
+        input_hash: p.raw_input_hash.to_owned(),
+        input_tokens: p.parsed.estimated_input_tokens(),
+        max_tokens: p.parsed.max_tokens,
+        idempotency_scope: p.route_scope,
+        failover_from: p.failover_from,
+        pending_hits: pending_hits.as_ref(),
     };
-    let max_tokens = parsed.max_tokens;
+    let max_tokens = p.parsed.max_tokens;
     let check = |m: &crate::config::ModelConfig, shape: capabilities::Shape| {
         shape.check_tools(
-            &parsed.messages,
-            &parsed.tools,
-            parsed.tool_choice.as_ref(),
-            parsed.parallel_tool_calls,
-            parsed.has_tool_history(),
+            &p.parsed.messages,
+            &p.parsed.tools,
+            p.parsed.tool_choice.as_ref(),
+            p.parsed.parallel_tool_calls,
+            p.parsed.has_tool_history(),
         )?;
-        capabilities::checks::check_response_format(shape, parsed.response_format.as_ref())?;
+        capabilities::checks::check_response_format(shape, p.parsed.response_format.as_ref())?;
         capabilities::check_generate(m, shape, None, max_tokens)
     };
-    let (paid, admitted) = match paid::admit_with_optional_key(state, &ask, headers, spec, check).await {
+    let admit_res = match p.idem_key {
+        Some(k) => paid::admit_with_key(state, &ask, k, spec, check).await,
+        None => paid::admit_with_optional_key(state, &ask, p.headers, spec, check).await,
+    };
+    let (paid, admitted) = match admit_res {
         Ok(v) => v,
         Err(e) => {
             // Capability mismatches fail before any reservation or upstream dispatch; on a route
             // alias, fall through to the next authorized target that supports the requested options.
             let retryable = matches!(e.code, Code::Unavailable | Code::Overloaded)
-                || (route_scope.is_some() && e.code == Code::UnsupportedCapability);
+                || (p.route_scope.is_some() && e.code == Code::UnsupportedCapability);
             let resp = openai_error(requests::refused(&state.kernel.db, &ask, e).await);
             return if retryable {
                 DispatchOutcome::Retry {
@@ -111,28 +122,31 @@ async fn try_target(
             };
         }
     };
-    let ticket = match paid.ticket(&state.kernel.db, ctx.id).await {
+    let ticket = match paid.ticket(&state.kernel.db, p.ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return DispatchOutcome::Duplicate(*duplicate),
     };
+    // Hits were committed atomically in the reservation tx above; clear before spawning so a
+    // post-ticket no-charge retry onto a fallback target does not double-record them.
+    *pending_hits = None;
     let req_id = ticket.request_id;
     let (_, mut rx) = generate::spawn_model_stream(
         state,
         ticket,
         &admitted.config,
-        target_model,
-        parsed.system.clone(),
-        parsed.messages.clone(),
-        parsed.max_tokens,
+        p.target_model,
+        p.parsed.system.clone(),
+        p.parsed.messages.clone(),
+        p.parsed.max_tokens,
         None,
         crate::model::tools::ToolParams {
-            tools: parsed.tools.clone(),
-            tool_choice: parsed.tool_choice.clone(),
-            parallel_tool_calls: parsed.parallel_tool_calls,
-            response_format: parsed.response_format.clone(),
+            tools: p.parsed.tools.clone(),
+            tool_choice: p.parsed.tool_choice.clone(),
+            parallel_tool_calls: p.parsed.parallel_tool_calls,
+            response_format: p.parsed.response_format.clone(),
         },
         json!({}),
-        if parsed.stream { generate::BUFFER } else { 64 },
+        if p.parsed.stream { generate::BUFFER } else { 64 },
     );
 
     let mut pending = VecDeque::new();
@@ -173,6 +187,16 @@ pub async fn chat_completions(
             Code::Forbidden,
             "This API key lacks the model.generate scope.",
         ));
+    }
+    // Check app membership before parsing prompts so unauthorized principals cannot probe prompts
+    // by referencing `x-kurogate-prompt` or `kurogate.prompt_id`.
+    match state.kernel.db.acquire().await {
+        Ok(mut conn) => match kernel::authz::has_app_access(&mut conn, key.principal.id, &key.app_id).await {
+            Ok(true) => {}
+            Ok(false) => return openai_error(ApiError::new(Code::Forbidden)),
+            Err(e) => return openai_error(e),
+        },
+        Err(e) => return openai_error(ApiError::from(e)),
     }
     let mut parsed = match parse_and_prepare(&state, &key.app_id, &headers, &body).await {
         Ok(p) => p,
@@ -238,63 +262,50 @@ pub async fn chat_completions(
         return openai_error(requests::refused(&state.kernel.db, &ask, ApiError::new(Code::Forbidden)).await);
     }
 
+    let ask = Ask {
+        ctx: &ctx,
+        app: &key.app_id,
+        principal: key.principal.id,
+        resource: &plan.targets[0],
+        op: Operation::ModelGenerate,
+        api_key_id: Some(key.id),
+        key_monthly_budget_micros: key.monthly_budget_micros,
+        key_tpm_limit: key.tpm_limit,
+    };
     let route_scope = plan.route_id.as_deref().map(|r| format!("route:{r}"));
-    if let Some(scope) = route_scope.as_deref()
-        && headers.contains_key("idempotency-key")
-    {
-        let ask = Ask {
-            ctx: &ctx,
-            app: &key.app_id,
-            principal: key.principal.id,
-            resource: &plan.targets[0],
-            op: Operation::ModelGenerate,
-            api_key_id: Some(key.id),
-            key_monthly_budget_micros: key.monthly_budget_micros,
-            key_tpm_limit: key.tpm_limit,
-        };
-        let idem_key = match paid::key(&state, &headers) {
-            Ok(k) => k,
+    let (dup_scope, dup_rev) = match route_scope.as_deref() {
+        Some(scope) => (scope, 0),
+        None => (plan.targets[0].as_str(), plan.primary_revision.unwrap_or(0)),
+    };
+    let idem_key = if headers.contains_key("idempotency-key") {
+        match paid::key(&state, &headers) {
+            Ok(k) => Some(k),
             Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
-        };
-        let expected_hash = crate::accounting::request_hash(
-            &idem_key,
+        }
+    } else {
+        None
+    };
+    let expected_hash = idem_key.as_ref().map(|k| {
+        crate::accounting::request_hash(
+            k,
             Operation::ModelGenerate.as_str(),
             &raw_input_hash,
-            scope,
-            0,
-        );
-        let lookup = {
-            let mut conn = match state.kernel.db.acquire().await {
-                Ok(c) => c,
-                Err(e) => return openai_error(ApiError::from(e)),
-            };
-            crate::accounting::lookup_duplicate(
-                &mut conn,
-                &key.app_id,
-                key.principal.id,
-                &idem_key,
-                &expected_hash,
-            )
-            .await
-        };
-        match lookup {
-            Ok(Some((orig_id, billing_state))) => {
-                if let Err(e) = requests::admit(&state.kernel.db, &ask).await {
-                    return openai_error(e);
-                }
-                return paid::duplicate(&state.kernel.db, ctx.id, orig_id, &billing_state).await;
-            }
+            dup_scope,
+            dup_rev,
+        )
+    });
+    if let (Some(k), Some(eh)) = (&idem_key, expected_hash.as_deref()) {
+        match check_duplicate_admitted(&state.kernel.db, &ask, k, eh).await {
+            Ok(Some(dup)) => return dup,
             Ok(None) => {}
             Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
         }
     }
 
-    if let Err(e) = evaluate_input_with_format(
+    let mut pending_hits = match prepare_or_recheck_parts(
         &state.kernel.db,
-        ctx.id,
-        &key.app_id,
-        key.principal.id,
-        Some(key.id),
+        &ask,
+        idem_key.as_ref().zip(expected_hash.as_deref()),
         &mut parsed.system,
         &mut parsed.messages,
         &mut parsed.tools,
@@ -302,17 +313,28 @@ pub async fn chat_completions(
     )
     .await
     {
-        let ask = Ask {
-            ctx: &ctx,
-            app: &key.app_id,
-            principal: key.principal.id,
-            resource: &plan.targets[0],
-            op: Operation::ModelGenerate,
-            api_key_id: Some(key.id),
-            key_monthly_budget_micros: key.monthly_budget_micros,
-            key_tpm_limit: key.tpm_limit,
-        };
-        return openai_error(requests::refused(&state.kernel.db, &ask, e).await);
+        Ok(Ok(p)) => Some(p),
+        Ok(Err(dup)) => return dup,
+        Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+    };
+    let limits = &state.kernel.config.limits;
+    match parsed.total_chars(limits.model_max_input_chars) {
+        Ok(chars) if chars <= limits.model_max_input_chars => {}
+        Ok(_) => {
+            return openai_error(
+                requests::refused(
+                    &state.kernel.db,
+                    &ask,
+                    ApiError::validation(format!(
+                        "Keep message and schema text within {} characters total.",
+                        limits.model_max_input_chars
+                    ))
+                    .field("messages"),
+                )
+                .await,
+            );
+        }
+        Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
     }
 
     let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
@@ -334,14 +356,18 @@ pub async fn chat_completions(
         };
         match try_target(
             &state,
-            &attempt_ctx,
-            &key,
-            &headers,
-            &parsed,
-            &raw_input_hash,
-            target_model,
-            route_scope.as_deref(),
-            failover_from,
+            TargetParams {
+                ctx: &attempt_ctx,
+                key: &key,
+                headers: &headers,
+                parsed: &parsed,
+                raw_input_hash: &raw_input_hash,
+                target_model,
+                route_scope: route_scope.as_deref(),
+                failover_from,
+                idem_key: idem_key.as_ref(),
+            },
+            &mut pending_hits,
         )
         .await
         {

@@ -10,7 +10,9 @@ export function useStream() {
     ctrlRef.current?.abort();
     const c = new AbortController();
     ctrlRef.current = c;
-    return streamGenerate(resource, body, c.signal, setS);
+    return streamGenerate(resource, body, c.signal, (next) => {
+      if (ctrlRef.current === c) setS(next);
+    });
   }, []);
   const cancel = useCallback(() => ctrlRef.current?.abort(), []);
   return { s, start, cancel };

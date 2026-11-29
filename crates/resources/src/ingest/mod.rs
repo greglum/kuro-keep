@@ -2,6 +2,9 @@
 
 pub mod delete;
 pub mod guard;
+#[cfg(test)]
+#[path = "invalid_usage_tests.rs"]
+mod invalid_usage_tests;
 pub mod store;
 pub mod writer;
 
@@ -274,6 +277,7 @@ async fn upsert_inner(
         max_tokens: 0,
         idempotency_scope: None,
         failover_from: None,
+        pending_hits: None,
     };
     let existing_ref = existing.as_ref();
     let (paid, _) = paid::admit_with_optional_key(state, &ask, headers, spec, |m, _| {
@@ -396,27 +400,55 @@ async fn own_ingest(
         _ = state.shutdown.cancelled() => Err((false, "shutdown")),
     };
 
+    settle_embed_outcome(
+        db,
+        request_id,
+        bound,
+        ticket.model.pricing,
+        chunks.len(),
+        spec.dimensions as usize,
+        result,
+    )
+    .await?;
+    match store::commit_job(state, actor, ctx_id, request_id, false).await {
+        Ok(resp) => Ok(resp),
+        Err(e) => {
+            requests::finish(db, request_id, e.code.as_str()).await;
+            Err(e)
+        }
+    }
+}
+
+pub(super) async fn settle_embed_outcome(
+    db: &sqlx::PgPool,
+    request_id: Uuid,
+    bound: (i64, i64),
+    pricing: Option<crate::config::Pricing>,
+    chunks_len: usize,
+    expected_dims: usize,
+    result: Result<crate::model::EmbedResult, (bool, &'static str)>,
+) -> ApiResult<()> {
     match result {
         Ok(embedded) => {
+            if embedded.input_tokens < 0 {
+                return Err(store::fail_invalid_usage(db, request_id, bound, pricing).await?);
+            }
             let terminal = Terminal::Settled {
                 input: embedded.input_tokens,
                 output: 0,
-                cost: ticket
-                    .model
-                    .pricing
-                    .map(|p| cost_micros(&p, embedded.input_tokens, 0)),
+                cost: pricing.map(|p| cost_micros(&p, embedded.input_tokens, 0)),
             };
             let mut usage = terminal.usage();
             if let Some(n) = embedded.native.to_json() {
                 usage["native"] = n;
             }
-            let valid = embedded.vectors.len() == chunks.len()
+            let valid = embedded.vectors.len() == chunks_len
                 && embedded
                     .vectors
                     .iter()
-                    .all(|v| v.len() == spec.dimensions as usize && v.iter().all(|x| x.is_finite()));
+                    .all(|v| v.len() == expected_dims && v.iter().all(|x| x.is_finite()));
             if !valid {
-                let _ = store::settle_and_record_embed(
+                store::settle_and_record_embed(
                     db,
                     request_id,
                     terminal,
@@ -427,7 +459,7 @@ async fn own_ingest(
                         "Embedding provider returned invalid vector shape.",
                     )),
                 )
-                .await;
+                .await?;
                 requests::finish(db, request_id, Code::UpstreamFailed.as_str()).await;
                 return Err(ApiError::new(Code::UpstreamFailed));
             }
@@ -442,22 +474,15 @@ async fn own_ingest(
             .await
             {
                 tracing::error!(request_id = %request_id, "failed atomic embed settlement");
-                requests::finish(db, request_id, e.code.as_str()).await;
                 return Err(e);
             }
-            match store::commit_job(state, actor, ctx_id, request_id, false).await {
-                Ok(resp) => Ok(resp),
-                Err(e) => {
-                    requests::finish(db, request_id, e.code.as_str()).await;
-                    Err(e)
-                }
-            }
+            Ok(())
         }
         Err((no_charge, reason)) => {
             let terminal = if no_charge {
                 Terminal::NoCharge
             } else {
-                Terminal::unresolved(reason, None, bound, ticket.model.pricing)
+                Terminal::unresolved(reason, None, bound, pricing)
             };
             let failure = if no_charge {
                 (
@@ -470,7 +495,7 @@ async fn own_ingest(
                     "Embedding provider failed after dispatch; check Operations ledger before retrying.",
                 )
             };
-            let _ = store::settle_and_record_embed(db, request_id, terminal, None, None, Some(failure)).await;
+            store::settle_and_record_embed(db, request_id, terminal, None, None, Some(failure)).await?;
             requests::finish(db, request_id, Code::UpstreamFailed.as_str()).await;
             Err(ApiError::new(Code::UpstreamFailed))
         }

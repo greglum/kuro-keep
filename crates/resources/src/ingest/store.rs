@@ -187,6 +187,29 @@ pub async fn mark_dispatch_failed(db: &PgPool, request_id: Uuid, code: Code) {
     .await;
 }
 
+pub async fn fail_invalid_usage(
+    db: &PgPool,
+    request_id: Uuid,
+    bound: (i64, i64),
+    pricing: Option<crate::config::Pricing>,
+) -> ApiResult<ApiError> {
+    let terminal = Terminal::unresolved("invalid_usage", None, bound, pricing);
+    settle_and_record_embed(
+        db,
+        request_id,
+        terminal,
+        None,
+        None,
+        Some((
+            "upstream_failed",
+            "Embedding provider returned negative input_tokens usage.",
+        )),
+    )
+    .await?;
+    requests::finish(db, request_id, Code::UpstreamFailed.as_str()).await;
+    Ok(ApiError::new(Code::UpstreamFailed))
+}
+
 fn job_response(j: &JobRow, duplicate: bool, resumed: bool) -> Response {
     let mut body = json!({
         "request_id": j.request_id,

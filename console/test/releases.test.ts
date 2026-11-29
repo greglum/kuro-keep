@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { activeOf, appPresence, isRollback, readyRelease } from '../src/management/releaseStatus.ts';
+import { activeOf, appPresence, isLiveRelease, isRollback, readyRelease } from '../src/management/releaseStatus.ts';
 
 const rel = (release: string, created_at: number, state = 'validated') => ({ upload_id: `u-${release}`, release, state, created_at }) as never;
 const list = (active: string | null, ...items: never[]) => ({ items, active_release: active, release_version: 3 });
@@ -42,4 +42,13 @@ test('appPresence loads releases only for an app known to exist', () => {
   assert.deepEqual(appPresence(operator, 'shop', { status: 'error' } as never), { known: false, missing: false });
   assert.deepEqual(appPresence(publisher, 'shop', ok(null)), { known: true, missing: false });
   assert.deepEqual(appPresence(publisher, 'other', ok(null)), { known: false, missing: true }, 'a publisher never loads an app not theirs');
+});
+
+test('isLiveRelease requires a non-null validated release matching active_release', () => {
+  assert.equal(isLiveRelease({ release: null, state: 'validated' }, null), false);
+  assert.equal(isLiveRelease({ release: '2.0', state: 'rejected' }, '2.0'), false);
+  assert.equal(isLiveRelease({ release: '2.0', state: 'retired' }, '2.0'), false);
+  assert.equal(isLiveRelease({ release: '2.0', state: 'staged' }, '2.0'), false);
+  assert.equal(isLiveRelease({ release: '2.0', state: 'validated' }, '1.0'), false);
+  assert.equal(isLiveRelease({ release: '2.0', state: 'validated' }, '2.0'), true);
 });

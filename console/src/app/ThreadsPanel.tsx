@@ -9,7 +9,7 @@ import { useAction, useLoad } from '../lib/hooks.ts';
 import { idleStream, streamThreadTurn, type StreamState } from '../lib/stream.ts';
 import type { AppResource, ThreadDetail, ThreadMessage, ThreadSummary } from '../lib/types.ts';
 import { InlineConfirm, SubmitButton, submitOnModEnter, Time } from '../components/Controls.tsx';
-import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, Loading, Show } from '../components/State.tsx';
 import { MaxTokens, modelChoices, ModelSelect } from './GeneratePanel.tsx';
 import { StreamView } from './StreamView.tsx';
 
@@ -265,7 +265,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
         <div class="card-form stack">
           <Show load={detailLoad} label="Loading thread" retry={reloadDetail}>
             {(detail) => {
-              if (!detail || detail.id !== selectedId) return <p class="state">Loading thread...</p>;
+              if (!detail || detail.id !== selectedId) return <Loading label="Loading thread" />;
               const visible = branchMessages(detail.messages, branchParentId);
               return (
                 <div class="stack">

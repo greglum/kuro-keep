@@ -301,15 +301,25 @@ pub async fn embeddings(
             return openai_error(requests::refused(&state.kernel.db, &ask, ApiError::internal(e)).await);
         }
     };
-    // Authorize before evaluating guardrails so an unauthorized caller cannot probe policies
-    // or accumulate hits/lockouts; paid::admit_with_optional_key re-checks inside its reservation tx.
+    let raw_input_hash = sha256_hex(input_bytes);
+    let idem_key = if headers.contains_key("idempotency-key") {
+        match paid::key(&state, &headers) {
+            Ok(k) => Some(k),
+            Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+        }
+    } else {
+        None
+    };
+    // Authorize and check existing idempotency keys BEFORE evaluating guardrails so an
+    // unauthorized caller cannot probe policies and retries never accumulate false hits or locks;
+    // paid::admit_with_key re-checks inside its reservation tx.
     let mut auth_conn = match state.kernel.db.acquire().await {
         Ok(c) => c,
         Err(e) => {
             return openai_error(requests::refused(&state.kernel.db, &ask, ApiError::from(e)).await);
         }
     };
-    if let Err(e) = kernel::authz::authorize(
+    let snap = match kernel::authz::authorize(
         &mut auth_conn,
         ask.principal,
         ask.app,
@@ -318,37 +328,74 @@ pub async fn embeddings(
     )
     .await
     {
-        drop(auth_conn);
-        return openai_error(requests::refused(&state.kernel.db, &ask, e).await);
-    }
+        Ok(s) => s,
+        Err(e) => {
+            drop(auth_conn);
+            return openai_error(requests::refused(&state.kernel.db, &ask, e).await);
+        }
+    };
     drop(auth_conn);
-    if let Err(e) = crate::guardrails::runtime::evaluate_input_texts(
+    let expected_hash = idem_key.as_ref().map(|k| {
+        crate::accounting::request_hash(
+            k,
+            Operation::ModelEmbed.as_str(),
+            &raw_input_hash,
+            ask.resource,
+            snap.resource_revision,
+        )
+    });
+    if let (Some(k), Some(eh)) = (&idem_key, expected_hash.as_deref()) {
+        match crate::guardrails::prepared::check_duplicate_admitted(&state.kernel.db, &ask, k, eh).await {
+            Ok(Some(dup)) => return dup,
+            Ok(None) => {}
+            Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+        }
+    }
+    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts(
         &state.kernel.db,
-        ctx.id,
-        &key.app_id,
-        key.principal.id,
-        Some(key.id),
+        &ask,
+        idem_key.as_ref().zip(expected_hash.as_deref()),
         &mut inputs,
     )
     .await
     {
-        return openai_error(requests::refused(&state.kernel.db, &ask, e).await);
+        Ok(Ok(p)) => p,
+        Ok(Err(dup)) => return dup,
+        Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+    };
+    let post_chars: usize = inputs.iter().map(|s| s.chars().count()).sum();
+    if post_chars > limits.model_max_input_chars {
+        return openai_error(
+            requests::refused(
+                &state.kernel.db,
+                &ask,
+                ApiError::validation(format!(
+                    "Send 1 to {} inputs within {} characters total.",
+                    kernel::config::MODEL_MAX_ITEMS,
+                    limits.model_max_input_chars
+                ))
+                .field("input"),
+            )
+            .await,
+        );
     }
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelEmbed,
-        input_hash: sha256_hex(input_bytes),
+        input_hash: raw_input_hash,
         input_tokens: text_tokens(inputs.iter().map(String::as_str)),
         max_tokens: 0,
         idempotency_scope: None,
         failover_from: None,
+        pending_hits: Some(&pending_hits),
     };
     let dims = parsed.dimensions;
-    let (paid, _) = match paid::admit_with_optional_key(&state, &ask, &headers, spec, |m, _| {
-        capabilities::check_embed(m, dims)
-    })
-    .await
-    {
+    let check = |m: &crate::config::ModelConfig, _| capabilities::check_embed(m, dims);
+    let admit_res = match &idem_key {
+        Some(k) => paid::admit_with_key(&state, &ask, k, spec, check).await,
+        None => paid::admit_with_optional_key(&state, &ask, &headers, spec, check).await,
+    };
+    let (paid, _) = match admit_res {
         Ok(v) => v,
         Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
     };

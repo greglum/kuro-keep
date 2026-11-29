@@ -171,6 +171,41 @@ pub struct PolicySpec {
     pub enabled: bool,
     pub rules: Vec<GuardrailRule>,
     pub hit_limit: Option<HitLimit>,
+    compiled_regexes: Vec<Option<Regex>>,
+}
+
+impl PolicySpec {
+    pub fn new(
+        id: String,
+        display_name: String,
+        stage: GuardrailStage,
+        action: GuardrailAction,
+        enabled: bool,
+        rules: Vec<GuardrailRule>,
+        hit_limit: Option<HitLimit>,
+    ) -> Self {
+        let compiled_regexes = rules
+            .iter()
+            .map(|rule| match rule {
+                GuardrailRule::Regex { pattern, .. } => compile_custom(pattern).ok(),
+                _ => None,
+            })
+            .collect();
+        Self {
+            id,
+            display_name,
+            stage,
+            action,
+            enabled,
+            rules,
+            hit_limit,
+            compiled_regexes,
+        }
+    }
+
+    fn compiled_regex(&self, idx: usize) -> Option<&Regex> {
+        self.compiled_regexes.get(idx).and_then(|re| re.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -376,7 +411,7 @@ pub fn evaluate_text_bounded(
         let redact = policy.action == GuardrailAction::Redact;
         let mut policy_matched = false;
 
-        for rule in &policy.rules {
+        for (rule_idx, rule) in policy.rules.iter().enumerate() {
             match rule {
                 GuardrailRule::Pii { kinds } => {
                     for &kind in kinds {
@@ -412,12 +447,12 @@ pub fn evaluate_text_bounded(
                 }
                 GuardrailRule::Regex {
                     name,
-                    pattern,
+                    pattern: _,
                     replacement,
                 } => {
-                    if let Ok(re) = compile_custom(pattern) {
+                    if let Some(re) = policy.compiled_regex(rule_idx) {
                         let repl = replacement.as_deref().unwrap_or("[REDACTED]");
-                        let Ok(count) = apply_regex(&re, &mut text, redact, repl, max_bytes) else {
+                        let Ok(count) = apply_regex(re, &mut text, redact, repl, max_bytes) else {
                             return overflow(redacted, hits);
                         };
                         if count > 0 {
@@ -485,15 +520,15 @@ mod tests {
     use super::*;
 
     fn policy(id: &str, action: GuardrailAction, rules: Vec<GuardrailRule>) -> PolicySpec {
-        PolicySpec {
-            id: id.into(),
-            display_name: id.into(),
-            stage: GuardrailStage::Both,
+        PolicySpec::new(
+            id.into(),
+            id.into(),
+            GuardrailStage::Both,
             action,
-            enabled: true,
+            true,
             rules,
-            hit_limit: None,
-        }
+            None,
+        )
     }
 
     #[test]

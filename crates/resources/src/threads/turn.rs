@@ -335,6 +335,7 @@ pub async fn turn(
         max_tokens: parsed.max_tokens,
         idempotency_scope: Some(&scope),
         failover_from: None,
+        pending_hits: None,
     };
     let (options, max_tokens) = (parsed.provider_options.as_ref(), parsed.max_tokens);
     let check =

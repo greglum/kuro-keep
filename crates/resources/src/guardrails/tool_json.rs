@@ -348,17 +348,17 @@ mod tests {
     };
 
     fn redact_email_policy() -> PolicySpec {
-        PolicySpec {
-            id: "pii".into(),
-            display_name: "PII".into(),
-            stage: GuardrailStage::Both,
-            action: GuardrailAction::Redact,
-            enabled: true,
-            rules: vec![GuardrailRule::Pii {
+        PolicySpec::new(
+            "pii".into(),
+            "PII".into(),
+            GuardrailStage::Both,
+            GuardrailAction::Redact,
+            true,
+            vec![GuardrailRule::Pii {
                 kinds: vec![PiiKind::Email, PiiKind::Phone],
             }],
-            hit_limit: None,
-        }
+            None,
+        )
     }
 
     #[test]
@@ -387,17 +387,17 @@ mod tests {
 
     #[test]
     fn audit_only_policy_preserves_exact_bytes_including_large_numbers() {
-        let audit_policy = PolicySpec {
-            id: "audit".into(),
-            display_name: "Audit".into(),
-            stage: GuardrailStage::Output,
-            action: GuardrailAction::Audit,
-            enabled: true,
-            rules: vec![GuardrailRule::Pii {
+        let audit_policy = PolicySpec::new(
+            "audit".into(),
+            "Audit".into(),
+            GuardrailStage::Output,
+            GuardrailAction::Audit,
+            true,
+            vec![GuardrailRule::Pii {
                 kinds: vec![PiiKind::Email],
             }],
-            hit_limit: None,
-        };
+            None,
+        );
         let mut rem = MAX_EVAL_BYTES;
         let mut hits = Vec::new();
         let mut blocked = None;
@@ -439,19 +439,19 @@ mod tests {
 
     #[test]
     fn unredactable_numeric_primitive_blocks_instead_of_corrupting_json() {
-        let policies = [PolicySpec {
-            id: "rx".into(),
-            display_name: "RX".into(),
-            stage: GuardrailStage::Both,
-            action: GuardrailAction::Redact,
-            enabled: true,
-            rules: vec![GuardrailRule::Regex {
+        let policies = [PolicySpec::new(
+            "rx".into(),
+            "RX".into(),
+            GuardrailStage::Both,
+            GuardrailAction::Redact,
+            true,
+            vec![GuardrailRule::Regex {
                 name: "pin".into(),
                 pattern: "123456".into(),
                 replacement: Some("[MASK]".into()),
             }],
-            hit_limit: None,
-        }];
+            None,
+        )];
         let mut rem = MAX_EVAL_BYTES;
         let mut hits = Vec::new();
         let mut blocked = None;
@@ -468,19 +468,19 @@ mod tests {
 
     #[test]
     fn null_primitive_is_evaluated_by_guardrail_rules() {
-        let policies = [PolicySpec {
-            id: "no-null".into(),
-            display_name: "No Null".into(),
-            stage: GuardrailStage::Output,
-            action: GuardrailAction::Block,
-            enabled: true,
-            rules: vec![GuardrailRule::Regex {
+        let policies = [PolicySpec::new(
+            "no-null".into(),
+            "No Null".into(),
+            GuardrailStage::Output,
+            GuardrailAction::Block,
+            true,
+            vec![GuardrailRule::Regex {
                 name: "null-val".into(),
                 pattern: "^null$".into(),
                 replacement: None,
             }],
-            hit_limit: None,
-        }];
+            None,
+        )];
         let mut rem = MAX_EVAL_BYTES;
         let mut hits = Vec::new();
         let mut blocked = None;

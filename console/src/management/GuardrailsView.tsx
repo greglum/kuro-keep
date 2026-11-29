@@ -468,7 +468,7 @@ export function GuardrailsView() {
                         disabled={clearState.status === 'pending'}
                         onClick={() => void clearLock(l.id)}
                       >
-                        Clear lock
+                        Clear lock<span class="visually-hidden"> for {l.policy_id} on {l.app_id}</span>
                       </button>
                     ),
                   },

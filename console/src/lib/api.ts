@@ -170,11 +170,12 @@ export function restoreReturnHash(): void {
  * Fetch a fresh CSRF token from the session check (GET /me or GET /app). A mutation refused with
  * `csrf_failed` was refused before it did anything, so it is safe to refresh and send it once more.
  */
-export async function refreshCsrf(): Promise<boolean> {
+export async function refreshCsrf(signal?: AbortSignal): Promise<boolean> {
   try {
     const res = await fetch(apiUrl(runtime().mode === 'app' ? '/app' : '/me'), {
       credentials: 'same-origin',
       headers: { accept: 'application/json' },
+      signal: signal ?? null,
     });
     if (!res.ok) return false;
     const body = (await res.json()) as { csrf_token?: string };
@@ -197,6 +198,10 @@ export function mutationHeaders(extra: Record<string, string> = {}): Record<stri
   return { 'x-csrf-token': csrfToken, ...extra };
 }
 
+export function isAbortError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
+}
+
 /** Turn a non-2xx response into an ApiError, reading the envelope when there is one. */
 export async function errorFrom(res: Response): Promise<ApiError> {
   const headerId = res.headers.get('x-mw-request-id') ?? '';
@@ -214,7 +219,8 @@ export async function errorFrom(res: Response): Promise<ApiError> {
         return new ApiError(res.status, e.code ?? '', e.message ?? res.statusText, e.request_id ?? headerId, detail);
       }
     }
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) throw err;
     // Fall through to the status-only error.
   }
   return new ApiError(res.status, '', `The server answered ${res.status} without details.`, headerId);
@@ -252,12 +258,17 @@ export async function request<T>(path: string, opts: RequestOptions = {}, retrie
       signal: opts.signal ?? null,
     });
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    if (isAbortError(err) || opts.signal?.aborted) throw err;
     throw new ApiError(0, 'unavailable', 'The server could not be reached. Check the connection and try again.', '');
   }
   if (!res.ok) {
     const err = await errorFrom(res);
-    if (err.code === 'csrf_failed' && !retried && (await refreshCsrf())) return request<T>(path, opts, true);
+    if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (err.code === 'csrf_failed' && !retried) {
+      const ok = await refreshCsrf(opts.signal);
+      if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (ok) return request<T>(path, opts, true);
+    }
     throw err;
   }
   const requestId = res.headers.get('x-mw-request-id') ?? '';

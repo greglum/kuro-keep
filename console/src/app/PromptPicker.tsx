@@ -97,8 +97,10 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
           <button
             type="button"
             class="button button-small"
-            disabled={renderState.status === 'pending'}
-            onClick={() => void runRender(active)}
+            aria-disabled={renderState.status === 'pending' || undefined}
+            onClick={() => {
+              if (renderState.status !== 'pending') void runRender(active);
+            }}
           >
             {renderState.status === 'pending' ? 'Rendering…' : 'Apply prompt'}
           </button>

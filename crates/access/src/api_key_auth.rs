@@ -31,6 +31,7 @@ const MAX_KEY_BUCKETS: usize = 10_000;
 pub struct ApiKeyAuthState {
     kernel: Kernel,
     buckets: Arc<TokenBuckets<Uuid>>,
+    auth_fail_audit: Arc<TokenBuckets<Uuid>>,
 }
 
 impl ApiKeyAuthState {
@@ -38,12 +39,39 @@ impl ApiKeyAuthState {
         Self {
             kernel,
             buckets: Arc::new(TokenBuckets::new(MAX_KEY_BUCKETS)),
+            auth_fail_audit: Arc::new(TokenBuckets::new(MAX_KEY_BUCKETS)),
         }
     }
 
     fn take_rpm(&self, key_id: Uuid, rpm: i32, now: Instant) -> Result<(), u64> {
         let cap = f64::from(rpm.max(1));
         self.buckets.take(key_id, cap, cap / 60.0, now)
+    }
+
+    fn allow_fail_audit(&self, key_id: Uuid, now: Instant) -> bool {
+        self.auth_fail_audit.take(key_id, 5.0, 5.0 / 60.0, now).is_ok()
+    }
+
+    async fn record_auth_failure(&self, row: &KeyRow, prefix: &str, request_id: Uuid, reason: &str) {
+        if !self.allow_fail_audit(row.id, Instant::now()) {
+            tracing::warn!(
+                key_prefix = prefix,
+                reason,
+                "throttled api_key.auth failure audit write"
+            );
+            return;
+        }
+        audit::refused_by(
+            &self.kernel.db,
+            Actor::Principal {
+                id: row.principal_id,
+                request: request_id,
+            },
+            "api_key.auth",
+            ("api_key", prefix),
+            json!({ "reason": reason }),
+        )
+        .await;
     }
 }
 
@@ -156,17 +184,9 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
 
     let candidate_hash = sha256_hex(token);
     if !constant_time_eq(candidate_hash.as_bytes(), row.secret_hash.as_bytes()) {
-        audit::refused_by(
-            &state.kernel.db,
-            Actor::Principal {
-                id: row.principal_id,
-                request: ctx.id,
-            },
-            "api_key.auth",
-            ("api_key", prefix),
-            json!({ "reason": "bad_secret" }),
-        )
-        .await;
+        state
+            .record_auth_failure(&row, prefix, ctx.id, "bad_secret")
+            .await;
         return gateway_err(
             surface,
             StatusCode::UNAUTHORIZED,
@@ -177,17 +197,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     }
 
     if row.revoked_at.is_some() {
-        audit::refused_by(
-            &state.kernel.db,
-            Actor::Principal {
-                id: row.principal_id,
-                request: ctx.id,
-            },
-            "api_key.auth",
-            ("api_key", prefix),
-            json!({ "reason": "revoked" }),
-        )
-        .await;
+        state.record_auth_failure(&row, prefix, ctx.id, "revoked").await;
         return gateway_err(
             surface,
             StatusCode::UNAUTHORIZED,
@@ -198,17 +208,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     }
 
     if row.expires_at.is_some_and(|exp| exp <= OffsetDateTime::now_utc()) {
-        audit::refused_by(
-            &state.kernel.db,
-            Actor::Principal {
-                id: row.principal_id,
-                request: ctx.id,
-            },
-            "api_key.auth",
-            ("api_key", prefix),
-            json!({ "reason": "expired" }),
-        )
-        .await;
+        state.record_auth_failure(&row, prefix, ctx.id, "expired").await;
         return gateway_err(
             surface,
             StatusCode::UNAUTHORIZED,
@@ -219,17 +219,9 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     }
 
     if !row.app_enabled {
-        audit::refused_by(
-            &state.kernel.db,
-            Actor::Principal {
-                id: row.principal_id,
-                request: ctx.id,
-            },
-            "api_key.auth",
-            ("api_key", prefix),
-            json!({ "reason": "app_disabled" }),
-        )
-        .await;
+        state
+            .record_auth_failure(&row, prefix, ctx.id, "app_disabled")
+            .await;
         return gateway_err(
             surface,
             StatusCode::FORBIDDEN,
@@ -240,17 +232,9 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     }
 
     if ctx.origin.kind == OriginKind::App && ctx.app_id() != Some(row.app_id.as_str()) {
-        audit::refused_by(
-            &state.kernel.db,
-            Actor::Principal {
-                id: row.principal_id,
-                request: ctx.id,
-            },
-            "api_key.auth",
-            ("api_key", prefix),
-            json!({ "reason": "origin_mismatch" }),
-        )
-        .await;
+        state
+            .record_auth_failure(&row, prefix, ctx.id, "origin_mismatch")
+            .await;
         return gateway_err(
             surface,
             StatusCode::FORBIDDEN,
@@ -306,4 +290,27 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     };
     req.extensions_mut().insert(Some(auth));
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn fail_audit_bucket_throttles_burst_and_refills_slowly() {
+        let buckets = TokenBuckets::new(16);
+        let key_id = Uuid::new_v4();
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            assert!(buckets.take(key_id, 5.0, 5.0 / 60.0, t0).is_ok());
+        }
+        assert!(buckets.take(key_id, 5.0, 5.0 / 60.0, t0).is_err());
+        assert!(
+            buckets
+                .take(key_id, 5.0, 5.0 / 60.0, t0 + Duration::from_secs(13))
+                .is_ok()
+        );
+    }
 }

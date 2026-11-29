@@ -58,7 +58,7 @@ pub struct CreateThreadBody {
 pub struct UpdateThreadBody {
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "kernel::nullable")]
     pub default_model: Option<Option<String>>,
 }
 

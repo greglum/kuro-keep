@@ -4,7 +4,7 @@
  * `done` or `error`. A stream that ends without a terminal event is reported as cut off, never
  * as success.
  */
-import { apiUrl, errorFrom, idempotencyKey, mutationHeaders } from './api.ts';
+import { apiUrl, errorFrom, idempotencyKey, isAbortError, mutationHeaders, refreshCsrf } from './api.ts';
 
 export interface StreamUsage {
   input_tokens?: number | null;
@@ -122,20 +122,57 @@ async function streamSse(
   };
   emit({});
   try {
-    const res = await fetch(apiUrl(path), {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: mutationHeaders({
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        'idempotency-key': key,
-      }),
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!res.ok || !res.body) {
+    const send = () =>
+      fetch(apiUrl(path), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: mutationHeaders({
+          'content-type': 'application/json',
+          accept: 'text/event-stream',
+          'idempotency-key': key,
+        }),
+        body: JSON.stringify(body),
+        signal,
+      });
+    let res = await send();
+    if (!res.ok) {
       const err = await errorFrom(res);
-      emit({ phase: 'error', requestId: err.requestId, error: { code: err.code, message: err.message } });
+      if (signal.aborted) {
+        emit({ phase: 'cancelled' });
+        return s;
+      }
+      if (err.code === 'csrf_failed') {
+        const refreshed = await refreshCsrf(signal);
+        if (signal.aborted) {
+          emit({ phase: 'cancelled' });
+          return s;
+        }
+        if (refreshed) {
+          res = await send();
+        } else {
+          emit({ phase: 'error', requestId: err.requestId, error: { code: err.code, message: err.message } });
+          return s;
+        }
+      } else {
+        emit({ phase: 'error', requestId: err.requestId, error: { code: err.code, message: err.message } });
+        return s;
+      }
+    }
+    if (!res.ok || !res.body) {
+      if (!res.ok) {
+        const err = await errorFrom(res);
+        if (signal.aborted) {
+          emit({ phase: 'cancelled' });
+          return s;
+        }
+        emit({ phase: 'error', requestId: err.requestId, error: { code: err.code, message: err.message } });
+      } else {
+        emit({
+          phase: 'error',
+          requestId: res.headers.get('x-mw-request-id') ?? '',
+          error: { code: 'unavailable', message: 'The stream closed without a response body.' },
+        });
+      }
       return s;
     }
     emit({ requestId: res.headers.get('x-mw-request-id') ?? '' });
@@ -167,7 +204,7 @@ async function streamSse(
     }
     if (s.phase === 'streaming') emit({ phase: 'cut_off' });
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') emit({ phase: 'cancelled' });
+    if (signal.aborted || isAbortError(err)) emit({ phase: 'cancelled' });
     else emit({ phase: 'cut_off' });
   }
   return s;

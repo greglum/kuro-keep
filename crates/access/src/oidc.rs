@@ -4,19 +4,31 @@
 //! keys are cached; an unknown `kid` triggers at most one key refetch every 30 seconds, and
 //! no lock is held during a fetch.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use base64::Engine;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use kernel::{ApiError, Code, Config, secret::Secret};
 use serde::{Deserialize, de::DeserializeOwned};
 use sha2::Digest;
-use tokio::sync::Mutex;
 
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
+const JWKS_TTL: Duration = Duration::from_secs(3600);
 const JWKS_REFETCH_GAP: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 256 * 1024;
 const CLOCK_LEEWAY: u64 = 60;
+
+fn validate_endpoint_url(raw: &str, allow_http: bool) -> Result<url::Url, ApiError> {
+    let url = url::Url::parse(raw).map_err(|_| upstream())?;
+    let scheme_ok = url.scheme() == "https" || (allow_http && url.scheme() == "http");
+    if !scheme_ok || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(upstream());
+    }
+    Ok(url)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Discovery {
@@ -33,6 +45,29 @@ struct Cache {
     jwks: Option<(JwkSet, Instant)>,
     /// When a JWKS fetch last started; spaces refetches even while one is in flight.
     jwks_attempt: Option<Instant>,
+    /// Shared signal so concurrent sign-ins at JWKS expiry coalesce on one refetch.
+    jwks_inflight: Option<Arc<tokio::sync::Notify>>,
+}
+
+struct JwksRefreshGuard<'a> {
+    cache: &'a Mutex<Cache>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for JwksRefreshGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .jwks_inflight
+                .as_ref()
+                .is_some_and(|n| Arc::ptr_eq(n, &self.notify))
+            {
+                cache.jwks_inflight = None;
+            }
+        }
+        self.notify.notify_waiters();
+    }
 }
 
 pub(crate) struct Oidc {
@@ -43,6 +78,7 @@ pub(crate) struct Oidc {
     scopes: String,
     end_session_override: Option<String>,
     groups_claim: Option<String>,
+    allow_http_endpoints: bool,
     cache: Mutex<Cache>,
 }
 
@@ -98,6 +134,7 @@ impl Oidc {
             scopes: config.oidc.scopes.join(" "),
             end_session_override: config.oidc.end_session_endpoint.clone(),
             groups_claim: config.oidc.groups_claim.clone(),
+            allow_http_endpoints: config.dev_insecure_cookies,
             cache: Mutex::new(Cache::default()),
         })
     }
@@ -167,18 +204,33 @@ impl Oidc {
     }
 
     pub async fn discovery(&self) -> Result<Discovery, ApiError> {
-        if let Some((d, at)) = &self.cache.lock().await.discovery
+        if let Some((d, at)) = &self.cache.lock().unwrap_or_else(|e| e.into_inner()).discovery
             && at.elapsed() < DISCOVERY_TTL
         {
             return Ok(d.clone());
         }
         let url = format!("{}/.well-known/openid-configuration", self.issuer);
-        let d: Discovery = self.get_json(&url).await?;
+        let url = validate_endpoint_url(&url, self.allow_http_endpoints)?;
+        let d: Discovery = self.get_json(url.as_str()).await?;
         if d.issuer.trim_end_matches('/') != self.issuer {
             tracing::warn!("OIDC discovery issuer does not match configuration");
             return Err(upstream());
         }
-        self.cache.lock().await.discovery = Some((d.clone(), Instant::now()));
+        for ep in [
+            Some(d.authorization_endpoint.as_str()),
+            Some(d.token_endpoint.as_str()),
+            Some(d.jwks_uri.as_str()),
+            d.end_session_endpoint.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if validate_endpoint_url(ep, self.allow_http_endpoints).is_err() {
+                tracing::warn!("OIDC discovery returned disallowed endpoint URL or scheme");
+                return Err(upstream());
+            }
+        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).discovery = Some((d.clone(), Instant::now()));
         Ok(d)
     }
 
@@ -190,7 +242,7 @@ impl Oidc {
         nonce: &str,
         challenge: &str,
     ) -> Result<String, ApiError> {
-        let mut url = url::Url::parse(&d.authorization_endpoint).map_err(|_| upstream())?;
+        let mut url = validate_endpoint_url(&d.authorization_endpoint, self.allow_http_endpoints)?;
         url.query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", &self.client_id)
@@ -210,7 +262,7 @@ impl Oidc {
             Some(e) => e.clone(),
             None => self.discovery().await.ok()?.end_session_endpoint?,
         };
-        let mut url = url::Url::parse(&endpoint).ok()?;
+        let mut url = validate_endpoint_url(&endpoint, self.allow_http_endpoints).ok()?;
         url.query_pairs_mut()
             .append_pair("client_id", &self.client_id)
             .append_pair("post_logout_redirect_uri", post_logout_redirect_uri)
@@ -233,6 +285,7 @@ impl Oidc {
             token_type: Option<String>,
         }
         let d = self.discovery().await?;
+        let token_url = validate_endpoint_url(&d.token_endpoint, self.allow_http_endpoints)?;
         let form = [
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -240,7 +293,7 @@ impl Oidc {
             ("code_verifier", verifier),
             ("client_id", self.client_id.as_str()),
         ];
-        let mut req = self.http.post(&d.token_endpoint).form(&form);
+        let mut req = self.http.post(token_url).form(&form);
         if let Some(secret) = &self.client_secret {
             req = req.basic_auth(form_encode(&self.client_id), Some(form_encode(secret.expose())));
         }
@@ -265,28 +318,70 @@ impl Oidc {
     }
 
     async fn key_for(&self, d: &Discovery, kid: Option<&str>) -> Result<DecodingKey, ApiError> {
+        self.key_for_at(d, kid, Instant::now()).await
+    }
+
+    async fn key_for_at(
+        &self,
+        d: &Discovery,
+        kid: Option<&str>,
+        now: Instant,
+    ) -> Result<DecodingKey, ApiError> {
+        let jwks_url = validate_endpoint_url(&d.jwks_uri, self.allow_http_endpoints)?;
         let find = |set: &JwkSet| match kid {
             Some(k) => set.find(k).cloned(),
             None if set.keys.len() == 1 => set.keys.first().cloned(),
             None => None,
         };
-        {
-            // The lock is never held across the network fetch below.
-            let mut cache = self.cache.lock().await;
-            if let Some(j) = cache.jwks.as_ref().and_then(|(set, _)| find(set)) {
-                return DecodingKey::from_jwk(&j).map_err(|_| sign_in_failed());
+        let mut waited = false;
+        let (guard, set) = loop {
+            enum NextStep {
+                Hit(jsonwebtoken::jwk::Jwk),
+                Wait(tokio::sync::futures::OwnedNotified),
+                Fetch(Arc<tokio::sync::Notify>),
             }
-            if cache
-                .jwks_attempt
-                .is_some_and(|at| at.elapsed() < JWKS_REFETCH_GAP)
-            {
-                return Err(sign_in_failed());
+            let step = {
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(j) = cache
+                    .jwks
+                    .as_ref()
+                    .filter(|(_, at)| now.saturating_duration_since(*at) < JWKS_TTL)
+                    .and_then(|(set, _)| find(set))
+                {
+                    NextStep::Hit(j)
+                } else if let Some(notify) = cache.jwks_inflight.as_ref().filter(|_| !waited) {
+                    NextStep::Wait(Arc::clone(notify).notified_owned())
+                } else if cache
+                    .jwks_attempt
+                    .is_some_and(|at| now.saturating_duration_since(at) < JWKS_REFETCH_GAP)
+                {
+                    return Err(sign_in_failed());
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    cache.jwks_attempt = Some(now);
+                    cache.jwks_inflight = Some(Arc::clone(&notify));
+                    NextStep::Fetch(notify)
+                }
+            };
+            match step {
+                NextStep::Hit(j) => return DecodingKey::from_jwk(&j).map_err(|_| sign_in_failed()),
+                NextStep::Wait(notified) => {
+                    notified.await;
+                    waited = true;
+                }
+                NextStep::Fetch(notify) => {
+                    let guard = JwksRefreshGuard {
+                        cache: &self.cache,
+                        notify,
+                    };
+                    let set: JwkSet = self.get_json(jwks_url.as_str()).await?;
+                    break (guard, set);
+                }
             }
-            cache.jwks_attempt = Some(Instant::now());
-        }
-        let set: JwkSet = self.get_json(&d.jwks_uri).await?;
+        };
         let found = find(&set);
-        self.cache.lock().await.jwks = Some((set, Instant::now()));
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).jwks = Some((set, now));
+        drop(guard);
         let jwk = found.ok_or_else(sign_in_failed)?;
         DecodingKey::from_jwk(&jwk).map_err(|_| sign_in_failed())
     }
@@ -329,62 +424,5 @@ fn form_encode(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::{Map, json};
-
-    use super::*;
-
-    fn oidc_with_claim(groups_claim: Option<&str>) -> Oidc {
-        Oidc {
-            http: reqwest::Client::new(),
-            issuer: "https://issuer.test".into(),
-            client_id: "client".into(),
-            client_secret: None,
-            scopes: "openid".into(),
-            end_session_override: None,
-            groups_claim: groups_claim.map(str::to_owned),
-            cache: Mutex::new(Cache::default()),
-        }
-    }
-
-    fn claims_with(extra: Map<String, serde_json::Value>) -> IdClaims {
-        IdClaims {
-            sub: "alice".into(),
-            nonce: None,
-            iat: 0,
-            azp: None,
-            aud: json!("client"),
-            email: None,
-            name: None,
-            extra,
-        }
-    }
-
-    #[test]
-    fn extract_groups_filters_dedups_and_fails_closed_when_enabled() {
-        let mut extra = Map::new();
-        extra.insert(
-            "groups".into(),
-            json!(["eng-team", "eng-team", "BAD UPPER", "../escape", "data-ops", 42]),
-        );
-        let c = claims_with(extra);
-
-        assert_eq!(oidc_with_claim(None).extract_groups(&c), None);
-        assert_eq!(
-            oidc_with_claim(Some("groups")).extract_groups(&c),
-            Some(vec!["eng-team".into(), "data-ops".into()])
-        );
-        // Missing claim when sync is enabled returns empty (revokes stale OIDC rows).
-        assert_eq!(
-            oidc_with_claim(Some("roles")).extract_groups(&c),
-            Some(Vec::new())
-        );
-        // Non-array claim fails closed to empty.
-        let mut scalar = Map::new();
-        scalar.insert("groups".into(), json!("eng-team"));
-        assert_eq!(
-            oidc_with_claim(Some("groups")).extract_groups(&claims_with(scalar)),
-            Some(Vec::new())
-        );
-    }
-}
+#[path = "oidc_tests.rs"]
+mod tests;

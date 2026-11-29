@@ -96,8 +96,11 @@ export function Matches({ matches, idPrefix, trace }: { matches: VectorMatch[]; 
 export function SearchPanel({ resources }: { resources: AppResource[] }) {
   const choices = corpusChoices(resources);
   const [choice, setChoice] = useState<CorpusChoice | null>(choices[0] ?? null);
+  const activeChoice = choice
+    ? (choices.find((c) => key(c) === key(choice)) ?? choices[0] ?? null)
+    : (choices[0] ?? null);
   const [state, run] = useAction((c: CorpusChoice, query: string, k: number) => runSearch(c, query, k));
-  if (!choice)
+  if (!activeChoice)
     return (
       <Empty>
         <p>No corpora are granted to you through this app.</p>
@@ -114,7 +117,7 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
         onSubmit={(e) => {
           e.preventDefault();
           const f = new FormData(e.currentTarget);
-          void run(choice, String(f.get('q') ?? '').trim(), Number(f.get('k') ?? 5));
+          void run(activeChoice, String(f.get('q') ?? '').trim(), Number(f.get('k') ?? 5));
         }}
       >
         <div class="searchbar">
@@ -125,7 +128,7 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
           <SubmitButton busy={state.status === 'pending'}>{state.status === 'pending' ? 'Searching…' : 'Search'}</SubmitButton>
         </div>
         <div class="form-row">
-          <CorpusSelect choices={choices} value={choice} onChange={setChoice} />
+          <CorpusSelect choices={choices} value={activeChoice} onChange={setChoice} />
           <label class="field field-narrow">
             <span>Matches</span>
             <input name="k" type="number" min={1} max={20} step={1} defaultValue="5" />

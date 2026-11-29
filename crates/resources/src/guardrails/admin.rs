@@ -166,6 +166,7 @@ pub struct UpdateBody {
     priority: Option<i32>,
     enabled: Option<bool>,
     rules: Option<Vec<GuardrailRule>>,
+    #[serde(default, deserialize_with = "kernel::nullable")]
     hit_limit: Option<Option<HitLimit>>,
 }
 

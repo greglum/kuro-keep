@@ -28,9 +28,14 @@ export async function loadReleases(appId: string, signal: AbortSignal): Promise<
   return { data: { ...first, items: all.data.items }, requestId: all.requestId };
 }
 
+/** Whether an upload is the app's currently active live release. */
+export function isLiveRelease(r: Pick<Release, 'release' | 'state'>, activeRelease: string | null): boolean {
+  return r.release != null && r.state === 'validated' && r.release === activeRelease;
+}
+
 /** The live release's own upload: a rejected re-upload can carry the same release ID. */
 export function activeOf(list: ReleaseList): Release | undefined {
-  return list.items.find((r) => r.release === list.active_release && r.state === 'validated');
+  return list.items.find((r) => isLiveRelease(r, list.active_release));
 }
 
 /**

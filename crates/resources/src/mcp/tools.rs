@@ -284,12 +284,10 @@ async fn pick_search_op(state: &State, key: &ApiKeyAuth, resource: &str) -> Resu
             "This API key lacks search.query or vector.search scope.",
         ));
     }
-    let mut conn = state
-        .kernel
-        .db
-        .acquire()
-        .await
-        .map_err(|e| RpcErr::internal(format!("database error: {e}")))?;
+    let mut conn = state.kernel.db.acquire().await.map_err(|e| {
+        tracing::warn!(error = %e, "MCP database acquire failed");
+        RpcErr::internal("Database temporarily unavailable.")
+    })?;
     let granted = granted_resources(&mut conn, &key.app_id, key.principal.id)
         .await
         .map_err(|e| RpcErr::internal(e.message.unwrap_or_else(|| "grant lookup failed".into())))?;

@@ -16,7 +16,7 @@ import type {
 import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, Loading, Show } from '../components/State.tsx';
 import { buildRevisionBody, extractAllPlaceholders } from './promptBody.ts';
 import { CreatePromptForm } from './CreatePromptForm.tsx';
 import { PromptRenderPreview } from './PromptRenderPreview.tsx';
@@ -272,7 +272,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
           <Show load={detailLoad} label="Loading prompt revisions" retry={reloadDetail}>
             {(detail) => {
               if (!detail || detail.id !== selectedId) {
-                return <p class="state">Loading prompt revisions...</p>;
+                return <Loading label="Loading prompt revisions" />;
               }
               return (
                 <>

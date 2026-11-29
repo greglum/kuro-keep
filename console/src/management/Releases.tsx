@@ -16,7 +16,7 @@ import { ActionStatus, Announce, Empty, ErrorNotice, RequestId, Show } from '../
 import { Dialog } from '../components/Dialog.tsx';
 import { PreviewLauncher } from './Preview.tsx';
 import { ActivateButton } from './ActivateButton.tsx';
-import { loadReleases, retire, stateLabel, type ReleaseList } from './releaseStatus.ts';
+import { isLiveRelease, loadReleases, retire, stateLabel, type ReleaseList } from './releaseStatus.ts';
 
 export function ReleasesPanel({ appId, canPreview, onLive }: { appId: string; canPreview: boolean; onLive: () => void }) {
   const [live, setLive] = useState('');
@@ -123,7 +123,7 @@ function ReleaseTable({
         {
           label: 'State',
           cell: (r) => {
-            const live = r.release === data.active_release;
+            const live = isLiveRelease(r, data.active_release);
             return (
               <>
                 <span class={`badge badge-${live ? 'ok' : r.state === 'rejected' ? 'bad' : 'off'}`}>
@@ -152,7 +152,7 @@ function ReleaseTable({
           actions: true,
           hiddenLabel: true,
           cell: (r) => {
-            const live = r.release === data.active_release;
+            const live = isLiveRelease(r, data.active_release);
             const usable = r.state === 'validated' || live;
             if (!r.release || !usable) return null;
             return (

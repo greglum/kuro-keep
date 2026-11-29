@@ -4,19 +4,19 @@ use super::*;
 use crate::model::Role;
 
 fn shrink_policy() -> Vec<PolicySpec> {
-    vec![PolicySpec {
-        id: "shrink-redact".into(),
-        display_name: "Shrink".into(),
-        stage: GuardrailStage::Input,
-        action: GuardrailAction::Redact,
-        enabled: true,
-        rules: vec![GuardrailRule::Regex {
+    vec![PolicySpec::new(
+        "shrink-redact".into(),
+        "Shrink".into(),
+        GuardrailStage::Input,
+        GuardrailAction::Redact,
+        true,
+        vec![GuardrailRule::Regex {
             name: "shrink".into(),
             pattern: "A{30}".into(),
             replacement: Some("x".into()),
         }],
-        hit_limit: None,
-    }]
+        None,
+    )]
 }
 
 #[test]
@@ -49,4 +49,26 @@ fn tool_description_redaction_charges_original_length_before_messages() {
         blocked.is_some(),
         "tool description followed by message content must fail closed on original byte cap"
     );
+}
+
+#[test]
+fn policy_spec_new_precompiles_custom_regex_and_evaluates_multiple_inputs() {
+    let policies = [PolicySpec::new(
+        "rx".into(),
+        "RX".into(),
+        GuardrailStage::Input,
+        GuardrailAction::Redact,
+        true,
+        vec![GuardrailRule::Regex {
+            name: "secret-tag".into(),
+            pattern: r"TOK-[0-9]{4}".into(),
+            replacement: Some("[MASK]".into()),
+        }],
+        None,
+    )];
+    let mut texts = vec!["first TOK-1234".to_owned(), "second TOK-5678".to_owned()];
+    let (hits, blocked) = evaluate_texts_in_memory(&policies, &mut texts, MAX_EVAL_BYTES);
+    assert!(blocked.is_none());
+    assert_eq!(texts, vec!["first [MASK]", "second [MASK]"]);
+    assert_eq!(hits.len(), 2);
 }

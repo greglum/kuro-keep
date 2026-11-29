@@ -31,15 +31,15 @@ struct PolicyRow {
 
 impl PolicyRow {
     fn into_spec(self) -> Option<PolicySpec> {
-        Some(PolicySpec {
-            id: self.id,
-            display_name: self.display_name,
-            stage: GuardrailStage::parse(&self.stage)?,
-            action: GuardrailAction::parse(&self.action)?,
-            enabled: self.enabled,
-            rules: self.rules.0,
-            hit_limit: self.hit_limit.map(|h| h.0),
-        })
+        Some(PolicySpec::new(
+            self.id,
+            self.display_name,
+            GuardrailStage::parse(&self.stage)?,
+            GuardrailAction::parse(&self.action)?,
+            self.enabled,
+            self.rules.0,
+            self.hit_limit.map(|h| h.0),
+        ))
     }
 }
 
@@ -113,12 +113,28 @@ pub(crate) async fn record_hits_and_enforce_locks(
     policies: &[PolicySpec],
     hits: &[RuleHit],
 ) -> ApiResult<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    record_hits_and_enforce_locks_in(&mut tx, hctx, policies, hits).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Record aggregated input or output guardrail hits and enforce rolling lockouts on an open
+/// transaction (`paid::admit_with_key` uses this so reservation and hit rows commit atomically).
+pub(crate) async fn record_hits_and_enforce_locks_in(
+    tx: &mut sqlx::PgConnection,
+    hctx: HitContext<'_>,
+    policies: &[PolicySpec],
+    hits: &[RuleHit],
+) -> ApiResult<()> {
     let aggregated = aggregate_hits(hits);
     if aggregated.is_empty() {
         return Ok(());
     }
     let policy_map: HashMap<&str, &PolicySpec> = policies.iter().map(|p| (p.id.as_str(), p)).collect();
-    let mut tx = db.begin().await?;
     let mut touched_policies = HashSet::new();
 
     for hit in &aggregated {
@@ -233,7 +249,6 @@ pub(crate) async fn record_hits_and_enforce_locks(
         .await?;
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -251,44 +266,24 @@ pub(crate) async fn evaluate_input_with_format(
     tools: &mut [ToolDefinition],
     response_format: Option<&mut crate::model::ResponseFormat>,
 ) -> ApiResult<()> {
-    check_lock(db, principal_id, app_id).await?;
-    let policies = load_policies(db, Some(app_id), EvalStage::Input).await?;
-    if policies.is_empty() {
-        return Ok(());
-    }
-
-    let (all_hits, blocked_msg) = evaluate_input_parts(
-        &policies,
+    let pending = super::prepared::prepare_input_with_format(
+        db,
+        request_id,
+        app_id,
+        principal_id,
+        api_key_id,
         system,
         messages,
         tools,
         response_format,
-        MAX_EVAL_BYTES,
-    );
-
-    if !all_hits.is_empty() {
-        record_hits_and_enforce_locks(
-            db,
-            HitContext {
-                request_id,
-                app_id,
-                principal_id,
-                api_key_id,
-                stage: EvalStage::Input,
-            },
-            &policies,
-            &all_hits,
-        )
-        .await?;
-    }
-
-    if let Some(reason) = blocked_msg {
-        return Err(ApiError::with_message(Code::ValidationFailed, reason).field("guardrail"));
-    }
-    Ok(())
+    )
+    .await?;
+    pending
+        .record(db, request_id, app_id, principal_id, api_key_id)
+        .await
 }
 
-fn evaluate_input_parts(
+pub(super) fn evaluate_input_parts(
     policies: &[PolicySpec],
     system: &mut Option<String>,
     messages: &mut [Message],
@@ -420,7 +415,7 @@ pub(crate) async fn evaluate_input(
     .await
 }
 
-fn evaluate_texts_in_memory(
+pub(super) fn evaluate_texts_in_memory(
     policies: &[PolicySpec],
     texts: &mut [String],
     max_bytes: usize,
@@ -441,89 +436,6 @@ fn evaluate_texts_in_memory(
         }
     }
     (all_hits, blocked_msg)
-}
-
-/// Deferred non-blocking guardrail hits recorded only once an idempotent caller wins reservation.
-pub(crate) struct PendingInputHits {
-    policies: Vec<PolicySpec>,
-    hits: Vec<RuleHit>,
-}
-
-impl PendingInputHits {
-    pub(crate) async fn record(
-        self,
-        db: &PgPool,
-        request_id: Uuid,
-        app_id: &str,
-        principal_id: Uuid,
-        api_key_id: Option<Uuid>,
-    ) -> ApiResult<()> {
-        if self.hits.is_empty() {
-            return Ok(());
-        }
-        record_hits_and_enforce_locks(
-            db,
-            HitContext {
-                request_id,
-                app_id,
-                principal_id,
-                api_key_id,
-                stage: EvalStage::Input,
-            },
-            &self.policies,
-            &self.hits,
-        )
-        .await
-    }
-}
-
-/// Evaluate input guardrails across plain texts, recording hits immediately on block and
-/// returning non-blocking hits for the caller to commit only after winning idempotency admission.
-pub(crate) async fn prepare_input_texts(
-    db: &PgPool,
-    request_id: Uuid,
-    app_id: &str,
-    principal_id: Uuid,
-    api_key_id: Option<Uuid>,
-    texts: &mut [String],
-) -> ApiResult<PendingInputHits> {
-    check_lock(db, principal_id, app_id).await?;
-    let policies = load_policies(db, Some(app_id), EvalStage::Input).await?;
-    if policies.is_empty() {
-        return Ok(PendingInputHits {
-            policies,
-            hits: Vec::new(),
-        });
-    }
-    let (all_hits, blocked_msg) = evaluate_texts_in_memory(&policies, texts, MAX_EVAL_BYTES);
-    let pending = PendingInputHits {
-        policies,
-        hits: all_hits,
-    };
-    if let Some(reason) = blocked_msg {
-        pending
-            .record(db, request_id, app_id, principal_id, api_key_id)
-            .await?;
-        return Err(ApiError::validation(reason).field("guardrail"));
-    }
-    Ok(pending)
-}
-
-/// Evaluate input guardrails across a batch of plain texts (e.g. embedding inputs) under the
-/// shared `MAX_EVAL_BYTES` budget, enforcing active rolling lockouts, redacting in place, and
-/// recording aggregated hits once per rule.
-pub(crate) async fn evaluate_input_texts(
-    db: &PgPool,
-    request_id: Uuid,
-    app_id: &str,
-    principal_id: Uuid,
-    api_key_id: Option<Uuid>,
-    texts: &mut [String],
-) -> ApiResult<()> {
-    let pending = prepare_input_texts(db, request_id, app_id, principal_id, api_key_id, texts).await?;
-    pending
-        .record(db, request_id, app_id, principal_id, api_key_id)
-        .await
 }
 
 /// Evaluate pre-loaded output policies across response text (decoded as JSON when

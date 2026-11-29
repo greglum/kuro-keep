@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use super::prepare_or_recheck_duplicate;
 use crate::{
     accounting::{IdemKey, request_hash},
+    guardrails::prepared::prepare_or_recheck_texts,
     requests::Ask,
 };
 
@@ -200,7 +200,7 @@ async fn lock_error_rechecks_duplicate_key_and_enforces_grant_on_replay() {
         key_tpm_limit: None,
     };
     let mut texts1 = vec!["Approve".to_owned()];
-    let res1 = prepare_or_recheck_duplicate(&db, &ask1, &winner_key, &expected_hash, &mut texts1)
+    let res1 = prepare_or_recheck_texts(&db, &ask1, Some((&winner_key, &expected_hash)), &mut texts1)
         .await
         .expect("recheck must resolve duplicate instead of returning lock error");
     let dup_resp = res1.err().expect("must return duplicate response");
@@ -219,7 +219,7 @@ async fn lock_error_rechecks_duplicate_key_and_enforces_grant_on_replay() {
     let ctx2 = mk_ctx();
     let ask2 = Ask { ctx: &ctx2, ..ask1 };
     let mut texts2 = vec!["Approve".to_owned()];
-    let err2 = prepare_or_recheck_duplicate(&db, &ask2, &new_key, "other-hash", &mut texts2)
+    let err2 = prepare_or_recheck_texts(&db, &ask2, Some((&new_key, "other-hash")), &mut texts2)
         .await
         .err()
         .expect("new key must remain locked");
@@ -236,7 +236,7 @@ async fn lock_error_rechecks_duplicate_key_and_enforces_grant_on_replay() {
     let ctx3 = mk_ctx();
     let ask3 = Ask { ctx: &ctx3, ..ask1 };
     let mut texts3 = vec!["Approve".to_owned()];
-    let err3 = prepare_or_recheck_duplicate(&db, &ask3, &winner_key, &expected_hash, &mut texts3)
+    let err3 = prepare_or_recheck_texts(&db, &ask3, Some((&winner_key, &expected_hash)), &mut texts3)
         .await
         .err()
         .expect("revoked grant must not return duplicate receipt");

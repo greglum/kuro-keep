@@ -121,3 +121,46 @@ pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
 pub fn optional_sql(sent: bool, present: &'static str, absent: &'static str) -> &'static str {
     if sent { present } else { absent }
 }
+
+/// Deserialize an optional nullable JSON field, distinguishing an omitted field (`None`),
+/// an explicit `null` (`Some(None)`), and a value (`Some(Some(v))`).
+pub fn nullable<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(d).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    struct PatchSample {
+        #[serde(default, deserialize_with = "super::nullable")]
+        value: Option<Option<String>>,
+    }
+
+    #[test]
+    fn nullable_distinguishes_omitted_null_and_present() {
+        assert_eq!(
+            serde_json::from_str::<PatchSample>("{}")
+                .expect("omitted field")
+                .value,
+            None
+        );
+        assert_eq!(
+            serde_json::from_str::<PatchSample>(r#"{"value":null}"#)
+                .expect("explicit null")
+                .value,
+            Some(None)
+        );
+        assert_eq!(
+            serde_json::from_str::<PatchSample>(r#"{"value":"m1"}"#)
+                .expect("string value")
+                .value,
+            Some(Some("m1".into()))
+        );
+    }
+}

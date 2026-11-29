@@ -23,17 +23,17 @@ pub(crate) fn threads_disabled_error() -> ApiError {
 /// Mandatory storage redaction pass applied to every persisted thread title, system prompt,
 /// user message, and assistant reply, independent of optional provider guardrail policies.
 pub(crate) fn redact_for_storage(text: &str) -> Result<String, ApiError> {
-    let policy = PolicySpec {
-        id: "storage-pii".to_owned(),
-        display_name: "Storage PII Redaction".to_owned(),
-        stage: GuardrailStage::Both,
-        action: GuardrailAction::Redact,
-        enabled: true,
-        rules: vec![GuardrailRule::Pii {
+    let policy = PolicySpec::new(
+        "storage-pii".to_owned(),
+        "Storage PII Redaction".to_owned(),
+        GuardrailStage::Both,
+        GuardrailAction::Redact,
+        true,
+        vec![GuardrailRule::Pii {
             kinds: PiiKind::ALL.to_vec(),
         }],
-        hit_limit: None,
-    };
+        None,
+    );
     let out = evaluate_text_bounded(&[policy], EvalStage::Input, text, MAX_EVAL_BYTES);
     if out.blocked {
         return Err(

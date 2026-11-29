@@ -5,14 +5,13 @@
  * anything, because every call is authorized on the server.
  */
 import type { ComponentChildren } from 'preact';
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError } from '../lib/api.ts';
 import type { AppResource, SqlResult, VectorResult } from '../lib/types.ts';
 import { Empty, ErrorNotice, RequestId } from '../components/State.tsx';
 import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
-import { runSearch, runSql } from './calls.ts';
-import { sqlChoices, SqlChoiceFields, SqlTable, type SqlChoice } from './SqlPanel.tsx';
-import { readParams } from './calls.ts';
+import { readParams, runSearch, runSql } from './calls.ts';
+import { formatCell, sqlChoices, SqlChoiceFields, SqlTable, type SqlChoice } from './SqlPanel.tsx';
 import { corpusChoices, CorpusSelect, Matches, type CorpusChoice } from './SearchPanel.tsx';
 import { MaxTokens, ModelSelect, modelChoices } from './GeneratePanel.tsx';
 import { StreamView } from './StreamView.tsx';
@@ -31,7 +30,7 @@ function compose(question: string, sql: SqlResult | null, opName: string, search
   const parts: string[] = [];
   if (sql) {
     const head = sql.columns.join('\t');
-    const rows = sql.rows.slice(0, 50).map((r) => r.map((v) => (v == null ? '' : String(v))).join('\t'));
+    const rows = sql.rows.slice(0, 50).map((r) => r.map((v) => formatCell(v)).join('\t'));
     parts.push(`Facts from ${opName}:\n${[head, ...rows].join('\n')}`);
   }
   const sources = search.matches.map((m, i) => `[${i + 1}] ${m.title || m.document_id} (${m.source_ref}): ${m.text}`);
@@ -58,13 +57,21 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
   const [running, setRunning] = useState(false);
   const ctrlRef = useRef<AbortController | null>(null);
   const { s, start, cancel } = useStream();
+  useEffect(() => () => ctrlRef.current?.abort(), []);
 
-  if (!corpus || models.length === 0)
+  const activeSql = sqlChoice
+    ? (sqls.find((c) => c.resource === sqlChoice.resource && c.op.name === sqlChoice.op.name) ?? sqls[0] ?? null)
+    : (sqls[0] ?? null);
+  const activeCorpus = corpus
+    ? (corpora.find((c) => c.resource === corpus.resource && c.corpus === corpus.corpus) ?? corpora[0] ?? null)
+    : (corpora[0] ?? null);
+
+  if (!activeCorpus || models.length === 0)
     return (
       <Empty>
         <p>
           Answers with sources need a searchable corpus and a model, both granted to you through this app.{' '}
-          {!corpus && 'No corpus is granted. '}
+          {!activeCorpus && 'No corpus is granted. '}
           {models.length === 0 && 'No model is granted.'}
         </p>
       </Empty>
@@ -72,12 +79,13 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
   const selectedModel = models.some((m) => m.id === model) ? model : (models[0]?.id ?? '');
 
   const go = async (form: FormData) => {
+    if (running) return;
     const question = String(form.get('question') ?? '').trim();
     const k = Number(form.get('k') ?? 5);
     const maxTokens = Number(form.get('max_tokens') ?? 512);
     let params = {};
-    if (useSql && sqlChoice) {
-      const r = readParams(form, sqlChoice.op.params, 'a-');
+    if (useSql && activeSql) {
+      const r = readParams(form, activeSql.op.params, 'a-');
       if ('error' in r) {
         setProblem(r.error);
         return;
@@ -85,15 +93,16 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       params = r.params;
     }
     setProblem('');
+    ctrlRef.current?.abort();
     ctrlRef.current = new AbortController();
     const signal = ctrlRef.current.signal;
     setRunning(true);
     try {
       let facts: SqlResult | null = null;
-      if (useSql && sqlChoice) {
+      if (useSql && activeSql) {
         setSqlStep({ status: 'running' });
         try {
-          const r = await runSql(sqlChoice.resource, sqlChoice.op.name, params, signal);
+          const r = await runSql(activeSql.resource, activeSql.op.name, params, signal);
           facts = r.data;
           setSqlStep({ status: 'ok', data: r.data, requestId: r.requestId });
         } catch (err) {
@@ -108,7 +117,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       setSearchStep({ status: 'running' });
       let found: VectorResult;
       try {
-        const r = await runSearch(corpus, question, k, signal);
+        const r = await runSearch(activeCorpus, question, k, signal);
         found = r.data;
         setSearchStep({ status: 'ok', data: r.data, requestId: r.requestId });
       } catch (err) {
@@ -122,7 +131,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       if (signal.aborted) return;
       await start(selectedModel, {
         system: SYSTEM,
-        messages: [{ role: 'user', content: compose(question, facts, sqlChoice?.op.name ?? '', found) }],
+        messages: [{ role: 'user', content: compose(question, facts, activeSql?.op.name ?? '', found) }],
         max_tokens: maxTokens,
       });
     } finally {
@@ -161,7 +170,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
           />
           <small id="answer-keys">Ctrl+Enter or Command+Enter asks it.</small>
         </label>
-        {sqlChoice && (
+        {activeSql && (
           <fieldset class="field">
             <legend>SQL facts</legend>
             <label class="check">
@@ -169,12 +178,12 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
               of a SQL operation
             </label>
             {useSql && (
-              <SqlChoiceFields choices={sqls} value={sqlChoice} onChange={setSqlChoice} prefix="a-" idBase="answer-sql" />
+              <SqlChoiceFields choices={sqls} value={activeSql} onChange={setSqlChoice} prefix="a-" idBase="answer-sql" />
             )}
           </fieldset>
         )}
         <div class="form-row">
-          <CorpusSelect choices={corpora} value={corpus} onChange={setCorpus} />
+          <CorpusSelect choices={corpora} value={activeCorpus} onChange={setCorpus} />
           <label class="field field-narrow">
             <span>Sources to use</span>
             <input name="k" type="number" min={1} max={10} step={1} defaultValue="5" />

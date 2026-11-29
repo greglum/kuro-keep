@@ -125,6 +125,8 @@ pub struct Spec<'a> {
     pub idempotency_scope: Option<&'a str>,
     /// Prior failed-no-charge request id whose idempotency row may transfer atomically to this attempt.
     pub failover_from: Option<Uuid>,
+    /// Deferred non-blocking guardrail hits persisted atomically inside the winning reservation tx.
+    pub pending_hits: Option<&'a crate::guardrails::prepared::PendingInputHits>,
 }
 
 /// The provider side of one paid admission, resolved before its transaction opens, so the
@@ -317,21 +319,8 @@ async fn reserve_with(
     })
 }
 
-/// Generate, embed and decide: gate, key, the provider route, then one transaction that records
-/// the request and reserves.
-pub async fn admit(
-    state: &State,
-    ask: &Ask<'_>,
-    headers: &HeaderMap,
-    spec: Spec<'_>,
-    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
-) -> ApiResult<(Paid, Admitted)> {
-    let key = key(state, headers)?;
-    admit_with_key(state, ask, &key, spec, check).await
-}
-
-/// Same as `admit`, synthesizing a per-request idempotency key when no `Idempotency-Key` header
-/// is present (used by OpenAI-compatible gateway routes).
+/// Same as `admit_with_key`, synthesizing a per-request idempotency key when no `Idempotency-Key`
+/// header is present (used by OpenAI-compatible gateway routes).
 pub async fn admit_with_optional_key(
     state: &State,
     ask: &Ask<'_>,
@@ -360,10 +349,15 @@ pub(crate) async fn admit_with_key(
 ) -> ApiResult<(Paid, Admitted)> {
     let queue = gate(state)?;
     let route = route(state, ask, &spec, check).await?;
+    let pending_hits = spec.pending_hits;
     let mut tx = state.kernel.db.begin().await?;
     let admitted = requests::admit_in(&mut tx, ask).await?;
     let (paid, tpm_debit) =
         reserve_with(&mut tx, state, ask, Some(&admitted), key, spec, route, queue).await?;
+    if let (Paid::Go(ticket), Some(hits)) = (&paid, pending_hits) {
+        hits.record_in(&mut tx, ticket.request_id, ask.app, ask.principal, ask.api_key_id)
+            .await?;
+    }
     tx.commit().await?;
     if let Some(debit) = tpm_debit {
         debit.commit();

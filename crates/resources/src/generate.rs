@@ -31,6 +31,7 @@ use crate::{
     guardrails::{
         engine::EvalStage,
         output::{OutputGuardCtx, guard_stream},
+        prepared::{check_duplicate_admitted, prepare_or_recheck_parts},
         runtime::load_policies,
     },
     ledger::{self, End, Terminal},
@@ -157,31 +158,32 @@ pub async fn handler(
         key_monthly_budget_micros: None,
         key_tpm_limit: None,
     };
-    let (paid, parsed, admitted, output_policies) = match admit(&state, &ask, &headers, &body).await {
-        Ok(v) => v,
+    let req = match admit(&state, &ask, &headers, &body).await {
+        Ok(AdmitOutcome::Ready(r)) => r,
+        Ok(AdmitOutcome::Duplicate(dup)) => return dup,
         Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
     };
-    let ticket = match paid.ticket(&state.kernel.db, ctx.id).await {
+    let ticket = match req.paid.ticket(&state.kernel.db, ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return *duplicate,
     };
     let request_id = ticket.request_id;
-    let model = upstream_model_name(&admitted.config, "");
+    let model = upstream_model_name(&req.admitted.config, "");
     let start = json!({
         "request_id": request_id,
         "model": model,
-        "release": admitted.release,
+        "release": req.admitted.release,
         "resource_revision": ticket.revision,
     });
     let (_, rx) = spawn_model_stream(
         &state,
         ticket,
-        &admitted.config,
+        &req.admitted.config,
         "",
-        parsed.system,
-        parsed.messages,
-        parsed.max_tokens,
-        parsed.provider_options,
+        req.parsed.system,
+        req.parsed.messages,
+        req.parsed.max_tokens,
+        req.parsed.provider_options,
         ToolParams::default(),
         start,
         BUFFER,
@@ -195,7 +197,7 @@ pub async fn handler(
             app_id: app.app_id,
             principal_id: app.session.principal.id,
             api_key_id: None,
-            policies: output_policies,
+            policies: req.output_policies,
             response_format: None,
         },
     )
@@ -203,25 +205,38 @@ pub async fn handler(
     crate::sse::response(stream)
 }
 
-async fn admit(
-    state: &State,
-    ask: &Ask<'_>,
-    headers: &HeaderMap,
-    body: &Bytes,
-) -> ApiResult<(
-    paid::Paid,
-    GenerateBody,
-    requests::Admitted,
-    Vec<crate::guardrails::engine::PolicySpec>,
-)> {
-    let limits = &state.kernel.config.limits;
-    let mut parsed: GenerateBody = crate::body::parse(body, "generate")?;
-    let chars: usize = parsed
+struct AdmittedGenerate {
+    paid: paid::Paid,
+    parsed: GenerateBody,
+    admitted: requests::Admitted,
+    output_policies: Vec<crate::guardrails::engine::PolicySpec>,
+}
+
+enum AdmitOutcome {
+    Ready(Box<AdmittedGenerate>),
+    Duplicate(Response),
+}
+
+fn check_input_chars(body: &GenerateBody, max_chars: usize) -> ApiResult<()> {
+    let chars: usize = body
         .messages
         .iter()
         .map(|m| m.content.chars().count())
         .sum::<usize>()
-        + parsed.system.as_ref().map_or(0, |s| s.chars().count());
+        + body.system.as_ref().map_or(0, |s| s.chars().count());
+    if chars > max_chars {
+        return Err(ApiError::validation("too many messages or too much input")
+            .field("/messages")
+            .fix(format!(
+                "Keep system and message text within {max_chars} characters in all."
+            )));
+    }
+    Ok(())
+}
+
+async fn admit(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) -> ApiResult<AdmitOutcome> {
+    let limits = &state.kernel.config.limits;
+    let mut parsed: GenerateBody = crate::body::parse(body, "generate")?;
     if parsed.messages.is_empty() || parsed.messages.len() > kernel::config::MODEL_MAX_ITEMS {
         return Err(ApiError::validation("too many messages or too much input")
             .field("/messages")
@@ -235,14 +250,7 @@ async fn admit(
         )
         .field("/messages"));
     }
-    if chars > limits.model_max_input_chars {
-        return Err(ApiError::validation("too many messages or too much input")
-            .field("/messages")
-            .fix(format!(
-                "Keep system and message text within {} characters in all.",
-                limits.model_max_input_chars
-            )));
-    }
+    check_input_chars(&parsed, limits.model_max_input_chars)?;
     if parsed.max_tokens == 0 || parsed.max_tokens > limits.model_max_output_tokens {
         return Err(ApiError::validation("max_tokens is outside the allowed range")
             .field("/max_tokens")
@@ -252,9 +260,11 @@ async fn admit(
             )));
     }
     let raw_input_hash = sha256_hex(serde_json::to_vec(&parsed).map_err(ApiError::internal)?);
-    // Authorize before evaluating guardrails so an unauthorized caller cannot probe policies
-    // or accumulate hits/lockouts against an app; paid::admit re-checks inside the reservation tx.
-    {
+    let key = paid::key(state, headers)?;
+    // Authorize and check existing idempotency keys BEFORE evaluating guardrails so an
+    // unauthorized caller cannot probe policies and retries never accumulate false hits or locks;
+    // paid::admit_with_key re-checks inside the reservation tx.
+    let snap = {
         let mut auth_conn = state.kernel.db.acquire().await?;
         kernel::authz::authorize(
             &mut auth_conn,
@@ -263,19 +273,33 @@ async fn admit(
             ask.resource,
             Operation::ModelGenerate,
         )
-        .await?;
+        .await?
+    };
+    let expected_hash = crate::accounting::request_hash(
+        &key,
+        Operation::ModelGenerate.as_str(),
+        &raw_input_hash,
+        ask.resource,
+        snap.resource_revision,
+    );
+    if let Some(dup) = check_duplicate_admitted(&state.kernel.db, ask, &key, &expected_hash).await? {
+        return Ok(AdmitOutcome::Duplicate(dup));
     }
-    crate::guardrails::runtime::evaluate_input(
+    let pending_hits = match prepare_or_recheck_parts(
         &state.kernel.db,
-        ask.ctx.id,
-        ask.app,
-        ask.principal,
-        ask.api_key_id,
+        ask,
+        Some((&key, &expected_hash)),
         &mut parsed.system,
         &mut parsed.messages,
         &mut [],
+        None,
     )
-    .await?;
+    .await?
+    {
+        Ok(p) => p,
+        Err(dup) => return Ok(AdmitOutcome::Duplicate(dup)),
+    };
+    check_input_chars(&parsed, limits.model_max_input_chars)?;
     let output_policies = load_policies(&state.kernel.db, Some(ask.app), EvalStage::Output).await?;
     let spec = Spec {
         resource: ask.resource,
@@ -291,12 +315,18 @@ async fn admit(
         max_tokens: parsed.max_tokens,
         idempotency_scope: None,
         failover_from: None,
+        pending_hits: Some(&pending_hits),
     };
     let (options, max_tokens) = (parsed.provider_options.as_ref(), parsed.max_tokens);
     let check =
         |m: &crate::config::ModelConfig, shape| capabilities::check_generate(m, shape, options, max_tokens);
-    let (paid, admitted) = paid::admit(state, ask, headers, spec, check).await?;
-    Ok((paid, parsed, admitted, output_policies))
+    let (paid, admitted) = paid::admit_with_key(state, ask, &key, spec, check).await?;
+    Ok(AdmitOutcome::Ready(Box::new(AdmittedGenerate {
+        paid,
+        parsed,
+        admitted,
+        output_policies,
+    })))
 }
 
 enum SendErr {

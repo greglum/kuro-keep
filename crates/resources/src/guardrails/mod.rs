@@ -5,6 +5,7 @@ pub mod admin;
 pub mod engine;
 pub(crate) mod output;
 mod patterns;
+pub(crate) mod prepared;
 pub mod runtime;
 mod structured_json;
 mod tool_json;

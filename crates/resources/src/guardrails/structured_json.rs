@@ -204,33 +204,33 @@ mod tests {
     };
 
     fn regex_block(pattern: &str) -> PolicySpec {
-        PolicySpec {
-            id: "cross-field".into(),
-            display_name: "Cross field".into(),
-            stage: GuardrailStage::Output,
-            action: GuardrailAction::Block,
-            enabled: true,
-            rules: vec![GuardrailRule::Regex {
+        PolicySpec::new(
+            "cross-field".into(),
+            "Cross field".into(),
+            GuardrailStage::Output,
+            GuardrailAction::Block,
+            true,
+            vec![GuardrailRule::Regex {
                 name: "pair".into(),
                 pattern: pattern.into(),
                 replacement: None,
             }],
-            hit_limit: None,
-        }
+            None,
+        )
     }
 
     fn pii_policy(id: &str, action: GuardrailAction) -> PolicySpec {
-        PolicySpec {
-            id: id.into(),
-            display_name: id.into(),
-            stage: GuardrailStage::Output,
+        PolicySpec::new(
+            id.into(),
+            id.into(),
+            GuardrailStage::Output,
             action,
-            enabled: true,
-            rules: vec![GuardrailRule::Pii {
+            true,
+            vec![GuardrailRule::Pii {
                 kinds: vec![PiiKind::Ssn],
             }],
-            hit_limit: None,
-        }
+            None,
+        )
     }
 
     #[test]

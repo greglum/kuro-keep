@@ -140,22 +140,17 @@ pub async fn create(
     }
 }
 
-/// `Some(None)` for an explicit `null`, so a nullable field can be cleared; omitted is `None`.
-fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(d).map(Some)
-}
-
 /// Omitted fields keep their values; `null` clears `base_url` (back to the preset default),
 /// `region` or `api_version`. Protocol and preset cannot change. An empty patch is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchBody {
     display_name: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "kernel::nullable")]
     base_url: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "kernel::nullable")]
     region: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "kernel::nullable")]
     api_version: Option<Option<String>>,
     auth: Option<Auth>,
     allow_private_network: Option<bool>,

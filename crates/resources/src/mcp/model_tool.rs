@@ -87,8 +87,10 @@ pub(crate) async fn call_model_tool(
             return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &ask, e).await);
         }
     }
-    let hash_bytes = serde_json::to_vec(&(resource, &system, &messages, max_tokens))
-        .map_err(|e| RpcErr::internal(format!("hash serialization failed: {e}")))?;
+    let hash_bytes = serde_json::to_vec(&(resource, &system, &messages, max_tokens)).map_err(|e| {
+        tracing::warn!(error = %e, "MCP hash serialization failed");
+        RpcErr::internal("Internal request preparation error.")
+    })?;
     if let Err(e) = evaluate_input(
         &state.kernel.db,
         ctx.id,
@@ -121,6 +123,7 @@ pub(crate) async fn call_model_tool(
         max_tokens,
         idempotency_scope: None,
         failover_from: None,
+        pending_hits: None,
     };
     let check =
         |m: &crate::config::ModelConfig, shape| capabilities::check_generate(m, shape, None, max_tokens);

@@ -86,7 +86,7 @@ export function ApiKeysView({ options }: { options: Options }) {
   );
 
   const sampleCurl = revealed
-    ? `curl ${location.origin}/v1/chat/completions \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"fixture-model","messages":[{"role":"user","content":"Hello"}]}'`
+    ? `curl ${location.origin}/v1/chat/completions \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"your-model-id","messages":[{"role":"user","content":"Hello"}]}'`
     : '';
   const sampleMcpCurl = revealed
     ? `curl ${location.origin}/mcp \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`
