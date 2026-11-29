@@ -157,6 +157,23 @@ enum EntryKind {
 /// Tracks normalized paths by case-folded key across regular files, explicit directories, and
 /// implicit ancestor directories so case-only collisions and file/directory conflicts are rejected
 /// before any filesystem write.
+fn fold_case_key(path: &str) -> String {
+    if path.is_ascii() {
+        return path.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        for u1 in ch.to_uppercase() {
+            for l1 in u1.to_lowercase() {
+                for u2 in l1.to_uppercase() {
+                    out.extend(u2.to_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
 struct SeenPaths {
     entries: HashMap<String, (String, EntryKind)>,
     dirs: usize,
@@ -173,7 +190,7 @@ impl SeenPaths {
     }
 
     fn record_dir(&mut self, path: &str) -> Result<(), Reject> {
-        let key = path.to_lowercase();
+        let key = fold_case_key(path);
         match self.entries.get(&key) {
             Some((existing, EntryKind::Dir)) if existing == path => Ok(()),
             Some((existing, EntryKind::File)) if existing == path => {
@@ -204,7 +221,7 @@ impl SeenPaths {
     }
 
     fn record_file(&mut self, path: &str) -> Result<(), Reject> {
-        let key = path.to_lowercase();
+        let key = fold_case_key(path);
         match self.entries.get(&key) {
             Some((existing, EntryKind::File)) if existing == path => {
                 Err(format!("archive contains {path:?} more than once"))

@@ -170,9 +170,9 @@ async fn stage(
             .await;
     if let Err(e) = validated {
         // An error does not prove the update did not commit (the reply can be lost after the
-        // commit), so look again. Validated: the files must stay. Still staged: remove them; the
-        // row keeps the id claimed until a restart rejects it. Unknown: keep both, and the restart
-        // removes the placed files of a row it rejects.
+        // commit), so look again. Validated: keep the files. Rejected: remove them. Still staged
+        // or unreadable: preserve the files in case the update transaction still commits
+        // concurrently; startup reconciliation cleans up any row that remains staged.
         let state: Result<String, _> = sqlx::query_scalar("SELECT state FROM releases WHERE upload_id = $1")
             .bind(upload_id)
             .fetch_one(&k.db)
@@ -182,10 +182,19 @@ async fn stage(
                 tracing::warn!(error = %e, app, release, "release validated although its update reported an error");
                 return Ok((release, digest, extracted));
             }
-            Ok(_) => {
+            Ok("rejected") => {
                 if let Err(rm) = tokio::fs::remove_dir_all(&target).await {
-                    tracing::error!(error = %rm, app, release, "cannot remove an unvalidated release directory");
+                    tracing::error!(error = %rm, app, release, "cannot remove a rejected release directory");
                 }
+            }
+            Ok(other) => {
+                tracing::warn!(
+                    error = %e,
+                    state = other,
+                    app,
+                    release,
+                    "release update outcome uncertain; keeping placed files for reconciliation"
+                );
             }
             Err(re) => {
                 tracing::error!(error = %re, app, release, "cannot read the state of an unvalidated release")

@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
 use sha2::{Digest, Sha256};
@@ -47,11 +45,11 @@ fn manifest_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         cache: Vec::new(),
         cross_origin_resource: Vec::new(),
     })
-    .unwrap()
+    .expect("serialize test manifest")
 }
 
 fn write_tar(path: &std::path::Path, entries: &[Entry<'_>]) {
-    let mut b = tar::Builder::new(std::fs::File::create(path).unwrap());
+    let mut b = tar::Builder::new(std::fs::File::create(path).expect("create tar file"));
     for e in entries {
         let mut h = tar::Header::new_gnu();
         match e {
@@ -60,25 +58,26 @@ fn write_tar(path: &std::path::Path, entries: &[Entry<'_>]) {
                 h.set_size(data.len() as u64);
                 h.set_mode(0o644);
                 h.set_cksum();
-                b.append_data(&mut h, name, *data).unwrap();
+                b.append_data(&mut h, name, *data).expect("append tar file entry");
             }
             Entry::Dir(name) => {
                 h.set_entry_type(tar::EntryType::Directory);
                 h.set_size(0);
                 h.set_mode(0o755);
                 h.set_cksum();
-                b.append_data(&mut h, name, &[][..]).unwrap();
+                b.append_data(&mut h, name, &[][..])
+                    .expect("append tar dir entry");
             }
         }
     }
-    b.finish().unwrap();
+    b.finish().expect("finish tar");
 }
 
 fn assert_rejected(entries: &[Entry<'_>], needle: &str) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create tempdir");
     let archive = dir.path().join("case.tar");
     let dest = dir.path().join("dest");
-    std::fs::create_dir(&dest).unwrap();
+    std::fs::create_dir(&dest).expect("create dest");
     let manifest = manifest_bytes(&[("index.html", b"ok")]);
     let mut all = Vec::with_capacity(entries.len() + 1);
     all.push(Entry::File("manifest.json", &manifest));
@@ -99,14 +98,14 @@ fn assert_rejected(entries: &[Entry<'_>], needle: &str) {
 /// A destination the server cannot write is its own fault, never "could not be read".
 #[test]
 fn a_failed_destination_write_is_not_an_archive_rejection() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create tempdir");
     let archive = dir.path().join("a.tar");
     write_tar(&archive, &[Entry::File("a.txt", b"hi")]);
     let dest = dir.path().join("dest");
-    std::fs::create_dir(&dest).unwrap();
-    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::create_dir(&dest).expect("create dest");
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o555)).expect("chmod read-only");
     let got = extract(&archive, &dest, "app", &limits());
-    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).expect("restore writable mode");
     assert!(matches!(got, Err(ExtractError::Write(_))));
 }
 
@@ -190,10 +189,10 @@ fn rejects_ancestor_file_and_subdir_collisions() {
 
 #[test]
 fn allows_repeated_identical_case_directories() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create tempdir");
     let archive = dir.path().join("ok.tar");
     let dest = dir.path().join("dest");
-    std::fs::create_dir(&dest).unwrap();
+    std::fs::create_dir(&dest).expect("create dest");
     let manifest = manifest_bytes(&[("assets/a.js", b"a"), ("assets/b.js", b"b")]);
     write_tar(
         &archive,
@@ -212,4 +211,18 @@ fn allows_repeated_identical_case_directories() {
         Err(ExtractError::Write(e)) => panic!("unexpected write error: {e}"),
     };
     assert_eq!(extracted.files.len(), 2);
+}
+
+#[test]
+fn rejects_unicode_case_collisions() {
+    assert_rejected(&[Entry::Dir("Σ"), Entry::Dir("ς")], "only by case");
+    assert_rejected(&[Entry::Dir("aΣ"), Entry::Dir("aς")], "only by case");
+    assert_rejected(
+        &[Entry::File("ß/index.html", b"a"), Entry::Dir("SS")],
+        "only by case",
+    );
+    assert_rejected(
+        &[Entry::File("straße.txt", b"a"), Entry::File("STRASSE.txt", b"b")],
+        "only by case",
+    );
 }
