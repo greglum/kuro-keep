@@ -25,7 +25,7 @@ use uuid::Uuid;
 use self::{
     chain::{TurnItemRef, assemble_turn, prepare_storage},
     parse::{NormalizedItem, format_response_id, item_to_json, parse_request, parse_response_id},
-    store::{commit_response, delete_response, get_response, require_app_access},
+    store::{commit_response, delete_response, get_response},
     stream::{StreamParams, stream_response},
     wire::{
         ResponseMeta, build_output_items, completion_status, responses_tools_json, responses_usage_json,
@@ -357,7 +357,7 @@ pub async fn remove(
             "This API key lacks the model.generate scope.",
         ));
     }
-    if let Err(e) = require_app_access(&state, &key.app_id, key.principal.id).await {
+    if let Err(e) = gateway_dispatch::check_app_access(&state, &key).await {
         return openai_error(e);
     }
     let Some(uuid) = extract_uuid(id) else {

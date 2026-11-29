@@ -249,21 +249,6 @@ pub(super) async fn get_response(
     row.ok_or_else(|| ApiError::with_message(Code::NotFound, "Response not found."))
 }
 
-pub(super) async fn require_app_access(state: &State, app_id: &str, principal_id: Uuid) -> ApiResult<()> {
-    let mut conn = state.kernel.db.acquire().await?;
-    if !kernel::authz::has_app_access(&mut conn, principal_id, app_id).await? {
-        return Err(ApiError::new(Code::Forbidden));
-    }
-    let enabled: Option<bool> = sqlx::query_scalar("SELECT enabled FROM apps WHERE id = $1")
-        .bind(app_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if enabled != Some(true) {
-        return Err(ApiError::new(Code::Forbidden));
-    }
-    Ok(())
-}
-
 pub(super) async fn delete_response(
     state: &State,
     app_id: &str,

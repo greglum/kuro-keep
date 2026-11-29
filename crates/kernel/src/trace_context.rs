@@ -1,14 +1,9 @@
 //! W3C Trace Context propagation (`traceparent` and bounded `tracestate`), head sampling,
 //! and task-local/request-part extraction across request execution.
 
-use axum::{
-    extract::FromRequestParts,
-    http::{HeaderMap, HeaderValue, request::Parts},
-};
+use axum::http::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-
-use crate::error::ApiError;
 
 #[cfg(test)]
 #[path = "trace_context_tests.rs"]
@@ -72,11 +67,6 @@ pub fn new_trace_id() -> [u8; 16] {
     }
 }
 
-/// Read the active request's `TraceContext` from the task-local scope, if set.
-pub fn current_trace_context() -> Option<TraceContext> {
-    TRACE_CONTEXT.try_with(Clone::clone).ok()
-}
-
 /// Read the active request's 32-character lowercase hex `trace_id`, if set.
 pub fn current_trace_id_hex() -> Option<String> {
     TRACE_CONTEXT.try_with(TraceContext::trace_id_hex).ok()
@@ -103,7 +93,8 @@ impl TraceContext {
     /// Extract W3C `traceparent`/`tracestate` from HTTP request headers, or start a fresh root trace
     /// using deterministic head sampling. Multiple `traceparent` headers are rejected per W3C
     /// section 3.2.4. At untrusted ingress (`respect_parent_sampling = false`), inbound `sampled`
-    /// flags cannot force tracing above `sample_ratio`.
+    /// flags use server-controlled randomness bounded by `sample_ratio` while preserving the
+    /// incoming `trace_id` for correlation.
     pub fn from_headers(headers: &HeaderMap, sample_ratio: f64, respect_parent_sampling: bool) -> Self {
         let mut all = headers.get_all("traceparent").iter();
         let inbound = match (all.next(), all.next()) {
@@ -115,7 +106,7 @@ impl TraceContext {
             let sampled = if respect_parent_sampling {
                 parent_sampled
             } else {
-                parent_sampled && should_sample(&trace_id, sample_ratio)
+                parent_sampled && should_sample_random(sample_ratio)
             };
             return Self {
                 trace_id,
@@ -175,18 +166,6 @@ impl TraceContext {
     /// Encode outbound `traceparent` as an HTTP header value.
     pub fn header_value(&self) -> Option<HeaderValue> {
         HeaderValue::from_str(&self.traceparent()).ok()
-    }
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for TraceContext {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<TraceContext>()
-            .cloned()
-            .ok_or_else(|| ApiError::internal("missing trace context"))
     }
 }
 
@@ -315,5 +294,17 @@ fn should_sample(trace_id: &[u8; 16], sample_ratio: f64) -> bool {
     let v = u64::from_be_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ]);
+    (v as f64) / 18_446_744_073_709_551_616.0_f64 < sample_ratio
+}
+
+fn should_sample_random(sample_ratio: f64) -> bool {
+    if !sample_ratio.is_finite() || sample_ratio <= 0.0 {
+        return false;
+    }
+    if sample_ratio >= 1.0 {
+        return true;
+    }
+    let b = *Uuid::new_v4().as_bytes();
+    let v = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[7], b[9]]);
     (v as f64) / 18_446_744_073_709_551_616.0_f64 < sample_ratio
 }

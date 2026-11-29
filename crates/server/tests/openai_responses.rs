@@ -115,7 +115,9 @@ async fn openai_responses_stateless_streaming_tools_and_opt_in_persistence() {
 
     // 4. Opt-in store_threads: mandatory PII/secret redaction in DB + GET /v1/responses/{id}.
     set_store(&h, true).await;
-    let gr = json!({ "id": "resp-audit", "display_name": "resp-audit", "app_id": h.app_id, "stage": "both", "action": "audit", "priority": 5, "rules": [{ "kind": "pii", "kinds": ["ssn", "email"] }] });
+    let tag = &Uuid::new_v4().simple().to_string()[..8];
+    let audit_gid = format!("resp-audit-{tag}");
+    let gr = json!({ "id": audit_gid, "display_name": "resp-audit", "app_id": h.app_id, "stage": "both", "action": "audit", "priority": 5, "rules": [{ "kind": "pii", "kinds": ["ssn", "email"] }] });
     ap(&h, "/api/v1/admin/guardrails", gr).await;
     let pv = ok(
         &h,
@@ -227,7 +229,9 @@ async fn openai_responses_chaining_idor_optout_guardrail_and_failover() {
     }
 
     // 3. Output guardrail block refuses storage (sync & stream).
-    let blk = json!({ "id": "resp-block", "display_name": "resp-block", "app_id": h.app_id, "stage": "output", "action": "block", "priority": 5, "rules": [{ "kind": "regex", "name": "forbid", "pattern": "forbidden_reply" }] });
+    let tag = &Uuid::new_v4().simple().to_string()[..8];
+    let blk_gid = format!("resp-block-{tag}");
+    let blk = json!({ "id": blk_gid, "display_name": "resp-block", "app_id": h.app_id, "stage": "output", "action": "block", "priority": 5, "rules": [{ "kind": "regex", "name": "forbid", "pattern": "forbidden_reply" }] });
     ap(&h, "/api/v1/admin/guardrails", blk).await;
     let before = count_resp(&h).await;
     let bv = bad(
@@ -247,9 +251,12 @@ async fn openai_responses_chaining_idor_optout_guardrail_and_failover() {
     assert_eq!(count_resp(&h).await, before);
 
     // Managed prompt omits system_template from instructions; input-redacted instructions stay redacted; PII metadata key fails closed.
-    ap(&h, "/api/v1/admin/guardrails", json!({ "id": "resp-in-email", "display_name": "In Email", "app_id": h.app_id, "stage": "input", "action": "redact", "priority": 1, "rules": [{ "kind": "pii", "kinds": ["email"] }] })).await;
-    ap(&h, "/api/v1/admin/prompts", json!({ "id": "resp-prompt", "display_name": "RP", "description": "D", "app_id": h.app_id, "system_template": "SECRET_MANAGED_SYS", "user_template": "hi", "variables": [] })).await;
-    let (ps, _, pb) = raw_req(&h, &h.app_host, Method::POST, "/v1/responses", &h.token, &[("x-kurokeep-prompt", "resp-prompt@1")], Some(json!({ "model": h.model_id, "instructions": "Caller bob@example.com", "input": "ping", "max_output_tokens": 32 }))).await;
+    let in_email_gid = format!("resp-in-email-{tag}");
+    let prompt_id = format!("resp-prompt-{tag}");
+    let prompt_ref = format!("{prompt_id}@1");
+    ap(&h, "/api/v1/admin/guardrails", json!({ "id": in_email_gid, "display_name": "In Email", "app_id": h.app_id, "stage": "input", "action": "redact", "priority": 1, "rules": [{ "kind": "pii", "kinds": ["email"] }] })).await;
+    ap(&h, "/api/v1/admin/prompts", json!({ "id": prompt_id, "display_name": "RP", "description": "D", "app_id": h.app_id, "system_template": "SECRET_MANAGED_SYS", "user_template": "hi", "variables": [] })).await;
+    let (ps, _, pb) = raw_req(&h, &h.app_host, Method::POST, "/v1/responses", &h.token, &[("x-kurokeep-prompt", prompt_ref.as_str())], Some(json!({ "model": h.model_id, "instructions": "Caller bob@example.com", "input": "ping", "max_output_tokens": 32 }))).await;
     assert_eq!(ps, StatusCode::OK, "{}", String::from_utf8_lossy(&pb));
     let pr = json_of(&pb);
     let inst_out = pr["instructions"].as_str().expect("inst");
@@ -313,11 +320,12 @@ async fn openai_responses_chaining_idor_optout_guardrail_and_failover() {
         json!({ "provider": "http_fixture", "endpoint": format!("http://{dead}") }),
     )
     .await;
-    let rt = json!({ "id": "resp-failover", "display_name": "Failover", "app_id": h.app_id, "strategy": "failover", "targets": [{ "resource_id": bad_m, "weight": 100 }, { "resource_id": h.model_id, "weight": 50 }], "enabled": true });
+    let route_id = format!("resp-failover-{tag}");
+    let rt = json!({ "id": route_id, "display_name": "Failover", "app_id": h.app_id, "strategy": "failover", "targets": [{ "resource_id": bad_m, "weight": 100 }, { "resource_id": h.model_id, "weight": 50 }], "enabled": true });
     ap(&h, "/api/v1/admin/routes", rt).await;
 
     let key = idem_key("resp-failover0001");
-    let fbody = json!({ "model": "resp-failover", "input": "Failover", "max_output_tokens": 32 });
+    let fbody = json!({ "model": route_id, "input": "Failover", "max_output_tokens": 32 });
     let db_before = h.rec.total();
     let (fs, fh, fb) = raw_req(
         &h,
@@ -336,7 +344,7 @@ async fn openai_responses_chaining_idor_optout_guardrail_and_failover() {
     );
     assert_eq!(
         fh.get("x-kurokeep-route").and_then(|v| v.to_str().ok()),
-        Some("resp-failover")
+        Some(route_id.as_str())
     );
     assert_eq!(h.rec.total(), db_before + 1);
 
@@ -366,9 +374,7 @@ async fn openai_responses_chaining_idor_optout_guardrail_and_failover() {
         "/v1/responses",
         &h.token,
         &[("idempotency-key", &key)],
-        Some(
-            json!({ "model": "resp-failover", "input": "Failover", "max_output_tokens": 32, "stream": true }),
-        ),
+        Some(json!({ "model": route_id, "input": "Failover", "max_output_tokens": 32, "stream": true })),
     )
     .await;
     assert_eq!(cs, StatusCode::CONFLICT);

@@ -161,3 +161,108 @@ fn tool_call_ids_and_system_segments_are_evaluated_in_place() {
         "matching msg.tool_call_id must fail closed on redact policy"
     );
 }
+
+fn secret_token_policy(id: &str, action: GuardrailAction, pattern: &str) -> Vec<PolicySpec> {
+    vec![PolicySpec::new(
+        id.into(),
+        id.into(),
+        GuardrailStage::Input,
+        action,
+        true,
+        vec![GuardrailRule::Regex {
+            name: "tok".into(),
+            pattern: pattern.into(),
+            replacement: Some("MASK".into()),
+        }],
+        None,
+    )]
+}
+
+#[test]
+fn cross_segment_system_prompt_policies_catch_boundary_matches_without_double_counting() {
+    let mut segs = vec!["prefix secret".into(), "token suffix".into()];
+    let mut msgs = vec![Message::text(Role::User, "hi")];
+    let (hits, blocked) = evaluate_input_parts(
+        &secret_token_policy("blk", GuardrailAction::Block, r"secret\s+token"),
+        &mut None,
+        &mut segs,
+        &mut msgs,
+        &mut [],
+        None,
+        MAX_EVAL_BYTES,
+    );
+    assert!(blocked.is_some());
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].match_count, 1);
+
+    let mut segs = vec!["prefix secret".into(), "token suffix".into()];
+    let (hits, blocked) = evaluate_input_parts(
+        &secret_token_policy("red", GuardrailAction::Redact, r"secret\s+token"),
+        &mut None,
+        &mut segs,
+        &mut msgs,
+        &mut [],
+        None,
+        MAX_EVAL_BYTES,
+    );
+    assert_eq!(
+        blocked.as_deref(),
+        Some("System prompt segments violated a guardrail policy across segment boundaries.")
+    );
+    assert_eq!(hits.len(), 1);
+
+    // Intra-segment Audit records 1 hit (no double-counting), while cross-segment Audit adds 1.
+    let mut segs = vec!["secret".into(), "other".into()];
+    let (hits, blocked) = evaluate_input_parts(
+        &secret_token_policy("aud-intra", GuardrailAction::Audit, r"secret"),
+        &mut None,
+        &mut segs,
+        &mut msgs,
+        &mut [],
+        None,
+        MAX_EVAL_BYTES,
+    );
+    assert!(blocked.is_none());
+    assert_eq!(hits.iter().map(|h| h.match_count).sum::<usize>(), 1);
+
+    let mut segs = vec!["prefix secret".into(), "token suffix".into()];
+    let (hits, blocked) = evaluate_input_parts(
+        &secret_token_policy("aud-cross", GuardrailAction::Audit, r"secret\s+token"),
+        &mut None,
+        &mut segs,
+        &mut msgs,
+        &mut [],
+        None,
+        MAX_EVAL_BYTES,
+    );
+    assert!(blocked.is_none());
+    assert_eq!(hits.iter().map(|h| h.match_count).sum::<usize>(), 1);
+
+    // Intra-segment Redact whose replacement contains the same token must not falsely block across
+    // segments unless a match spans the `\n\n` boundary.
+    let self_repl = vec![PolicySpec::new(
+        "self-red".into(),
+        "SelfRed".into(),
+        GuardrailStage::Input,
+        GuardrailAction::Redact,
+        true,
+        vec![GuardrailRule::Regex {
+            name: "tok".into(),
+            pattern: r"rawsecret".into(),
+            replacement: Some("masked_rawsecret".into()),
+        }],
+        None,
+    )];
+    let mut segs = vec!["first rawsecret".into(), "second ok".into()];
+    let (_hits, blocked) = evaluate_input_parts(
+        &self_repl,
+        &mut None,
+        &mut segs,
+        &mut msgs,
+        &mut [],
+        None,
+        MAX_EVAL_BYTES,
+    );
+    assert!(blocked.is_none());
+    assert_eq!(segs[0], "first masked_rawsecret");
+}

@@ -24,26 +24,6 @@ pub fn env_var_chain_with(
     None
 }
 
-/// Resolve the first non-empty (after trimming whitespace) variable among `primary`, `compat`,
-/// and optional `legacy`. Unset or whitespace-only values are treated as absent so Compose
-/// `${VAR:-}` expansions fall back cleanly.
-pub fn env_var(primary: &str, compat: &str, legacy: Option<&str>) -> Option<String> {
-    env_var_with(primary, compat, legacy, |k| std::env::var(k))
-}
-
-/// Injectable-lookup variant of [`env_var`] for deterministic unit tests.
-pub fn env_var_with(
-    primary: &str,
-    compat: &str,
-    legacy: Option<&str>,
-    lookup: impl FnMut(&str) -> Result<String, VarError>,
-) -> Option<String> {
-    match legacy {
-        Some(l) => env_var_chain_with(&[primary, compat, l], lookup),
-        None => env_var_chain_with(&[primary, compat], lookup),
-    }
-}
-
 /// Resolve the first non-empty path across `names`, preserving non-UTF-8 Unix paths via `var_os`.
 pub fn env_path_chain(names: &[&str]) -> Option<PathBuf> {
     env_path_chain_with(names, |k| std::env::var_os(k))
@@ -63,25 +43,6 @@ pub fn env_path_chain_with(
         }
     }
     None
-}
-
-/// Resolve the first non-empty path from `primary`, `compat`, and optional `legacy`.
-/// Preserves non-UTF-8 Unix paths via `std::env::var_os`.
-pub fn env_path(primary: &str, compat: &str, legacy: Option<&str>) -> Option<PathBuf> {
-    env_path_with(primary, compat, legacy, |k| std::env::var_os(k))
-}
-
-/// Injectable-lookup variant of [`env_path`] for deterministic unit tests.
-pub fn env_path_with(
-    primary: &str,
-    compat: &str,
-    legacy: Option<&str>,
-    lookup: impl FnMut(&str) -> Option<OsString>,
-) -> Option<PathBuf> {
-    match legacy {
-        Some(l) => env_path_chain_with(&[primary, compat, l], lookup),
-        None => env_path_chain_with(&[primary, compat], lookup),
-    }
 }
 
 /// Resolve the deployment environment name (`KUROKEEP_ENV` > `KUROGATE_ENV` > `MW_ENV` > `MIDDLEWARE_ENV`).
@@ -132,10 +93,8 @@ mod tests {
         );
 
         assert_eq!(
-            env_var_with(
-                "KUROGATE_CONFIG",
-                "MW_CONFIG",
-                Some("MIDDLEWARE_CONFIG"),
+            env_var_chain_with(
+                &["KUROGATE_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
                 lookup_from(&[
                     ("KUROGATE_CONFIG", "/primary.toml"),
                     ("MW_CONFIG", "/compat.toml"),
@@ -146,10 +105,8 @@ mod tests {
         );
 
         assert_eq!(
-            env_var_with(
-                "KUROGATE_CONFIG",
-                "MW_CONFIG",
-                Some("MIDDLEWARE_CONFIG"),
+            env_var_chain_with(
+                &["KUROGATE_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
                 lookup_from(&[
                     ("KUROGATE_CONFIG", "   "),
                     ("MW_CONFIG", "/compat.toml"),
@@ -160,10 +117,8 @@ mod tests {
         );
 
         assert_eq!(
-            env_var_with(
-                "KUROGATE_CONFIG",
-                "MW_CONFIG",
-                Some("MIDDLEWARE_CONFIG"),
+            env_var_chain_with(
+                &["KUROGATE_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
                 lookup_from(&[
                     ("KUROGATE_CONFIG", ""),
                     ("MW_CONFIG", "\t\n"),
@@ -174,10 +129,8 @@ mod tests {
         );
 
         assert_eq!(
-            env_var_with(
-                "KUROGATE_CONFIG",
-                "MW_CONFIG",
-                None,
+            env_var_chain_with(
+                &["KUROGATE_CONFIG", "MW_CONFIG"],
                 lookup_from(&[("MIDDLEWARE_CONFIG", "/legacy.toml")]),
             ),
             None
@@ -241,10 +194,8 @@ mod tests {
         ]);
         let expected = PathBuf::from(raw.clone());
         assert_eq!(
-            env_path_with(
-                "KUROGATE_CONFIG",
-                "MW_CONFIG",
-                Some("MIDDLEWARE_CONFIG"),
+            env_path_chain_with(
+                &["KUROGATE_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
                 lookup_os_from(&[
                     ("KUROGATE_CONFIG", raw),
                     ("MW_CONFIG", OsString::from("/fallback.toml")),

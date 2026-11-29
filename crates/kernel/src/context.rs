@@ -181,7 +181,6 @@ pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next
         trace: trace.clone(),
     };
     req.extensions_mut().insert(ctx);
-    req.extensions_mut().insert(trace.clone());
 
     let started = std::time::Instant::now();
     let mut response = crate::error::REQUEST_ID

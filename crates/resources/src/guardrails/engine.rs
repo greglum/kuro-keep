@@ -117,7 +117,7 @@ impl PiiKind {
         Self::SecretKey,
     ];
 
-    fn rule_kind(self) -> &'static str {
+    pub(super) fn rule_kind(self) -> &'static str {
         match self {
             Self::Ssn => "pii:ssn",
             Self::CreditCard => "pii:credit_card",
@@ -203,7 +203,7 @@ impl PolicySpec {
         }
     }
 
-    fn compiled_regex(&self, idx: usize) -> Option<&Regex> {
+    pub(super) fn compiled_regex(&self, idx: usize) -> Option<&Regex> {
         self.compiled_regexes.get(idx).and_then(|re| re.as_ref())
     }
 }

@@ -1,9 +1,6 @@
 use std::collections::HashSet;
 
-use axum::{
-    extract::FromRequestParts,
-    http::{HeaderMap, HeaderValue},
-};
+use axum::http::{HeaderMap, HeaderValue};
 
 use super::*;
 
@@ -220,8 +217,7 @@ fn generated_ids_are_nonzero_and_head_sampling_is_uniform_across_uuidv4() {
 }
 
 #[tokio::test]
-async fn task_local_and_extractor_expose_active_trace_context() {
-    assert_eq!(current_trace_context(), None);
+async fn task_local_exposes_active_trace_context() {
     assert_eq!(current_trace_id_hex(), None);
     assert_eq!(current_span_id_hex(), None);
 
@@ -229,19 +225,22 @@ async fn task_local_and_extractor_expose_active_trace_context() {
     let expected_tid = ctx.trace_id_hex();
     let expected_sid = ctx.span_id_hex();
     TRACE_CONTEXT
-        .scope(ctx.clone(), async {
-            assert_eq!(current_trace_context().as_ref(), Some(&ctx));
+        .scope(ctx, async {
             assert_eq!(current_trace_id_hex().as_deref(), Some(expected_tid.as_str()));
             assert_eq!(current_span_id_hex().as_deref(), Some(expected_sid.as_str()));
         })
         .await;
+}
 
-    let req = axum::http::Request::builder().body(()).expect("req");
-    let (mut parts, ()) = req.into_parts();
-    assert!(TraceContext::from_request_parts(&mut parts, &()).await.is_err());
-    parts.extensions.insert(ctx.clone());
-    let extracted = TraceContext::from_request_parts(&mut parts, &())
-        .await
-        .expect("extracted trace context");
-    assert_eq!(extracted, ctx);
+#[test]
+fn untrusted_ingress_sampling_uses_server_randomness_for_repeated_trace_ids() {
+    let valid = format!("00-{TRACE_ID}-{PARENT_ID}-01");
+    let headers = headers_with(&[("traceparent", &valid)]);
+    let sampled_hits = (0..128)
+        .filter(|_| TraceContext::from_headers(&headers, 0.5, false).sampled)
+        .count();
+    assert!(
+        sampled_hits > 0 && sampled_hits < 128,
+        "repeating the same untrusted trace_id at 0.5 ratio produced {sampled_hits}/128 sampled hits"
+    );
 }

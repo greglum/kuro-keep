@@ -117,7 +117,7 @@ pub(crate) async fn record_hits_and_enforce_locks(
     let mut tx = db.begin().await?;
     record_hits_and_enforce_locks_in(&mut tx, hctx, policies, hits).await?;
     tx.commit().await?;
-    record_hit_metrics(metrics, stage, policies, hits);
+    record_hit_metrics(metrics, stage, hits);
     Ok(())
 }
 
@@ -249,12 +249,7 @@ pub(crate) async fn record_hits_and_enforce_locks_in(
     Ok(())
 }
 
-pub(crate) fn record_hit_metrics(
-    metrics: &ProcessMetrics,
-    stage: EvalStage,
-    _policies: &[PolicySpec],
-    hits: &[RuleHit],
-) {
+pub(crate) fn record_hit_metrics(metrics: &ProcessMetrics, stage: EvalStage, hits: &[RuleHit]) {
     for hit in aggregate_hits(hits) {
         metrics.record_guardrail_event(&hit.policy_id, stage.as_str(), hit.action.as_str());
     }

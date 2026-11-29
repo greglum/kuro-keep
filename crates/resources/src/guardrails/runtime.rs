@@ -7,7 +7,11 @@ use uuid::Uuid;
 pub(super) use super::hits::aggregate_hits;
 pub(crate) use super::hits::{HitContext, load_policies, record_hits_and_enforce_locks};
 use super::{
-    engine::{EvalStage, MAX_EVAL_BYTES, PolicySpec, RuleHit, evaluate_text_bounded},
+    engine::{
+        EvalStage, GuardrailAction, GuardrailRule, MAX_EVAL_BYTES, PiiKind, PolicySpec, RuleHit,
+        evaluate_text_bounded,
+    },
+    patterns::{card_re, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re},
     tool_json::{evaluate_immutable_text, evaluate_tool_arguments, evaluate_tool_definitions},
 };
 use crate::{
@@ -78,6 +82,129 @@ impl ScanState {
     }
 }
 
+fn count_cross_regex(re: &regex_lite::Regex, text: &str, crosses: &impl Fn(usize, usize) -> bool) -> usize {
+    re.find_iter(text).filter(|m| crosses(m.start(), m.end())).count()
+}
+
+fn count_cross_card(text: &str, crosses: &impl Fn(usize, usize) -> bool) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    for m in card_re().find_iter(text) {
+        if !crosses(m.start(), m.end()) {
+            continue;
+        }
+        let prev_digit = m.start() > 0 && bytes[m.start() - 1].is_ascii_digit();
+        let next_digit = m.end() < bytes.len() && bytes[m.end()].is_ascii_digit();
+        if prev_digit || next_digit {
+            continue;
+        }
+        let digits: Vec<u8> = m
+            .as_str()
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(|b| b - b'0')
+            .collect();
+        if luhn_valid(&digits) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn evaluate_cross_segment_system(policies: &[PolicySpec], system_segments: &[String], s: &mut ScanState) {
+    if system_segments.len() <= 1 || s.blocked.is_some() {
+        return;
+    }
+    let joined = system_segments.join("\n\n");
+    if joined.len() > s.remaining {
+        s.blocked = Some("Content exceeded guardrail size limit.".to_owned());
+        return;
+    }
+    s.remaining = s.remaining.saturating_sub(joined.len());
+
+    let mut sep_offsets = Vec::with_capacity(system_segments.len() - 1);
+    let mut off = 0usize;
+    for seg in &system_segments[..system_segments.len() - 1] {
+        off += seg.len();
+        sep_offsets.push(off);
+        off += 2;
+    }
+    let crosses = |start: usize, end: usize| sep_offsets.iter().any(|&p| start < p + 2 && end > p);
+
+    for policy in policies {
+        if !policy.enabled || !policy.stage.matches(EvalStage::Input) {
+            continue;
+        }
+        let mut policy_matched = false;
+        for (rule_idx, rule) in policy.rules.iter().enumerate() {
+            match rule {
+                GuardrailRule::Pii { kinds } => {
+                    for &kind in kinds {
+                        let count = match kind {
+                            PiiKind::Ssn => count_cross_regex(ssn_re(), &joined, &crosses),
+                            PiiKind::CreditCard => count_cross_card(&joined, &crosses),
+                            PiiKind::Email => count_cross_regex(email_re(), &joined, &crosses),
+                            PiiKind::Phone => count_cross_regex(phone_re(), &joined, &crosses),
+                            PiiKind::SecretKey => count_cross_regex(secret_re(), &joined, &crosses),
+                        };
+                        if count > 0 {
+                            policy_matched = true;
+                            s.hits.push(RuleHit {
+                                policy_id: policy.id.clone(),
+                                rule_kind: kind.rule_kind().to_owned(),
+                                action: policy.action,
+                                match_count: count,
+                            });
+                        }
+                    }
+                }
+                GuardrailRule::Regex { name, .. } => {
+                    if let Some(re) = policy.compiled_regex(rule_idx) {
+                        let count = count_cross_regex(re, &joined, &crosses);
+                        if count > 0 {
+                            policy_matched = true;
+                            s.hits.push(RuleHit {
+                                policy_id: policy.id.clone(),
+                                rule_kind: format!("regex:{}", name.trim()),
+                                action: policy.action,
+                                match_count: count,
+                            });
+                        }
+                    }
+                }
+                GuardrailRule::PromptInjection => {
+                    let count = count_cross_regex(injection_re(), &joined, &crosses);
+                    if count > 0 {
+                        policy_matched = true;
+                        s.hits.push(RuleHit {
+                            policy_id: policy.id.clone(),
+                            rule_kind: "prompt_injection".to_owned(),
+                            action: policy.action,
+                            match_count: count,
+                        });
+                    }
+                }
+            }
+        }
+        if policy_matched {
+            match policy.action {
+                GuardrailAction::Block => {
+                    s.blocked = Some(format!("Blocked by guardrail policy '{}'.", policy.display_name));
+                    return;
+                }
+                GuardrailAction::Redact => {
+                    s.blocked = Some(
+                        "System prompt segments violated a guardrail policy across segment boundaries."
+                            .to_owned(),
+                    );
+                    return;
+                }
+                GuardrailAction::Audit => {}
+            }
+        }
+    }
+}
+
 pub(super) fn evaluate_input_parts(
     policies: &[PolicySpec],
     system: &mut Option<String>,
@@ -96,6 +223,7 @@ pub(super) fn evaluate_input_parts(
                 break;
             }
         }
+        evaluate_cross_segment_system(policies, system_segments, &mut s);
     } else if let Some(sys) = system.as_mut() {
         s.eval_text(policies, EvalStage::Input, sys);
     }

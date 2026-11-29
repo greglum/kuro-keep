@@ -253,12 +253,12 @@ pub async fn turn(
     branch
         .messages
         .push(Message::text(Role::User, parsed.content.clone()));
-    if branch.messages.len() > kernel::config::MODEL_MAX_ITEMS {
+    if branch.messages.len() > limits.model_max_items {
         let e = ApiError::validation("too many messages in conversation branch")
             .field("/parent_id")
             .fix(format!(
                 "Keep a conversation branch within {} messages, or start a new thread.",
-                kernel::config::MODEL_MAX_ITEMS
+                limits.model_max_items
             ));
         return refuse_or_duplicate(
             &state,
@@ -290,30 +290,35 @@ pub async fn turn(
         .await;
     }
 
-    if let Err(e) = crate::guardrails::runtime::evaluate_input(
-        &state,
-        ctx.id,
-        &app.app_id,
-        app.session.principal.id,
-        None,
+    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_parts(
+        &state.kernel.db,
+        &state.metrics,
+        &ask,
+        Some((&key, &expected_hash)),
         &mut branch.system_prompt,
+        &mut [],
         &mut branch.messages,
         &mut [],
+        None,
     )
     .await
     {
-        return refuse_or_duplicate(
-            &state,
-            ctx.id,
-            &ask,
-            &app.app_id,
-            app.session.principal.id,
-            &key,
-            &expected_hash,
-            e,
-        )
-        .await;
-    }
+        Ok(Ok(p)) => p,
+        Ok(Err(dup)) => return dup,
+        Err(e) => {
+            return refuse_or_duplicate(
+                &state,
+                ctx.id,
+                &ask,
+                &app.app_id,
+                app.session.principal.id,
+                &key,
+                &expected_hash,
+                e,
+            )
+            .await;
+        }
+    };
     // Re-check input character limits after guardrail redaction in case replacements expanded text.
     if let Err(e) = check_branch_chars(
         &branch.system_prompt,
@@ -353,7 +358,7 @@ pub async fn turn(
         max_tokens: parsed.max_tokens,
         idempotency_scope: Some(&scope),
         failover_from: None,
-        pending_hits: None,
+        pending_hits: Some(&pending_hits),
     };
     let (options, max_tokens) = (parsed.provider_options.as_ref(), parsed.max_tokens);
     let check =

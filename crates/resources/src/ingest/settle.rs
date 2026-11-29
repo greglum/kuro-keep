@@ -142,18 +142,28 @@ async fn settle_and_record_embed(
     Ok(())
 }
 
-pub(super) async fn mark_dispatch_failed(db: &PgPool, request_id: Uuid, code: Code) {
-    let _ = sqlx::query(
-        "UPDATE corpus_ingest_jobs
-            SET state = 'failed', pending_chunks = NULL, pending_vectors = NULL,
-                error_code = $2, error_message = $3, updated_at = now()
-          WHERE request_id = $1 AND state = 'pending'",
+pub(super) async fn release_dispatch_failed(
+    db: &PgPool,
+    metrics: &ProcessMetrics,
+    request_id: Uuid,
+    code: Code,
+    outcome: &str,
+) -> ApiResult<()> {
+    settle_and_record_embed(
+        db,
+        metrics,
+        request_id,
+        Terminal::NoCharge,
+        None,
+        None,
+        Some((
+            code.as_str(),
+            "Embedding was not dispatched and incurred no charge; retry with a new Idempotency-Key.",
+        )),
     )
-    .bind(request_id)
-    .bind(code.as_str())
-    .bind("Embedding was not dispatched and incurred no charge; retry with a new Idempotency-Key.")
-    .execute(db)
-    .await;
+    .await?;
+    requests::finish(db, metrics, request_id, outcome).await;
+    Ok(())
 }
 
 pub(super) async fn fail_invalid_usage(

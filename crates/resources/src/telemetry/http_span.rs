@@ -26,7 +26,7 @@ struct ServerSpanGuard {
     telemetry: Arc<Telemetry>,
     trace: kernel::trace_context::TraceContext,
     name: String,
-    method: String,
+    method: &'static str,
     route: Option<String>,
     status: u16,
     request_id: uuid::Uuid,
@@ -40,7 +40,7 @@ impl Drop for ServerSpanGuard {
         let mut attrs = vec![
             (
                 "http.request.method".to_owned(),
-                AttrValue::Str(self.method.clone()),
+                AttrValue::Str(self.method.to_owned()),
             ),
             (
                 "http.response.status_code".to_owned(),
@@ -106,7 +106,7 @@ pub async fn server_span_layer(
         return next.run(req).await;
     }
     let start_ns = Telemetry::now_unix_nano();
-    let method = req.method().as_str().to_owned();
+    let method = kernel::context::bounded_method(req.method());
     let route = req
         .extensions()
         .get::<MatchedPath>()
@@ -115,7 +115,7 @@ pub async fn server_span_layer(
     let status = resp.status().as_u16();
     let name = match &route {
         Some(r) => super::record::cap_span_str(&format!("{method} {r}")),
-        None => method.clone(),
+        None => method.to_owned(),
     };
     let guard = ServerSpanGuard {
         telemetry,

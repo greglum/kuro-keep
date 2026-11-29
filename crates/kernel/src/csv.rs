@@ -175,7 +175,11 @@ pub fn csv_response(filename: &'static str, body: String, truncated: bool) -> Re
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ),
-            (header::HeaderName::from_static("x-kurokeep-truncated"), trunc),
+            (
+                header::HeaderName::from_static("x-kurokeep-truncated"),
+                trunc.clone(),
+            ),
+            (header::HeaderName::from_static("x-kurogate-truncated"), trunc),
         ],
         body,
     )

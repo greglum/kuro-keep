@@ -242,7 +242,7 @@ fn parse_item_object(obj: &Map<String, Value>, field: &'static str) -> ApiResult
     }
 }
 
-fn parse_input(raw: Option<Value>) -> ApiResult<Vec<NormalizedItem>> {
+fn parse_input(raw: Option<Value>, max_items: usize) -> ApiResult<Vec<NormalizedItem>> {
     match raw {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::String(s)) => Ok(vec![NormalizedItem::Message {
@@ -250,7 +250,7 @@ fn parse_input(raw: Option<Value>) -> ApiResult<Vec<NormalizedItem>> {
             text: s,
         }]),
         Some(Value::Array(items)) => {
-            if items.len() > kernel::config::MODEL_MAX_ITEMS.saturating_mul(2) {
+            if items.len() > max_items.saturating_mul(2) {
                 return Err(bad("Too many input items.", "input"));
             }
             items
@@ -515,7 +515,7 @@ pub(super) async fn parse_request(
         instructions: raw.instructions.filter(|s| !s.trim().is_empty()),
         prompt_sys,
         prompt_usr,
-        input_items: parse_input(raw.input)?,
+        input_items: parse_input(raw.input, limits.model_max_items)?,
         previous_response_id,
         store: raw.store,
         stream: raw.stream,

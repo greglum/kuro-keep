@@ -121,34 +121,75 @@ async fn prepublic_chat_denies_prompt_probe_without_app_access() {
         .expect("revoke app access");
 
     let auth = format!("Bearer {}", h.token);
-    for (label, hdrs, body) in [
+    for (label, path, hdrs, body) in [
         (
-            "existing kurogate.prompt_id missing required var",
+            "chat existing kurogate.prompt_id missing required var",
+            "/v1/chat/completions",
             vec![("authorization", auth.as_str())],
             json!({ "kurogate": { "prompt_id": prompt_id, "variables": {} } }),
         ),
         (
-            "missing kurogate.prompt_id",
+            "chat missing kurogate.prompt_id",
+            "/v1/chat/completions",
             vec![("authorization", auth.as_str())],
             json!({ "kurogate": { "prompt_id": "no-such-prompt", "variables": {} } }),
         ),
         (
-            "existing x-kurogate-prompt header",
+            "chat existing x-kurogate-prompt header",
+            "/v1/chat/completions",
             vec![
                 ("authorization", auth.as_str()),
                 ("x-kurogate-prompt", prompt_id.as_str()),
             ],
             json!({ "messages": [{ "role": "user", "content": "hi" }] }),
         ),
+        (
+            "messages existing kurokeep.prompt_id body",
+            "/v1/messages",
+            vec![
+                ("x-api-key", h.token.as_str()),
+                ("anthropic-version", "2023-06-01"),
+            ],
+            json!({
+                "kurokeep": { "prompt_id": prompt_id, "variables": {} },
+                "max_tokens": 16,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        ),
+        (
+            "messages existing x-kurokeep-prompt header",
+            "/v1/messages",
+            vec![
+                ("x-api-key", h.token.as_str()),
+                ("anthropic-version", "2023-06-01"),
+                ("x-kurokeep-prompt", prompt_id.as_str()),
+            ],
+            json!({
+                "max_tokens": 16,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        ),
+        (
+            "responses existing kurokeep.prompt_id body",
+            "/v1/responses",
+            vec![("authorization", auth.as_str())],
+            json!({
+                "kurokeep": { "prompt_id": prompt_id, "variables": {} },
+                "input": "hi"
+            }),
+        ),
+        (
+            "responses existing x-kurokeep-prompt header",
+            "/v1/responses",
+            vec![
+                ("authorization", auth.as_str()),
+                ("x-kurokeep-prompt", prompt_id.as_str()),
+            ],
+            json!({ "input": "hi" }),
+        ),
     ] {
         let (s, b) = h
-            .send(h.req(
-                Method::POST,
-                &h.app_host,
-                "/v1/chat/completions",
-                &hdrs,
-                Some(body),
-            ))
+            .send(h.req(Method::POST, &h.app_host, path, &hdrs, Some(body)))
             .await;
         assert_eq!(
             s,

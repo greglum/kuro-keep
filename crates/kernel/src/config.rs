@@ -152,14 +152,15 @@ pub struct Limits {
     pub stream_stall: Duration,
 }
 
-/// Limits no deployment tunes, fixed rather than read from `[limits]`. In-flight requests past
-/// this get `503 overloaded`.
+/// Fixed limits not read from `[limits]`. In-flight requests past `MAX_CONCURRENT_REQUESTS`
+/// receive `503 overloaded`.
 pub const MAX_CONCURRENT_REQUESTS: usize = 256;
 pub const SESSION_TTL_SECS: u64 = 8 * 3600;
 pub const LOGIN_FLOW_TTL_SECS: u64 = 600;
 pub const LOGIN_START_REFILL_SECS: u64 = 120;
 pub const UPLOAD_MAX_PATH_LEN: usize = 512;
-/// Most messages in one generate request or inputs in one embed request.
+/// Default value for `[limits].model_max_items`: most messages in one generate request or inputs
+/// in one embed request.
 pub const MODEL_MAX_ITEMS: usize = 64;
 
 fn default_model_max_items() -> usize {

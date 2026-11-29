@@ -365,7 +365,7 @@ fn create_temp_archive(out: &Path) -> Result<(PathBuf, File), String> {
     }
     for _ in 0..8 {
         let nonce = hex::encode(rand::random::<[u8; 8]>());
-        let candidate = parent.join(format!(".kurogate-pack-{nonce}.tmp"));
+        let candidate = parent.join(format!(".kurokeep-pack-{nonce}.tmp"));
         match opts.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

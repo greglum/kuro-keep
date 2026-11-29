@@ -44,7 +44,13 @@ function pickSampleModel(resources: Options['resources']): string {
   );
 }
 
-const MCP_SCOPES = new Set(['model.generate', 'sql.query', 'search.query', 'vector.search']);
+const MCP_SCOPES = new Set([
+  'model.generate',
+  'model.embed',
+  'sql.query',
+  'search.query',
+  'vector.search',
+]);
 
 function buildQuickstartSnippets(origin: string, token: string, model: string, scopes: string[]) {
   const canGenerate = scopes.includes('model.generate');

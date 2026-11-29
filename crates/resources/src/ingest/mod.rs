@@ -9,7 +9,7 @@ mod settle;
 pub mod store;
 pub mod writer;
 
-use self::settle::{mark_dispatch_failed, settle_embed_outcome};
+use self::settle::{release_dispatch_failed, settle_embed_outcome};
 use axum::{
     Json,
     extract::State as AxState,
@@ -373,10 +373,10 @@ async fn own_ingest(
         .clone()
         .ok_or_else(|| ApiError::new(Code::UnsupportedCapability))?;
 
-    let _slot = match paid::dispatch(state, &ticket, gone.cancelled()).await {
+    let _slot = match paid::dispatch_or_err(state, &ticket, gone.cancelled()).await {
         Ok(s) => s,
-        Err(code) => {
-            mark_dispatch_failed(db, request_id, code).await;
+        Err((code, outcome)) => {
+            release_dispatch_failed(db, &state.metrics, request_id, code, outcome).await?;
             return Err(ApiError::new(code));
         }
     };

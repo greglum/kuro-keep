@@ -370,7 +370,7 @@ pub fn matrix(model: &ModelConfig, shape: Shape, limits: &Limits, ops: &[Operati
             json!({
                 "options": {
                     "system": { "type": "string" },
-                    "messages": { "type": "array", "minItems": 1, "maxItems": kernel::config::MODEL_MAX_ITEMS },
+                    "messages": { "type": "array", "minItems": 1, "maxItems": limits.model_max_items },
                     "max_tokens": { "type": "integer", "minimum": 1, "maximum": limits.model_max_output_tokens },
                     "provider_options": opts,
                 },
@@ -384,7 +384,7 @@ pub fn matrix(model: &ModelConfig, shape: Shape, limits: &Limits, ops: &[Operati
             "model.embed".into(),
             json!({
                 "options": {
-                    "inputs": { "type": "array", "minItems": 1, "maxItems": kernel::config::MODEL_MAX_ITEMS },
+                    "inputs": { "type": "array", "minItems": 1, "maxItems": limits.model_max_items },
                     "purpose": { "enum": ["document", "query"], "default": "document", "applied": shape.purpose_applied() },
                     "dimensions": { "const": e.dimensions },
                 },

@@ -378,26 +378,35 @@ pub(crate) async fn admit_with_key(
     Ok((paid, admitted))
 }
 
-/// Wait for a run slot (bounded by the deadline), then persist dispatch intent. Nothing has
-/// been sent on any failure here, so the hold is released with proof of no charge. A caller
-/// that is already `gone` releases the same way. Returns the stable code on release.
-pub async fn dispatch(
+/// Wait for a run slot (bounded by the deadline) and persist dispatch intent without releasing.
+pub async fn dispatch_or_err(
     state: &State,
     t: &Ticket,
     gone: impl Future<Output = ()>,
-) -> Result<OwnedSemaphorePermit, Code> {
+) -> Result<OwnedSemaphorePermit, (Code, &'static str)> {
     let id = t.request_id;
     tokio::pin!(gone);
     let slot = tokio::select! {
         biased;
-        _ = &mut gone => return Err(release(state, id, Code::Unavailable, "client_disconnect").await),
-        _ = state.shutdown.cancelled() => return Err(release(state, id, Code::Unavailable, "unavailable").await),
+        _ = &mut gone => return Err((Code::Unavailable, "client_disconnect")),
+        _ = state.shutdown.cancelled() => return Err((Code::Unavailable, "unavailable")),
         r = timeout_at(t.deadline, state.slots.clone().acquire_owned()) => match r {
             Ok(Ok(p)) => p,
-            _ => return Err(release(state, id, Code::Overloaded, "overloaded").await),
+            _ => return Err((Code::Overloaded, "overloaded")),
         },
     };
-    intend(state, id).await?;
+    match ledger::mark_dispatched(&state.kernel.db, id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(slot);
+            return Err((Code::Conflict, "conflict"));
+        }
+        Err(e) => {
+            tracing::error!(kind = %crate::state::db_kind(&e), "could not persist dispatch intent");
+            drop(slot);
+            return Err((Code::Unavailable, "unavailable"));
+        }
+    }
     // Re-check cancellation and shutdown once dispatch intent commits: nothing has been sent to
     // the provider yet, so a client that left while waiting on the DB row lock still releases
     // without charge (`dispatched -> released_no_charge`).
@@ -405,13 +414,25 @@ pub async fn dispatch(
         biased;
         _ = &mut gone => {
             drop(slot);
-            Err(release(state, id, Code::Unavailable, "client_disconnect").await)
+            Err((Code::Unavailable, "client_disconnect"))
         }
         _ = state.shutdown.cancelled() => {
             drop(slot);
-            Err(release(state, id, Code::Unavailable, "unavailable").await)
+            Err((Code::Unavailable, "unavailable"))
         }
         () = std::future::ready(()) => Ok(slot),
+    }
+}
+
+/// Wait for a run slot and persist dispatch intent, releasing without charge on failure.
+pub async fn dispatch(
+    state: &State,
+    t: &Ticket,
+    gone: impl Future<Output = ()>,
+) -> Result<OwnedSemaphorePermit, Code> {
+    match dispatch_or_err(state, t, gone).await {
+        Ok(slot) => Ok(slot),
+        Err((code, outcome)) => Err(release(state, t.request_id, code, outcome).await),
     }
 }
 

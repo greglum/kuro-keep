@@ -89,7 +89,7 @@ impl PendingInputHits {
     }
 
     pub(crate) fn record_metrics(&self, metrics: &ProcessMetrics) {
-        record_hit_metrics(metrics, EvalStage::Input, &self.policies, &self.hits);
+        record_hit_metrics(metrics, EvalStage::Input, &self.hits);
     }
 }
 

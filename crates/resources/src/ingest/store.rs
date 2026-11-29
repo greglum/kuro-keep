@@ -427,9 +427,16 @@ pub async fn handle_duplicate(
     let (db, metrics) = (&state.kernel.db, &state.metrics);
     match job_state.as_deref() {
         Some("committed") | Some("embedded") | Some("failed") => {
-            let resp = commit_job(state, actor, this_request, orig_request_id, true).await?;
-            requests::finish(db, metrics, this_request, "duplicate").await;
-            Ok(resp)
+            match commit_job(state, actor, this_request, orig_request_id, true).await {
+                Ok(resp) => {
+                    requests::finish(db, metrics, this_request, "duplicate").await;
+                    Ok(resp)
+                }
+                Err(e) => {
+                    requests::finish(db, metrics, this_request, e.code.as_str()).await;
+                    Err(e)
+                }
+            }
         }
         Some("pending") if matches!(billing_state, "reserved" | "dispatched") => {
             requests::finish(db, metrics, this_request, "conflict").await;
