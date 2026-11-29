@@ -109,8 +109,20 @@ pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle, resources:
     // Outermost first: origin resolution (cheap, no I/O), then the origin header sets, so every
     // management-origin and app-origin response carries them, including admission 503s and
     // session or CSRF refusals, then admission, then sessions.
-    let router = bounded
-        .merge(releases.upload)
+    let router = wrap_origin_layers(
+        bounded.merge(releases.upload),
+        kernel,
+        admission::Slots::new(kernel::config::MAX_CONCURRENT_REQUESTS),
+    )?;
+    Ok((router, handle, resources_handle))
+}
+
+pub(crate) fn wrap_origin_layers(
+    routes: Router<Kernel>,
+    kernel: Kernel,
+    slots: admission::Slots,
+) -> Result<Router, String> {
+    Ok(routes
         .layer(middleware::from_fn_with_state(
             access::ApiKeyAuthState::new(kernel.clone()),
             access::api_key_layer,
@@ -120,19 +132,13 @@ pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle, resources:
             kernel.clone(),
             access::session_layer,
         ))
-        .layer(middleware::from_fn_with_state(
-            std::sync::Arc::new(tokio::sync::Semaphore::new(
-                kernel::config::MAX_CONCURRENT_REQUESTS,
-            )),
-            admission::limit,
-        ))
+        .layer(middleware::from_fn_with_state(slots, admission::limit))
         .layer(middleware::from_fn_with_state(
             management_headers::policy(&kernel.config)?,
             management_headers::apply,
         ))
         .layer(middleware::from_fn_with_state(kernel.clone(), resolve_origin))
-        .with_state(kernel);
-    Ok((router, handle, resources_handle))
+        .with_state(kernel))
 }
 
 async fn serve(kernel: Kernel) -> Result<(), String> {

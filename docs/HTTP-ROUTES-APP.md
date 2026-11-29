@@ -22,7 +22,10 @@ App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need 
 Also on app origins: `/_mw/auth/login|callback|logout` (logout answers as on the management
 origin). Public apps never need a session to read files. Every origin answers `GET /healthz`
 (process up) and `GET /readyz` (database reachable, migrations current, artifact directory
-present), with no auth and no detail.
+present), with no auth and no detail. Global admission reserves one extra in-flight permit for
+credential-free `GET /healthz` probes (no query string, `Cookie`, or `Authorization` header) so
+liveness checks stay `200` when request concurrency is saturated, while `/readyz` uses ordinary
+admission so a saturated instance sheds traffic without restarting.
 
 OpenAI-compatible gateway on management and app origins, prefix `/v1` (`Authorization: Bearer kgk_...`,
 never browser cookies; `404` on preview origins; errors use OpenAI JSON format):
