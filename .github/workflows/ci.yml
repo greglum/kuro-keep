@@ -160,7 +160,36 @@ jobs:
         with:
           tool: cargo-audit
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - name: Install pinned cargo-deny and kubeconform
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          bin_dir="${RUNNER_TEMP}/bin"
+          mkdir -p "$bin_dir"
+
+          cd_ver="0.22.2"
+          cd_dir="cargo-deny-${cd_ver}-x86_64-unknown-linux-musl"
+          cd_sha="9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${cd_ver}/${cd_dir}.tar.gz" \
+            -o "${work}/cargo-deny.tgz"
+          echo "${cd_sha}  ${work}/cargo-deny.tgz" | sha256sum -c -
+          tar -xzf "${work}/cargo-deny.tgz" -C "$work" "${cd_dir}/cargo-deny"
+          install -m 0755 "${work}/${cd_dir}/cargo-deny" "${bin_dir}/cargo-deny"
+
+          kc_ver="0.8.0"
+          kc_sha="9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/yannh/kubeconform/releases/download/v${kc_ver}/kubeconform-linux-amd64.tar.gz" \
+            -o "${work}/kubeconform.tgz"
+          echo "${kc_sha}  ${work}/kubeconform.tgz" | sha256sum -c -
+          tar -xzf "${work}/kubeconform.tgz" -C "$work" kubeconform
+          install -m 0755 "${work}/kubeconform" "${bin_dir}/kubeconform"
+
+          echo "$bin_dir" >> "$GITHUB_PATH"
       - run: cargo audit
+      - run: cargo deny check advisories bans licenses sources
       - run: |
           ACME_EMAIL=ops@example.test \
           CONSOLE_HOST=console.example.test \
@@ -170,8 +199,19 @@ jobs:
           docker compose -f deploy/compose.local.yaml config -q
           docker compose -f deploy/compose.quickstart.yaml config -q
       - run: |
+          set -euo pipefail
           helm lint deploy/helm/kurogate
-          helm template kurogate deploy/helm/kurogate >/dev/null
+          helm template kurogate deploy/helm/kurogate | kubeconform -strict -summary
+          helm template kurogate deploy/helm/kurogate \
+            --set ingress.enabled=true \
+            --set ingress.className=nginx \
+            --set "ingress.tls[0].secretName=kurogate-tls" \
+            --set "ingress.tls[0].hosts[0]=console.example.test" \
+            --set serviceAccount.create=true \
+            --set postgres.enabled=false \
+            --set networkPolicy.enabled=true \
+            --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+            | kubeconform -strict -summary
 
   docker-smoke:
     name: Docker build and check-config smoke test
