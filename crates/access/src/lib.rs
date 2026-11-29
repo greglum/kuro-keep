@@ -7,6 +7,7 @@ mod admin_grants;
 mod admin_groups;
 mod api_key_auth;
 mod api_keys;
+mod grant_spec;
 mod login;
 mod oidc;
 pub mod openapi;

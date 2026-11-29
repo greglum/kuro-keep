@@ -190,14 +190,6 @@ pub(crate) async fn create(
     Body(body): Body<NewApiKey>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let (name, scopes, expires_at) = validate_create(&body)?;
-    kernel::id::require_existing_app(&st.kernel.db, &body.app_id).await?;
-    let principal_exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM principals WHERE id = $1)")
-        .bind(body.principal_id)
-        .fetch_one(&st.kernel.db)
-        .await?;
-    if !principal_exists {
-        return Err(ApiError::new(Code::NotFound).fix("Choose an existing principal_id."));
-    }
 
     let id = Uuid::now_v7();
     let prefix_rand = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 6]>());
@@ -207,7 +199,28 @@ pub(crate) async fn create(
     let secret_hash = sha256_hex(&full_token);
 
     let mut tx = st.kernel.db.begin().await?;
-    let mut created: Value = sqlx::query_scalar(
+    // Share-lock parent rows inside the transaction so concurrent deletion produces 404, not 500.
+    let app_exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM apps WHERE id = $1 FOR SHARE")
+        .bind(&body.app_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if app_exists.is_none() {
+        return Err(ApiError::new(Code::NotFound)
+            .field("/app_id")
+            .fix("Choose an existing app_id."));
+    }
+    let principal_exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM principals WHERE id = $1 FOR SHARE")
+            .bind(body.principal_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if principal_exists.is_none() {
+        return Err(ApiError::new(Code::NotFound)
+            .field("/principal_id")
+            .fix("Choose an existing principal_id."));
+    }
+
+    let inserted: Result<Value, sqlx::Error> = sqlx::query_scalar(
         "INSERT INTO api_keys
             (id, name, key_prefix, secret_hash, principal_id, app_id, scopes,
              rpm_limit, tpm_limit, monthly_budget_micros, expires_at, created_by)
@@ -241,7 +254,20 @@ pub(crate) async fn create(
     .bind(expires_at)
     .bind(actor.principal.id)
     .fetch_one(&mut *tx)
-    .await?;
+    .await;
+    let mut created = match inserted {
+        Ok(v) => v,
+        Err(e)
+            if e.as_database_error()
+                .is_some_and(|d| d.is_foreign_key_violation()) =>
+        {
+            return Err(ApiError::with_message(
+                Code::NotFound,
+                "App or principal not found.",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
     let target_id = id.to_string();
     audit::record(
         &mut *tx,
@@ -288,8 +314,9 @@ pub(crate) async fn revoke(
     PathArgs(id): PathArgs<Uuid>,
 ) -> ApiResult<Json<Value>> {
     let mut tx = st.kernel.db.begin().await?;
+    // Lock the key row so concurrent revokes serialize and emit at most one audit event.
     let was_active: Option<bool> =
-        sqlx::query_scalar("SELECT revoked_at IS NULL FROM api_keys WHERE id = $1")
+        sqlx::query_scalar("SELECT revoked_at IS NULL FROM api_keys WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;

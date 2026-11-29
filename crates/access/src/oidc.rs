@@ -14,6 +14,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use kernel::{ApiError, Code, Config, secret::Secret};
 use serde::{Deserialize, de::DeserializeOwned};
 use sha2::Digest;
+use tokio::sync::watch;
 
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
 const JWKS_TTL: Duration = Duration::from_secs(3600);
@@ -39,34 +40,51 @@ pub(crate) struct Discovery {
     pub end_session_endpoint: Option<String>,
 }
 
+type JwksInflight = watch::Sender<Option<Result<JwkSet, ApiError>>>;
+
 #[derive(Default)]
 struct Cache {
     discovery: Option<(Discovery, Instant)>,
+    /// Cached key set and the timestamp of the last successful fetch.
     jwks: Option<(JwkSet, Instant)>,
-    /// When a JWKS fetch last started; spaces refetches even while one is in flight.
-    jwks_attempt: Option<Instant>,
-    /// Shared signal so concurrent sign-ins at JWKS expiry coalesce on one refetch.
-    jwks_inflight: Option<Arc<tokio::sync::Notify>>,
+    /// Shared result channel so concurrent sign-ins coalesce on one inflight JWKS fetch.
+    jwks_inflight: Option<Arc<JwksInflight>>,
 }
 
 struct JwksRefreshGuard<'a> {
     cache: &'a Mutex<Cache>,
-    notify: Arc<tokio::sync::Notify>,
+    tx: Option<Arc<JwksInflight>>,
+}
+
+impl JwksRefreshGuard<'_> {
+    fn clear_inflight(cache: &mut Cache, tx: &Arc<JwksInflight>) {
+        if cache
+            .jwks_inflight
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, tx))
+        {
+            cache.jwks_inflight = None;
+        }
+    }
+
+    fn finish(mut self, res: &Result<JwkSet, ApiError>, now: Instant) {
+        if let Some(tx) = self.tx.take() {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(set) = res {
+                cache.jwks = Some((set.clone(), now));
+            }
+            Self::clear_inflight(&mut cache, &tx);
+            let _ = tx.send(Some(res.clone()));
+        }
+    }
 }
 
 impl Drop for JwksRefreshGuard<'_> {
     fn drop(&mut self) {
-        {
+        if let Some(tx) = self.tx.take() {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache
-                .jwks_inflight
-                .as_ref()
-                .is_some_and(|n| Arc::ptr_eq(n, &self.notify))
-            {
-                cache.jwks_inflight = None;
-            }
+            Self::clear_inflight(&mut cache, &tx);
         }
-        self.notify.notify_waiters();
     }
 }
 
@@ -333,56 +351,56 @@ impl Oidc {
             None if set.keys.len() == 1 => set.keys.first().cloned(),
             None => None,
         };
-        let mut waited = false;
-        let (guard, set) = loop {
+        let set = loop {
             enum NextStep {
-                Hit(jsonwebtoken::jwk::Jwk),
-                Wait(tokio::sync::futures::OwnedNotified),
-                Fetch(Arc<tokio::sync::Notify>),
+                Wait(watch::Receiver<Option<Result<JwkSet, ApiError>>>),
+                Fetch(Arc<JwksInflight>),
             }
             let step = {
                 let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(j) = cache
+                let cached_fresh = cache
                     .jwks
                     .as_ref()
-                    .filter(|(_, at)| now.saturating_duration_since(*at) < JWKS_TTL)
-                    .and_then(|(set, _)| find(set))
+                    .filter(|(_, at)| now.saturating_duration_since(*at) < JWKS_TTL);
+                if let Some(j) = cached_fresh.and_then(|(set, _)| find(set)) {
+                    drop(cache);
+                    return DecodingKey::from_jwk(&j).map_err(|_| sign_in_failed());
+                }
+                if let Some(tx) = cache.jwks_inflight.as_ref() {
+                    NextStep::Wait(tx.subscribe())
+                } else if cached_fresh
+                    .is_some_and(|(_, at)| now.saturating_duration_since(*at) < JWKS_REFETCH_GAP)
                 {
-                    NextStep::Hit(j)
-                } else if let Some(notify) = cache.jwks_inflight.as_ref().filter(|_| !waited) {
-                    NextStep::Wait(Arc::clone(notify).notified_owned())
-                } else if cache
-                    .jwks_attempt
-                    .is_some_and(|at| now.saturating_duration_since(at) < JWKS_REFETCH_GAP)
-                {
+                    // Valid fresh keys exist and were fetched recently; do not hammer the IdP for bogus kids.
                     return Err(sign_in_failed());
                 } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    cache.jwks_attempt = Some(now);
-                    cache.jwks_inflight = Some(Arc::clone(&notify));
-                    NextStep::Fetch(notify)
+                    let (tx, _) = watch::channel(None);
+                    let tx = Arc::new(tx);
+                    cache.jwks_inflight = Some(Arc::clone(&tx));
+                    NextStep::Fetch(tx)
                 }
             };
             match step {
-                NextStep::Hit(j) => return DecodingKey::from_jwk(&j).map_err(|_| sign_in_failed()),
-                NextStep::Wait(notified) => {
-                    notified.await;
-                    waited = true;
+                NextStep::Wait(mut rx) => {
+                    if let Ok(guard_ref) = rx.wait_for(Option::is_some).await
+                        && let Some(res) = guard_ref.as_ref().cloned()
+                    {
+                        break res?;
+                    }
+                    // The inflight fetch was dropped before completing; retry.
                 }
-                NextStep::Fetch(notify) => {
+                NextStep::Fetch(tx) => {
                     let guard = JwksRefreshGuard {
                         cache: &self.cache,
-                        notify,
+                        tx: Some(tx),
                     };
-                    let set: JwkSet = self.get_json(jwks_url.as_str()).await?;
-                    break (guard, set);
+                    let res: Result<JwkSet, ApiError> = self.get_json(jwks_url.as_str()).await;
+                    guard.finish(&res, now);
+                    break res?;
                 }
             }
         };
-        let found = find(&set);
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).jwks = Some((set, now));
-        drop(guard);
-        let jwk = found.ok_or_else(sign_in_failed)?;
+        let jwk = find(&set).ok_or_else(sign_in_failed)?;
         DecodingKey::from_jwk(&jwk).map_err(|_| sign_in_failed())
     }
 
@@ -409,7 +427,10 @@ impl Oidc {
             .as_deref()
             .is_some_and(|n| crate::session::constant_time_eq(n.as_bytes(), nonce.as_bytes()));
         let multi_aud = claims.aud.as_array().is_some_and(|a| a.len() > 1);
-        let azp_ok = !multi_aud || claims.azp.as_deref() == Some(self.client_id.as_str());
+        let azp_ok = match claims.azp.as_deref() {
+            Some(azp) => azp == self.client_id,
+            None => !multi_aud,
+        };
         if !nonce_ok || claims.iat > now + CLOCK_LEEWAY || !azp_ok || claims.sub.is_empty() {
             tracing::warn!("ID token nonce, iat, azp or sub check failed");
             return Err(sign_in_failed());
