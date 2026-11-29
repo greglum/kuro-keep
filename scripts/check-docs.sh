@@ -118,16 +118,12 @@ def report(path, line, kind, what, ok):
         print(f"{path}:{line}: {kind} not found: {what}")
 
 def vars_in(text, path, lineno):
-    for pat, empty_tok in (
-        (r"MW_[A-Z0-9_]*", "MW_"),
-        (r"KUROGATE_[A-Z0-9_]*", "KUROGATE_"),
-        (r"KUROKEEP_[A-Z0-9_]*", "KUROKEEP_"),
-    ):
-        for m in re.finditer(pat, text):
+    for env_prefix in ("MW_", "KUROGATE_", "KUROKEEP_"):
+        for m in re.finditer(env_prefix + r"[A-Z0-9_]*", text):
             name = m.group()
             nxt = text[m.end(): m.end() + 1]
             prefix = name.endswith("_") or nxt in ("*", "<")
-            if name != empty_tok:
+            if name != env_prefix:
                 report(path, lineno, "var", name + ("*" if prefix else ""), check_var(name, prefix))
 
 mds = sorted(f for f in files if f.endswith(".md"))
