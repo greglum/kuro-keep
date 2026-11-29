@@ -271,16 +271,7 @@ pub async fn embeddings(
             .field("input"),
         );
     }
-    let ask = Ask {
-        ctx: &ctx,
-        app: &key.app_id,
-        principal: key.principal.id,
-        resource: &parsed.model,
-        op: Operation::ModelEmbed,
-        api_key_id: Some(key.id),
-        key_monthly_budget_micros: key.monthly_budget_micros,
-        key_tpm_limit: key.tpm_limit,
-    };
+    let ask = Ask::for_api_key(&ctx, &key, &parsed.model, Operation::ModelEmbed);
     // Fingerprint original unredacted inputs; preserve legacy 2-tuple hash for default float
     // requests without explicit dimensions so in-flight retries never 409 across rollout.
     let input_bytes = if encoding == EmbedEncoding::Float && parsed.dimensions.is_none() {

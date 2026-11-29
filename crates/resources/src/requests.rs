@@ -4,6 +4,7 @@
 
 use kernel::{
     ApiError, ApiResult, Code,
+    api_key::ApiKeyAuth,
     authz::{GrantSnapshot, Operation, authorize},
     context::{AppSession, RequestCtx},
 };
@@ -50,6 +51,24 @@ impl<'a> Ask<'a> {
             api_key_id: None,
             key_monthly_budget_micros: None,
             key_tpm_limit: None,
+        }
+    }
+
+    pub(crate) fn for_api_key(
+        ctx: &'a RequestCtx,
+        key: &'a ApiKeyAuth,
+        resource: &'a str,
+        op: Operation,
+    ) -> Self {
+        Self {
+            ctx,
+            app: &key.app_id,
+            principal: key.principal.id,
+            resource,
+            op,
+            api_key_id: Some(key.id),
+            key_monthly_budget_micros: key.monthly_budget_micros,
+            key_tpm_limit: key.tpm_limit,
         }
     }
 }
