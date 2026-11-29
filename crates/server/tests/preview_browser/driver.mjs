@@ -115,13 +115,12 @@ function proxy(req, res, port) {
   });
 }
 
-const server = https.createServer({ key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) }, (req, res) => {
+const httpsServer = https.createServer({ key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) }, (req, res) => {
   const host = (req.headers.host || '').split(':')[0];
   const u = new URL(req.url, 'https://' + host);
   if (host === 'console.example.test' && u.pathname === '/_frame') {
-    const ph = u.searchParams.get('ph') || 'preview.example.test';
-    const csp = `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src https://*.${ph}:${cfg.tlsPort}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`;
-    res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': csp });
+    const ti = Number(u.searchParams.get('ti') || '0');
+    res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': cfg.topos[ti].consoleCsp });
     res.end(CONSOLE_HTML);
   } else if (host === 'console.example.test' && u.pathname === '/_frame.js') {
     res.writeHead(200, { 'content-type': 'application/javascript' });
@@ -136,8 +135,25 @@ const server = https.createServer({ key: fs.readFileSync(keyPath), cert: fs.read
   }
 });
 
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-process.stdout.write(JSON.stringify({ tlsPort: server.address().port }) + '\n');
+const httpServer = http.createServer((req, res) => {
+  const host = (req.headers.host || '').split(':')[0];
+  const u = new URL(req.url, 'http://' + host);
+  if (host === 'console.localhost' && u.pathname === '/_frame') {
+    res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': cfg.localHttp.consoleCsp });
+    res.end(CONSOLE_HTML);
+  } else if (host === 'console.localhost' && u.pathname === '/_frame.js') {
+    res.writeHead(200, { 'content-type': 'application/javascript' });
+    res.end(CONSOLE_JS);
+  } else {
+    const port = portForHost(host);
+    if (port) proxy(req, res, port);
+    else { res.writeHead(404); res.end('no route'); }
+  }
+});
+
+await new Promise((r) => httpsServer.listen(0, '127.0.0.1', r));
+await new Promise((r) => httpServer.listen(0, '127.0.0.1', r));
+process.stdout.write(JSON.stringify({ tlsPort: httpsServer.address().port, httpPort: httpServer.address().port }) + '\n');
 
 const rl = readline.createInterface({ input: process.stdin });
 const cfgLine = await new Promise((resolve) => rl.once('line', resolve));
@@ -149,7 +165,7 @@ async function runCdp(fn) {
   const chrome = spawn(chromePath, [
     '--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=0',
     '--ignore-certificate-errors', `--user-data-dir=${userDir}`,
-    '--host-resolver-rules=MAP *.example.test 127.0.0.1, MAP *.preview-host.test 127.0.0.1',
+    '--host-resolver-rules=MAP *.example.test 127.0.0.1, MAP *.preview-host.test 127.0.0.1, MAP *.localhost 127.0.0.1',
     'about:blank',
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
   activeChrome = chrome;
@@ -216,16 +232,22 @@ async function runCdp(fn) {
   } finally {
     activeChrome = null;
     chrome.kill('SIGKILL');
+    await Promise.race([
+      new Promise((r) => (chrome.exitCode !== null || chrome.signalCode !== null ? r() : chrome.once('exit', r))),
+      new Promise((r) => setTimeout(r, 2000)),
+    ]);
     fs.rmSync(userDir, { recursive: true, force: true });
   }
 }
 
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
+const expMarker = (u, rel) => `${new URL(u).host}:${rel}`;
 
 try {
-  for (const t of cfg.topos) {
+  for (let ti = 0; ti < cfg.topos.length; ti++) {
+    const t = cfg.topos[ti];
     await runCdp(async ({ send, evalJs, waitFor, s1, onEvent }) => {
-      const conUrl = `https://console.example.test:${cfg.tlsPort}/_frame?ph=${encodeURIComponent(t.previewBaseHost)}`;
+      const conUrl = `https://console.example.test:${cfg.tlsPort}/_frame?ti=${ti}`;
       await send('Page.navigate', { url: conUrl }, s1);
       await waitFor(s1, 'typeof window.__openFrame === "function"');
       await evalJs(s1, `window.__openFrame(${JSON.stringify(t.frameAUrl)}); window.__openFrame(${JSON.stringify(t.frameBUrl)}); window.__openFrame(${JSON.stringify(t.pubFrameUrl)});`);
@@ -251,14 +273,15 @@ try {
       const chkFB = await waitFor(s1, `window.__checkBySeq[${seqB}]`);
       const chkTA = await evalJs(s2, 'window.__checkIsolated()');
       const chkTB = await evalJs(s3, 'window.__checkIsolated()');
-      for (const [label, ch, rel, w] of [
-        ['frameA', chkFA, t.protRelA, 16],
-        ['frameB', chkFB, t.protRelB, 24],
-        ['tabA', chkTA, t.protRelA, 16],
-        ['tabB', chkTB, t.protRelB, 24],
+      for (const [label, ch, rel, w, m] of [
+        ['frameA', chkFA, t.protRelA, 16, expMarker(t.frameAUrl, t.protRelA)],
+        ['frameB', chkFB, t.protRelB, 24, expMarker(t.frameBUrl, t.protRelB)],
+        ['tabA', chkTA, t.protRelA, 16, expMarker(t.tabAUrl, t.protRelA)],
+        ['tabB', chkTB, t.protRelB, 24, expMarker(t.tabBUrl, t.protRelB)],
       ]) {
-        assert(ch.lazyImgW === w && ch.ls === rel && ch.idb === rel && ch.cache === rel && ch.cookieLen === 0, `${t.name} ${label}: ${JSON.stringify(ch)}`);
+        assert(ch.release === rel && ch.lazyImgW === w && ch.ls === m && ch.idb === m && ch.cache === m && ch.cookieLen === 0, `${t.name} ${label}: ${JSON.stringify(ch)} want=${m}`);
       }
+      assert(new Set([chkFA.ls, chkFB.ls, chkTA.ls, chkTB.ls]).size === 4, `${t.name} markers not distinct`);
 
       const { targetId: p4 } = await send('Target.createTarget', { url: 'about:blank' });
       const { sessionId: s4 } = await send('Target.attachToTarget', { targetId: p4, flatten: true });
@@ -266,7 +289,10 @@ try {
       onEvent((sid, method, params) => {
         if (sid !== s4) return;
         if (method === 'Audits.issueAdded') evs.issues.push(params.issue);
-        else if (method === 'Network.responseReceived') evs.resps.set(params.requestId, { url: params.response.url, type: params.type, status: params.response.status });
+        else if (method === 'Network.responseReceived') evs.resps.set(params.requestId, {
+          url: params.response.url, type: params.type, status: params.response.status,
+          release: params.response.headers['x-mw-release'] || params.response.headers['X-Mw-Release'] || null,
+        });
         else if (method === 'Network.loadingFailed') evs.failed.push(params);
         else if (method === 'Page.frameNavigated') evs.navs.push(params.frame);
       });
@@ -289,16 +315,33 @@ try {
       let cspOk = false, netOk = false, errFrameOk = false;
       for (let i = 0; i < 40 && !(cspOk && netOk && errFrameOk); i++) {
         cspOk = evs.issues.some((is) => is.code === 'ContentSecurityPolicyIssue' && is.details?.contentSecurityPolicyIssueDetails?.violatedDirective === 'frame-ancestors' && is.details.contentSecurityPolicyIssueDetails.isReportOnly === false && is.details.contentSecurityPolicyIssueDetails.blockedURL === siblingFinalUrl);
-        netOk = evs.failed.some((f) => { const r = evs.resps.get(f.requestId); return r?.type === 'Document' && r?.url === siblingFinalUrl && f.errorText === 'net::ERR_BLOCKED_BY_RESPONSE'; });
+        netOk = evs.failed.some((f) => {
+          const r = evs.resps.get(f.requestId);
+          return r?.type === 'Document' && r?.url === siblingFinalUrl && r?.status === 200 && r?.release === t.siblingExpectedRelease && f.errorText === 'net::ERR_BLOCKED_BY_RESPONSE';
+        });
         errFrameOk = evs.navs.some((fr) => fr.parentId === mainFrameId && fr.url === 'chrome-error://chromewebdata/' && fr.unreachableUrl === siblingFinalUrl);
         if (!(cspOk && netOk && errFrameOk)) await new Promise((r) => setTimeout(r, 50));
       }
-      assert(cspOk && netOk && errFrameOk, `${t.name} CDP frame-ancestors check failed csp=${cspOk} net=${netOk} err=${errFrameOk} evs=${JSON.stringify({ issues: evs.issues, failed: evs.failed, navs: evs.navs })}`);
+      assert(cspOk && netOk && errFrameOk, `${t.name} CDP frame-ancestors check failed csp=${cspOk} net=${netOk} err=${errFrameOk} resps=${JSON.stringify([...evs.resps.values()])}`);
 
       for (const tid of [p2, p3, p4]) await send('Target.closeTarget', { targetId: tid });
     });
   }
+
+  await runCdp(async ({ send, evalJs, waitFor, s1 }) => {
+    await send('Page.navigate', { url: `http://console.localhost:${cfg.httpPort}/_frame` }, s1);
+    await waitFor(s1, 'typeof window.__openFrame === "function"');
+    await evalJs(s1, `window.__openFrame(${JSON.stringify(cfg.localHttp.frameUrl)})`);
+    const ready = await waitFor(s1, `window.__readyByRel[${JSON.stringify(cfg.localHttp.rel)}]`);
+    assert(ready.imgW === 16 && ready.topNav.startsWith('blocked:'), 'localHttp ready: ' + JSON.stringify(ready));
+    const seq = await evalJs(s1, `window.__checkFrame(${JSON.stringify(cfg.localHttp.rel)})`);
+    const chk = await waitFor(s1, `window.__checkBySeq[${seq}]`);
+    const exp = expMarker(cfg.localHttp.frameUrl, cfg.localHttp.rel);
+    assert(chk.lazyImgW === 16 && chk.ls === exp && chk.idb === exp && chk.cache === exp && chk.cookieLen === 0, 'localHttp check: ' + JSON.stringify(chk));
+  });
+
   process.stdout.write('PASS\n');
 } finally {
-  server.close();
+  httpsServer.close();
+  httpServer.close();
 }

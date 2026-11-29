@@ -22,33 +22,12 @@ pub struct Policy {
 
 const HSTS_VALUE: &str = "max-age=63072000; includeSubDomains";
 
-fn preview_frame_src(public_url: &str) -> String {
-    let trimmed = public_url.trim_end_matches('/');
-    match trimmed.split_once("://") {
-        Some((scheme, authority))
-            if !scheme.is_empty() && !authority.is_empty() && !authority.contains('/') =>
-        {
-            format!("{scheme}://*.{authority}")
-        }
-        _ => trimmed.to_owned(),
-    }
-}
-
 /// The header set for this deployment. The console frames only the preview origin (and its
 /// ephemeral per-preview subdomains), connects only to its own origin, and is never framed itself.
 /// A value that is not a valid header (a preview `public_url` with control characters, say) stops
 /// startup instead of silently dropping the CSP.
 pub fn policy(config: &Config) -> Result<Policy, String> {
-    let frame_src = config
-        .origins
-        .iter()
-        .find(|o| o.kind == OriginKind::Preview)
-        .map_or_else(|| "'none'".to_owned(), |o| preview_frame_src(&o.public_url));
-    let csp = format!(
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
-         font-src 'self' data:; connect-src 'self'; frame-src {frame_src}; frame-ancestors 'none'; \
-         base-uri 'none'; form-action 'self'; object-src 'none'"
-    );
+    let csp = releases::headers::management_csp(config);
     let mut headers = vec![
         ("content-security-policy", csp),
         ("x-frame-options", "DENY".to_owned()),

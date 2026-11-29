@@ -1,5 +1,5 @@
 //! Live Chromium verification of per-preview subdomain isolation, concurrent multi-release
-//! storage/cache/asset separation, and CDP-verified sibling refusal on HTTPS Topologies 1 and 2.
+//! storage/cache/asset separation, local HTTP *.localhost framing, and CDP-verified sibling refusal.
 
 use std::{
     fs,
@@ -126,6 +126,7 @@ async fn test_session(mut req: Request, next: Next) -> Response {
 async fn send_admin(
     router: &Router,
     method: Method,
+    host: &str,
     path: &str,
     operator: Uuid,
     content_type: Option<&str>,
@@ -134,7 +135,7 @@ async fn send_admin(
     let mut b = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", "console.example.test")
+        .header("host", host)
         .header("x-test-session", operator.to_string());
     if let Some(ct) = content_type {
         b = b.header("content-type", ct);
@@ -176,6 +177,8 @@ fn pack_release(dir: &Path, app: &str, release: &str, width: u32) -> Vec<u8> {
 struct TopoEnv {
     axum_port: u16,
     preview_host: String,
+    console_csp: String,
+    sibling_expected_release: String,
     prot_rel_a: String,
     prot_rel_b: String,
     pub_rel: String,
@@ -188,25 +191,30 @@ struct TopoEnv {
     _task: AbortOnDrop,
 }
 
-async fn start_topology(
-    db: &PgPool,
-    base_dir: &Path,
-    operator: Uuid,
-    tag: &str,
-    preview_host: &str,
-    tls_port: u16,
-) -> TopoEnv {
-    let prot_a = format!("prota-{tag}");
-    let prot_b = format!("protb-{tag}");
-    let pub_app = format!("pub-{tag}");
-    let prot_rel_a = format!("rprota-{tag}");
-    let prot_rel_b = format!("rprotb-{tag}");
-    let pub_rel = format!("rpub-{tag}");
-    for (app, vis) in [
-        (&prot_a, "protected"),
-        (&prot_b, "protected"),
-        (&pub_app, "public"),
-    ] {
+struct TopoSpec<'a> {
+    tag: &'a str,
+    scheme: &'a str,
+    console_host: &'a str,
+    app_host: &'a str,
+    preview_host: &'a str,
+    port: u16,
+    dev_insecure: bool,
+    multi_app: bool,
+}
+
+async fn setup_router(db: &PgPool, root: &Path, s: TopoSpec<'_>) -> (Router, String, String, String, String) {
+    let prot_a = format!("prota-{}", s.tag);
+    let prot_b = format!("protb-{}", s.tag);
+    let pub_app = format!("pub-{}", s.tag);
+    let prot_rel_a = format!("rprota-{}", s.tag);
+    let prot_rel_b = format!("rprotb-{}", s.tag);
+    let pub_rel = format!("rpub-{}", s.tag);
+    let mut apps = vec![(&prot_a, "protected")];
+    if s.multi_app {
+        apps.push((&prot_b, "protected"));
+        apps.push((&pub_app, "public"));
+    }
+    for (app, vis) in apps {
         sqlx::query("INSERT INTO apps (id, display_name, asset_visibility) VALUES ($1, $1, $2)")
             .bind(app)
             .bind(vis)
@@ -214,8 +222,6 @@ async fn start_topology(
             .await
             .expect("insert app");
     }
-
-    let root = base_dir.join(tag);
     for sub in ["artifacts", "staging", "console", "connections"] {
         fs::create_dir_all(root.join(sub)).expect("mkdir origin dir");
     }
@@ -226,12 +232,12 @@ async fn start_topology(
         "staging_dir": root.join("staging"),
         "console_dir": root.join("console"),
         "connection_secrets_dir": root.join("connections"),
-        "dev_insecure_cookies": false,
-        "oidc": { "issuer": "https://issuer.example.test", "client_id": "test" },
+        "dev_insecure_cookies": s.dev_insecure,
+        "oidc": { "issuer": format!("{}://issuer.localhost", s.scheme), "client_id": "test" },
         "origins": [
-            { "host": "console.example.test", "kind": "management", "public_url": format!("https://console.example.test:{tls_port}") },
-            { "host": "site.example.test", "kind": "app", "app": prot_a, "public_url": format!("https://site.example.test:{tls_port}") },
-            { "host": preview_host, "kind": "preview", "public_url": format!("https://{preview_host}:{tls_port}") },
+            { "host": s.console_host, "kind": "management", "public_url": format!("{}://{}:{}", s.scheme, s.console_host, s.port) },
+            { "host": s.app_host, "kind": "app", "app": prot_a, "public_url": format!("{}://{}:{}", s.scheme, s.app_host, s.port) },
+            { "host": s.preview_host, "kind": "preview", "public_url": format!("{}://{}:{}", s.scheme, s.preview_host, s.port) },
         ]
     }))
     .expect("config json");
@@ -243,7 +249,7 @@ async fn start_topology(
         ..Limits::default()
     };
     cfg.validate().expect("valid config");
-
+    let console_csp = releases::headers::management_csp(&cfg);
     let kernel = Kernel {
         config: Arc::new(cfg),
         db: db.clone(),
@@ -255,7 +261,36 @@ async fn start_topology(
         .layer(from_fn(test_session))
         .layer(from_fn_with_state(kernel.clone(), resolve_origin))
         .with_state(kernel);
+    (router, console_csp, prot_rel_a, prot_rel_b, pub_rel)
+}
 
+async fn start_topology(
+    db: &PgPool,
+    base_dir: &Path,
+    operator: Uuid,
+    tag: &str,
+    preview_host: &str,
+    tls_port: u16,
+) -> TopoEnv {
+    let root = base_dir.join(tag);
+    let (router, console_csp, prot_rel_a, prot_rel_b, pub_rel) = setup_router(
+        db,
+        &root,
+        TopoSpec {
+            tag,
+            scheme: "https",
+            console_host: "console.example.test",
+            app_host: "site.example.test",
+            preview_host,
+            port: tls_port,
+            dev_insecure: false,
+            multi_app: true,
+        },
+    )
+    .await;
+    let prot_a = format!("prota-{tag}");
+    let prot_b = format!("protb-{tag}");
+    let pub_app = format!("pub-{tag}");
     for (app, rel, width) in [
         (&prot_a, &prot_rel_a, 16u32),
         (&prot_b, &prot_rel_b, 24u32),
@@ -265,6 +300,7 @@ async fn start_topology(
         let (st, v) = send_admin(
             &router,
             Method::POST,
+            "console.example.test",
             &format!("/api/v1/admin/apps/{app}/releases"),
             operator,
             None,
@@ -281,6 +317,7 @@ async fn start_topology(
             let (st, v) = send_admin(
                 &router,
                 Method::POST,
+                "console.example.test",
                 "/api/v1/admin/previews",
                 operator,
                 Some("application/json"),
@@ -308,6 +345,8 @@ async fn start_topology(
     TopoEnv {
         axum_port,
         preview_host: preview_host.to_owned(),
+        console_csp,
+        sibling_expected_release: format!("{prot_a}@{prot_rel_a}"),
         prot_rel_a,
         prot_rel_b,
         pub_rel,
@@ -357,7 +396,8 @@ async fn chromium_topology1_and_topology2_sibling_isolation() {
     let tmp = TempDir::new("kg-prev-browser");
     let cert_path = tmp.path().join("cert.pem");
     let key_path = tmp.path().join("key.pem");
-    let openssl = tokio::process::Command::new("openssl")
+    let mut openssl_cmd = tokio::process::Command::new("openssl");
+    openssl_cmd
         .args([
             "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-nodes", "-days", "1", "-subj", "/CN=test", "-addext",
@@ -365,8 +405,10 @@ async fn chromium_topology1_and_topology2_sibling_isolation() {
             "-keyout", key_path.to_str().expect("key path"),
             "-out", cert_path.to_str().expect("cert path"),
         ])
-        .output()
+        .kill_on_drop(true);
+    let openssl = tokio::time::timeout(Duration::from_secs(10), openssl_cmd.output())
         .await
+        .expect("timeout waiting for openssl")
         .expect("run openssl");
     assert!(
         openssl.status.success(),
@@ -397,23 +439,23 @@ async fn chromium_topology1_and_topology2_sibling_isolation() {
     let mut first_line = String::new();
     let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut first_line))
         .await
-        .expect("timeout waiting for node tlsPort")
-        .expect("read tlsPort line");
+        .expect("timeout waiting for node ports")
+        .expect("read ports line");
     if n == 0 || first_line.is_empty() {
         child.stdout = Some(reader.into_inner());
         let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
             .await
             .expect("timeout waiting for failed node driver")
             .expect("wait node");
-        pg_guard.disarm();
         panic!(
             "node driver exited early ({:?}): {}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let first_json: Value = serde_json::from_str(&first_line).expect("parse tlsPort json");
-    let tls_port = first_json["tlsPort"].as_u64().expect("tlsPort u64") as u16;
+    let ports_json: Value = serde_json::from_str(&first_line).expect("parse ports json");
+    let tls_port = ports_json["tlsPort"].as_u64().expect("tlsPort u64") as u16;
+    let http_port = ports_json["httpPort"].as_u64().expect("httpPort u64") as u16;
     child.stdout = Some(reader.into_inner());
 
     let t1 = start_topology(&db, tmp.path(), operator, "t1", "preview.example.test", tls_port).await;
@@ -427,67 +469,104 @@ async fn chromium_topology1_and_topology2_sibling_isolation() {
     )
     .await;
 
+    let loc_root = tmp.path().join("loc");
+    let (loc_router, loc_csp, loc_rel, _, _) = setup_router(
+        &db,
+        &loc_root,
+        TopoSpec {
+            tag: "loc",
+            scheme: "http",
+            console_host: "console.localhost",
+            app_host: "app.localhost",
+            preview_host: "preview.localhost",
+            port: http_port,
+            dev_insecure: true,
+            multi_app: false,
+        },
+    )
+    .await;
+    let loc_app = "prota-loc";
+    let loc_pkg = pack_release(&loc_root, loc_app, &loc_rel, 16);
+    let (st, v) = send_admin(
+        &loc_router,
+        Method::POST,
+        "console.localhost",
+        &format!("/api/v1/admin/apps/{loc_app}/releases"),
+        operator,
+        None,
+        loc_pkg,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "upload local: {v}");
+    let (st, lv) = send_admin(
+        &loc_router,
+        Method::POST,
+        "console.localhost",
+        "/api/v1/admin/previews",
+        operator,
+        Some("application/json"),
+        json!({ "app": loc_app, "release": loc_rel })
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "mint local: {lv}");
+    let loc_frame_url = lv["url"].as_str().expect("local url").to_owned();
+    let loc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local");
+    let loc_axum_port = loc_listener.local_addr().expect("local addr").port();
+    let _loc_task = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(loc_listener, loc_router).await;
+    }));
+
     let origin_of = |url: &str| -> String {
-        let rest = url.strip_prefix("https://").expect("https");
+        let (scheme, rest) = url.split_once("://").expect("scheme");
         let auth = rest.split('/').next().expect("auth");
-        format!("https://{auth}")
+        format!("{scheme}://{auth}")
+    };
+    let topo_json = |t: &TopoEnv, name: &str, cors: bool| {
+        json!({
+            "name": name, "previewBaseHost": t.preview_host, "consoleCsp": t.console_csp,
+            "siblingExpectedRelease": t.sibling_expected_release,
+            "protRelA": t.prot_rel_a, "protRelB": t.prot_rel_b, "pubRel": t.pub_rel,
+            "frameAUrl": t.frame_a_url, "frameBUrl": t.frame_b_url,
+            "frameAOrigin": origin_of(&t.frame_a_url),
+            "tabAUrl": t.tab_a_url, "tabBUrl": t.tab_b_url,
+            "pubFrameUrl": t.pub_frame_url, "pubOrigin": origin_of(&t.pub_frame_url),
+            "siblingFrameUrl": t.sibling_frame_url, "expectPublicCrossSiteCors": cors,
+        })
     };
 
     let payload = json!({
         "tlsPort": tls_port,
+        "httpPort": http_port,
         "ports": {
             "preview.example.test": t1.axum_port,
             "preview.preview-host.test": t2.axum_port,
+            "preview.localhost": loc_axum_port,
         },
         "topos": [
-            {
-                "name": "topology-1-shared-site",
-                "previewBaseHost": t1.preview_host,
-                "protRelA": t1.prot_rel_a,
-                "protRelB": t1.prot_rel_b,
-                "pubRel": t1.pub_rel,
-                "frameAUrl": t1.frame_a_url,
-                "frameBUrl": t1.frame_b_url,
-                "frameAOrigin": origin_of(&t1.frame_a_url),
-                "tabAUrl": t1.tab_a_url,
-                "tabBUrl": t1.tab_b_url,
-                "pubFrameUrl": t1.pub_frame_url,
-                "pubOrigin": origin_of(&t1.pub_frame_url),
-                "siblingFrameUrl": t1.sibling_frame_url,
-                "expectPublicCrossSiteCors": false,
-            },
-            {
-                "name": "topology-2-dedicated-preview-site",
-                "previewBaseHost": t2.preview_host,
-                "protRelA": t2.prot_rel_a,
-                "protRelB": t2.prot_rel_b,
-                "pubRel": t2.pub_rel,
-                "frameAUrl": t2.frame_a_url,
-                "frameBUrl": t2.frame_b_url,
-                "frameAOrigin": origin_of(&t2.frame_a_url),
-                "tabAUrl": t2.tab_a_url,
-                "tabBUrl": t2.tab_b_url,
-                "pubFrameUrl": t2.pub_frame_url,
-                "pubOrigin": origin_of(&t2.pub_frame_url),
-                "siblingFrameUrl": t2.sibling_frame_url,
-                "expectPublicCrossSiteCors": true,
-            }
-        ]
+            topo_json(&t1, "topology-1-shared-site", false),
+            topo_json(&t2, "topology-2-dedicated-preview-site", true),
+        ],
+        "localHttp": {
+            "consoleCsp": loc_csp,
+            "frameUrl": loc_frame_url,
+            "rel": loc_rel,
+        }
     });
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(format!("{payload}\n").as_bytes())
             .await
-            .expect("write node config");
-        stdin.flush().await.expect("flush node config");
-        stdin.shutdown().await.expect("close node stdin");
+            .expect("write cfg");
+        stdin.flush().await.expect("flush cfg");
+        stdin.shutdown().await.expect("close stdin");
     }
     let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
         .await
         .expect("timeout waiting for Chromium preview isolation driver")
         .expect("wait node");
-    pg_guard.disarm();
     let out_str = String::from_utf8_lossy(&output.stdout);
     let err_str = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -495,5 +574,6 @@ async fn chromium_topology1_and_topology2_sibling_isolation() {
         "node browser test failed (status {:?}):\nstdout: {out_str}\nstderr: {err_str}",
         output.status.code()
     );
+    pg_guard.disarm();
     db.close().await;
 }

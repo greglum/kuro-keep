@@ -160,6 +160,34 @@ pub fn preview_policy_with_corp(
     set(response, "cross-origin-resource-policy", corp);
 }
 
+/// Wildcard `frame-src` host expression derived from a bare preview `public_url`.
+fn preview_frame_src(public_url: &str) -> String {
+    let trimmed = public_url.trim_end_matches('/');
+    match trimmed.split_once("://") {
+        Some((scheme, authority))
+            if !scheme.is_empty() && !authority.is_empty() && !authority.contains('/') =>
+        {
+            format!("{scheme}://*.{authority}")
+        }
+        _ => trimmed.to_owned(),
+    }
+}
+
+/// Content-Security-Policy for the management origin: frames only the preview wildcard origin,
+/// connects only to self, and cannot be framed.
+pub fn management_csp(config: &kernel::Config) -> String {
+    let frame_src = config
+        .origins
+        .iter()
+        .find(|o| o.kind == kernel::config::OriginKind::Preview)
+        .map_or_else(|| "'none'".to_owned(), |o| preview_frame_src(&o.public_url));
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+         font-src 'self' data:; connect-src 'self'; frame-src {frame_src}; frame-ancestors 'none'; \
+         base-uri 'none'; form-action 'self'; object-src 'none'"
+    )
+}
+
 /// Apply [`preview_policy_with_corp`] with cross-origin CORP enabled only when not top-level.
 pub fn preview_policy(response: &mut Response, management_url: &str, top_level: bool) {
     preview_policy_with_corp(response, management_url, top_level, !top_level);

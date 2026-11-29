@@ -117,6 +117,8 @@ fn fetch_meta_and_policies_enforce_mode_isolation() {
         Some((PreviewMode::Framed, false, true))
     );
     assert!(consume_policy(m("same-origin", "navigate", "iframe")).is_none());
+    assert!(serve_policy(FetchMeta::Absent, false).is_some());
+    assert!(serve_policy(FetchMeta::Absent, true).is_none());
     assert!(serve_policy(m("same-site", "no-cors", "script"), false).is_none());
     assert!(serve_policy(m("cross-site", "no-cors", "image"), false).is_none());
     assert!(serve_policy(m("cross-site", "no-cors", "image"), true).is_none());

@@ -154,8 +154,7 @@ impl PreviewMode {
         let n = self.cookie_name(c);
         let (attrs, sec) = match self {
             Self::TopLevel => ("SameSite=Lax", if c.secure_cookies() { "; Secure" } else { "" }),
-            Self::Framed if c.secure_cookies() => ("SameSite=None; Partitioned", "; Secure"),
-            Self::Framed => ("SameSite=Lax", ""),
+            Self::Framed => ("SameSite=None; Partitioned", "; Secure"),
         };
         format!("{n}={access}; Path=/; Max-Age={ACCESS_SECS}; HttpOnly{sec}; {attrs}")
     }
@@ -294,7 +293,8 @@ fn consume_policy(meta: FetchMeta<'_>) -> Option<(PreviewMode, bool, bool)> {
 
 fn serve_policy(meta: FetchMeta<'_>, has_cookie: bool) -> Option<PolicyKind> {
     match meta {
-        FetchMeta::Absent => Some(PolicyKind::Absent),
+        FetchMeta::Absent if !has_cookie => Some(PolicyKind::Absent),
+        FetchMeta::Absent => None,
         FetchMeta::Present(site, "navigate", dest) => match nav_mode(site, dest)? {
             PreviewMode::TopLevel => Some(PolicyKind::TopNav),
             PreviewMode::Framed => Some(PolicyKind::FramedNav),

@@ -205,10 +205,29 @@ pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn host_of(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(axum::http::header::HOST)?.to_str().ok()?;
+    let mut vals = headers.get_all(axum::http::header::HOST).iter();
+    let raw = vals.next()?.to_str().ok()?;
+    if vals.next().is_some()
+        || raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'@' | b'\\'))
+    {
+        return None;
+    }
     let host = match raw.rsplit_once(':') {
-        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => raw,
+        Some((h, port)) => {
+            if h.is_empty()
+                || h.contains(':')
+                || port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || !port.parse::<u16>().is_ok_and(|p| p > 0)
+            {
+                return None;
+            }
+            h
+        }
+        None => raw,
     };
     Some(host.to_ascii_lowercase())
 }
@@ -298,5 +317,38 @@ impl<S: Send + Sync> FromRequestParts<S> for AppSession {
             return Err(ctx.err(Code::AppContextMismatch));
         }
         Ok(Self { session, app_id: app })
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::host_of;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn host_of_enforces_single_well_formed_authority() {
+        for (raw, want) in [
+            ("Preview.Example.Test", Some("preview.example.test")),
+            ("preview.example.test:8443", Some("preview.example.test")),
+            ("preview.test:", None),
+            ("preview.test:0", None),
+            ("preview.test:70000", None),
+            ("preview.test:abc", None),
+            ("a:b:80", None),
+            ("user@preview.test", None),
+            ("preview.test/path", None),
+            ("preview.test\\x", None),
+            ("preview.test extra", None),
+            ("", None),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert("host", HeaderValue::from_static(raw));
+            assert_eq!(host_of(&h).as_deref(), want, "raw={raw:?}");
+        }
+
+        let mut dup = HeaderMap::new();
+        dup.append("host", HeaderValue::from_static("a.example.test"));
+        dup.append("host", HeaderValue::from_static("b.example.test"));
+        assert_eq!(host_of(&dup), None);
     }
 }

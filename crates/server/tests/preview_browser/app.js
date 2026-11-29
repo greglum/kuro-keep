@@ -1,4 +1,5 @@
 const rel = "__RELEASE__";
+const marker = window.location.host + ":" + rel;
 
 function idbOp(mode, fn) {
   return new Promise((resolve, reject) => {
@@ -29,12 +30,12 @@ function idbOp(mode, fn) {
 }
 
 async function seedAll() {
-  localStorage.setItem("pv_marker", rel);
-  await idbOp("readwrite", (s) => s.put(rel, "marker"));
+  localStorage.setItem("pv_marker", marker);
+  await idbOp("readwrite", (s) => s.put(marker, "marker"));
   const c = await caches.open("pv_cache");
   await c.put(
     "/_marker",
-    new Response(rel, { headers: { "content-type": "text/plain" } }),
+    new Response(marker, { headers: { "content-type": "text/plain" } }),
   );
 }
 
@@ -63,6 +64,7 @@ async function readIsolatedState() {
   const cache = m ? await m.text() : null;
   return {
     release: rel,
+    marker,
     lazyImgW,
     ls,
     idb,
@@ -93,6 +95,7 @@ if (im) {
   const initData = {
     kind: "ready",
     release: rel,
+    marker,
     imgW: im.naturalWidth,
     topNav,
     cookieLen: document.cookie.length,

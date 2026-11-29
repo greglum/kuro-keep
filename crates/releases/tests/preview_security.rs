@@ -467,66 +467,8 @@ async fn malformed_partial_duplicate_and_non_ascii_fetch_metadata_rejected() {
     let unused_m = create_preview(&e, &app, &rel).await;
     let frame_c = open_c(&e, &active_m, "cross-site", "iframe").await;
 
-    let (site, mode, dest) = ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest");
-    let mut cases: Vec<(&str, HeaderMap)> = vec![
-        ("partial-1", hdrs(&[(dest, "document")])),
-        ("partial-2", hdrs(&[(site, "cross-site"), (mode, "navigate")])),
-        (
-            "dup-site",
-            hdrs(&[
-                (site, "cross-site"),
-                (site, "same-origin"),
-                (mode, "no-cors"),
-                (dest, "image"),
-            ]),
-        ),
-        (
-            "dup-dest",
-            hdrs(&[
-                (site, "cross-site"),
-                (mode, "navigate"),
-                (dest, "iframe"),
-                (dest, "document"),
-            ]),
-        ),
-        (
-            "bad-iframe",
-            hdrs(&[(site, "same-origin"), (mode, "navigate"), (dest, "iframe")]),
-        ),
-        (
-            "worker",
-            hdrs(&[(site, "cross-site"), (mode, "cors"), (dest, "worker")]),
-        ),
-        (
-            "sw",
-            hdrs(&[
-                (site, "same-origin"),
-                (mode, "no-cors"),
-                (dest, "script"),
-                ("service-worker", "script"),
-            ]),
-        ),
-        (
-            "comma-dest",
-            hdrs(&[(site, "cross-site"), (mode, "no-cors"), (dest, "script, iframe")]),
-        ),
-        (
-            "unknown-dest",
-            hdrs(&[(site, "cross-site"), (mode, "no-cors"), (dest, "bogus")]),
-        ),
-    ];
-    let mut bad_site = hdrs(&[(mode, "no-cors"), (dest, "image")]);
-    bad_site.insert(site, HeaderValue::from_bytes(b"cross-site\xff").expect("bytes"));
-    cases.push(("non-ascii-site", bad_site));
-    let mut bad_dest = hdrs(&[(site, "none"), (mode, "navigate")]);
-    bad_dest.insert(
-        dest,
-        HeaderValue::from_bytes("document\u{00e9}".as_bytes()).expect("bytes"),
-    );
-    cases.push(("non-ascii-dest", bad_dest));
-
     let pinned_js = format!("/_r/{rel}/app.js");
-    for (label, base) in cases {
+    for (label, base) in malformed_fetch_cases() {
         for (host, path) in [
             (unused_m.host.as_str(), unused_m.path.as_str()),
             (active_m.host.as_str(), "/"),
@@ -570,7 +512,7 @@ async fn cookieless_cors_module_import_bound_to_preview_host() {
     )
     .await;
 
-    open(&e, &pub_m, "cross-site", "iframe").await;
+    let pub_cookie = open_c(&e, &pub_m, "cross-site", "iframe").await;
     open(&e, &prot_m, "cross-site", "iframe").await;
 
     let ok = get(
@@ -585,6 +527,19 @@ async fn cookieless_cors_module_import_bound_to_preview_host() {
     .await;
     assert_ok(&ok, pub_js, "cross-origin");
     assert_eq!(ok.header("access-control-allow-origin"), "*");
+
+    let absent_cookie = hdrs(&[("cookie", pub_cookie.as_str())]);
+    assert_denied(
+        &send_hdrs(
+            &e,
+            "GET",
+            &pub_m.host,
+            &format!("/_r/{r_pub}/app.js"),
+            absent_cookie,
+        )
+        .await,
+        "absent fetch metadata with cookie must be denied",
+    );
 
     for host in [PREVIEW, prot_m.host.as_str()] {
         assert_denied(

@@ -106,10 +106,13 @@ pub async fn create_preview(e: &Env, app: &str, rel: &str) -> Minted {
 }
 
 pub async fn stage_preview(e: &Env, app: &str, rel: &str, files: &[(&str, &[u8])]) -> Minted {
-    assert_eq!(
-        e.upload(app, release(app, rel, files)).await.status,
-        StatusCode::CREATED
-    );
+    {
+        let _guard = SETUP_LOCK.lock().await;
+        assert_eq!(
+            e.upload(app, release(app, rel, files)).await.status,
+            StatusCode::CREATED
+        );
+    }
     create_preview(e, app, rel).await
 }
 
@@ -154,6 +157,67 @@ pub async fn token_used(e: &Env, m: &Minted) -> bool {
         .fetch_one(&e.kernel.db)
         .await
         .expect("query preview_tokens")
+}
+
+pub fn malformed_fetch_cases() -> Vec<(&'static str, HeaderMap)> {
+    let (site, mode, dest) = ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest");
+    let mut cases: Vec<(&'static str, HeaderMap)> = vec![
+        ("partial-1", hdrs(&[(dest, "document")])),
+        ("partial-2", hdrs(&[(site, "cross-site"), (mode, "navigate")])),
+        (
+            "dup-site",
+            hdrs(&[
+                (site, "cross-site"),
+                (site, "same-origin"),
+                (mode, "no-cors"),
+                (dest, "image"),
+            ]),
+        ),
+        (
+            "dup-dest",
+            hdrs(&[
+                (site, "cross-site"),
+                (mode, "navigate"),
+                (dest, "iframe"),
+                (dest, "document"),
+            ]),
+        ),
+        (
+            "bad-iframe",
+            hdrs(&[(site, "same-origin"), (mode, "navigate"), (dest, "iframe")]),
+        ),
+        (
+            "worker",
+            hdrs(&[(site, "cross-site"), (mode, "cors"), (dest, "worker")]),
+        ),
+        (
+            "sw",
+            hdrs(&[
+                (site, "same-origin"),
+                (mode, "no-cors"),
+                (dest, "script"),
+                ("service-worker", "script"),
+            ]),
+        ),
+        (
+            "comma-dest",
+            hdrs(&[(site, "cross-site"), (mode, "no-cors"), (dest, "script, iframe")]),
+        ),
+        (
+            "unknown-dest",
+            hdrs(&[(site, "cross-site"), (mode, "no-cors"), (dest, "bogus")]),
+        ),
+    ];
+    let mut bad_site = hdrs(&[(mode, "no-cors"), (dest, "image")]);
+    bad_site.insert(site, HeaderValue::from_bytes(b"cross-site\xff").expect("bytes"));
+    cases.push(("non-ascii-site", bad_site));
+    let mut bad_dest = hdrs(&[(site, "none"), (mode, "navigate")]);
+    bad_dest.insert(
+        dest,
+        HeaderValue::from_bytes("document\u{00e9}".as_bytes()).expect("bytes"),
+    );
+    cases.push(("non-ascii-dest", bad_dest));
+    cases
 }
 
 pub fn assert_sandbox(r: &Reply) {
