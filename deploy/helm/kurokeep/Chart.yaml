@@ -1,12 +1,12 @@
 apiVersion: v2
-name: kurogate
+name: kurokeep
 description: Safe Rust AI, data, and application gateway with integrated operator console
 type: application
 version: 0.4.0
 appVersion: "0.4.0"
-home: https://github.com/greglum/kurogate
+home: https://github.com/greglum/kurokeep
 sources:
-  - https://github.com/greglum/kurogate
+  - https://github.com/greglum/kurokeep
 keywords:
   - ai-gateway
   - llm-gateway

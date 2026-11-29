@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks that KuroGate Markdown documentation names paths, env vars, links, and make targets
+# Checks that Kurokeep Markdown documentation names paths, env vars, links, and make targets
 # that exist in this repository.
 # Usage: scripts/check-docs.sh [--list]
 set -euo pipefail
@@ -118,7 +118,11 @@ def report(path, line, kind, what, ok):
         print(f"{path}:{line}: {kind} not found: {what}")
 
 def vars_in(text, path, lineno):
-    for pat, empty_tok in ((r"MW_[A-Z0-9_]*", "MW_"), (r"KUROGATE_[A-Z0-9_]*", "KUROGATE_")):
+    for pat, empty_tok in (
+        (r"MW_[A-Z0-9_]*", "MW_"),
+        (r"KUROGATE_[A-Z0-9_]*", "KUROGATE_"),
+        (r"KUROKEEP_[A-Z0-9_]*", "KUROKEEP_"),
+    ):
         for m in re.finditer(pat, text):
             name = m.group()
             nxt = text[m.end(): m.end() + 1]

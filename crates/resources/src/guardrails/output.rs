@@ -1,7 +1,7 @@
 //! Transport-neutral bounded output-guardrail buffering and evaluation shared across
 //! app SSE, OpenAI SSE, OpenAI JSON, and MCP `model__*` responses (text deltas and tool calls).
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use futures::Stream;
 use kernel::ApiError;
@@ -14,14 +14,18 @@ use super::{
     engine::{MAX_EVAL_BYTES, PolicySpec},
     runtime::evaluate_output_parts_with_policies,
 };
-use crate::model::{
-    ResponseFormat, StreamMsg, TokenBreakdown, ToolCall, ToolCallDelta,
-    tools::{MAX_TOOLS, merge_tool_delta},
+use crate::{
+    model::{
+        ResponseFormat, StreamMsg, TokenBreakdown, ToolCall, ToolCallDelta,
+        tools::{MAX_TOOLS, merge_tool_delta},
+    },
+    process_metrics::ProcessMetrics,
 };
 
 /// Owned guardrail evaluation context for streaming responses.
 pub(crate) struct OutputGuardCtx {
     pub db: PgPool,
+    pub metrics: Arc<ProcessMetrics>,
     pub request_id: Uuid,
     pub app_id: String,
     pub principal_id: Uuid,
@@ -33,6 +37,7 @@ pub(crate) struct OutputGuardCtx {
 /// Borrowed guardrail evaluation context for buffered JSON/MCP responses.
 pub(crate) struct OutputGuardRef<'a> {
     pub db: &'a PgPool,
+    pub metrics: &'a ProcessMetrics,
     pub request_id: Uuid,
     pub app_id: &'a str,
     pub principal_id: Uuid,
@@ -99,6 +104,7 @@ async fn evaluate_text_and_tools(
         .collect();
     evaluate_output_parts_with_policies(
         guard.db,
+        guard.metrics,
         guard.request_id,
         guard.app_id,
         guard.principal_id,
@@ -216,6 +222,7 @@ pub(crate) fn guard_stream(
                     } else {
                         let guard = OutputGuardRef {
                             db: &st.ctx.db,
+                            metrics: &st.ctx.metrics,
                             request_id: st.ctx.request_id,
                             app_id: &st.ctx.app_id,
                             principal_id: st.ctx.principal_id,

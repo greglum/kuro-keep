@@ -1,6 +1,6 @@
-# KuroGate app, gateway, and preview HTTP routes
+# Kurokeep app, gateway, and preview HTTP routes
 
-App-origin routes (`/_mw/api/v1`), health probes (`/healthz`, `/readyz`), OpenAI-compatible gateway (`/v1/*`, `/mcp`), and preview-origin routes (`/_preview/{token}`). Shared timeouts, body limits, pagination, error shapes, and Management-origin routes (`/api/v1`) are in [HTTP-ROUTES.md](HTTP-ROUTES.md).
+App-origin routes (`/_mw/api/v1`), health probes (`/healthz`, `/readyz`), model and MCP gateways (`/v1/*`, `/mcp`), and preview-origin routes (`/_preview/{token}`). Shared timeouts, body limits, pagination, error shapes, and Management-origin routes (`/api/v1`) are in [HTTP-ROUTES.md](HTTP-ROUTES.md). Responses from any resolved origin carry `x-mw-request-id` and echo a W3C `traceparent` header (`421 unknown_origin` responses carry `x-mw-request-id` only).
 
 App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need CSRF):
 
@@ -23,20 +23,33 @@ Also on app origins: `/_mw/auth/login|callback|logout` (logout answers as on the
 origin). Public apps never need a session to read files. Every origin answers `GET /healthz`
 (process up) and `GET /readyz` (database reachable, migrations current, artifact directory
 present), with no auth and no detail. Global admission reserves one additional in-flight permit for
-credential-free `GET /healthz` probes (no query string, `Cookie`, or `Authorization` header),
+credential-free `GET /healthz` probes (no query string, `Cookie`, `Authorization`, or `x-api-key` header),
 allowing one probe at a time to succeed while ordinary request capacity is saturated (additional
 concurrent probes receive `503 overloaded`), whereas `/readyz` stays on ordinary admission so a
 saturated instance can fail readiness and stop receiving traffic.
 
-OpenAI-compatible gateway on management and app origins, prefix `/v1` (`Authorization: Bearer kgk_...`,
-never browser cookies; `404` on preview origins; errors use OpenAI JSON format):
+Model and MCP gateways on management and app origins (`/v1/*` and `/mcp`; never browser cookies;
+`404` on preview origins). Virtual API keys (`kkp_...` or legacy `kgk_...`) enforce key scopes,
+app binding, principal three-way grants, and limits:
+
+- OpenAI-compatible routes (`/v1/models`, `/v1/models/{model}`, `/v1/chat/completions`,
+  `/v1/embeddings`, `/v1/responses*`) require `Authorization: Bearer <key>` and return OpenAI
+  JSON errors (`{"error": {"message", "type", "param", "code"}}`).
+- Anthropic Messages (`POST /v1/messages` and `/v1/messages/*`) accepts `x-api-key: <key>` or
+  `Authorization: Bearer <key>` (failing closed with `401` on missing, invalid, or conflicting
+  headers) and returns Anthropic JSON errors (`{"type": "error", "error": {"type", "message"}}`).
+- MCP (`POST /mcp`) requires `Authorization: Bearer <key>` and returns JSON-RPC 2.0 errors.
 
 | Route | Scope | Purpose |
 | --- | --- | --- |
 | `GET /v1/models` | `model.generate` or `model.embed` | List enabled model resources and `model.generate` routing aliases granted to the key's principal and app |
 | `GET /v1/models/{model}` | `model.generate` or `model.embed` | Retrieve one enabled model resource or `model.generate` routing alias visible under the key's scopes, effective grants, and current revision capabilities; returns a uniform OpenAI `404` on unknown, invalid, out-of-scope, or ungranted IDs |
-| `POST /v1/chat/completions` | `model.generate` | OpenAI chat completions (`stream: false` JSON or `stream: true` SSE with `stream_options.include_usage`), route alias resolution (`x-kurogate-route` / `x-kurogate-model`), automatic failover on retryable saturation or pre-delta upstream failure, guardrails, and prompt rendering |
+| `POST /v1/chat/completions` | `model.generate` | OpenAI chat completions (`stream: false` JSON or `stream: true` SSE with `stream_options.include_usage`), route alias resolution (`x-kurokeep-route` / `x-kurokeep-model`), automatic failover on retryable saturation or pre-delta upstream failure, guardrails, and prompt rendering (`Idempotency-Key` replays return `200 {"duplicate": true, ...}`) |
+| `POST /v1/responses` | `model.generate` | OpenAI Responses API (`input` string or items, optional current-turn `instructions`, `tools`, `tool_choice`, `parallel_tool_calls`, `text.format` / `text.verbosity`, capability-gated `reasoning.effort` with `reasoning.summary` deferred, `store`, `previous_response_id`; JSON or SSE streaming; `Idempotency-Key` replays return `200 {"duplicate": true, ...}`). Stateful persistence is opt-in via `apps.store_threads` (stateless `store: false` works even when disabled), runs mandatory field-aware PII/secret redaction before saving, bounds `previous_response_id` chains to 64 hops, enforces `apps.threads_generation` fencing, and bills idempotently |
+| `GET /v1/responses/{id}` | `model.generate` | Retrieve a stored response owned by the key's `(app_id, principal_id)` when `apps.store_threads` is enabled (`403` when disabled or ungranted; `404` when absent or outside caller ownership; failed SSE runs are not stored) |
+| `DELETE /v1/responses/{id}` | `model.generate` | Self-erase a stored response owned by the key's `(app_id, principal_id)`, permitted even after `apps.store_threads` opt-out or resource grant revocation (`403` if the app, user-app access, or key scope is missing; `404` when absent) |
 | `POST /v1/embeddings` | `model.embed` | OpenAI embeddings (`input` string or array, `encoding_format` `"float"` or `"base64"`, optional `dimensions`), input guardrails, attributed to the API key |
+| `POST /v1/messages` | `model.generate` | Native Anthropic Messages API (`x-api-key` or `Authorization: Bearer`, `anthropic-version: 2023-06-01`, `system`, text and `tool_use`/`tool_result` `messages`, `tools`, `tool_choice`, capability-gated `thinking`, synchronous JSON or Anthropic SSE streaming). Reuses capability checks, guardrails, routing failover, and idempotent microdollar accounting (`Idempotency-Key` replays return `200 {"duplicate": true, ...}`); streamed thinking blocks and non-text image/PDF blocks are deferred to Phase 3 |
 | `POST /mcp` | key scopes + grants | Governed Streamable HTTP MCP server (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` for `sql__*`, `search__*`, and `model__*`, `prompts/list`, `prompts/get`, `resources/list`, and `resources/read`) |
 
 Preview origin: `GET /_preview/{token}` exchanges a one-time token (60 s, single use, bound to the

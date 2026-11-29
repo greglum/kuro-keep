@@ -206,13 +206,13 @@ async fn v1_model_retrieve_and_decide_input_guardrails() {
     assert_eq!(s_mod, StatusCode::OK, "{v_mod}");
     assert_eq!(v_mod["id"], "decide-ok");
     assert_eq!(v_mod["object"], "model");
-    assert_eq!(v_mod["owned_by"], "kurogate");
+    assert_eq!(v_mod["owned_by"], "kurokeep");
 
     let (s_route, v_route) = v1_get(&h, &gen_key, "/v1/models/primary-route").await;
     assert_eq!(s_route, StatusCode::OK, "{v_route}");
     assert_eq!(v_route["id"], "primary-route");
     assert_eq!(v_route["object"], "model");
-    assert_eq!(v_route["owned_by"], "kurogate-route");
+    assert_eq!(v_route["owned_by"], "kurokeep-route");
     assert_eq!(v_route["route_strategy"], "failover");
 
     let (s_missing, v_missing) = v1_get(&h, &gen_key, "/v1/models/does-not-exist").await;

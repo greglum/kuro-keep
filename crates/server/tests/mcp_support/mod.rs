@@ -210,7 +210,7 @@ pub async fn setup() -> Harness {
                 Some(json!({ "id": id, "kind": "model", "display_name": id, "config": cfg })),
             )
             .await;
-        assert_eq!(s, StatusCode::OK, "create model {id}: {v}");
+        assert_eq!(s, StatusCode::CREATED, "create model {id}: {v}");
     }
 
     let sql_cfg = json!({
@@ -230,7 +230,7 @@ pub async fn setup() -> Harness {
             Some(json!({ "id": &sql_res_id, "kind": "sql", "display_name": "Sales DB", "config": sql_cfg })),
         )
         .await;
-    assert_eq!(s, StatusCode::OK, "create sql: {v}");
+    assert_eq!(s, StatusCode::CREATED, "create sql: {v}");
 
     for (res, op) in [
         (&bad_model_id, "model.generate"),

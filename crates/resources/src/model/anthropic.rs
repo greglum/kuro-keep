@@ -57,6 +57,7 @@ impl Anthropic {
         let url = format!("{}/v1/messages", self.base);
         let payload = body(&req)?;
         let mut builder = auth::post(&self.http, &url, self.auth.as_ref(), &payload)?;
+        builder = auth::with_trace(builder, req.trace.as_ref());
         if let Some(v) = &self.version {
             builder = builder.header("anthropic-version", v);
         }
@@ -430,6 +431,7 @@ mod tests {
             }],
             tool_choice: Some(ToolChoice::Required),
             parallel_tool_calls: Some(false),
+            trace: None,
         };
         let b = body(&req).expect("valid body");
         assert_eq!(b["tool_choice"]["type"], "any");

@@ -4,9 +4,9 @@
 //! `embed` owner tasks so usage settles even if a client disconnects mid-stream.
 
 mod chat;
-mod parse;
-mod stream;
-mod tools;
+pub(crate) mod parse;
+pub(crate) mod stream;
+pub(crate) mod tools;
 
 use axum::{
     Json,
@@ -69,6 +69,7 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
         (Code::AllowanceExhausted, _) if err.retry_after_secs.is_some() => "rate_limit_exceeded",
         _ => err.code.as_str(),
     };
+    let param = err.field.as_deref().map(|f| f.trim_start_matches('/'));
     let msg = err.message.unwrap_or_else(|| fallback.to_owned());
     let mut resp = (
         status,
@@ -76,7 +77,7 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
             "error": {
                 "message": msg,
                 "type": err_type,
-                "param": err.field,
+                "param": param,
                 "code": code_str,
             }
         })),
@@ -133,7 +134,7 @@ async fn discover_models(state: &State, key: &ApiKeyAuth) -> Result<Vec<serde_js
                 "id": r.id,
                 "object": "model",
                 "created": r.created,
-                "owned_by": "kurogate",
+                "owned_by": "kurokeep",
                 "capabilities": r.capabilities,
             })
         })
@@ -147,7 +148,7 @@ async fn discover_models(state: &State, key: &ApiKeyAuth) -> Result<Vec<serde_js
                     "id": r.id,
                     "object": "model",
                     "created": r.created,
-                    "owned_by": "kurogate-route",
+                    "owned_by": "kurokeep-route",
                     "route_strategy": r.strategy,
                     "capabilities": ["model.generate"],
                 }));
@@ -261,15 +262,11 @@ pub async fn embeddings(
     };
     let limits = &state.kernel.config.limits;
     let chars: usize = inputs.iter().map(|s| s.chars().count()).sum();
-    if inputs.is_empty()
-        || inputs.len() > kernel::config::MODEL_MAX_ITEMS
-        || chars > limits.model_max_input_chars
-    {
+    if inputs.is_empty() || inputs.len() > limits.model_max_items || chars > limits.model_max_input_chars {
         return openai_error(
             ApiError::validation(format!(
                 "Send 1 to {} inputs within {} characters total.",
-                kernel::config::MODEL_MAX_ITEMS,
-                limits.model_max_input_chars
+                limits.model_max_items, limits.model_max_input_chars
             ))
             .field("input"),
         );
@@ -298,14 +295,18 @@ pub async fn embeddings(
     let input_bytes = match input_bytes {
         Ok(b) => b,
         Err(e) => {
-            return openai_error(requests::refused(&state.kernel.db, &ask, ApiError::internal(e)).await);
+            return openai_error(
+                requests::refused(&state.kernel.db, &state.metrics, &ask, ApiError::internal(e)).await,
+            );
         }
     };
     let raw_input_hash = sha256_hex(input_bytes);
     let idem_key = if headers.contains_key("idempotency-key") {
         match paid::key(&state, &headers) {
             Ok(k) => Some(k),
-            Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+            Err(e) => {
+                return openai_error(requests::refused(&state.kernel.db, &state.metrics, &ask, e).await);
+            }
         }
     } else {
         None
@@ -316,7 +317,9 @@ pub async fn embeddings(
     let mut auth_conn = match state.kernel.db.acquire().await {
         Ok(c) => c,
         Err(e) => {
-            return openai_error(requests::refused(&state.kernel.db, &ask, ApiError::from(e)).await);
+            return openai_error(
+                requests::refused(&state.kernel.db, &state.metrics, &ask, ApiError::from(e)).await,
+            );
         }
     };
     let snap = match kernel::authz::authorize(
@@ -331,7 +334,7 @@ pub async fn embeddings(
         Ok(s) => s,
         Err(e) => {
             drop(auth_conn);
-            return openai_error(requests::refused(&state.kernel.db, &ask, e).await);
+            return openai_error(requests::refused(&state.kernel.db, &state.metrics, &ask, e).await);
         }
     };
     drop(auth_conn);
@@ -345,14 +348,25 @@ pub async fn embeddings(
         )
     });
     if let (Some(k), Some(eh)) = (&idem_key, expected_hash.as_deref()) {
-        match crate::guardrails::prepared::check_duplicate_admitted(&state.kernel.db, &ask, k, eh).await {
+        match crate::guardrails::prepared::check_duplicate_admitted(
+            &state.kernel.db,
+            &state.metrics,
+            &ask,
+            k,
+            eh,
+        )
+        .await
+        {
             Ok(Some(dup)) => return dup,
             Ok(None) => {}
-            Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+            Err(e) => {
+                return openai_error(requests::refused(&state.kernel.db, &state.metrics, &ask, e).await);
+            }
         }
     }
     let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts(
         &state.kernel.db,
+        &state.metrics,
         &ask,
         idem_key.as_ref().zip(expected_hash.as_deref()),
         &mut inputs,
@@ -361,23 +375,17 @@ pub async fn embeddings(
     {
         Ok(Ok(p)) => p,
         Ok(Err(dup)) => return dup,
-        Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+        Err(e) => return openai_error(requests::refused(&state.kernel.db, &state.metrics, &ask, e).await),
     };
+    // Redaction can expand inputs; re-check the size cap before admission.
     let post_chars: usize = inputs.iter().map(|s| s.chars().count()).sum();
     if post_chars > limits.model_max_input_chars {
-        return openai_error(
-            requests::refused(
-                &state.kernel.db,
-                &ask,
-                ApiError::validation(format!(
-                    "Send 1 to {} inputs within {} characters total.",
-                    kernel::config::MODEL_MAX_ITEMS,
-                    limits.model_max_input_chars
-                ))
-                .field("input"),
-            )
-            .await,
-        );
+        let err = ApiError::validation(format!(
+            "Send 1 to {} inputs within {} characters total.",
+            limits.model_max_items, limits.model_max_input_chars
+        ))
+        .field("input");
+        return openai_error(requests::refused(&state.kernel.db, &state.metrics, &ask, err).await);
     }
     let spec = Spec {
         resource: ask.resource,
@@ -397,9 +405,9 @@ pub async fn embeddings(
     };
     let (paid, _) = match admit_res {
         Ok(v) => v,
-        Err(e) => return openai_error(requests::refused(&state.kernel.db, &ask, e).await),
+        Err(e) => return openai_error(requests::refused(&state.kernel.db, &state.metrics, &ask, e).await),
     };
-    let ticket = match paid.ticket(&state.kernel.db, ctx.id).await {
+    let ticket = match paid.ticket(&state, ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return *duplicate,
     };

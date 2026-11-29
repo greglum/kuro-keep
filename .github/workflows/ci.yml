@@ -194,18 +194,18 @@ jobs:
           ACME_EMAIL=ops@example.test \
           CONSOLE_HOST=console.example.test \
           MIDDLEWARE_HOSTS=site.example.test \
-          MIDDLEWARE_IMAGE=ghcr.io/greglum/kurogate@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+          MIDDLEWARE_IMAGE=ghcr.io/greglum/kurokeep@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
             docker compose -f deploy/compose.yaml config -q
           docker compose -f deploy/compose.local.yaml config -q
           docker compose -f deploy/compose.quickstart.yaml config -q
       - run: |
           set -euo pipefail
-          helm lint deploy/helm/kurogate
-          helm template kurogate deploy/helm/kurogate | kubeconform -strict -summary
-          helm template kurogate deploy/helm/kurogate \
+          helm lint deploy/helm/kurokeep
+          helm template kurokeep deploy/helm/kurokeep | kubeconform -strict -summary
+          helm template kurokeep deploy/helm/kurokeep \
             --set ingress.enabled=true \
             --set ingress.className=nginx \
-            --set "ingress.tls[0].secretName=kurogate-tls" \
+            --set "ingress.tls[0].secretName=kurokeep-tls" \
             --set "ingress.tls[0].hosts[0]=console.example.test" \
             --set serviceAccount.create=true \
             --set postgres.enabled=false \
@@ -227,12 +227,12 @@ jobs:
           file: deploy/Dockerfile
           push: false
           load: true
-          tags: kurogate:ci
+          tags: kurokeep:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - run: |
-          docker run --rm --network none --read-only --entrypoint sh kurogate:ci -c \
-            'kurogate check-config --config /app/share/middleware.example.toml &&
+          docker run --rm --network none --read-only --entrypoint sh kurokeep:ci -c \
+            'kurokeep check-config --config /app/share/middleware.example.toml &&
              ! command -v pg_dump >/dev/null &&
              test -x /app/deploy/runtime/host/apply-release.sh &&
              test -x /app/deploy/runtime/host/pull-update.sh &&

@@ -11,15 +11,17 @@ use uuid::Uuid;
 
 use super::{
     engine::{EvalStage, MAX_EVAL_BYTES, PolicySpec, RuleHit},
-    runtime::{
-        HitContext, check_lock, evaluate_input_parts, evaluate_texts_in_memory, load_policies,
-        record_hits_and_enforce_locks, record_hits_and_enforce_locks_in,
+    hits::{
+        HitContext, check_lock, load_policies, record_hit_metrics, record_hits_and_enforce_locks,
+        record_hits_and_enforce_locks_in,
     },
+    runtime::{evaluate_input_parts, evaluate_texts_in_memory},
 };
 use crate::{
     accounting::{self, IdemKey},
     model::{Message, ResponseFormat, ToolDefinition},
     paid,
+    process_metrics::ProcessMetrics,
     requests::{self, Ask},
 };
 
@@ -33,6 +35,7 @@ impl PendingInputHits {
     pub(crate) async fn record(
         self,
         db: &PgPool,
+        metrics: &ProcessMetrics,
         request_id: Uuid,
         app_id: &str,
         principal_id: Uuid,
@@ -43,6 +46,7 @@ impl PendingInputHits {
         }
         record_hits_and_enforce_locks(
             db,
+            metrics,
             HitContext {
                 request_id,
                 app_id,
@@ -83,12 +87,17 @@ impl PendingInputHits {
         )
         .await
     }
+
+    pub(crate) fn record_metrics(&self, metrics: &ProcessMetrics) {
+        record_hit_metrics(metrics, EvalStage::Input, &self.policies, &self.hits);
+    }
 }
 
 /// Check an `Idempotency-Key` BEFORE guardrails and verify admission on replay before returning
 /// the duplicate response.
 pub(crate) async fn check_duplicate_admitted(
     db: &PgPool,
+    metrics: &ProcessMetrics,
     ask: &Ask<'_>,
     key: &IdemKey,
     expected_hash: &str,
@@ -100,15 +109,16 @@ pub(crate) async fn check_duplicate_admitted(
     let Some((orig_id, billing_state)) = existing else {
         return Ok(None);
     };
-    requests::admit(db, ask).await?;
+    requests::admit(db, metrics, ask).await?;
     Ok(Some(
-        paid::duplicate(db, ask.ctx.id, orig_id, &billing_state).await,
+        paid::duplicate(db, metrics, ask.ctx.id, orig_id, &billing_state).await,
     ))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn prepare_locked(
     db: &PgPool,
+    metrics: &ProcessMetrics,
     request_id: Uuid,
     app_id: &str,
     principal_id: Uuid,
@@ -120,7 +130,7 @@ async fn prepare_locked(
         Ok(()) => {}
         Err(e) if e.code == Code::Forbidden && e.field.as_deref() == Some("guardrail_lock") => {
             if let Some((ask, key, expected_hash)) = recheck
-                && let Some(dup) = check_duplicate_admitted(db, ask, key, expected_hash).await?
+                && let Some(dup) = check_duplicate_admitted(db, metrics, ask, key, expected_hash).await?
             {
                 return Ok(Err(dup));
             }
@@ -139,7 +149,7 @@ async fn prepare_locked(
     let pending = PendingInputHits { policies, hits };
     if let Some(reason) = blocked_msg {
         pending
-            .record(db, request_id, app_id, principal_id, api_key_id)
+            .record(db, metrics, request_id, app_id, principal_id, api_key_id)
             .await?;
         return Err(ApiError::validation(reason).field("guardrail"));
     }
@@ -148,12 +158,14 @@ async fn prepare_locked(
 
 pub(crate) async fn prepare_or_recheck_texts(
     db: &PgPool,
+    metrics: &ProcessMetrics,
     ask: &Ask<'_>,
     idem: Option<(&IdemKey, &str)>,
     texts: &mut [String],
 ) -> ApiResult<Result<PendingInputHits, Response>> {
     prepare_locked(
         db,
+        metrics,
         ask.ctx.id,
         ask.app,
         ask.principal,
@@ -167,23 +179,36 @@ pub(crate) async fn prepare_or_recheck_texts(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_input_with_format(
     db: &PgPool,
+    metrics: &ProcessMetrics,
     request_id: Uuid,
     app_id: &str,
     principal_id: Uuid,
     api_key_id: Option<Uuid>,
     system: &mut Option<String>,
+    system_segments: &mut [String],
     messages: &mut [Message],
     tools: &mut [ToolDefinition],
     response_format: Option<&mut ResponseFormat>,
 ) -> ApiResult<PendingInputHits> {
     match prepare_locked(
         db,
+        metrics,
         request_id,
         app_id,
         principal_id,
         api_key_id,
         None,
-        |policies| evaluate_input_parts(policies, system, messages, tools, response_format, MAX_EVAL_BYTES),
+        |policies| {
+            evaluate_input_parts(
+                policies,
+                system,
+                system_segments,
+                messages,
+                tools,
+                response_format,
+                MAX_EVAL_BYTES,
+            )
+        },
     )
     .await?
     {
@@ -198,21 +223,34 @@ pub(crate) async fn prepare_input_with_format(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_or_recheck_parts(
     db: &PgPool,
+    metrics: &ProcessMetrics,
     ask: &Ask<'_>,
     idem: Option<(&IdemKey, &str)>,
     system: &mut Option<String>,
+    system_segments: &mut [String],
     messages: &mut [Message],
     tools: &mut [ToolDefinition],
     response_format: Option<&mut ResponseFormat>,
 ) -> ApiResult<Result<PendingInputHits, Response>> {
     prepare_locked(
         db,
+        metrics,
         ask.ctx.id,
         ask.app,
         ask.principal,
         ask.api_key_id,
         idem.map(|(k, h)| (ask, k, h)),
-        |policies| evaluate_input_parts(policies, system, messages, tools, response_format, MAX_EVAL_BYTES),
+        |policies| {
+            evaluate_input_parts(
+                policies,
+                system,
+                system_segments,
+                messages,
+                tools,
+                response_format,
+                MAX_EVAL_BYTES,
+            )
+        },
     )
     .await
 }

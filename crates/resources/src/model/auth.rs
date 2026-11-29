@@ -75,6 +75,20 @@ pub fn post(
     Ok(req)
 }
 
+/// Attach W3C `traceparent` and `tracestate` headers when propagation is active for this request.
+pub fn with_trace(
+    mut req: reqwest::RequestBuilder,
+    trace: Option<&kernel::trace_context::OutboundTrace>,
+) -> reqwest::RequestBuilder {
+    if let Some(t) = trace {
+        req = req.header("traceparent", &t.traceparent);
+        if let Some(ts) = &t.tracestate {
+            req = req.header("tracestate", ts);
+        }
+    }
+    req
+}
+
 /// Send, then refuse a non-success status (ambiguous: the request arrived).
 pub async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, super::ProviderError> {
     let resp = req.send().await.map_err(super::send_error)?;
@@ -110,5 +124,19 @@ mod tests {
             .expect("header");
         assert_eq!(value.to_str().expect("ascii"), "ApiKey reader:pw");
         assert!(value.is_sensitive());
+    }
+
+    #[test]
+    fn with_trace_attaches_traceparent_and_tracestate() {
+        let client = reqwest::Client::new();
+        let t = kernel::trace_context::OutboundTrace {
+            traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
+            tracestate: Some("rojo=00f067aa0ba902b7".into()),
+        };
+        let req = with_trace(client.post("https://example.test/v1/chat"), Some(&t))
+            .build()
+            .expect("build request");
+        assert_eq!(req.headers()["traceparent"], t.traceparent);
+        assert_eq!(req.headers()["tracestate"], "rojo=00f067aa0ba902b7");
     }
 }

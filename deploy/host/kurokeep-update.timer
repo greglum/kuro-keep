@@ -1,5 +1,5 @@
 [Unit]
-Description=Poll OCI registry periodically for KuroGate updates
+Description=Poll OCI registry periodically for Kurokeep updates
 
 [Timer]
 OnBootSec=5m

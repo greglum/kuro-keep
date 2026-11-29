@@ -2,7 +2,10 @@
 //! Embeddings V2. SDK retries are disabled and timeouts are explicit. Credentials come from the
 //! default chain (the EC2 instance role). Only request construction is exercised in tests.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
 
 use aws_sdk_bedrockruntime::{
     Client,
@@ -55,6 +58,155 @@ fn json_to_document(v: &Value) -> Result<Document, ProviderError> {
             .map(|(k, v)| Ok((k.clone(), json_to_document(v)?)))
             .collect::<Result<HashMap<_, _>, _>>()
             .map(Document::Object),
+    }
+}
+
+/// Stop reasons that end a Bedrock Converse stream normally.
+const NORMAL_STOP: &[&str] = &[
+    "end_turn",
+    "tool_use",
+    "max_tokens",
+    "stop_sequence",
+    "guardrail_intervened",
+    "content_filtered",
+    "model_context_window_exceeded",
+];
+
+struct StreamState {
+    max_bytes: usize,
+    bytes: usize,
+    finished: bool,
+    /// Maps Bedrock `content_block_index` -> `(tool_index, saw_args_delta)`.
+    block_to_tool: HashMap<i32, (usize, bool)>,
+    next_tool: usize,
+}
+
+fn tool_delta(
+    index: usize,
+    id: Option<String>,
+    name: Option<String>,
+    arguments_delta: String,
+) -> ProviderEvent {
+    ProviderEvent::ToolCallDelta(ToolCallDelta {
+        index,
+        id,
+        name,
+        arguments_delta,
+        thought_signature: None,
+    })
+}
+
+impl StreamState {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            bytes: 0,
+            finished: false,
+            block_to_tool: HashMap::new(),
+            next_tool: 0,
+        }
+    }
+
+    fn count_bytes(&mut self, len: usize) -> Result<(), ProviderError> {
+        self.bytes = self.bytes.saturating_add(len);
+        if self.bytes > self.max_bytes {
+            return Err(ProviderError::ambiguous("provider response exceeded size cap"));
+        }
+        Ok(())
+    }
+
+    fn on_event(&mut self, output: ConverseStreamOutput) -> Result<Vec<ProviderEvent>, ProviderError> {
+        match output {
+            ConverseStreamOutput::ContentBlockStart(s) => {
+                if let Some(ContentBlockStart::ToolUse(tu)) = s.start {
+                    let idx = self.next_tool;
+                    if idx >= super::tools::MAX_TOOLS {
+                        return Err(ProviderError::ambiguous("provider emitted too many tool calls"));
+                    }
+                    self.count_bytes(tu.name.len().saturating_add(tu.tool_use_id.len()))?;
+                    self.next_tool = self.next_tool.saturating_add(1);
+                    self.block_to_tool.insert(s.content_block_index, (idx, false));
+                    return Ok(vec![tool_delta(
+                        idx,
+                        Some(tu.tool_use_id),
+                        Some(tu.name),
+                        String::new(),
+                    )]);
+                }
+                Ok(Vec::new())
+            }
+            ConverseStreamOutput::ContentBlockDelta(d) => match d.delta {
+                Some(ContentBlockDelta::Text(t)) => {
+                    self.count_bytes(t.len())?;
+                    Ok(vec![ProviderEvent::Delta(t)])
+                }
+                Some(ContentBlockDelta::ToolUse(tu)) => {
+                    self.count_bytes(tu.input.len())?;
+                    if !tu.input.is_empty()
+                        && let Some((idx, saw_args)) = self.block_to_tool.get_mut(&d.content_block_index)
+                    {
+                        *saw_args = true;
+                        return Ok(vec![tool_delta(*idx, None, None, tu.input)]);
+                    }
+                    Ok(Vec::new())
+                }
+                _ => Ok(Vec::new()),
+            },
+            ConverseStreamOutput::ContentBlockStop(s) => {
+                if let Some((idx, false)) = self.block_to_tool.remove(&s.content_block_index) {
+                    // Zero-argument Bedrock tool calls emit no ToolUse delta; emit valid `{}`.
+                    return Ok(vec![tool_delta(idx, None, None, "{}".to_owned())]);
+                }
+                Ok(Vec::new())
+            }
+            ConverseStreamOutput::MessageStop(m) => {
+                let reason = m.stop_reason.as_str();
+                if !NORMAL_STOP.contains(&reason) {
+                    return Err(ProviderError::ambiguous("provider finished with an error"));
+                }
+                self.finished = true;
+                Ok(Native::finish(reason)
+                    .map(ProviderEvent::Native)
+                    .into_iter()
+                    .collect())
+            }
+            ConverseStreamOutput::Metadata(m) => {
+                let Some(u) = m.usage else {
+                    return Ok(Vec::new());
+                };
+                let non_neg = |v: Option<i32>| v.filter(|v| *v >= 0).map(i64::from);
+                let ev = ProviderEvent::Usage {
+                    input: i64::from(u.input_tokens)
+                        .max(0)
+                        .saturating_add(non_neg(u.cache_read_input_tokens).unwrap_or(0))
+                        .saturating_add(non_neg(u.cache_write_input_tokens).unwrap_or(0)),
+                    output: i64::from(u.output_tokens).max(0),
+                };
+                let mut native = Native::default();
+                for (k, v) in [
+                    ("cacheReadInputTokens", u.cache_read_input_tokens),
+                    ("cacheWriteInputTokens", u.cache_write_input_tokens),
+                ] {
+                    if let Some(v) = non_neg(v) {
+                        native.usage.insert(k, v);
+                    }
+                }
+                if native.usage.is_empty() {
+                    Ok(vec![ev])
+                } else {
+                    Ok(vec![ProviderEvent::Native(native), ev])
+                }
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn on_end(&self) -> Result<ProviderEvent, ProviderError> {
+        if self.finished {
+            Ok(ProviderEvent::Done)
+        } else {
+            Err(ProviderError::ambiguous("provider stream ended before stop"))
+        }
     }
 }
 
@@ -236,118 +388,33 @@ impl Bedrock {
             .send()
             .await
             .map_err(classify)?;
-        // `next`: an event held back because one stream item became two.
         let start = (
             Some(out.stream),
-            None::<ProviderEvent>,
-            HashMap::<i32, usize>::new(),
-            0usize,
+            VecDeque::<ProviderEvent>::new(),
+            StreamState::new(super::sse::stream_cap(req.max_tokens)),
         );
-        let stream =
-            futures::stream::unfold(start, |(rx, next, mut block_to_tool, mut next_tool)| async move {
-                let mut rx = rx?;
-                if let Some(ev) = next {
-                    return Some((Ok(ev), (Some(rx), None, block_to_tool, next_tool)));
+        let stream = futures::stream::unfold(start, |(rx, mut pending, mut state)| async move {
+            if let Some(ev) = pending.pop_front() {
+                return Some((Ok(ev), (rx, pending, state)));
+            }
+            let mut rx = rx?;
+            loop {
+                match rx.recv().await {
+                    Ok(Some(output)) => match state.on_event(output) {
+                        Ok(evs) => {
+                            pending.extend(evs);
+                            if let Some(ev) = pending.pop_front() {
+                                return Some((Ok(ev), (Some(rx), pending, state)));
+                            }
+                        }
+                        Err(e) => return Some((Err(e), (None, VecDeque::new(), state))),
+                    },
+                    // Metadata (usage) follows MessageStop, so `finished` is already true here.
+                    Ok(None) => return Some((state.on_end(), (None, VecDeque::new(), state))),
+                    Err(e) => return Some((Err(classify(e)), (None, VecDeque::new(), state))),
                 }
-                loop {
-                    match rx.recv().await {
-                        Ok(Some(ConverseStreamOutput::ContentBlockStart(s))) => {
-                            if let Some(ContentBlockStart::ToolUse(tu)) = s.start {
-                                let idx = next_tool;
-                                if idx >= super::tools::MAX_TOOLS {
-                                    return Some((
-                                        Err(ProviderError::ambiguous("provider emitted too many tool calls")),
-                                        (None, None, block_to_tool, next_tool),
-                                    ));
-                                }
-                                next_tool = next_tool.saturating_add(1);
-                                block_to_tool.insert(s.content_block_index, idx);
-                                let ev = ProviderEvent::ToolCallDelta(ToolCallDelta {
-                                    index: idx,
-                                    id: Some(tu.tool_use_id),
-                                    name: Some(tu.name),
-                                    arguments_delta: String::new(),
-                                    thought_signature: None,
-                                });
-                                return Some((Ok(ev), (Some(rx), None, block_to_tool, next_tool)));
-                            }
-                        }
-                        Ok(Some(ConverseStreamOutput::ContentBlockDelta(d))) => match d.delta {
-                            Some(ContentBlockDelta::Text(t)) => {
-                                return Some((
-                                    Ok(ProviderEvent::Delta(t)),
-                                    (Some(rx), None, block_to_tool, next_tool),
-                                ));
-                            }
-                            Some(ContentBlockDelta::ToolUse(tu)) if !tu.input.is_empty() => {
-                                if let Some(&idx) = block_to_tool.get(&d.content_block_index) {
-                                    let ev = ProviderEvent::ToolCallDelta(ToolCallDelta {
-                                        index: idx,
-                                        id: None,
-                                        name: None,
-                                        arguments_delta: tu.input,
-                                        thought_signature: None,
-                                    });
-                                    return Some((Ok(ev), (Some(rx), None, block_to_tool, next_tool)));
-                                }
-                            }
-                            _ => {}
-                        },
-                        Ok(Some(ConverseStreamOutput::MessageStop(m))) => {
-                            if let Some(n) = Native::finish(m.stop_reason.as_str()) {
-                                return Some((
-                                    Ok(ProviderEvent::Native(n)),
-                                    (Some(rx), None, block_to_tool, next_tool),
-                                ));
-                            }
-                        }
-                        Ok(Some(ConverseStreamOutput::Metadata(m))) => {
-                            if let Some(u) = m.usage {
-                                let cache_read = u
-                                    .cache_read_input_tokens
-                                    .filter(|v| *v >= 0)
-                                    .map(i64::from)
-                                    .unwrap_or(0);
-                                let cache_write = u
-                                    .cache_write_input_tokens
-                                    .filter(|v| *v >= 0)
-                                    .map(i64::from)
-                                    .unwrap_or(0);
-                                let ev = ProviderEvent::Usage {
-                                    input: i64::from(u.input_tokens)
-                                        .max(0)
-                                        .saturating_add(cache_read)
-                                        .saturating_add(cache_write),
-                                    output: i64::from(u.output_tokens).max(0),
-                                };
-                                let counts = [
-                                    ("cacheReadInputTokens", u.cache_read_input_tokens),
-                                    ("cacheWriteInputTokens", u.cache_write_input_tokens),
-                                ];
-                                let mut native = Native::default();
-                                for (k, v) in counts {
-                                    if let Some(v) = v.filter(|v| *v >= 0) {
-                                        native.usage.insert(k, i64::from(v));
-                                    }
-                                }
-                                if native.usage.is_empty() {
-                                    return Some((Ok(ev), (Some(rx), None, block_to_tool, next_tool)));
-                                }
-                                return Some((
-                                    Ok(ProviderEvent::Native(native)),
-                                    (Some(rx), Some(ev), block_to_tool, next_tool),
-                                ));
-                            }
-                        }
-                        // Metadata (usage) follows MessageStop, so the end is the stream's end.
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            return Some((Ok(ProviderEvent::Done), (None, None, block_to_tool, next_tool)));
-                        }
-                        Err(e) => return Some((Err(classify(e)), (None, None, block_to_tool, next_tool))),
-                    }
-                }
-            });
+            }
+        });
         Ok(Box::pin(stream))
     }
 
@@ -374,7 +441,7 @@ impl Bedrock {
                         no_charge_proof: first && err.no_charge_proof,
                     }
                 })?;
-            let (vec, item_tokens) = parse_embed_item(out.body().as_ref())?;
+            let (vec, item_tokens) = parse_embed_item(out.body().as_ref(), req.dimensions)?;
             tokens = accumulate_embed_tokens(tokens, item_tokens)?;
             vectors.push(vec);
         }
@@ -386,11 +453,17 @@ impl Bedrock {
     }
 }
 
-fn parse_embed_item(body: &[u8]) -> Result<(Vec<f32>, i64), ProviderError> {
+fn parse_embed_item(body: &[u8], expected_dims: u32) -> Result<(Vec<f32>, i64), ProviderError> {
+    if body.len() > super::embed_cap(1, expected_dims) {
+        return Err(ProviderError::ambiguous("provider response too large"));
+    }
     let v: Value = serde_json::from_slice(body)
         .map_err(|_| ProviderError::ambiguous("invalid bedrock embedding body"))?;
     let vec: Vec<f32> = serde_json::from_value(v["embedding"].clone())
         .map_err(|_| ProviderError::ambiguous("invalid bedrock embedding"))?;
+    if vec.len() != expected_dims as usize || !vec.iter().all(|v| v.is_finite()) {
+        return Err(ProviderError::ambiguous("provider embed shape mismatch"));
+    }
     let count = v["inputTextTokenCount"]
         .as_i64()
         .filter(|t| *t >= 0)

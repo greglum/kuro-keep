@@ -25,7 +25,7 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull -q "$IMAGE" >/dev/n
 }
 
 cid=""
-tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/kurogate-test-rust.XXXXXX")
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/kurokeep-test-rust.XXXXXX")
 cleanup() {
   rm -rf "$tmpdir"
   [[ -z $cid ]] || docker rm -f -v "$cid" >/dev/null 2>&1 || true
@@ -33,7 +33,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
 
-name="kurogate-test-pg-$$"
+name="kurokeep-test-pg-$$"
 POSTGRES_PASSWORD=$(openssl rand -hex 16)
 export POSTGRES_PASSWORD
 

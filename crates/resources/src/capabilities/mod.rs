@@ -100,7 +100,7 @@ impl Shape {
                 Code::UnsupportedCapability,
                 "This model provider does not support tool calling.",
             )
-            .field("tools"));
+            .field("/tools"));
         }
         let structured_replay = matches!(
             self,
@@ -122,7 +122,7 @@ impl Shape {
                 Code::UnsupportedCapability,
                 "This model provider cannot faithfully represent one or more replayed tool call arguments.",
             )
-            .field("messages"));
+            .field("/messages"));
         }
         if self == Self::Bedrock
             && tools
@@ -133,7 +133,7 @@ impl Shape {
                 Code::UnsupportedCapability,
                 "Bedrock cannot faithfully represent numeric constraints in tool schemas outside 64-bit precision.",
             )
-            .field("tools"));
+            .field("/tools"));
         }
         let any_strict = tools.iter().any(|t| t.strict == Some(true));
         if any_strict {
@@ -150,7 +150,7 @@ impl Shape {
                     Code::UnsupportedCapability,
                     "This model provider does not enforce strict function schemas.",
                 )
-                .field("tools"));
+                .field("/tools"));
             }
         }
         if parallel_tool_calls == Some(false) {
@@ -167,7 +167,7 @@ impl Shape {
                     Code::UnsupportedCapability,
                     "This model provider does not support parallel_tool_calls=false.",
                 )
-                .field("parallel_tool_calls"));
+                .field("/parallel_tool_calls"));
             }
         }
         if self == Self::Bedrock
@@ -178,7 +178,7 @@ impl Shape {
                 Code::UnsupportedCapability,
                 "Bedrock requires tool definitions (and does not support tool_choice 'none') when messages include tool call history.",
             )
-            .field("tools"));
+            .field("/tools"));
         }
         Ok(())
     }

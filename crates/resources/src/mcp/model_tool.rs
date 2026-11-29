@@ -84,7 +84,9 @@ pub(crate) async fn call_model_tool(
             kernel::authz::authorize(&mut auth_conn, ask.principal, ask.app, ask.resource, ask.op).await
         {
             drop(auth_conn);
-            return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &ask, e).await);
+            return api_err_to_tool_or_rpc(
+                requests::refused(&state.kernel.db, &state.metrics, &ask, e).await,
+            );
         }
     }
     let hash_bytes = serde_json::to_vec(&(resource, &system, &messages, max_tokens)).map_err(|e| {
@@ -92,7 +94,7 @@ pub(crate) async fn call_model_tool(
         RpcErr::internal("Internal request preparation error.")
     })?;
     if let Err(e) = evaluate_input(
-        &state.kernel.db,
+        state,
         ctx.id,
         &key.app_id,
         key.principal.id,
@@ -103,7 +105,7 @@ pub(crate) async fn call_model_tool(
     )
     .await
     {
-        return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &ask, e).await);
+        return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &state.metrics, &ask, e).await);
     }
 
     let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
@@ -130,9 +132,13 @@ pub(crate) async fn call_model_tool(
     let (paid, admitted) =
         match paid::admit_with_optional_key(state, &ask, &HeaderMap::new(), spec, check).await {
             Ok(v) => v,
-            Err(e) => return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &ask, e).await),
+            Err(e) => {
+                return api_err_to_tool_or_rpc(
+                    requests::refused(&state.kernel.db, &state.metrics, &ask, e).await,
+                );
+            }
         };
-    let ticket = match paid.ticket(&state.kernel.db, ctx.id).await {
+    let ticket = match paid.ticket(state, ctx.id).await {
         Ok(t) => t,
         Err(_) => return Err(RpcErr::internal("unexpected idempotency replay")),
     };
@@ -153,6 +159,7 @@ pub(crate) async fn call_model_tool(
     let mut pending = VecDeque::new();
     let guard = OutputGuardRef {
         db: &state.kernel.db,
+        metrics: &state.metrics,
         request_id: req_id,
         app_id: &key.app_id,
         principal_id: key.principal.id,

@@ -1,5 +1,5 @@
 [Unit]
-Description=Check OCI registry for new KuroGate digest and apply safely
+Description=Check OCI registry for new Kurokeep digest and apply safely
 Wants=network-online.target docker.service
 After=network-online.target docker.service
 

@@ -44,7 +44,7 @@ impl Cohere {
     pub async fn generate(&self, req: GenerateRequest) -> Result<EventStream, ProviderError> {
         let url = format!("{}/v2/chat", self.base);
         let builder = auth::post(&self.http, &url, self.auth.as_ref(), &chat_body(&req))?;
-        let resp = auth::send(builder).await?;
+        let resp = auth::send(auth::with_trace(builder, req.trace.as_ref())).await?;
         Ok(sse::events_with(resp, sse::stream_cap(req.max_tokens), Events))
     }
 
@@ -62,7 +62,8 @@ impl Cohere {
             body["output_dimension"] = json!(req.dimensions);
         }
         let url = format!("{}/v2/embed", self.base);
-        let resp = auth::send(auth::post(&self.http, &url, self.auth.as_ref(), &body)?).await?;
+        let builder = auth::post(&self.http, &url, self.auth.as_ref(), &body)?;
+        let resp = auth::send(auth::with_trace(builder, req.trace.as_ref())).await?;
         let v = read_json(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
         embed_result(&v, req.inputs.len(), req.dimensions as usize)
     }

@@ -3,6 +3,7 @@
 
 pub mod admin;
 pub mod engine;
+mod hits;
 pub(crate) mod output;
 mod patterns;
 pub(crate) mod prepared;

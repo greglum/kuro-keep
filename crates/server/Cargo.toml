@@ -11,7 +11,7 @@ readme.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "kurogate"
+name = "kurokeep"
 path = "src/main.rs"
 
 [dependencies]

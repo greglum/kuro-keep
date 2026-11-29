@@ -1,10 +1,17 @@
-# KuroGate
+# Kurokeep
 
 [![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](CHANGELOG.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-APACHE)
 [![Safe Rust](https://img.shields.io/badge/unsafe__code-forbid-orange.svg)](Cargo.toml)
 
-KuroGate is a Safe Rust AI, data, and application gateway with an integrated Preact operator console. It combines OIDC + group RBAC, capability-based authorization, microdollar budget accounting, read-only SQL brokering, vector and managed search adapters, multi-provider LLM adapters, a Streamable HTTP MCP server, and immutable static frontend releases in one binary.
+One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, read-only SQL, search, and MCP.
+
+## Why Kurokeep?
+
+- **Zero split-brain between AI and enterprise data:** Replaces five stitched tools (OIDC proxy, LLM gateway, MCP proxy, RAG/SQL backend, static frontend host) with one binary and PostgreSQL, without forcing a fixed chat UI.
+- **Crash-safe pre-dispatch accounting:** Idempotent microdollar holds, RPM/TPM/monthly principal limits, and startup/shutdown reconciliation instead of best-effort post-response logs.
+- **Auditable, low-ops footprint:** `unsafe_code = "forbid"`, linear-time guardrails, SSRF IP pinning, immutable compare-and-set frontend releases, and a 60-second zero-credential local quickstart.
+- **Honest current stage:** `v0.4.0` single-replica today; unreleased pre-launch work adds OTLP tracing, OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`). See [docs/ROADMAP.md](docs/ROADMAP.md) for upcoming upstream MCP federation and `v0.7.0+` milestones.
 
 ```
                          +-----------------------------+
@@ -21,7 +28,7 @@ KuroGate is a Safe Rust AI, data, and application gateway with an integrated Pre
  +-------+-------+              +-------+-------+              +---------------+
          |                              |
          +--------------+---------------+
-                        | Bearer kgk_... (/v1/*, /mcp) or OIDC Session + CSRF
+                        | Bearer kkp_... (/v1/*, /mcp) or OIDC Session + CSRF
                         v
              +------------------------------------------+
              |   Three-Way Authorize & Quota Engine     |
@@ -41,11 +48,11 @@ KuroGate is a Safe Rust AI, data, and application gateway with an integrated Pre
 
 ## Core capabilities
 
-- **Capability-based access control (`crates/kernel`, `crates/access`)**: OIDC sign-in with PKCE and encrypted sessions, CSRF protection, optional OIDC group sync, per-app and group grants, virtual API keys (`kgk_...`) with operation scopes, and fail-closed `authorize` checks on every route and call.
-- **OpenAI-compatible and MCP gateway (`crates/resources`)**: `/v1/models`, `/v1/models/{model}`, `/v1/chat/completions` (JSON, SSE streaming with `stream_options.include_usage`, tool calling, structured outputs), `/v1/embeddings` (`float` and IEEE 754 `base64`), and `POST /mcp` (`2025-03-26` Streamable HTTP tools, prompts, and sanitized `kurogate://` metadata resources). Backed by OpenAI, Anthropic, Google Gemini, AWS Bedrock, Cohere, eight vector stores (`pgvector`, Qdrant, Chroma, Milvus, Pinecone, Weaviate, Elasticsearch, Redis), runtime document ingestion, three managed search adapters, and a read-only SQL broker (Postgres, MySQL, MSSQL).
-- **Routing, guardrails, prompts, and ledger (`crates/resources`)**: Failover and weighted model routing aliases (`x-kurogate-route` / `x-kurogate-model`), idempotent microdollar reservations, per-key RPM/TPM limits and per-principal monthly ceilings, linear-time input/output guardrails (PII redaction, Luhn card checks, prompt-injection detection, custom regexes, metadata-only hit logs, rolling lockouts), versioned `{{var}}` prompts, opt-in conversation threads, egress SSRF guards, and crash-safe startup reconciliation.
-- **Observability and console (`crates/resources`, `console/`)**: Operator usage/latency breakdowns (`/api/v1/admin/usage/breakdown`), filtered audited CSV exports, Prometheus metrics (`/api/v1/admin/metrics`), and an integrated Vite + Preact operator console and Workbench.
-- **Frontend release hosting (`crates/releases`)**: Content-addressed archive staging (`kurogate pack`), atomic activation via compare-and-set, instant rollback, and immutable asset headers.
+- **Capability-based access control (`crates/kernel`, `crates/access`)**: OIDC sign-in with PKCE and encrypted sessions, CSRF protection, optional OIDC group sync, per-app and group grants, virtual API keys (`kkp_...`, plus legacy `kgk_...`) with operation scopes, and fail-closed `authorize` checks on every route and call.
+- **Multi-protocol LLM and MCP gateway (`crates/resources`)**: OpenAI-compatible (`/v1/models`, `/v1/models/{model}`, `/v1/chat/completions` with JSON, SSE `stream_options.include_usage`, tool calling, and structured outputs, `/v1/responses*` with opt-in stateful `apps.store_threads`, mandatory PII redaction, and self-erasure `DELETE`, `/v1/embeddings` with `float` and IEEE 754 `base64`), Anthropic Messages (`POST /v1/messages` with `x-api-key` or `Bearer` auth and Anthropic JSON/SSE), and `POST /mcp` (`2025-03-26` Streamable HTTP tools, prompts, and sanitized `kurokeep://` metadata resources). Backed by OpenAI, Anthropic, Google Gemini, AWS Bedrock, Cohere, eight vector stores (`pgvector`, Qdrant, Chroma, Milvus, Pinecone, Weaviate, Elasticsearch, Redis), runtime document ingestion, three managed search adapters, and a read-only SQL broker (Postgres, MySQL, MSSQL).
+- **Routing, guardrails, prompts, and ledger (`crates/resources`)**: Failover and weighted model routing aliases (`x-kurokeep-route` / `x-kurokeep-model`), idempotent microdollar reservations, per-key RPM/TPM limits and per-principal monthly ceilings, linear-time input/output guardrails (PII redaction, Luhn card checks, prompt-injection detection, custom regexes, metadata-only hit logs, rolling lockouts), versioned `{{var}}` prompts, opt-in conversation threads, egress SSRF guards, and crash-safe startup reconciliation.
+- **Observability and console (`crates/resources`, `console/`)**: Operator usage/latency breakdowns (`/api/v1/admin/usage/breakdown`), filtered audited CSV exports, Prometheus metrics (`/api/v1/admin/metrics`), optional OpenTelemetry GenAI (`gen_ai.*`) OTLP/HTTP JSON traces and metrics with W3C `traceparent` propagation, and an integrated Vite + Preact operator console and Workbench.
+- **Frontend release hosting (`crates/releases`)**: Content-addressed archive staging (`kurokeep pack`), atomic activation via compare-and-set, instant rollback, and immutable asset headers.
 - **Memory safe by policy**: Workspace `unsafe_code = "forbid"`, Clippy denies `unwrap_used`, `todo`, and `dbg_macro`.
 
 ## 60-second quickstart
@@ -71,15 +78,29 @@ Once healthy:
 
 See [docs/LOCAL-DEMO.md](docs/LOCAL-DEMO.md) for the full walkthrough and end-to-end verification suite.
 
-### Calling the OpenAI-compatible gateway
+### Calling the LLM gateways
 
-Issue a scoped virtual API key (`kgk_...`) in Console under **Access -> API keys**, then point any OpenAI SDK or `curl` at `/v1`:
+Issue a scoped virtual API key (`kkp_...`) in Console under **Access -> API keys**, then point OpenAI, Anthropic, or MCP clients at the gateway:
 
 ```bash
+# OpenAI Chat Completions
 curl http://console.localhost:8080/v1/chat/completions \
-  -H "Authorization: Bearer kgk_..." \
+  -H "Authorization: Bearer kkp_..." \
   -H "Content-Type: application/json" \
-  -d '{"model":"fixture-model","messages":[{"role":"user","content":"Hello KuroGate"}]}'
+  -d '{"model":"fixture-model","messages":[{"role":"user","content":"Hello Kurokeep"}]}'
+
+# OpenAI Responses
+curl http://console.localhost:8080/v1/responses \
+  -H "Authorization: Bearer kkp_..." \
+  -H "Content-Type: application/json" \
+  -d '{"model":"fixture-model","input":"Hello Kurokeep","store":false}'
+
+# Anthropic Messages
+curl http://console.localhost:8080/v1/messages \
+  -H "x-api-key: kkp_..." \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"fixture-model","max_tokens":256,"messages":[{"role":"user","content":"Hello Kurokeep"}]}'
 ```
 
 ## Workspace layout
@@ -89,8 +110,8 @@ curl http://console.localhost:8080/v1/chat/completions \
 | `crates/kernel` | Config, errors, PostgreSQL pool, origin resolution, extractors, audit writer, `authorize` |
 | `crates/access` | OIDC login, sessions, CSRF, group RBAC, API keys, app and grant management APIs |
 | `crates/releases` | Release archive upload, validation, compare-and-set activation, static serving, egress quotas |
-| `crates/resources` | Model, vector, managed search, and SQL brokers, guardrails, prompts, threads, microdollar accounting, SSE, `/v1/*`, `/mcp` |
-| `crates/server` | `kurogate` binary and CLI (`serve`, `migrate`, `check-config`, `bootstrap-operator`, `pack`, `backup`, `verify-backup`, `load-corpus`, `app-ensure`, `release-stage`, `release-status`, `release-activate`; isolated DB/artifact restore uses `deploy/host/recovery.sh`) |
+| `crates/resources` | Model, vector, managed search, and SQL brokers, guardrails, prompts, threads, microdollar accounting, SSE, `/v1/*` (OpenAI and Anthropic), `/mcp` |
+| `crates/server` | `kurokeep` binary and CLI (`serve`, `migrate`, `check-config`, `bootstrap-operator`, `pack`, `backup`, `verify-backup`, `load-corpus`, `app-ensure`, `release-stage`, `release-status`, `release-activate`; isolated DB/artifact restore uses `deploy/host/recovery.sh`) |
 | `crates/fixtures` | Local dev/test OIDC issuer and deterministic vendor doubles |
 | `console/` | Operator console and Workbench UI built with Vite + Preact |
 | `migrations/` | SQLx schema migrations (`0xxx` kernel, `1xxx` access/releases, `2xxx` resources) |
@@ -126,9 +147,9 @@ Individual targets:
 
 ## Deployment
 
-- **Compose / VM pull-to-deploy**: Publish multi-arch OCI images via GitHub Actions (GHCR/Quay), pin by SHA-256 digest, and poll safely on hosts with `deploy/host/pull-update.sh` and systemd timers (`deploy/host/kurogate-update.timer`). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
-- **Helm / Kubernetes**: Single-replica `Recreate` deployment with NetworkPolicy and PostgreSQL StatefulSet under `deploy/helm/kurogate` or Kustomize at `deploy/kustomization.yaml`. See [deploy/kubernetes/README.md](deploy/kubernetes/README.md).
-- **Backup and restore**: Digest-verified snapshot backups (`kurogate backup`, `kurogate verify-backup`) and isolated restore drills via `deploy/host/recovery.sh`. See [docs/RECOVERY.md](docs/RECOVERY.md).
+- **Compose / VM pull-to-deploy**: Publish multi-arch OCI images via GitHub Actions (GHCR/Quay), pin by SHA-256 digest, and poll safely on hosts with `deploy/host/pull-update.sh` and systemd timers (`deploy/host/kurokeep-update.timer`). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
+- **Helm / Kubernetes**: Single-replica `Recreate` deployment with NetworkPolicy and PostgreSQL StatefulSet under `deploy/helm/kurokeep` or Kustomize at `deploy/kustomization.yaml`. See [deploy/kubernetes/README.md](deploy/kubernetes/README.md).
+- **Backup and restore**: Digest-verified snapshot backups (`kurokeep backup`, `kurokeep verify-backup`) and isolated restore drills via `deploy/host/recovery.sh`. See [docs/RECOVERY.md](docs/RECOVERY.md).
 
 ## Documentation
 

@@ -13,7 +13,7 @@ staging_dir = "/var/lib/middleware/staging"
 console_dir = "/app/console"
 console_base_path = "/"
 # Model provider connection credentials: file: refs must sit in this directory (and env: refs
-# must be MW_CONN_*). Keep it apart from /run/secrets so a connection can never send the control
+# must be KUROKEEP_CONN_*, or legacy KUROGATE_CONN_* / MW_CONN_*). Keep it apart from /run/secrets so a connection can never send the control
 # database URL or the OIDC secret to its endpoint.
 connection_secrets_dir = "/etc/middleware/connections"
 # dev_fixture_providers (the inline http_fixture test model provider) stays off in production;
@@ -69,3 +69,19 @@ login = true
 host = "preview.example.test"
 kind = "preview"
 public_url = "https://preview.example.test"
+
+# Optional OpenTelemetry GenAI (gen_ai.*) OTLP/HTTP JSON trace and metric export.
+# [telemetry]
+# endpoint = "https://otel.example.com"
+# service_name = "kurokeep"
+# sample_ratio = 1.0
+# export_interval_secs = 10
+# export_timeout_secs = 5
+# max_queue_size = 2048
+# max_batch_size = 256
+# # Required for http:// or private/loopback collector hosts:
+# allow_private_endpoint = false
+# [telemetry.headers]
+# authorization = "file:/run/secrets/otel-auth"
+# [telemetry.resource_attributes]
+# "deployment.environment.name" = "production"

@@ -114,6 +114,27 @@ impl Message {
             tool_name: None,
         }
     }
+
+    pub fn char_count(&self) -> usize {
+        let opt = |s: &Option<String>| s.as_ref().map_or(0, |v| v.chars().count());
+        let tc: usize = self
+            .tool_calls
+            .iter()
+            .map(|t| {
+                t.id.chars().count()
+                    + t.name.chars().count()
+                    + t.arguments.chars().count()
+                    + opt(&t.thought_signature)
+            })
+            .sum();
+        self.content.chars().count() + opt(&self.tool_call_id) + opt(&self.tool_name) + tc
+    }
+
+    pub fn has_tool_history(messages: &[Self]) -> bool {
+        messages
+            .iter()
+            .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -144,6 +165,8 @@ pub struct GenerateRequest {
     pub tool_choice: Option<ToolChoice>,
     /// Optional `parallel_tool_calls` constraint (`/v1/chat/completions`).
     pub parallel_tool_calls: Option<bool>,
+    /// W3C `traceparent`/`tracestate` forwarded to outbound HTTP providers when telemetry is active.
+    pub trace: Option<kernel::trace_context::OutboundTrace>,
 }
 
 /// A JSON Schema the answer must match. `strict` is OpenAI's strict mode, set only for schemas it
@@ -171,6 +194,7 @@ pub struct EmbedRequest {
     pub dimensions: u32,
     pub request_hash: String,
     pub purpose: EmbedPurpose,
+    pub trace: Option<kernel::trace_context::OutboundTrace>,
 }
 
 /// What the vectors are for. Cohere (`input_type`) and Gemini (task type) embed queries and
@@ -248,6 +272,18 @@ pub enum Provider {
 }
 
 impl Provider {
+    /// OpenTelemetry GenAI semantic convention `gen_ai.provider.name`.
+    pub fn otel_name(&self) -> &'static str {
+        match self {
+            Self::Bedrock(_) => "aws.bedrock",
+            Self::Fixture(_) => "kurokeep.fixture",
+            Self::OpenAi(_) => "openai",
+            Self::Anthropic(_) => "anthropic",
+            Self::Gemini(_) => "gcp.gemini",
+            Self::Cohere(_) => "cohere",
+        }
+    }
+
     /// Build a client. A connection credential is read under the connection scope from
     /// `secrets_dir`; an unreadable one is `unavailable`, like a resource pool's.
     pub async fn build(

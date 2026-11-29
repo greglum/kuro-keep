@@ -1,4 +1,4 @@
-KuroGate has been deployed.
+Kurokeep has been deployed.
 
 Before traffic arrives:
 1. Ensure secrets `{{ .Values.existingSecret }}` (`control_db_url`, `sql_reader_url`, `oidc_client_secret`)
@@ -7,4 +7,4 @@ Before traffic arrives:
 3. For production upgrades, pin `image.digest` to a verified SHA-256 image digest.
 
 Check rollout status:
-  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "kurogate.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "kurokeep.fullname" . }}

@@ -174,12 +174,21 @@ pub struct Shared {
     pub key_tpm: TokenBuckets<Uuid>,
     /// Bounds concurrent pgvector writer connections under `resource_pool_max`.
     pub writer_slots: Arc<Semaphore>,
+    /// Bounded monotonic Prometheus counters scoped to this server instance.
+    pub metrics: Arc<crate::process_metrics::ProcessMetrics>,
+    /// Optional OTLP/HTTP JSON GenAI exporter handle scoped to this server instance.
+    pub telemetry: Arc<crate::telemetry::Telemetry>,
 }
 
 pub type State = Arc<Shared>;
 
 impl Shared {
+    #[cfg(test)]
     pub fn new(kernel: Kernel) -> State {
+        Self::with_telemetry(kernel, crate::telemetry::Telemetry::disabled())
+    }
+
+    pub fn with_telemetry(kernel: Kernel, telemetry: Arc<crate::telemetry::Telemetry>) -> State {
         let l = &kernel.config.limits;
         let slots = l.model_max_concurrency;
         let queue = slots + l.model_queue_depth;
@@ -193,6 +202,8 @@ impl Shared {
             stall: l.stream_stall,
             key_tpm: TokenBuckets::new(MAX_KEY_TPM_BUCKETS),
             writer_slots: Arc::new(Semaphore::new(writer_slots)),
+            metrics: Arc::new(crate::process_metrics::ProcessMetrics::new()),
+            telemetry,
             kernel,
         })
     }
@@ -220,7 +231,7 @@ impl Shared {
             Err(BucketErr::ExceedsCap) => Err(ApiError::validation(
                 "Request token estimate exceeds this API key's tpm_limit.",
             )
-            .field("max_tokens")
+            .field("/max_tokens")
             .fix("Lower max_tokens or input length, or raise this API key's tpm_limit.")),
             Err(BucketErr::RetryAfter(secs)) => Err(ApiError::with_message(
                 Code::AllowanceExhausted,

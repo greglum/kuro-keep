@@ -1,7 +1,8 @@
 /**
- * Virtual API key management: issue scoped `kgk_...` tokens for `/v1/*` gateway routes,
- * show the plaintext token once on creation, and revoke active keys cleanly.
+ * Virtual API key management: issue scoped `kkp_...` tokens for `/v1/*` (OpenAI and Anthropic)
+ * and `/mcp` gateway routes, show the plaintext token once on creation, and revoke active keys cleanly.
  */
+import { Fragment } from 'preact';
 import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { dollars, manyIssuers, personLabel } from '../lib/format.ts';
@@ -29,6 +30,57 @@ function limitsLabel(key: ApiKey): string {
   if (key.tpm_limit != null) parts.push(`${key.tpm_limit} tpm`);
   if (key.monthly_budget_micros != null) parts.push(`${dollars(key.monthly_budget_micros)}/mo`);
   return parts.length > 0 ? parts.join(' · ') : 'App budget';
+}
+
+function jsonArg(value: unknown): string {
+  return JSON.stringify(value).replaceAll("'", "'\\''");
+}
+
+function pickSampleModel(resources: Options['resources']): string {
+  return (
+    resources.find(
+      (r) => r.kind === 'model' && r.enabled && r.capabilities.includes('model.generate'),
+    )?.id ?? '<model-resource-id>'
+  );
+}
+
+const MCP_SCOPES = new Set(['model.generate', 'sql.query', 'search.query', 'vector.search']);
+
+function buildQuickstartSnippets(origin: string, token: string, model: string, scopes: string[]) {
+  const canGenerate = scopes.includes('model.generate');
+  const canMcp = scopes.some((s) => MCP_SCOPES.has(s));
+  const out = [];
+  if (canGenerate) {
+    out.push(
+      {
+        id: 'chat',
+        label: 'OpenAI Chat',
+        copyLabel: 'Copy Chat command',
+        cmd: `curl ${origin}/v1/chat/completions \\\n  -H "Authorization: Bearer ${token}" \\\n  -H "Content-Type: application/json" \\\n  -d '${jsonArg({ model, messages: [{ role: 'user', content: 'Hello' }] })}'`,
+      },
+      {
+        id: 'responses',
+        label: 'OpenAI Responses',
+        copyLabel: 'Copy Responses command',
+        cmd: `curl ${origin}/v1/responses \\\n  -H "Authorization: Bearer ${token}" \\\n  -H "Content-Type: application/json" \\\n  -d '${jsonArg({ model, input: 'Hello' })}'`,
+      },
+      {
+        id: 'anthropic',
+        label: 'Anthropic Messages',
+        copyLabel: 'Copy Anthropic command',
+        cmd: `curl ${origin}/v1/messages \\\n  -H "x-api-key: ${token}" \\\n  -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '${jsonArg({ model, max_tokens: 256, messages: [{ role: 'user', content: 'Hello' }] })}'`,
+      },
+    );
+  }
+  if (canMcp) {
+    out.push({
+      id: 'mcp',
+      label: 'MCP endpoint',
+      copyLabel: 'Copy MCP command',
+      cmd: `curl ${origin}/mcp \\\n  -H "Authorization: Bearer ${token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
+    });
+  }
+  return out;
 }
 
 export function ApiKeysView({ options }: { options: Options }) {
@@ -85,12 +137,10 @@ export function ApiKeysView({ options }: { options: Options }) {
     reload,
   );
 
-  const sampleCurl = revealed
-    ? `curl ${location.origin}/v1/chat/completions \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"your-model-id","messages":[{"role":"user","content":"Hello"}]}'`
-    : '';
-  const sampleMcpCurl = revealed
-    ? `curl ${location.origin}/mcp \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`
-    : '';
+  const sampleModel = pickSampleModel(options.resources);
+  const snippets = revealed
+    ? buildQuickstartSnippets(location.origin, revealed.token, sampleModel, revealed.scopes)
+    : [];
 
   return (
     <>
@@ -106,8 +156,9 @@ export function ApiKeysView({ options }: { options: Options }) {
           }}
         >
           <p class="small">
-            Keys authenticate OpenAI-compatible <code>/v1/*</code> and MCP <code>/mcp</code> requests for the chosen person and
-            app. Three-way grants still apply on top of the key scopes.
+            Keys authenticate OpenAI-compatible (<code>/v1/chat/completions</code>, <code>/v1/responses</code>), Anthropic
+            Messages (<code>/v1/messages</code>), and MCP (<code>/mcp</code>) requests for the chosen person and app.
+            Three-way grants still apply on top of the key scopes.
           </p>
           <div class="form-grid">
             <label class="field">
@@ -241,11 +292,14 @@ export function ApiKeysView({ options }: { options: Options }) {
                 Dismiss
               </button>
             </p>
-            <pre class="code-block">{sampleCurl}</pre>
-            <p class="small">
-              MCP endpoint: <CopyButton text={sampleMcpCurl} label="Copy MCP command" />
-            </p>
-            <pre class="code-block">{sampleMcpCurl}</pre>
+            {snippets.map((s) => (
+              <Fragment key={s.id}>
+                <p class="small">
+                  {s.label}: <CopyButton text={s.cmd} label={s.copyLabel} />
+                </p>
+                <pre class="code-block">{s.cmd}</pre>
+              </Fragment>
+            ))}
           </div>
         )}
       </Section>

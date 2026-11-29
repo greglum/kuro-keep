@@ -114,6 +114,7 @@ pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> 
         experimental_sqlserver: false,
         limits,
         bootstrap_operators: vec![],
+        telemetry: kernel::config::TelemetryConfig::default(),
     };
     let db = sqlx::PgPool::connect(&database_url()).await.unwrap();
     let operator = Uuid::new_v4();

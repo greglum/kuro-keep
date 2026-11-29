@@ -120,7 +120,7 @@ async fn writer_validation_disguised_control_url_partial_privs_and_store_mismatc
                 }),
             )
             .await;
-        assert_eq!(s, StatusCode::OK, "{label}: {v}");
+        assert_eq!(s, StatusCode::CREATED, "{label}: {v}");
         assert_eq!(v["config"]["writer_database_url"]["set"], true);
         assert!(!v.to_string().contains("mw_test_reader"));
 

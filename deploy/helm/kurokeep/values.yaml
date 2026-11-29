@@ -1,7 +1,7 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/greglum/kurogate
+  repository: ghcr.io/greglum/kurokeep
   tag: ""
   # Prefer immutable digest pinning in production (sha256:...).
   digest: ""
@@ -53,10 +53,13 @@ ingress:
 
 # Kubernetes Secrets containing runtime credentials (never stored in ConfigMaps).
 # Expected keys: control_db_url, sql_reader_url, oidc_client_secret.
-existingSecret: kurogate-secrets
+existingSecret: kurokeep-secrets
 
-# Resource database/model env vars referenced via config (`env:MW_<NAME>`).
+# Resource database/model env vars referenced via config (`env:KUROKEEP_<NAME>`).
 extraEnv: []
+
+extraVolumes: []
+extraVolumeMounts: []
 
 config:
   listen: "0.0.0.0:8080"
@@ -73,6 +76,19 @@ config:
   limits:
     publicEgressBudgetBytes: 37580963840
     modelMonthlyCostMicros: null
+  telemetry:
+    endpoint: ""
+    serviceName: "kurokeep"
+    sampleRatio: 1.0
+    respectParentSampling: false
+    exportIntervalSecs: 10
+    exportTimeoutSecs: 5
+    maxQueueSize: 2048
+    maxBatchSize: 256
+    allowPrivateEndpoint: false
+    headers: {}
+    resourceAttributes: {}
+  extraToml: ""
   origins:
     - host: "console.example.test"
       kind: "management"
@@ -101,8 +117,16 @@ resources:
   limits:
     memory: 512Mi
 
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
 networkPolicy:
   enabled: true
+  ingressFrom: []
+  egress443Except: []
+  extraEgress: []
 
 postgres:
   enabled: true

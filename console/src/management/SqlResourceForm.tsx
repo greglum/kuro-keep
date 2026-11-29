@@ -130,13 +130,14 @@ export function SqlResourceForm({
             type="text"
             autocomplete="off"
             spellcheck={false}
-            placeholder={`env:MW_NAME or ${info.connectionExample}`}
+            placeholder={`env:KUROKEEP_NAME or ${info.connectionExample}`}
             required={!existing}
             value={dbRef}
             onInput={(e) => setDbRef(e.currentTarget.value)}
           />
           <small>
-            A reference the server resolves, never the secret itself. {info.connection}
+            A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (legacy{' '}
+            <code>env:KUROGATE_*</code> / <code>env:MW_*</code> also work) or a <code>file:</code> path. {info.connection}
             {current && (
               <>
                 {' '}

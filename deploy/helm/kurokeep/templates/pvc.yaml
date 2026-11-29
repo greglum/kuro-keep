@@ -2,9 +2,9 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "kurogate.fullname" . }}-artifacts
+  name: {{ include "kurokeep.fullname" . }}-artifacts
   labels:
-    {{- include "kurogate.labels" . | nindent 4 }}
+    {{- include "kurokeep.labels" . | nindent 4 }}
 spec:
   accessModes:
     {{- toYaml .Values.persistence.accessModes | nindent 4 }}

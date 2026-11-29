@@ -227,7 +227,7 @@ async fn group_rbac_grants_authorize_and_revoke_immediately() {
             json!({ "type": "group", "resource": h.model_id, "corpus": "kb-docs", "group": group_id }),
         )
         .await;
-    assert_eq!(cg_s, StatusCode::OK, "group corpus grant: {cg_v}");
+    assert_eq!(cg_s, StatusCode::CREATED, "group corpus grant: {cg_v}");
     let (cgl_s, cgl_v) = h
         .admin(
             Method::GET,

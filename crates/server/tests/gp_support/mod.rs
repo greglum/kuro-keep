@@ -161,7 +161,7 @@ pub async fn setup() -> Harness {
             json!({ "id": model_id, "kind": "model", "display_name": "GP Model", "config": model_cfg }),
         )
         .await;
-    assert_eq!(rs, StatusCode::OK, "resource: {rv}");
+    assert_eq!(rs, StatusCode::CREATED, "resource: {rv}");
 
     sqlx::query(
         "INSERT INTO app_resource_grants (app_id, resource_id, operation) VALUES ($1,$2,'model.generate')",

@@ -1,7 +1,7 @@
 //! Streaming SSE response builder for `/v1/chat/completions`, delegating output-guardrail
 //! buffering and evaluation to `guardrails::output::guard_stream`.
 
-use std::{collections::VecDeque, convert::Infallible, pin::Pin, time::Duration};
+use std::{collections::VecDeque, convert::Infallible, pin::Pin, sync::Arc, time::Duration};
 
 use axum::{
     http::HeaderValue,
@@ -23,6 +23,7 @@ use crate::{
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
     model::{StreamMsg, TokenBreakdown},
+    process_metrics::ProcessMetrics,
 };
 
 pub(super) fn openai_usage_json(
@@ -55,8 +56,10 @@ pub(super) fn map_finish_reason(r: Option<&'static str>) -> &'static str {
     }
 }
 
-pub(super) fn error_from_stream_code(code: &str) -> ApiError {
+pub(crate) fn error_from_stream_code(code: &str) -> ApiError {
     match code {
+        "forbidden" => ApiError::new(Code::Forbidden),
+        "not_found" => ApiError::with_message(Code::NotFound, "Previous response not found."),
         "overloaded" => ApiError::new(Code::Overloaded),
         "unavailable" => ApiError::new(Code::Unavailable),
         _ => ApiError::new(Code::UpstreamFailed),
@@ -71,6 +74,7 @@ pub(super) struct StreamParams {
     pub created: i64,
     pub include_usage: bool,
     pub db: PgPool,
+    pub metrics: Arc<ProcessMetrics>,
     pub request_id: Uuid,
     pub app_id: String,
     pub principal_id: Uuid,
@@ -154,15 +158,15 @@ fn push_finish(st: &mut StreamFold, reason: &'static str, with_usage: bool) {
     st.finished = true;
 }
 
-pub(super) fn attach_routing_headers(resp: &mut Response, route_id: Option<&str>, target_model: &str) {
+pub(crate) fn attach_routing_headers(resp: &mut Response, route_id: Option<&str>, target_model: &str) {
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(target_model) {
-        h.insert("x-kurogate-model", v);
+        h.insert("x-kurokeep-model", v);
     }
     if let Some(r) = route_id
         && let Ok(v) = HeaderValue::from_str(r)
     {
-        h.insert("x-kurogate-route", v);
+        h.insert("x-kurokeep-route", v);
     }
 }
 
@@ -174,6 +178,7 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
         p.pending,
         OutputGuardCtx {
             db: p.db,
+            metrics: p.metrics,
             request_id: p.request_id,
             app_id: p.app_id,
             principal_id: p.principal_id,

@@ -161,13 +161,13 @@ export function ConnectionForm({
                   name="secret"
                   autocomplete="off"
                   spellcheck={false}
-                  placeholder="env:MW_CONN_NAME"
+                  placeholder="env:KUROKEEP_CONN_NAME"
                   required={!current}
                   aria-describedby={spec.keyNote ? `${formId}-key-note` : undefined}
                 />
                 <small>
-                  Where the server reads the key: <code>env:MW_CONN_&lt;NAME&gt;</code> or a <code>file:</code> path in its
-                  connections directory.
+                  Where the server reads the key: <code>env:KUROKEEP_CONN_&lt;NAME&gt;</code> (legacy{' '}
+                  <code>env:KUROGATE_CONN_*</code> / <code>env:MW_CONN_*</code> also work) or a <code>file:</code> path in its connections directory.
                   {current && (
                     <>
                       {' '}

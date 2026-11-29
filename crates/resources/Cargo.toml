@@ -55,6 +55,9 @@ tiberius = { version = "=0.13.0", default-features = false, features = ["tds73",
 kernel = { workspace = true, features = ["test-support"] }
 tower.workspace = true
 toml.workspace = true
+# Offline test HttpClient for bedrock_tests.rs (already in the tree via aws-sdk-bedrockruntime;
+# same version, no new crate).
+aws-smithy-runtime-api = { version = "=1.19.2", default-features = false, features = ["client"] }
 
 [lints]
 workspace = true

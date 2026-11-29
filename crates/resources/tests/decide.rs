@@ -44,7 +44,7 @@ fn openai(origin: &str, preset: Option<&str>) -> Value {
 /// A model resource with a decide contract on `connection`, granted `model.decide`.
 async fn resource(e: &Env, connection: Value, output: Value) -> String {
     let (s, v) = e.create_connection(connection.clone()).await;
-    assert_eq!(s, StatusCode::OK, "connection: {v}");
+    assert_eq!(s, StatusCode::CREATED, "connection: {v}");
     let res = unique("dec");
     let mut cfg = decide_model(output);
     cfg["connection"] = connection["id"].clone();
@@ -243,7 +243,7 @@ async fn decisions_need_both_grants_and_a_valid_contract() {
     let (origin, _) = openai_server().await;
     let conn = openai(&origin, Some("vllm"));
     let (s, v) = e.create_connection(conn.clone()).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     // The contract rules are unit-tested (decide/contract.rs); this checks the route applies them.
     let mut cfg = decide_model(json!({ "kind": "json", "schema": { "type": "string", "format": "email" } }));
     cfg["connection"] = conn["id"].clone();

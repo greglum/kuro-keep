@@ -170,7 +170,7 @@ async fn setup() -> Harness {
                 json!({ "id": id, "kind": "model", "display_name": id, "config": model_cfg }),
             )
             .await;
-        assert_eq!(s, StatusCode::OK, "create resource {id}: {v}");
+        assert_eq!(s, StatusCode::CREATED, "create resource {id}: {v}");
     }
 
     sqlx::query("INSERT INTO app_resource_grants (app_id, resource_id, operation) VALUES ($1,$2,'model.generate'),($1,$2,'model.embed'),($1,$3,'model.generate')")
@@ -256,7 +256,7 @@ impl Harness {
         assert_eq!(s, StatusCode::CREATED, "create key {name}: {v}");
         let id = v["id"].as_str().expect("key id").to_owned();
         let token = v["token"].as_str().expect("plaintext token").to_owned();
-        assert!(token.starts_with("kgk_") && token.contains('.'));
+        assert!(token.starts_with("kkp_") && token.contains('.'), "token: {token}");
         (id, token)
     }
 
@@ -411,7 +411,7 @@ async fn api_keys_and_openai_gateway_end_to_end() {
     // 6a. Missing, malformed, wrong-secret Bearer -> 401; cookie-only /v1/* -> 401.
     for bearer in [
         None,
-        Some("kgk_badprefix.secret"),
+        Some("kkp_badprefix.secret"),
         Some(&format!("{}.wrongsecret1234567", &token[..12])),
     ] {
         assert_err(

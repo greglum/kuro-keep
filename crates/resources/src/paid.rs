@@ -33,6 +33,7 @@ use crate::{
     connection::{self, Settings},
     ledger::{self, Terminal},
     model::Provider,
+    process_metrics::ProcessMetrics,
     requests::{self, Admitted, Ask},
     state::{State, TpmDebit},
 };
@@ -77,6 +78,9 @@ pub fn key(state: &State, headers: &HeaderMap) -> ApiResult<IdemKey> {
 /// Everything an owner task needs to dispatch one paid operation.
 pub struct Ticket {
     pub request_id: Uuid,
+    pub trace: kernel::trace_context::TraceContext,
+    pub app_id: String,
+    pub resource_id: String,
     pub revision: i32,
     pub model: ModelConfig,
     pub provider: Arc<Provider>,
@@ -91,24 +95,27 @@ pub enum Paid {
 }
 
 impl Paid {
-    /// The ticket, or (for a duplicate key) the original's status as the response. The
-    /// duplicate request's own row is closed as `duplicate`; nothing is dispatched or replayed.
-    /// The error is the finished response (boxed, as it is large) every caller returns as is,
-    /// once per request.
-    pub async fn ticket(self, db: &PgPool, this_request: Uuid) -> Result<Ticket, Box<Response>> {
+    /// Return the ticket or close the current request and return the duplicate receipt.
+    pub async fn ticket(self, state: &State, this_request: Uuid) -> Result<Ticket, Box<Response>> {
         match self {
             Self::Go(t) => Ok(*t),
-            Self::Duplicate { request_id, state } => {
-                Err(Box::new(duplicate(db, this_request, request_id, &state).await))
-            }
+            Self::Duplicate { request_id, state: s } => Err(Box::new(
+                duplicate(&state.kernel.db, &state.metrics, this_request, request_id, &s).await,
+            )),
         }
     }
 }
 
 /// The answer to a repeated key: the original's status. The duplicate request's own row is closed
 /// as `duplicate`; nothing is dispatched or replayed.
-pub async fn duplicate(db: &PgPool, this_request: Uuid, original: Uuid, state: &str) -> Response {
-    requests::finish(db, this_request, "duplicate").await;
+pub async fn duplicate(
+    db: &PgPool,
+    metrics: &ProcessMetrics,
+    this_request: Uuid,
+    original: Uuid,
+    state: &str,
+) -> Response {
+    requests::finish(db, metrics, this_request, "duplicate").await;
     let body = json!({ "duplicate": true, "request_id": original, "billing_state": state });
     Json(body).into_response()
 }
@@ -306,6 +313,9 @@ async fn reserve_with(
             (
                 Paid::Go(Box::new(Ticket {
                     request_id: ask.ctx.id,
+                    trace: ask.ctx.trace.clone(),
+                    app_id: ask.app.to_owned(),
+                    resource_id: spec.resource.to_owned(),
                     revision,
                     model: model.clone(),
                     provider: route.provider,
@@ -359,6 +369,9 @@ pub(crate) async fn admit_with_key(
             .await?;
     }
     tx.commit().await?;
+    if let (Paid::Go(_), Some(hits)) = (&paid, pending_hits) {
+        hits.record_metrics(&state.metrics);
+    }
     if let Some(debit) = tpm_debit {
         debit.commit();
     }
@@ -373,18 +386,18 @@ pub async fn dispatch(
     t: &Ticket,
     gone: impl Future<Output = ()>,
 ) -> Result<OwnedSemaphorePermit, Code> {
-    let (db, id) = (&state.kernel.db, t.request_id);
+    let id = t.request_id;
     tokio::pin!(gone);
     let slot = tokio::select! {
         biased;
-        _ = &mut gone => return Err(release(db, id, Code::Unavailable, "client_disconnect").await),
-        _ = state.shutdown.cancelled() => return Err(release(db, id, Code::Unavailable, "unavailable").await),
+        _ = &mut gone => return Err(release(state, id, Code::Unavailable, "client_disconnect").await),
+        _ = state.shutdown.cancelled() => return Err(release(state, id, Code::Unavailable, "unavailable").await),
         r = timeout_at(t.deadline, state.slots.clone().acquire_owned()) => match r {
             Ok(Ok(p)) => p,
-            _ => return Err(release(db, id, Code::Overloaded, "overloaded").await),
+            _ => return Err(release(state, id, Code::Overloaded, "overloaded").await),
         },
     };
-    intend(db, id).await?;
+    intend(state, id).await?;
     // Re-check cancellation and shutdown once dispatch intent commits: nothing has been sent to
     // the provider yet, so a client that left while waiting on the DB row lock still releases
     // without charge (`dispatched -> released_no_charge`).
@@ -392,34 +405,35 @@ pub async fn dispatch(
         biased;
         _ = &mut gone => {
             drop(slot);
-            Err(release(db, id, Code::Unavailable, "client_disconnect").await)
+            Err(release(state, id, Code::Unavailable, "client_disconnect").await)
         }
         _ = state.shutdown.cancelled() => {
             drop(slot);
-            Err(release(db, id, Code::Unavailable, "unavailable").await)
+            Err(release(state, id, Code::Unavailable, "unavailable").await)
         }
         () = std::future::ready(()) => Ok(slot),
     }
 }
 
 /// Persist dispatch intent, or release without charge (nothing has been sent).
-pub async fn intend(db: &PgPool, id: Uuid) -> Result<(), Code> {
-    match ledger::mark_dispatched(db, id).await {
+pub async fn intend(state: &State, id: Uuid) -> Result<(), Code> {
+    match ledger::mark_dispatched(&state.kernel.db, id).await {
         Ok(true) => Ok(()),
-        Ok(false) => Err(release(db, id, Code::Conflict, "conflict").await),
+        Ok(false) => Err(release(state, id, Code::Conflict, "conflict").await),
         Err(e) => {
             tracing::error!(kind = %crate::state::db_kind(&e), "could not persist dispatch intent");
-            Err(release(db, id, Code::Unavailable, "unavailable").await)
+            Err(release(state, id, Code::Unavailable, "unavailable").await)
         }
     }
 }
 
 /// Release a hold that never reached a provider and close its request row with `outcome`.
-pub async fn release(db: &PgPool, id: Uuid, code: Code, outcome: &str) -> Code {
+pub async fn release(state: &State, id: Uuid, code: Code, outcome: &str) -> Code {
+    let db = &state.kernel.db;
     if ledger::finish(db, id, Terminal::NoCharge).await.is_err() {
         tracing::error!(request_id = %id, "could not release reservation");
     }
-    requests::finish(db, id, outcome).await;
+    requests::finish(db, &state.metrics, id, outcome).await;
     code
 }
 

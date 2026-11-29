@@ -5,7 +5,7 @@
 //! `AppSession`, and every persisted title, system prompt, user turn, and assistant reply
 //! passes through both active guardrails and a mandatory PII/secret storage redactor.
 
-mod guard;
+pub(crate) mod guard;
 mod owner;
 mod store;
 pub(crate) mod turn;
@@ -166,7 +166,7 @@ pub async fn create(
 
     let mut title_msg = vec![Message::text(Role::User, title)];
     crate::guardrails::runtime::evaluate_input(
-        &state.kernel.db,
+        &state,
         ctx.id,
         &app.app_id,
         app.session.principal.id,
@@ -320,7 +320,7 @@ pub async fn update(
         let mut none_sys: Option<String> = None;
         let mut title_msg = vec![Message::text(Role::User, title)];
         crate::guardrails::runtime::evaluate_input(
-            &state.kernel.db,
+            &state,
             ctx.id,
             &app.app_id,
             app.session.principal.id,

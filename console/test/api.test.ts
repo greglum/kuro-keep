@@ -48,6 +48,20 @@ test('errorFrom keeps the envelope field and fix, and falls back without JSON', 
   assert.deepEqual([bare.kind, bare.code, bare.field, bare.requestId], ['unavailable', '', '', 'r2']);
 });
 
+test('errorFrom gives bare 408 and 413 responses clear user-facing messages', async () => {
+  const timeout = await errorFrom(new Response('request timeout', { status: 408, headers: { 'x-mw-request-id': 'r3' } }));
+  assert.deepEqual(
+    [timeout.status, timeout.code, timeout.requestId, timeout.message],
+    [408, '', 'r3', 'The request timed out before the server answered.'],
+  );
+
+  const tooLarge = await errorFrom(new Response('payload too large', { status: 413, headers: { 'x-mw-request-id': 'r4' } }));
+  assert.deepEqual(
+    [tooLarge.status, tooLarge.code, tooLarge.requestId, tooLarge.message],
+    [413, '', 'r4', 'The request body is larger than the server allows.'],
+  );
+});
+
 // request() is behind every console mutation: a stale CSRF token is refreshed once, then the
 // mutation is retried once with the new token, and a second refusal is final.
 const csrfFailure = () => Response.json({ error: { code: 'csrf_failed' } }, { status: 403 });

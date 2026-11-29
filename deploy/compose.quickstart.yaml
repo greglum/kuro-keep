@@ -1,5 +1,5 @@
-# Local quickstart stack for KuroGate.
-# Pulls KUROGATE_IMAGE when available or builds all images cleanly from local source (`--build`),
+# Local quickstart stack for Kurokeep.
+# Pulls KUROKEEP_IMAGE when available or builds all images cleanly from local source (`--build`),
 # starts PostgreSQL + pgvector, fixture OIDC issuer, deterministic model provider,
 # and seeds synthetic resources with zero external credentials or spend.
 #
@@ -7,13 +7,13 @@
 #
 # Open http://console.localhost:8080 and sign in as `operator-1`.
 
-name: kurogate-quickstart
+name: kurokeep-quickstart
 
 x-dev-env: &dev-env
   MIDDLEWARE_DATABASE_URL: postgres://mw_control@postgres:5432/mw_control
   MIDDLEWARE_OIDC_CLIENT_SECRET: local-fixture-secret
-  MW_FACTS_READER_URL: postgres://mw_sql_reader:local-dev-reader@postgres:5432/mw_resources
-  MW_VECTOR_READER_URL: postgres://mw_vector_reader:local-dev-reader@postgres:5432/mw_resources
+  KUROKEEP_FACTS_READER_URL: postgres://mw_sql_reader:local-dev-reader@postgres:5432/mw_resources
+  KUROKEEP_VECTOR_READER_URL: postgres://mw_vector_reader:local-dev-reader@postgres:5432/mw_resources
   RUST_LOG: info
 
 x-runtime-build: &runtime-build
@@ -27,7 +27,7 @@ x-fixtures-build: &fixtures-build
   target: fixtures
 
 x-hardened: &hardened
-  image: ${KUROGATE_IMAGE:-ghcr.io/greglum/kurogate:latest}
+  image: ${KUROKEEP_IMAGE:-ghcr.io/greglum/kurokeep:latest}
   build: *runtime-build
   pull_policy: missing
   read_only: true
@@ -111,7 +111,7 @@ services:
     entrypoint: ["bash", "/seed/seed.sh", "corpus"]
     environment:
       <<: *dev-env
-      KUROGATE_CONFIG: /etc/middleware/middleware.toml
+      KUROKEEP_CONFIG: /etc/middleware/middleware.toml
       MW_SEED_RESOURCE_URL: postgres://postgres@postgres:5432/mw_resources
       HOME: /tmp
     volumes:
@@ -127,7 +127,7 @@ services:
 
   oidc:
     build: *fixtures-build
-    image: kurogate-fixtures:dev
+    image: kurokeep-fixtures:dev
     pull_policy: never
     command:
       - oidc
@@ -154,7 +154,7 @@ services:
 
   model:
     build: *fixtures-build
-    image: kurogate-fixtures:dev
+    image: kurokeep-fixtures:dev
     pull_policy: never
     command: ["model", "--listen", "0.0.0.0:9091"]
     network_mode: "service:middleware"

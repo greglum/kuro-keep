@@ -1,9 +1,9 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "kurogate.fullname" . }}
+  name: {{ include "kurokeep.fullname" . }}
   labels:
-    {{- include "kurogate.labels" . | nindent 4 }}
+    {{- include "kurokeep.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   # Single instance owns the artifacts volume; stop the old Pod before starting the replacement.
@@ -11,7 +11,7 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      {{- include "kurogate.selectorLabels" . | nindent 6 }}
+      {{- include "kurokeep.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       annotations:
@@ -20,7 +20,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        {{- include "kurogate.selectorLabels" . | nindent 8 }}
+        {{- include "kurokeep.selectorLabels" . | nindent 8 }}
       {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -30,7 +30,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- if or .Values.serviceAccount.create .Values.serviceAccount.name }}
-      serviceAccountName: {{ include "kurogate.serviceAccountName" . }}
+      serviceAccountName: {{ include "kurokeep.serviceAccountName" . }}
       {{- end }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       enableServiceLinks: false
@@ -38,7 +38,7 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
-        - name: kurogate
+        - name: kurokeep
           {{- if .Values.image.digest }}
           image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
           {{- else }}
@@ -48,7 +48,7 @@ spec:
           args: ["serve", "--config", "/etc/middleware/middleware.toml"]
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: {{ include "kurokeep.listenPort" . | int }}
               protocol: TCP
           env:
             - name: RUST_LOG
@@ -64,7 +64,7 @@ spec:
               port: http
               httpHeaders:
                 - name: Host
-                  value: {{ include "kurogate.probeHost" . | quote }}
+                  value: {{ include "kurokeep.probeHost" . | quote }}
             periodSeconds: 5
             failureThreshold: 24
           livenessProbe:
@@ -73,7 +73,7 @@ spec:
               port: http
               httpHeaders:
                 - name: Host
-                  value: {{ include "kurogate.probeHost" . | quote }}
+                  value: {{ include "kurokeep.probeHost" . | quote }}
             periodSeconds: 20
             timeoutSeconds: 3
           readinessProbe:
@@ -82,7 +82,7 @@ spec:
               port: http
               httpHeaders:
                 - name: Host
-                  value: {{ include "kurogate.probeHost" . | quote }}
+                  value: {{ include "kurokeep.probeHost" . | quote }}
             periodSeconds: 10
             timeoutSeconds: 3
           resources:
@@ -98,10 +98,13 @@ spec:
               mountPath: /var/lib/middleware
             - name: tmp
               mountPath: /tmp
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: config
           configMap:
-            name: {{ include "kurogate.fullname" . }}-config
+            name: {{ include "kurokeep.fullname" . }}-config
         - name: secrets
           secret:
             secretName: {{ .Values.existingSecret }}
@@ -116,10 +119,29 @@ spec:
         - name: artifacts
           {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
-            claimName: {{ .Values.persistence.existingClaim | default (printf "%s-artifacts" (include "kurogate.fullname" .)) }}
+            claimName: {{ .Values.persistence.existingClaim | default (printf "%s-artifacts" (include "kurokeep.fullname" .)) }}
           {{- else }}
           emptyDir: {}
           {{- end }}
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

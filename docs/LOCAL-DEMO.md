@@ -1,6 +1,6 @@
 # Local demo and end-to-end proof
 
-A credential-free stack: PostgreSQL with pgvector, KuroGate, a fixture OIDC issuer, and a
+A credential-free stack: PostgreSQL with pgvector, Kurokeep, a fixture OIDC issuer, and a
 deterministic model provider. Nothing calls a paid service. Every value in
 `deploy/compose.quickstart.yaml` and `deploy/compose.local.yaml` is a development value.
 
@@ -38,8 +38,8 @@ bootstrap operator), `user-1`, and `user-2`.
 CHROME_PATH=<chrome-headless-shell> PLAYWRIGHT_CORE=<playwright-core dir> AXE_CORE=<axe-core dir> scripts/e2e-local.sh --fresh
 ```
 
-By default `scripts/e2e-local.sh` generates synthetic demo release archives with `kurogate pack`
-using the local `kurogate-local:dev` image. Optionally place a custom `demo-site.tar.gz` and
+By default `scripts/e2e-local.sh` generates synthetic demo release archives with `kurokeep pack`
+using the local `kurokeep-local:dev` image. Optionally place a custom `demo-site.tar.gz` and
 `policy.json` in `.local/e2e/` to test a custom frontend bundle. The script records PASS, FAIL, or
 SKIPPED per check in `.local/e2e/` (with no cookies, tokens, keys, or preview URLs) and exits
 non-zero unless every check passes.

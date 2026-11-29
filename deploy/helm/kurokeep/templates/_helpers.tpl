@@ -1,14 +1,14 @@
 {{/*
 Expand the name of the chart.
 */}}
-{{- define "kurogate.name" -}}
+{{- define "kurokeep.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
 {{/*
 Create a default fully qualified app name.
 */}}
-{{- define "kurogate.fullname" -}}
+{{- define "kurokeep.fullname" -}}
 {{- if .Values.fullnameOverride -}}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
 {{- else -}}
@@ -22,11 +22,18 @@ Create a default fully qualified app name.
 {{- end -}}
 
 {{/*
+Chart name and version label
+*/}}
+{{- define "kurokeep.chart" -}}
+{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
 Common labels
 */}}
-{{- define "kurogate.labels" -}}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-{{ include "kurogate.selectorLabels" . }}
+{{- define "kurokeep.labels" -}}
+helm.sh/chart: {{ include "kurokeep.chart" . }}
+{{ include "kurokeep.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
@@ -34,17 +41,17 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{/*
 Selector labels
 */}}
-{{- define "kurogate.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "kurogate.name" . }}
+{{- define "kurokeep.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "kurokeep.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{/*
 Service account name
 */}}
-{{- define "kurogate.serviceAccountName" -}}
+{{- define "kurokeep.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
-{{- default (include "kurogate.fullname" .) .Values.serviceAccount.name -}}
+{{- default (include "kurokeep.fullname" .) .Values.serviceAccount.name -}}
 {{- else -}}
 {{- default "default" .Values.serviceAccount.name -}}
 {{- end -}}
@@ -53,10 +60,17 @@ Service account name
 {{/*
 Probe host header: explicit override or first configured origin host
 */}}
-{{- define "kurogate.probeHost" -}}
+{{- define "kurokeep.probeHost" -}}
 {{- if .Values.config.probeHost -}}
 {{- .Values.config.probeHost -}}
 {{- else -}}
 {{- (index .Values.config.origins 0).host -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Listen port derived from config.listen
+*/}}
+{{- define "kurokeep.listenPort" -}}
+{{- default "8080" (last (splitList ":" .Values.config.listen)) -}}
 {{- end -}}

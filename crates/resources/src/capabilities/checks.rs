@@ -41,7 +41,7 @@ pub fn check_response_format(shape: Shape, fmt: Option<&ResponseFormat>) -> ApiR
             Code::UnsupportedCapability,
             "This model provider does not support response_format structured outputs.",
         )
-        .field("response_format"));
+        .field("/response_format"));
     }
     let ResponseFormat::JsonSchema(rs) = fmt else {
         return Ok(());
@@ -51,21 +51,21 @@ pub fn check_response_format(shape: Shape, fmt: Option<&ResponseFormat>) -> ApiR
             Code::UnsupportedCapability,
             "This model provider does not support strict mode on response_format; set strict to false or omit it.",
         )
-        .field("response_format"));
+        .field("/response_format"));
     }
     if provider_schema::has_max_length(&rs.schema) {
         return Err(ApiError::with_message(
             Code::UnsupportedCapability,
             "Provider structured output does not enforce maxLength; remove maxLength or use model.decide.",
         )
-        .field("response_format"));
+        .field("/response_format"));
     }
     if is_gemini && provider_schema::has_non_scalar_enum(&rs.schema) {
         return Err(ApiError::with_message(
             Code::UnsupportedCapability,
             "Gemini structured output supports enum only on string, number, and integer nodes.",
         )
-        .field("response_format"));
+        .field("/response_format"));
     }
     Ok(())
 }

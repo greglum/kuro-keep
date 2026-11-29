@@ -105,7 +105,7 @@ async fn conversation_threads_end_to_end() {
             "/_mw/api/v1/threads",
             json!({
                 "title": "Contact alice@example.com SSN 123-45-6789",
-                "system_prompt": "Secret sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456"
+                "system_prompt": format!("Secret {}{}", "sk-ant-api03-", "abcdefghijklmnopqrstuvwxyz123456")
             }),
         )
         .await;

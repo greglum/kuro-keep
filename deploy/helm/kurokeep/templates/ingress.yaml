@@ -2,9 +2,9 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ include "kurogate.fullname" . }}
+  name: {{ include "kurokeep.fullname" . }}
   labels:
-    {{- include "kurogate.labels" . | nindent 4 }}
+    {{- include "kurokeep.labels" . | nindent 4 }}
   {{- with .Values.ingress.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -27,7 +27,7 @@ spec:
             pathType: {{ .pathType | default "Prefix" }}
             backend:
               service:
-                name: {{ include "kurogate.fullname" $ }}
+                name: {{ include "kurokeep.fullname" $ }}
                 port:
                   number: {{ $.Values.service.port }}
           {{- end }}

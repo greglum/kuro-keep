@@ -58,7 +58,7 @@ def main() -> int:
     ledger = Ledger(
         Path(args.out),
         meta={
-            "proof": "kurogate local end-to-end (scripts/e2e-local.sh)",
+            "proof": "kurokeep local end-to-end (scripts/e2e-local.sh)",
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "worktree_head": head,
             "stack_dir": str(STACK.relative_to(MW)) if STACK.is_relative_to(MW) else "external",

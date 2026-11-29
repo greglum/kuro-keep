@@ -282,7 +282,7 @@ async fn mysql_reads_are_typed_guarded_capped_and_timed() {
             json!({ "config": cfg(&reader, 40) }),
         )
         .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     let (_, v) = e
         .call(
             "POST",

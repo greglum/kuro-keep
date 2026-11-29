@@ -30,8 +30,8 @@ jobs:
         run: |
           cargo_ver=$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)
           console_ver=$(node -p "require('./console/package.json').version")
-          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
-          app_ver=$(awk -F'"' '/^appVersion:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
+          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurokeep/Chart.yaml)
+          app_ver=$(awk -F'"' '/^appVersion:/{print $2; exit}' deploy/helm/kurokeep/Chart.yaml)
           echo "versions: cargo=$cargo_ver console=$console_ver chart=$chart_ver app=$app_ver ref=${GITHUB_REF_NAME}"
           if ! [[ "$cargo_ver" == "$console_ver" && "$cargo_ver" == "$chart_ver" && "$cargo_ver" == "$app_ver" ]]; then
             echo "Version mismatch across Cargo.toml, console/package.json, and Chart.yaml" >&2
@@ -54,24 +54,23 @@ jobs:
       - name: Lint and render Helm chart
         id: chart
         run: |
-          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
+          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurokeep/Chart.yaml)
           ver=${chart_ver}
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ver=${GITHUB_REF_NAME#v}
           fi
-          helm lint deploy/helm/kurogate
-          helm template kurogate deploy/helm/kurogate >/dev/null
+          helm lint deploy/helm/kurokeep
+          helm template kurokeep deploy/helm/kurokeep >/dev/null
           echo "version=$ver" >> "$GITHUB_OUTPUT"
 
       - name: Compute image metadata inputs
         id: info
         run: |
-          repo_lc=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           owner_lc=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
           schema=$(find migrations -type f -name '*.sql' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16)
           {
             echo "owner_lc=$owner_lc"
-            echo "primary_image=ghcr.io/$repo_lc"
+            echo "primary_image=ghcr.io/$owner_lc/kurokeep"
             echo "schema=$schema"
           } >> "$GITHUB_OUTPUT"
 
@@ -102,6 +101,7 @@ jobs:
           platforms: linux/amd64
           labels: |
             ${{ steps.meta.outputs.labels }}
+            io.kurokeep.schema=${{ needs.validate.outputs.schema }}
             io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
@@ -139,6 +139,7 @@ jobs:
           platforms: linux/arm64
           labels: |
             ${{ steps.meta.outputs.labels }}
+            io.kurokeep.schema=${{ needs.validate.outputs.schema }}
             io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
@@ -186,6 +187,7 @@ jobs:
           platforms: linux/amd64
           labels: |
             ${{ steps.meta.outputs.labels }}
+            io.kurokeep.schema=${{ needs.validate.outputs.schema }}
             io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
@@ -235,6 +237,7 @@ jobs:
           platforms: linux/arm64
           labels: |
             ${{ steps.meta.outputs.labels }}
+            io.kurokeep.schema=${{ needs.validate.outputs.schema }}
             io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
@@ -363,6 +366,6 @@ jobs:
           VER: ${{ needs.validate.outputs.chart_version }}
         run: |
           set -euo pipefail
-          helm package deploy/helm/kurogate --version "$VER" --app-version "$VER"
+          helm package deploy/helm/kurokeep --version "$VER" --app-version "$VER"
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "kurogate-${VER}.tgz" "oci://ghcr.io/${OWNER}/charts"
+          helm push "kurokeep-${VER}.tgz" "oci://ghcr.io/${OWNER}/charts"

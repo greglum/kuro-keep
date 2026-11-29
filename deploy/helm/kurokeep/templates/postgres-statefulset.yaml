@@ -7,6 +7,8 @@ metadata:
   labels:
     app.kubernetes.io/name: postgres
     app.kubernetes.io/instance: {{ .Release.Name }}
+    helm.sh/chart: {{ include "kurokeep.chart" . }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
 spec:
   clusterIP: None
   selector:
@@ -20,10 +22,12 @@ spec:
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: {{ include "kurogate.fullname" . }}-postgres
+  name: {{ include "kurokeep.fullname" . }}-postgres
   labels:
     app.kubernetes.io/name: postgres
     app.kubernetes.io/instance: {{ .Release.Name }}
+    helm.sh/chart: {{ include "kurokeep.chart" . }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
 spec:
   serviceName: {{ $pgService }}
   replicas: 1
@@ -97,7 +101,7 @@ spec:
       volumes:
         - name: initdb
           configMap:
-            name: {{ include "kurogate.fullname" . }}-postgres-initdb
+            name: {{ include "kurokeep.fullname" . }}-postgres-initdb
             defaultMode: 0555
             items:
               - key: 10-roles.sh

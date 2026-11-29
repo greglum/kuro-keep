@@ -25,9 +25,16 @@ impl Fixture {
         }
     }
 
-    async fn send(&self, path: &str, hash: &str, body: &Value) -> Result<reqwest::Response, ProviderError> {
+    async fn send(
+        &self,
+        path: &str,
+        hash: &str,
+        trace: Option<&kernel::trace_context::OutboundTrace>,
+        body: &Value,
+    ) -> Result<reqwest::Response, ProviderError> {
         let url = format!("{}/v1/{path}", self.base);
-        auth::send(auth::post(&self.http, &url, None, body)?.header("x-request-hash", hash)).await
+        let req = auth::post(&self.http, &url, None, body)?.header("x-request-hash", hash);
+        auth::send(auth::with_trace(req, trace)).await
     }
 
     pub async fn generate(&self, req: GenerateRequest) -> Result<EventStream, ProviderError> {
@@ -49,13 +56,17 @@ impl Fixture {
         if let Some(rf) = &req.response_format {
             body["response_format"] = json!(rf);
         }
-        let resp = self.send("generate", &req.request_hash, &body).await?;
+        let resp = self
+            .send("generate", &req.request_hash, req.trace.as_ref(), &body)
+            .await?;
         Ok(sse::events_with(resp, sse::stream_cap(req.max_tokens), Ndjson))
     }
 
     pub async fn embed(&self, req: EmbedRequest) -> Result<EmbedResult, ProviderError> {
         let body = json!({ "model": req.model, "inputs": req.inputs, "dimensions": req.dimensions });
-        let resp = self.send("embed", &req.request_hash, &body).await?;
+        let resp = self
+            .send("embed", &req.request_hash, req.trace.as_ref(), &body)
+            .await?;
         let v = read_json(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
         let vectors = vectors(&v["embeddings"], req.inputs.len(), req.dimensions as usize)?;
         let input_tokens = v["input_tokens"]

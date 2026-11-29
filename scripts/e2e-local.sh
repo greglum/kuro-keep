@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local end-to-end verification suite for KuroGate against the Compose stack
+# Local end-to-end verification suite for Kurokeep against the Compose stack
 # (deploy/compose.local.yaml): fixture OIDC issuer, deterministic model provider, no spend.
 #
 #   scripts/e2e-local.sh [--fresh] [--build] [--stack-dir DIR] [--only a,b,...] [--out FILE]
@@ -12,7 +12,7 @@
 #   --out        evidence file (default: .local/e2e/e2e-local-<UTC date>.json)
 #
 # Optional inputs in .local/e2e/: demo-site.tar.gz and policy.json (otherwise synthesized via
-# `kurogate pack`). Browser checks need Node (console/.nvmrc), chrome-headless-shell ($CHROME_PATH),
+# `kurokeep pack`). Browser checks need Node (console/.nvmrc), chrome-headless-shell ($CHROME_PATH),
 # playwright-core ($PLAYWRIGHT_CORE), and axe-core ($AXE_CORE). Screenshots go to .local/e2e-shots/.
 # Exit status: 0 only if every check is PASS.
 set -euo pipefail

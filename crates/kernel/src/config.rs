@@ -7,6 +7,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 
 use crate::secret::SecretRef;
+pub use crate::telemetry_config::TelemetryConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +23,8 @@ pub struct Config {
     pub console_base_path: String,
     /// The only directory whose files a connection may use as a credential (`file:` refs).
     /// Connections reach operator-chosen hosts, so their secrets are scoped away from the
-    /// control database and OIDC secrets. Environment refs must be `env:MW_CONN_*`.
+    /// control database and OIDC secrets. Environment refs must be `env:KUROKEEP_CONN_*`
+    /// (with legacy `env:KUROGATE_CONN_*` / `env:MW_CONN_*` compatibility aliases).
     #[serde(default = "default_connection_secrets_dir")]
     pub connection_secrets_dir: PathBuf,
     pub origins: Vec<OriginConfig>,
@@ -45,6 +47,8 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub bootstrap_operators: Vec<PrincipalId>,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -120,6 +124,8 @@ pub struct Limits {
     pub vector_max_matches: u32,
     pub model_max_input_chars: usize,
     pub model_max_output_tokens: u32,
+    #[serde(default = "default_model_max_items")]
+    pub model_max_items: usize,
     pub model_timeout_secs: u64,
     pub model_max_concurrency: usize,
     pub model_queue_depth: usize,
@@ -156,6 +162,10 @@ pub const UPLOAD_MAX_PATH_LEN: usize = 512;
 /// Most messages in one generate request or inputs in one embed request.
 pub const MODEL_MAX_ITEMS: usize = 64;
 
+fn default_model_max_items() -> usize {
+    MODEL_MAX_ITEMS
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -171,6 +181,7 @@ impl Default for Limits {
             vector_max_matches: 20,
             model_max_input_chars: 32_000,
             model_max_output_tokens: 1_024,
+            model_max_items: MODEL_MAX_ITEMS,
             // Below request_timeout_secs: embed and search wait for the provider inside the
             // request timeout. Generate streams, so only its headers are under that timeout.
             model_timeout_secs: 25,
@@ -309,6 +320,7 @@ impl Config {
             u64::from(l.vector_max_matches),
             l.model_max_input_chars as u64,
             u64::from(l.model_max_output_tokens),
+            l.model_max_items as u64,
             l.model_timeout_secs,
             l.model_max_concurrency as u64,
             l.model_queue_depth as u64,
@@ -324,8 +336,14 @@ impl Config {
         if positive.contains(&0) {
             return invalid("every limit must be positive and finite".into());
         }
+        if l.model_max_items > 1024 {
+            return invalid("model_max_items must be at most 1024".into());
+        }
         if l.model_timeout_secs >= l.request_timeout_secs {
             return invalid("model_timeout_secs must be below request_timeout_secs".into());
+        }
+        if let Err(msg) = self.telemetry.validate(self.dev_insecure_cookies) {
+            return invalid(msg);
         }
         Ok(())
     }

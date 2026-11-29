@@ -72,11 +72,11 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         String::from_utf8_lossy(&raw)
     );
     assert_eq!(
-        hdrs.get("x-kurogate-route").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-kurokeep-route").and_then(|v| v.to_str().ok()),
         Some("chat-prod")
     );
     assert_eq!(
-        hdrs.get("x-kurogate-model").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-kurokeep-model").and_then(|v| v.to_str().ok()),
         Some(h.good_model_id.as_str())
     );
     let chat_json: Value = serde_json::from_slice(&raw).expect("chat json");
@@ -130,7 +130,7 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         String::from_utf8_lossy(&raw1)
     );
     assert_eq!(
-        hdrs1.get("x-kurogate-model").and_then(|v| v.to_str().ok()),
+        hdrs1.get("x-kurokeep-model").and_then(|v| v.to_str().ok()),
         Some(h.good_model_id.as_str())
     );
     assert_eq!(
@@ -284,11 +284,11 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
-        hdrs.get("x-kurogate-route").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-kurokeep-route").and_then(|v| v.to_str().ok()),
         Some("chat-prod")
     );
     assert_eq!(
-        hdrs.get("x-kurogate-model").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-kurokeep-model").and_then(|v| v.to_str().ok()),
         Some(h.good_model_id.as_str())
     );
     assert!(String::from_utf8_lossy(&raw).contains("data: [DONE]"));
@@ -332,7 +332,7 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         Some("2025-03-26")
     );
     assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(v["result"]["serverInfo"]["name"], "kurogate");
+    assert_eq!(v["result"]["serverInfo"]["name"], "kurokeep");
 
     let (s, _, _) = h
         .mcp(
@@ -506,7 +506,8 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         .await;
     assert_eq!(v["result"]["messages"][1]["content"]["text"], "Hi Ada");
 
-    let sql_uri = format!("kurogate://sql/{}", h.sql_res_id);
+    let sql_uri = format!("kurokeep://sql/{}", h.sql_res_id);
+    let legacy_sql_uri = format!("kurogate://sql/{}", h.sql_res_id);
     let (_, _, v) = h
         .mcp(
             &h.app_host,
@@ -521,19 +522,21 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
             .iter()
             .any(|r| r["uri"] == sql_uri)
     );
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": { "uri": sql_uri } }),
-        )
-        .await;
-    let read_text = v["result"]["contents"][0]["text"].as_str().expect("text");
-    assert!(read_text.contains("lookup_item"));
-    assert!(
-        !read_text.contains("SELECT id, region"),
-        "must never leak SQL body"
-    );
+    for read_uri in [&sql_uri, &legacy_sql_uri] {
+        let (_, _, v) = h
+            .mcp(
+                &h.app_host,
+                &tok_full,
+                json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": { "uri": read_uri } }),
+            )
+            .await;
+        let read_text = v["result"]["contents"][0]["text"].as_str().expect("text");
+        assert!(read_text.contains("lookup_item"));
+        assert!(
+            !read_text.contains("SELECT id, region"),
+            "must never leak SQL body"
+        );
+    }
 
     // 3. Usage breakdown + Prometheus metrics endpoints.
     let (s, bd) = h
@@ -563,12 +566,23 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
     assert!(ct.starts_with("text/plain; version=0.0.4"), "content-type: {ct}");
     let metrics = String::from_utf8_lossy(&raw);
     for needle in [
-        "kurogate_requests_total",
-        "kurogate_tokens_total",
-        "kurogate_cost_micros_total",
-        "kurogate_active_api_keys 2",
-        "kurogate_enabled_routes 1",
-        "kurogate_enabled_prompts 1",
+        "# TYPE kurokeep_requests_total counter",
+        "# TYPE kurokeep_tokens_total counter",
+        "# TYPE kurokeep_cost_micros_total counter",
+        "# TYPE kurokeep_guardrail_events_total counter",
+        "# TYPE kurokeep_retained_requests gauge",
+        "# TYPE kurokeep_retained_tokens gauge",
+        "# TYPE kurokeep_retained_cost_micros gauge",
+        "# TYPE kurokeep_retained_guardrail_events gauge",
+        "kurokeep_requests_total{",
+        "kurokeep_tokens_total{",
+        "kurokeep_cost_micros_total{",
+        "kurokeep_retained_requests{",
+        "kurokeep_retained_tokens{",
+        "kurokeep_retained_cost_micros{",
+        "kurokeep_active_api_keys 2",
+        "kurokeep_enabled_routes 1",
+        "kurokeep_enabled_prompts 1",
     ] {
         assert!(metrics.contains(needle), "missing {needle} in:\n{metrics}");
     }

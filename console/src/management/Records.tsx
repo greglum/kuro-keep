@@ -128,7 +128,7 @@ export function RequestsTable() {
   );
   const [notice, setNotice] = useState('');
   const [exportState, runExport] = useAction(async (body: Record<string, string | number>) => {
-    const r = await downloadCsv('/admin/requests/export', body, 'kurogate-requests.csv');
+    const r = await downloadCsv('/admin/requests/export', body, 'kurokeep-requests.csv');
     setNotice(exportNotice(r));
     return { data: r, requestId: r.requestId };
   });
@@ -304,7 +304,7 @@ export function AuditTable() {
   const [people] = useLoad('audit-people', (signal) => requestAll<Principal>('/admin/principals', { signal }));
   const [notice, setNotice] = useState('');
   const [exportState, runExport] = useAction(async (body: Record<string, string | number>) => {
-    const r = await downloadCsv('/admin/audit/export', body, 'kurogate-audit.csv');
+    const r = await downloadCsv('/admin/audit/export', body, 'kurokeep-audit.csv');
     setNotice(exportNotice(r));
     return { data: r, requestId: r.requestId };
   });

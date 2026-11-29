@@ -546,7 +546,7 @@ mod tests {
                 ],
             }],
         );
-        let sample = "SSN 123-45-6789 card 4532 0151 1283 0366 invalid 4532 0151 1283 0367 mail ops@example.test tel 415-555-0199 key kgk_AbCd1234.secret0123456789abcdef";
+        let sample = "SSN 123-45-6789 card 4532 0151 1283 0366 invalid 4532 0151 1283 0367 mail ops@example.test tel 415-555-0199 key kkp_AbCd1234.secret0123456789abcdef legacy kgk_EfGh5678.secret0123456789abcdef";
         let out = evaluate_text(&[p], EvalStage::Input, sample);
         assert!(!out.blocked);
         assert!(out.redacted);
@@ -558,6 +558,8 @@ mod tests {
         );
         assert!(out.text.contains("[REDACTED:EMAIL]"));
         assert!(out.text.contains("[REDACTED:PHONE]"));
+        assert!(!out.text.contains("kkp_AbCd1234"));
+        assert!(!out.text.contains("kgk_EfGh5678"));
         assert!(out.text.contains("[REDACTED:SECRET_KEY]"));
         assert_eq!(out.hits.len(), 5);
     }

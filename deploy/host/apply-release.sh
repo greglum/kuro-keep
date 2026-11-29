@@ -5,9 +5,9 @@
 #   apply-release.sh promote <registry/repo@sha256:...> <verify-host>
 #   apply-release.sh rollback <verify-host>
 #
-# Optional inputs (base64), staged as *.next and checked before anything live changes:
-#   MW_CONFIG_B64    new config/middleware.toml
-#   MW_SITE_ENV_B64  new site.env (hostnames, ACME email, backup bucket; no secrets)
+# Optional inputs (base64; legacy MW_* aliases remain accepted), staged as *.next and checked before anything live changes:
+#   KUROKEEP_CONFIG_B64    new config/middleware.toml
+#   KUROKEEP_SITE_ENV_B64  new site.env (hostnames, ACME email, backup bucket; no secrets)
 #
 # Layout under /srv/middleware: see docs/OPERATIONS.md. State files:
 #   state/current, state/previous  image references (previous = where a rollback goes)
@@ -18,8 +18,8 @@
 # Nothing here clears a lock, skips a health check or continues after a failed step.
 set -euo pipefail
 
-# MW_ROOT exists only for deploy/host/tests/apply-release-probe.sh; production never sets it.
-ROOT=${MW_ROOT:-/srv/middleware}
+# KUROKEEP_ROOT (legacy MW_ROOT) exists only for deploy/host/tests/apply-release-probe.sh; production never sets it.
+ROOT=${KUROKEEP_ROOT:-${MW_ROOT:-/srv/middleware}}
 STATE=$ROOT/state
 COMPOSE=(docker compose --project-directory "$ROOT" -f "$ROOT/current/compose.yaml")
 IMAGE_RE='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
@@ -66,10 +66,10 @@ host_arch() {
   case $(uname -m) in
     arm64|aarch64) echo linux/arm64 ;;
     x86_64|amd64) echo linux/amd64 ;;
-    *) die "unsupported host architecture: $(uname -m); set MW_PLATFORM" ;;
+    *) die "unsupported host architecture: $(uname -m); set KUROKEEP_PLATFORM" ;;
   esac
 }
-platform=${MW_PLATFORM:-$(host_arch)}
+platform=${KUROKEEP_PLATFORM:-${MW_PLATFORM:-$(host_arch)}}
 docker pull --quiet --platform "$platform" "$image" >/dev/null || die "pull failed"
 docker image inspect --format '{{json .RepoDigests}}' "$image" | grep -q "$digest" \
   || die "pulled image does not carry digest $digest"
@@ -77,7 +77,10 @@ arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")
 [[ $arch == "$platform" ]] || die "image platform is $arch, expected $platform"
 schema() {
   local s
-  s=$(docker image inspect --format '{{index .Config.Labels "io.kurogate.schema"}}' "$1" 2>/dev/null || true)
+  s=$(docker image inspect --format '{{index .Config.Labels "io.kurokeep.schema"}}' "$1" 2>/dev/null || true)
+  if [[ -z $s || $s == '<no value>' ]]; then
+    s=$(docker image inspect --format '{{index .Config.Labels "io.kurogate.schema"}}' "$1" 2>/dev/null || true)
+  fi
   if [[ -z $s || $s == '<no value>' ]]; then
     s=$(docker image inspect --format '{{index .Config.Labels "io.middleware.schema"}}' "$1" 2>/dev/null || true)
   fi
@@ -85,7 +88,7 @@ schema() {
   printf '%s' "$s"
 }
 new_schema=$(schema "$image")
-[[ -n $new_schema ]] || die "image has no io.kurogate.schema (or io.middleware.schema) label (build it with deploy/publish.sh)"
+[[ -n $new_schema ]] || die "image has no io.kurokeep.schema (or io.kurogate.schema / io.middleware.schema) label (build it with deploy/publish.sh)"
 
 # 2. Extract the deploy files that travel with this image.
 release_dir=$ROOT/releases/${digest#sha256:}
@@ -108,8 +111,8 @@ stage() { # $1 = base64 content or empty, $2 = live file; prints the file to use
   else [[ -f $2 ]] || die "missing $2 and none supplied"; echo "$2"; fi
 }
 install -d -m 0755 "$ROOT/config"
-use_config=$(stage "${MW_CONFIG_B64:-}" "$config")
-use_site_env=$(stage "${MW_SITE_ENV_B64:-}" "$site_env")
+use_config=$(stage "${KUROKEEP_CONFIG_B64:-${MW_CONFIG_B64:-}}" "$config")
+use_site_env=$(stage "${KUROKEEP_SITE_ENV_B64:-${MW_SITE_ENV_B64:-}}" "$site_env")
 discard_next() { rm -f "$config.next" "$site_env.next"; }
 if grep -q 'REPLACE-' "$use_config" "$use_site_env"; then
   discard_next; die "config or site.env still contains a REPLACE- placeholder"
@@ -153,16 +156,16 @@ if [[ -n $current ]]; then
     || "${COMPOSE[@]}" up -d --wait --wait-timeout 180 \
     || die "the current release does not start; restore per RECOVERY.md before promoting"
   cur_schema=$(schema "$current")
-  [[ -n $cur_schema ]] || die "current image has no io.kurogate.schema (or io.middleware.schema) label"
+  [[ -n $cur_schema ]] || die "current image has no io.kurokeep.schema (or io.kurogate.schema / io.middleware.schema) label"
 fi
 if [[ -n $current && $new_schema != "$cur_schema" ]]; then
   if [[ $mode == rollback ]]; then
     discard_next; die "previous image has a different schema ($new_schema vs $cur_schema); restore per RECOVERY.md"
   fi
   log "schema changes ($cur_schema -> $new_schema): taking a recovery set first"
-  [[ -n ${MW_CONFIG_B64:-}${MW_SITE_ENV_B64:-} ]] && log "backup uses the live site.env, not the staged one"
+  [[ -n ${KUROKEEP_CONFIG_B64:-${MW_CONFIG_B64:-}}${KUROKEEP_SITE_ENV_B64:-${MW_SITE_ENV_B64:-}} ]] && log "backup uses the live site.env, not the staged one"
   # Kept to name the set if the promotion fails after the new image may have migrated.
-  backup_out=$(MW_LOCK_HELD=1 bash "$release_dir/host/backup.sh" 2>&1) \
+  backup_out=$(KUROKEEP_LOCK_HELD=1 MW_LOCK_HELD=1 bash "$release_dir/host/backup.sh" 2>&1) \
     || { printf '%s\n' "$backup_out"; discard_next; die "pre-promotion backup failed; nothing changed"; }
   printf '%s\n' "$backup_out"
   recovery_set=$(sed -n 's/^backup: \(s3:\/\/[^ ]*\) verified and uploaded$/\1/p' <<<"$backup_out" | tail -n1)

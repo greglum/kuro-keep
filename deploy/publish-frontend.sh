@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publish a frontend release archive (from `kurogate pack`) to the middleware host without a
+# Publish a frontend release archive (from `kurokeep pack`) to the middleware host without a
 # browser session, and optionally activate it. Used by local CI and operators.
 #
 #   deploy/publish-frontend.sh <app> <archive.tar.gz> [--activate] [--host <app-host>]
@@ -8,7 +8,7 @@
 #   2. uploads to s3://$MW_ARTIFACT_BUCKET/artifacts/<app>/<release>.tar.gz with the publisher
 #      role, create-only (If-None-Match: *) with a SHA-256 checksum S3 verifies on receipt;
 #   3. runs deploy/host/stage-frontend.sh on the host through SSM (deployer role): it holds the
-#      promotion lock, downloads and checks the SHA-256, stages with `kurogate release-stage`,
+#      promotion lock, downloads and checks the SHA-256, stages with `kurokeep release-stage`,
 #      and with --activate activates at the current release_version and checks
 #      `x-mw-release: <app>@<release>` through Caddy for a document on --host;
 #   4. with --activate on a public app, repeats the header check through public DNS.

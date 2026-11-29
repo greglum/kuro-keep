@@ -44,11 +44,11 @@ export function CorpusIngest({
     `docs-${resourceId}-${activeCorpus}`,
     (signal) =>
       activeCorpus
-        ? request<{ items: CorpusDocument[]; cursor: string | null }>(
+        ? request<{ items: CorpusDocument[]; next_cursor: string | null }>(
             `/admin/resources/${encodeURIComponent(resourceId)}/documents`,
             { query: { corpus: activeCorpus, limit: 50 }, signal },
           )
-        : Promise.resolve({ data: { items: [], cursor: null }, requestId: '' }),
+        : Promise.resolve({ data: { items: [], next_cursor: null }, requestId: '' }),
   );
 
   const [delState, runDelete] = useAction(

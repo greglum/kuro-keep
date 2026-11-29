@@ -1,5 +1,5 @@
 //! Virtual API key context, shared gateway path classification, and protocol-native error
-//! envelopes for `/v1/*` (OpenAI) and `/mcp` (JSON-RPC 2.0).
+//! envelopes for `/v1/*` (OpenAI / Anthropic) and `/mcp` (JSON-RPC 2.0).
 
 use axum::{
     Json,
@@ -16,18 +16,22 @@ use crate::{
     error::{ApiError, Code},
 };
 
-/// Bearer-authenticated gateway protocol surface.
+/// Gateway protocol surface for API key authentication and wire error formatting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewaySurface {
     /// OpenAI-compatible HTTP endpoints under `/v1/*`.
     OpenAi,
+    /// Anthropic Messages HTTP endpoint at `/v1/messages`.
+    Anthropic,
     /// Model Context Protocol JSON-RPC endpoint at `/mcp`.
     Mcp,
 }
 
-/// Classify a request path into a bearer-authenticated gateway surface, if any.
+/// Classify a request path into a gateway surface, if any.
 pub fn classify_path(path: &str) -> Option<GatewaySurface> {
-    if path.starts_with("/v1/") {
+    if path == "/v1/messages" || path.starts_with("/v1/messages/") {
+        Some(GatewaySurface::Anthropic)
+    } else if path.starts_with("/v1/") {
         Some(GatewaySurface::OpenAi)
     } else if path == "/mcp" {
         Some(GatewaySurface::Mcp)
@@ -53,6 +57,28 @@ pub fn gateway_error_response(
                 "code": code,
             }
         }),
+        GatewaySurface::Anthropic => {
+            let anthropic_type = match status {
+                StatusCode::UNAUTHORIZED => "authentication_error",
+                StatusCode::FORBIDDEN => "permission_error",
+                StatusCode::NOT_FOUND => "not_found_error",
+                StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+                StatusCode::BAD_REQUEST
+                | StatusCode::CONFLICT
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNPROCESSABLE_ENTITY => "invalid_request_error",
+                StatusCode::REQUEST_TIMEOUT => "timeout_error",
+                StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
+                _ => "api_error",
+            };
+            json!({
+                "type": "error",
+                "error": {
+                    "type": anthropic_type,
+                    "message": message,
+                }
+            })
+        }
         GatewaySurface::Mcp => {
             let rpc_code: i64 = match status {
                 StatusCode::UNAUTHORIZED => -32001,

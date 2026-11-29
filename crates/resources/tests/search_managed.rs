@@ -77,7 +77,7 @@ async fn setup(e: &Env, s: &Service, origin: &str, collection: &str) -> (String,
         }
     }
     let (status, v) = e.create_connection(conn.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(status, StatusCode::CREATED, "{v}");
     let (res, corpus) = (unique("ms"), unique("c-"));
     let mut mapping = json!({
         "id": corpus, "title": "Field handbook", "collection": collection,

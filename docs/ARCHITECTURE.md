@@ -1,4 +1,4 @@
-# KuroGate architecture and contracts
+# Kurokeep architecture and contracts
 
 This repository is standalone: it builds, tests, and runs with no external monorepo dependencies.
 Nothing here imports downstream application source or hardcodes a production domain. Deployment
@@ -11,14 +11,14 @@ This file is the implementation contract every module follows. Change it in the 
 | Path | Owns |
 | --- | --- |
 | `crates/kernel` | Config, errors, DB pool, request context, origin resolution, `api_key`, audit writer, the three-grant `authorize` check |
-| `crates/access` | OIDC login, sessions, CSRF, virtual API keys (`/api/v1/admin/api-keys*` and bearer layer for `/v1/*`), operator/publisher roles, grant and app administration API, audit reads |
+| `crates/access` | OIDC login, sessions, CSRF, virtual API keys (`/api/v1/admin/api-keys*` and bearer / `x-api-key` layer for `/v1/*` and `/mcp`), operator/publisher roles, grant and app administration API, audit reads |
 | `crates/releases` | Artifact staging, validation, activation, rollback, release-pinned serving, public egress guard |
-| `crates/resources` | SQL, vector/managed search, runtime ingestion (`ingest`), model adapters, decision models (`decide`), routing (`model_routes`), threads, admission/accounting, SSE, OpenAI `/v1/*` gateway, `POST /mcp`, guardrails, prompts, reconciliation, app resource API |
+| `crates/resources` | SQL, vector/managed search, runtime ingestion (`ingest`), model adapters, decision models (`decide`), routing (`model_routes`), threads, admission/accounting, SSE, OpenAI `/v1/*` (chat, embeddings, responses), Anthropic `/v1/messages`, `POST /mcp`, guardrails, prompts, reconciliation, app resource API |
 | `crates/server` | Binary: router assembly, startup checks, bounded shutdown, health/readiness, CLI |
 | `crates/fixtures` | Binary: protocol-faithful local OIDC issuer, deterministic model provider, OpenAI-compatible provider, other model vendor doubles (`vendors`) and vector store doubles (`stores`) (dev/test only) |
 | `console/` | Portable operator console (Vite + Preact), also the Workbench app release |
 | `migrations/` | SQLx migrations. `0xxx` kernel, `1xxx` access/releases, `2xxx` resources |
-| `deploy/` | Dockerfiles, Compose, Caddy, Kubernetes manifests |
+| `deploy/` | Dockerfiles, Compose, Caddy, Kubernetes manifests, and Helm chart (`deploy/helm/kurokeep/`) |
 | `docs/` | This contract, operations and recovery runbooks |
 
 ## Origins and app context
@@ -31,12 +31,18 @@ path app ID must equal the resolved app or the request is `403 app_context_misma
 
 | Origin kind | Serves | Session kind |
 | --- | --- | --- |
-| `management` | Console static files at `console_base_path`; `/api/v1/admin/*`; `/auth/*`; `/v1/*` and `POST /mcp` (bearer API keys only) | `management` |
-| `app` | The app's active release; `/_mw/api/v1/*`; `/_mw/auth/*`; `/_r/<release>/*`; `/v1/*` and `POST /mcp` (bearer API keys pinned to that app) | `app` (bound to that app) |
+| `management` | Console static files at `console_base_path`; `/api/v1/admin/*`; `/auth/*`; `/v1/*` (`/v1/chat/completions`, `/v1/responses*`, `/v1/messages`, `/v1/embeddings`, `/v1/models*`) and `POST /mcp` (virtual API keys only) | `management` |
+| `app` | The app's active release; `/_mw/api/v1/*`; `/_mw/auth/*`; `/_r/<release>/*`; `/v1/*` and `POST /mcp` (virtual API keys pinned to that app) | `app` (bound to that app) |
 | `preview` | Read-only rendering of a selected release for operators | `preview` (bound to operator) |
 
 Platform paths on app origins live under `/_mw/` and `/_r/`. They never fall through to the
 app's SPA fallback: an unknown path there is a JSON `404 not_found`.
+
+In-place upgrade compatibility: after the rename to Kurokeep, host paths and config filenames
+(`/srv/middleware`, `/etc/middleware`, `/var/lib/middleware`, `middleware.toml`), PostgreSQL roles
+and databases (`mw_control`, `mw_resources`, `mw_sql_reader`, `mw_vector_reader`), and the
+`/_mw/*` and `x-mw-*` platform namespace are intentionally preserved so existing deployments can
+upgrade in place without breaking volumes, databases, or app bindings.
 
 ## Identity and sessions
 
@@ -107,8 +113,8 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 - Migrations run before every command except `pack`, `verify-backup` and `check-config`, on one
   connection with a 30-second `lock_timeout`. Under `serve` a 75-second bound per statement and
   per run keeps them inside the deploy's health wait (`server/src/main.rs`); a run that hits it
-  exits and the deploy rolls back. `kurogate migrate` has no bound: a long migration runs in a
-  maintenance window (recovery set, stop the server, `kurogate migrate` from the new image,
+  exits and the deploy rolls back. `kurokeep migrate` has no bound: a long migration runs in a
+  maintenance window (recovery set, stop the server, `kurokeep migrate` from the new image,
   promote). Going back after that is a restore, not a rollback.
 - Logs: errors, refusals and a few lifecycle lines (listening, retention pruning, retired releases removed, shutdown drain), never bodies, prompts, model text, SQL rows, documents,
   cookies, tokens or credentials. There is no per-request log line.
@@ -127,14 +133,14 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
   on the console.
 - Admission refuses new paid work when free disk is below `min_free_disk_bytes`; uploads reserve
   more ([RELEASES.md](RELEASES.md)).
-- Operator CLI: `kurogate <command>` inside the host's gateway container. `app-ensure <app>
+- Operator CLI: `kurokeep <command>` inside the host's gateway container. `app-ensure <app>
   <display_name> <public|protected> [--header-policy file.json]` creates or updates an app,
   `release-stage <app> <archive>` stages a local archive, `release-status <app>` reads the active
   release and `release_version`, and `release-activate <app> <release> --expected-version N`
   activates. Each calls the same function as the matching admin route, with no session and no
   authorization check. Trust boundary: only a privileged host administrator who can exec into the
   container can invoke the CLI directly (for example via restricted remote shell or deployment
-  automation configured outside KuroGate). Every action is audited with `actor_principal` NULL and
+  automation configured outside Kurokeep). Every action is audited with `actor_principal` NULL and
   `"source": "cli"` in the detail, and staged releases record `uploaded_by` NULL.
   `deploy/publish-frontend.sh` is the non-interactive release path that uses it
   ([OPERATIONS.md](OPERATIONS.md)).
@@ -144,6 +150,8 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 
 The route table and request and response shapes are in [HTTP-ROUTES.md](HTTP-ROUTES.md).
 
-- Model routing aliases (`model_routes`, `/api/v1/admin/routes*`) resolve ordered `failover` or `weighted` candidates on `/v1/chat/completions`. When an admission gate returns `503`/`429` or an upstream stream fails before sending output, the gateway automatically releases any reservation and tries the next granted target model, reporting `x-kurogate-route` and `x-kurogate-model` headers.
-- Streamable HTTP MCP (`POST /mcp`) authenticates virtual API keys (`Bearer kgk_...`) on management and app origins and reuses KuroGate's SQL (`app_api`), search (`search`), model/guardrails (`generate`, `guardrails`), and prompt (`prompts`) pipelines so three-way grants, corpus/document filters, and budgets apply identically.
-- Operator observability endpoints (`/api/v1/admin/usage/breakdown` and `/api/v1/admin/metrics`) export aggregate counts, token totals, microdollar costs, and guardrail hit metrics without exposing prompt, response, or SQL row content.
+- Model routing aliases (`model_routes`, `/api/v1/admin/routes*`) resolve ordered `failover` or `weighted` candidates across `/v1/chat/completions`, `/v1/messages`, and `/v1/responses` via shared gateway dispatch (`crates/resources/src/gateway_dispatch.rs`). When an admission gate returns `503`/`429` or an upstream stream fails before sending output, the gateway automatically releases any reservation and tries the next granted target model, reporting `x-kurokeep-route` and `x-kurokeep-model` headers.
+- OpenAI Responses (`POST /v1/responses`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`) authenticates with `Authorization: Bearer kkp_...` (or legacy `kgk_...`), gates stateful persistence and `previous_response_id` chains (depth `<= 64`) behind `apps.store_threads` opt-in (keeping `store: false` stateless), applies mandatory PII/secret storage redaction, fences stale chains with `apps.threads_generation`, and preserves `DELETE` self-erasure after opt-out.
+- Anthropic Messages (`POST /v1/messages`) accepts `x-api-key` or `Authorization: Bearer` (failing closed on conflicting auth headers), returns Anthropic `{"type":"error","error":{"type","message"}}` envelopes, and enforces the same capability matrix, guardrails, and microdollar reservations.
+- Streamable HTTP MCP (`POST /mcp`) authenticates virtual API keys (`Bearer kkp_...` or legacy `kgk_...`) on management and app origins and reuses Kurokeep's SQL (`app_api`), search (`search`), model/guardrails (`generate`, `guardrails`), and prompt (`prompts`) pipelines so three-way grants, corpus/document filters, and budgets apply identically.
+- Operator observability endpoints (`/api/v1/admin/usage/breakdown` and `/api/v1/admin/metrics`) export aggregate counts, token totals, microdollar costs, and guardrail hit metrics without exposing prompt, response, or SQL row content. Optional `[telemetry]` config exports metadata-only OpenTelemetry GenAI (`gen_ai.*`) traces and histograms over OTLP/HTTP JSON with W3C `traceparent` propagation.

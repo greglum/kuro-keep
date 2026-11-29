@@ -221,21 +221,21 @@ pub fn render_template(
                 return Err(ApiError::validation(format!(
                     "Prompt variable '{name}' must be a string, number, or boolean."
                 ))
-                .field(name));
+                .field(format!("/variables/{name}")));
             }
             None | Some(Value::Null) => match var_map.get(name) {
                 Some(def) if def.default.is_some() => def.default.as_deref().unwrap_or_default(),
                 Some(def) if def.required => {
                     return Err(
                         ApiError::validation(format!("Missing required prompt variable '{name}'."))
-                            .field(name),
+                            .field(format!("/variables/{name}")),
                     );
                 }
                 Some(_) => "",
                 None => {
                     return Err(
                         ApiError::validation(format!("Missing value for prompt variable '{name}'."))
-                            .field(name),
+                            .field(format!("/variables/{name}")),
                     );
                 }
             },
@@ -302,10 +302,12 @@ mod tests {
         assert!(extract_placeholders("Hello {{ unclosed").is_err());
         assert!(extract_placeholders("Hello unmatched }}").is_err());
         let vars = resolve_variables("", "Hi {{ name }}", None).expect("auto vars");
-        assert!(render_template("Hi {{ name }}", &vars, &Map::new(), 1000).is_err());
+        let missing = render_template("Hi {{ name }}", &vars, &Map::new(), 1000).expect_err("missing");
+        assert_eq!(missing.field.as_deref(), Some("/variables/name"));
         let mut bad = Map::new();
         bad.insert("name".into(), json!({ "nested": 1 }));
-        assert!(render_template("Hi {{ name }}", &vars, &bad, 1000).is_err());
+        let obj_err = render_template("Hi {{ name }}", &vars, &bad, 1000).expect_err("object");
+        assert_eq!(obj_err.field.as_deref(), Some("/variables/name"));
         let mut big = Map::new();
         big.insert("name".into(), json!("abcdefgh"));
         assert!(render_template("Hi {{ name }}", &vars, &big, 5).is_err());

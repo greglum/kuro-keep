@@ -93,7 +93,7 @@ pub fn validate_tools(
     max_chars: usize,
 ) -> ApiResult<usize> {
     if tools.len() > MAX_TOOLS {
-        return Err(ApiError::validation(format!("At most {MAX_TOOLS} tools are allowed.")).field("tools"));
+        return Err(ApiError::validation(format!("At most {MAX_TOOLS} tools are allowed.")).field("/tools"));
     }
     let mut seen = HashSet::with_capacity(tools.len());
     let mut total_chars = 0usize;
@@ -101,15 +101,15 @@ pub fn validate_tools(
         if !is_valid_tool_name(&t.name) {
             return Err(
                 ApiError::validation("Tool names must be 1-64 ASCII letters, digits, '_' or '-'.")
-                    .field("tools"),
+                    .field("/tools"),
             );
         }
         if !seen.insert(t.name.as_str()) {
-            return Err(ApiError::validation(format!("Duplicate tool name '{}'.", t.name)).field("tools"));
+            return Err(ApiError::validation(format!("Duplicate tool name '{}'.", t.name)).field("/tools"));
         }
         if !t.parameters.is_object() {
             return Err(
-                ApiError::validation("Each tool's parameters must be a JSON Schema object.").field("tools"),
+                ApiError::validation("Each tool's parameters must be a JSON Schema object.").field("/tools"),
             );
         }
         let serialized = serde_json::to_string(&t.parameters).map_err(ApiError::internal)?;
@@ -121,19 +121,19 @@ pub fn validate_tools(
             return Err(ApiError::validation(format!(
                 "Tool schemas exceed the {max_chars}-character input limit."
             ))
-            .field("tools"));
+            .field("/tools"));
         }
     }
     if let Some(c) = choice {
         if tools.is_empty() {
-            return Err(ApiError::validation("tool_choice requires at least one tool.").field("tool_choice"));
+            return Err(ApiError::validation("tool_choice requires at least one tool.").field("/tool_choice"));
         }
         if let ToolChoice::Named { name } = c
             && !seen.contains(name.as_str())
         {
             return Err(
                 ApiError::validation(format!("tool_choice names unknown tool '{name}'."))
-                    .field("tool_choice"),
+                    .field("/tool_choice"),
             );
         }
     }
@@ -201,6 +201,56 @@ pub fn parse_arguments_object(raw: &str) -> Result<serde_json::Map<String, Value
             "tool arguments could not be represented as structured JSON",
         )),
     }
+}
+
+/// Maximum JSON container nesting permitted for caller-supplied gateway request bodies.
+pub(crate) const MAX_RAW_JSON_DEPTH: usize = 64;
+
+/// Validate UTF-8, enforce `max_depth` container nesting, and reject any object key (even
+/// unicode-escaped) starting with `$serde_json::` before `serde_json::from_str` interprets
+/// internal `raw_value` or `arbitrary_precision` sentinel keys.
+pub(crate) fn check_raw_json_body(body: &[u8], max_depth: usize) -> kernel::ApiResult<&str> {
+    let raw = std::str::from_utf8(body)
+        .map_err(|_| kernel::ApiError::validation("Request body must be valid UTF-8."))?;
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let start = i;
+                let end = skip_json_string(b, i);
+                i = end;
+                let mut peek = end;
+                while peek < b.len() && matches!(b[peek], b' ' | b'\t' | b'\r' | b'\n') {
+                    peek += 1;
+                }
+                if b.get(peek) == Some(&b':')
+                    && serde_json::from_str::<String>(&raw[start..end])
+                        .is_ok_and(|k| k.starts_with("$serde_json::"))
+                {
+                    return Err(kernel::ApiError::validation(
+                        "Request JSON contains a reserved key.",
+                    ));
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(kernel::ApiError::validation(
+                        "Request JSON nesting depth exceeds maximum allowed.",
+                    ));
+                }
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(raw)
 }
 
 /// Returns true if a valid JSON string contains any object key (even unicode-escaped) starting

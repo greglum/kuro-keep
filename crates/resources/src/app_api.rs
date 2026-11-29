@@ -54,15 +54,19 @@ pub async fn sql(
     };
     let parsed: SqlBody = match crate::body::parse_plain(&body, "sql") {
         Ok(b) => b,
-        Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
+        Err(e) => {
+            return requests::refused(&state.kernel.db, &state.metrics, &ask, e)
+                .await
+                .into_response();
+        }
     };
-    let admitted = match requests::admit(&state.kernel.db, &ask).await {
+    let admitted = match requests::admit(&state.kernel.db, &state.metrics, &ask).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
     // Closes the row if the client leaves (or the request timeout cuts) mid-query.
     let row = requests::OpenRow::new(&state, ctx.id);
-    let result = run_sql(&state, &admitted, &operation, &parsed.params).await;
+    let result = run_sql(&state, &ctx, &admitted, &operation, &parsed.params).await;
     row.finish(result.as_ref().map_or_else(|e| e.code.as_str(), |_| "ok"))
         .await;
     match result {
@@ -79,27 +83,49 @@ pub async fn sql(
 
 pub(crate) async fn run_sql(
     state: &State,
+    ctx: &RequestCtx,
     admitted: &requests::Admitted,
     operation: &str,
     params: &Map<String, Value>,
 ) -> ApiResult<sql::Output> {
-    let ResourceConfig::Sql(cfg) = &admitted.config else {
-        return Err(ApiError::new(Code::UnsupportedCapability));
-    };
-    let op = cfg
-        .operations
-        .iter()
-        .find(|o| o.name == operation)
-        .ok_or_else(|| ApiError::new(Code::NotFound))?;
-    let limits = sql::Limits::of(&state.kernel, cfg, op);
+    let sql_trace = ctx.trace.child();
+    let start_ns = crate::telemetry::Telemetry::now_unix_nano();
     let s = &admitted.snapshot;
-    let Client::Sql(pool) = state
-        .client(&s.resource_id, s.resource_revision, &admitted.config)
-        .await?
-    else {
-        return Err(ApiError::internal("sql resource built a non-sql client"));
+    let res = async {
+        let ResourceConfig::Sql(cfg) = &admitted.config else {
+            return Err(ApiError::new(Code::UnsupportedCapability));
+        };
+        let op = cfg
+            .operations
+            .iter()
+            .find(|o| o.name == operation)
+            .ok_or_else(|| ApiError::new(Code::NotFound))?;
+        let limits = sql::Limits::of(&state.kernel, cfg, op);
+        let Client::Sql(pool) = state
+            .client(&s.resource_id, s.resource_revision, &admitted.config)
+            .await?
+        else {
+            return Err(ApiError::internal("sql resource built a non-sql client"));
+        };
+        sql::run(&pool, &cfg.schema, op, params, limits).await
+    }
+    .await;
+    let (rows, trunc, err) = match &res {
+        Ok(o) => (Some(o.rows.len()), o.truncated, None),
+        Err(e) => (None, false, Some(e.code.as_str())),
     };
-    sql::run(&pool, &cfg.schema, op, params, limits).await
+    state.telemetry.record_sql(
+        &sql_trace,
+        &s.app_id,
+        &s.resource_id,
+        operation,
+        ctx.id,
+        start_ns,
+        rows,
+        trunc,
+        err,
+    );
+    res
 }
 
 /// Sanitized app view: active release, the session's CSRF token, and the operations this user

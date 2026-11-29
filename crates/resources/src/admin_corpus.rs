@@ -1,7 +1,7 @@
 //! Operator corpus grants: `app` (app may search a corpus), `user` (user may search it) and
 //! `document` (user may see one restricted document). Search needs app and user grants.
 
-use axum::{Json, extract::State as AxState};
+use axum::{Json, extract::State as AxState, http::StatusCode};
 use kernel::{
     ApiError, ApiResult, Body, Code, Params,
     audit::{self, Event},
@@ -143,17 +143,23 @@ pub async fn list(
         .then(|| rows.last().map(|r| r.0.clone()))
         .flatten();
     let items: Vec<Value> = rows.into_iter().map(|r| r.1).collect();
-    Ok(Json(json!({ "items": items, "cursor": next })))
+    Ok(Json(json!({ "items": items, "next_cursor": next })))
 }
 
-#[utoipa::path(post, path = "/api/v1/admin/corpus-grants", tag = "corpus-grants", request_body = serde_json::Value, responses((status = 200, description = "The change", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+#[utoipa::path(post, path = "/api/v1/admin/corpus-grants", tag = "corpus-grants", request_body = serde_json::Value, responses((status = 201, description = "Created (`200` with `changed: 0` when it existed)", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn grant(
     state: AxState<State>,
     ctx: RequestCtx,
     op: Operator,
     body: Body<GrantBody>,
-) -> ApiResult<Json<Value>> {
-    change(state, ctx, op, body, true).await
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let (created, detail) = change(state, ctx, op, body, true).await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(detail)))
 }
 
 #[utoipa::path(delete, path = "/api/v1/admin/corpus-grants", tag = "corpus-grants", request_body = serde_json::Value, responses((status = 200, description = "The change", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
@@ -163,7 +169,8 @@ pub async fn revoke(
     op: Operator,
     body: Body<GrantBody>,
 ) -> ApiResult<Json<Value>> {
-    change(state, ctx, op, body, false).await
+    let (_, detail) = change(state, ctx, op, body, false).await?;
+    Ok(Json(detail))
 }
 
 async fn change(
@@ -172,7 +179,7 @@ async fn change(
     Operator(op): Operator,
     Body(b): Body<GrantBody>,
     add: bool,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<(bool, Value)> {
     let actor = op.principal.id;
     let action = if add {
         "corpus_grant.create"
@@ -286,11 +293,11 @@ async fn change(
         )
         .await?;
         tx.commit().await?;
-        Ok(detail)
+        Ok((n > 0, detail))
     }
     .await;
     match result {
-        Ok(v) => Ok(Json(v)),
+        Ok(v) => Ok(v),
         Err(e) => Err(crate::admin_resources::refused(db, actor, action, ("corpus", &target), &ctx, e).await),
     }
 }

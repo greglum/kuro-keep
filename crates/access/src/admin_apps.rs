@@ -259,7 +259,7 @@ async fn update_app(k: &Kernel, actor: Actor, app: &str, patch: &AppPatch) -> Ap
     Ok(())
 }
 
-/// `kurogate app-ensure`: create the app if it is missing, otherwise set its display name,
+/// `kurokeep app-ensure`: create the app if it is missing, otherwise set its display name,
 /// visibility and (when given) header policy. Same validation and audit events as the admin
 /// API, recorded as the CLI. Returns `"created"` or `"updated"`.
 pub async fn ensure_app(

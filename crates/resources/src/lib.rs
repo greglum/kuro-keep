@@ -12,6 +12,7 @@ mod admin_ledger;
 mod admin_principal_budgets;
 mod admin_resources;
 mod admin_sql;
+mod anthropic_gateway;
 mod app_api;
 mod body;
 mod capabilities;
@@ -20,6 +21,7 @@ mod connection;
 mod decide;
 mod egress;
 mod embed;
+mod gateway_dispatch;
 mod generate;
 mod guardrails;
 mod ingest;
@@ -31,13 +33,16 @@ mod model;
 mod openai_gateway;
 pub mod openapi;
 mod paid;
+mod process_metrics;
 mod prompts;
 mod requests;
+mod responses_gateway;
 mod routing;
 mod search;
 mod sql;
 mod sse;
 mod state;
+pub mod telemetry;
 mod threads;
 
 use std::time::{Duration, Instant};
@@ -82,6 +87,10 @@ impl Handle {
                 tracing::error!(kind = %state::db_kind(&e), "could not mark open operations at shutdown")
             }
         }
+        self.state
+            .telemetry
+            .shutdown(grace.min(Duration::from_secs(5)))
+            .await;
     }
 }
 
@@ -121,7 +130,9 @@ pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
     {
         tracing::warn!(kind = %state::db_kind(&e), "could not release thread turn leases left open by a restart");
     }
-    let state = state::Shared::new(kernel);
+    let telemetry =
+        telemetry::Telemetry::init(&kernel.config.telemetry, kernel.config.dev_insecure_cookies).await?;
+    let state = state::Shared::with_telemetry(kernel, telemetry);
     let handle = Handle { state: state.clone() };
     Ok((router(state), handle))
 }
@@ -290,7 +301,17 @@ fn router(state: state::State) -> Router<Kernel> {
         .route("/v1/models/{model}", get(openai_gateway::get_model))
         .route("/v1/chat/completions", post(openai_gateway::chat_completions))
         .route("/v1/embeddings", post(openai_gateway::embeddings))
+        .route("/v1/messages", post(anthropic_gateway::messages))
+        .route("/v1/responses", post(responses_gateway::create))
+        .route(
+            "/v1/responses/{id}",
+            get(responses_gateway::get).delete(responses_gateway::remove),
+        )
         .route("/mcp", post(mcp::handle))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.telemetry.clone(),
+            telemetry::http_span::server_span_layer,
+        ))
         .with_state(state)
 }
 
@@ -326,7 +347,7 @@ pub async fn prune(kernel: &Kernel) {
         "WITH p AS (SELECT $1::bigint AS batch, $2::int AS days, $3::date AS period, $4::float8 AS margin) ";
     // `ctid = ANY(ARRAY(...))` runs the bounded select once and deletes only its rows (a TID
     // scan); `key IN (subquery)` planned a hash join over a scan of the whole table per batch.
-    let statements: [(&str, &str); 7] = [
+    let statements: [(&str, &str); 9] = [
         (
             "idempotency_keys",
             "DELETE FROM idempotency_keys WHERE ctid = ANY(ARRAY(
@@ -385,6 +406,34 @@ pub async fn prune(kernel: &Kernel) {
                  WHERE updated_at < now() - make_interval(days => p.days)
                    AND (active_turn_id IS NULL OR active_turn_expires_at < now())
                  LIMIT (SELECT batch FROM p)))",
+        ),
+        (
+            "responses_detach",
+            "UPDATE responses SET previous_response_id = NULL WHERE ctid = ANY(ARRAY(
+               SELECT c.ctid FROM responses c
+                 JOIN responses parent
+                   ON parent.app_id = c.app_id
+                  AND parent.principal_id = c.principal_id
+                  AND parent.id = c.previous_response_id, p
+                WHERE parent.created_at < now() - make_interval(days => p.days)
+                ORDER BY c.id
+                LIMIT (SELECT batch FROM p)
+                  FOR UPDATE OF c SKIP LOCKED))",
+        ),
+        (
+            "responses",
+            "DELETE FROM responses WHERE ctid = ANY(ARRAY(
+               SELECT r.ctid FROM responses r, p
+                 WHERE r.created_at < now() - make_interval(days => p.days)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM responses c
+                        WHERE c.app_id = r.app_id
+                          AND c.principal_id = r.principal_id
+                          AND c.previous_response_id = r.id
+                   )
+                 ORDER BY r.id
+                 LIMIT (SELECT batch FROM p)
+                   FOR UPDATE SKIP LOCKED))",
         ),
     ];
     // Batches repeat until one comes back short, so the backlog drains however fast rows arrive;

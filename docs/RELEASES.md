@@ -1,4 +1,4 @@
-# KuroGate releases
+# Kurokeep releases
 
 Part of [ARCHITECTURE.md](ARCHITECTURE.md).
 

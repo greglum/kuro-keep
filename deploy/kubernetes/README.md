@@ -1,7 +1,7 @@
 # Single-replica Kubernetes packaging
 
-Portable packaging (`deploy/kustomization.yaml` and Helm chart at `deploy/helm/kurogate/`),
-validated offline. One KuroGate replica (`Recreate`, so two pods never share the artifacts
+Portable packaging (`deploy/kustomization.yaml` and Helm chart at `deploy/helm/kurokeep/`),
+validated offline. One Kurokeep replica (`Recreate`, so two pods never share the artifacts
 volume), one PostgreSQL StatefulSet, private by NetworkPolicy. TLS and hostnames belong to the
 cluster's ingress, which must forward `Host` and set `X-Forwarded-For`; set `trusted_proxies`
 in the ConfigMap to the ingress pod CIDR.
@@ -21,8 +21,9 @@ Before applying:
    the first operator. Set the image digest in `deploy/kustomization.yaml` (`images[0].digest`).
 3. SQL and vector resources: Kubernetes stores each secret key as a symlink, and resource
    `database_url` files are opened without following symlinks. Add an `env` entry to
-   `middleware.yaml` named `MW_<NAME>`, set from `middleware-secrets` with `secretKeyRef`, and
-   point the resource at `env:MW_<NAME>`, not at `file:/run/secrets/sql_reader_url`.
+   `middleware.yaml` named `KUROKEEP_<NAME>`, set from `middleware-secrets` with `secretKeyRef`, and
+   point the resource at `env:KUROKEEP_<NAME>`, not at `file:/run/secrets/sql_reader_url` (`MW_<NAME>`
+   remains accepted as a legacy alias).
 4. `kubectl apply -k deploy`
 
 The kustomization sits in `deploy/` so its ConfigMap generator reads the same

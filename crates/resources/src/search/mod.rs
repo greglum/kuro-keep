@@ -193,7 +193,7 @@ pub(crate) async fn run_mcp_query(
     match search(state, ask, &headers, req).await {
         Ok(Ok(found)) => Ok(found_view(found)),
         Ok(Err(_duplicate)) => Err(ApiError::new(Code::Conflict)),
-        Err(e) => Err(requests::refused(&state.kernel.db, ask, e).await),
+        Err(e) => Err(requests::refused(&state.kernel.db, &state.metrics, ask, e).await),
     }
 }
 
@@ -261,7 +261,9 @@ async fn respond(
         Ok(Ok(found)) => Json(view(found)).into_response(),
         Ok(Err(duplicate)) => duplicate,
         // An admitted row was closed by `search`; a refusal before admission is recorded here.
-        Err(e) => requests::refused(&state.kernel.db, ask, e).await.into_response(),
+        Err(e) => requests::refused(&state.kernel.db, &state.metrics, ask, e)
+            .await
+            .into_response(),
     }
 }
 
@@ -345,7 +347,20 @@ async fn search(
     // reservation, the embedding or the ranking runs, and otherwise once with the result below.
     // Managed search hands it to its owner task.
     let mut row = requests::OpenRow::new(state, ask.ctx.id);
+    let start_ns = crate::telemetry::Telemetry::now_unix_nano();
+    let search_trace = ask.ctx.trace.child();
+    let inner_ctx = kernel::context::RequestCtx {
+        trace: search_trace.clone(),
+        ..ask.ctx.clone()
+    };
+    let inner_ask = Ask {
+        ctx: &inner_ctx,
+        ..*ask
+    };
+    let corpus_name = b.corpus.clone();
+    let mut telemetry_owned = false;
     let result: ApiResult<Result<Found, Response>> = async {
+        let ask = &inner_ask;
         let rev = admitted.snapshot.resource_revision;
         let (target, meta, declared) = match (vcfg.pgvector(), store_wire) {
             (Some((_, schema)), None) => {
@@ -449,6 +464,13 @@ async fn search(
                 let price = vcfg
                     .micros_per_query
                     .ok_or_else(|| ApiError::internal("managed search resource has no price"))?;
+                let otel = crate::telemetry::record::SearchSpanCtx::new(
+                    ask,
+                    &search_trace,
+                    view::adapter(wire.protocol),
+                    &corpus_name,
+                    start_ns,
+                );
                 let ready = managed::Ready {
                     key,
                     queue,
@@ -459,10 +481,11 @@ async fn search(
                     terms,
                     input_hash,
                     restricted,
+                    otel,
                     wire,
                     corpus,
                 };
-                managed::run(state, ask, ready, &mut row).await
+                managed::run(state, ask, ready, &mut row, &mut telemetry_owned).await
             }
             (target, Some(meta)) => {
                 let ready = vector_tier::Ready {
@@ -483,6 +506,26 @@ async fn search(
         }
     }
     .await;
+    if !telemetry_owned {
+        let (provider, hits, err) = match &result {
+            Ok(Ok(f)) => (f.adapter, Some(f.hits.len()), None),
+            Ok(Err(_)) => ("duplicate", None, None),
+            Err(e) => ("unknown", None, Some(e.code.as_str())),
+        };
+        state.telemetry.record_search(
+            &search_trace,
+            ask.op.as_str(),
+            provider,
+            ask.app,
+            ask.resource,
+            &corpus_name,
+            ask.ctx.id,
+            start_ns,
+            hits,
+            None,
+            err,
+        );
+    }
     row.finish(match &result {
         Ok(Ok(_)) => "ok",
         Ok(Err(_)) => "duplicate",
