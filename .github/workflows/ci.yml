@@ -101,21 +101,29 @@ jobs:
           set -euo pipefail
           tmp_cfg=$(mktemp)
           tmp_ign=$(mktemp -d)
-          trap 'rm -rf "$tmp_cfg" "$tmp_ign"' EXIT
+          tmp_bare=$(mktemp -d)
+          trap 'rm -rf "$tmp_cfg" "$tmp_ign" "$tmp_bare"' EXIT
           printf '[extend]\nuseDefault = true\n' > "$tmp_cfg"
+
+          if [[ ! -d .git ]]; then
+            echo "Expected a .git directory from actions/checkout" >&2
+            exit 1
+          fi
+          cp -a .git "$tmp_bare/repo.git"
+          git --git-dir="$tmp_bare/repo.git" config core.bare true
 
           case "$EVENT_NAME" in
             pull_request)
-              git cat-file -e "${PR_BASE_SHA}^{commit}"
-              git cat-file -e "${PR_HEAD_SHA}^{commit}"
+              git --git-dir="$tmp_bare/repo.git" cat-file -e "${PR_BASE_SHA}^{commit}"
+              git --git-dir="$tmp_bare/repo.git" cat-file -e "${PR_HEAD_SHA}^{commit}"
               range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
               ;;
             push)
-              git cat-file -e "${PUSH_AFTER_SHA}^{commit}"
+              git --git-dir="$tmp_bare/repo.git" cat-file -e "${PUSH_AFTER_SHA}^{commit}"
               if [[ -z "$PUSH_BEFORE_SHA" || "$PUSH_BEFORE_SHA" == "0000000000000000000000000000000000000000" ]]; then
-                range="${PUSH_AFTER_SHA}^!"
+                range="${PUSH_AFTER_SHA}"
               else
-                git cat-file -e "${PUSH_BEFORE_SHA}^{commit}"
+                git --git-dir="$tmp_bare/repo.git" cat-file -e "${PUSH_BEFORE_SHA}^{commit}"
                 range="${PUSH_BEFORE_SHA}..${PUSH_AFTER_SHA}"
               fi
               ;;
@@ -126,10 +134,11 @@ jobs:
           esac
 
           gitleaks git --redact --no-banner \
+            --ignore-gitleaks-allow \
             --config "$tmp_cfg" \
             --gitleaks-ignore-path "$tmp_ign" \
-            --log-opts="$range" \
-            .
+            --log-opts="--diff-merges=first-parent ${range}" \
+            "$tmp_bare/repo.git"
       - run: bash scripts/check-docs.sh
       - run: find scripts deploy -type f -name '*.sh' -exec shellcheck -S warning {} +
       - run: bash deploy/host/tests/apply-release-probe.sh

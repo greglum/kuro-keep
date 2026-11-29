@@ -75,9 +75,84 @@ jobs:
             echo "schema=$schema"
           } >> "$GITHUB_OUTPUT"
 
+  dry-build-amd64:
+    name: Dry-run native build (linux/amd64)
+    needs: validate
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Generate OCI labels
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ needs.validate.outputs.primary_image }}
+
+      - name: Build native linux/amd64 image (dry-run)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            io.kurogate.schema=${{ needs.validate.outputs.schema }}
+            io.middleware.schema=${{ needs.validate.outputs.schema }}
+          build-args: |
+            OCI_REVISION=${{ github.sha }}
+            OCI_VERSION=${{ github.ref_name }}
+            OCI_SCHEMA=${{ needs.validate.outputs.schema }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=buildx-amd64
+
+  dry-build-arm64:
+    name: Dry-run native build (linux/arm64)
+    needs: validate
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Generate OCI labels
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ needs.validate.outputs.primary_image }}
+
+      - name: Build native linux/arm64 image (dry-run)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/arm64
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            io.kurogate.schema=${{ needs.validate.outputs.schema }}
+            io.middleware.schema=${{ needs.validate.outputs.schema }}
+          build-args: |
+            OCI_REVISION=${{ github.sha }}
+            OCI_VERSION=${{ github.ref_name }}
+            OCI_SCHEMA=${{ needs.validate.outputs.schema }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=buildx-arm64
+
   build-amd64:
     name: Native build (linux/amd64)
     needs: validate
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -91,7 +166,6 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -118,7 +192,7 @@ jobs:
             OCI_REVISION=${{ github.sha }}
             OCI_VERSION=${{ github.ref_name }}
             OCI_SCHEMA=${{ needs.validate.outputs.schema }}
-          outputs: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.validate.outputs.primary_image) || '' }}
+          outputs: ${{ format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.validate.outputs.primary_image) }}
           sbom: true
           provenance: mode=max
           cache-from: type=gha,scope=buildx-amd64
@@ -127,6 +201,7 @@ jobs:
   build-arm64:
     name: Native build (linux/arm64)
     needs: validate
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -140,7 +215,6 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -167,7 +241,7 @@ jobs:
             OCI_REVISION=${{ github.sha }}
             OCI_VERSION=${{ github.ref_name }}
             OCI_SCHEMA=${{ needs.validate.outputs.schema }}
-          outputs: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.validate.outputs.primary_image) || '' }}
+          outputs: ${{ format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.validate.outputs.primary_image) }}
           sbom: true
           provenance: mode=max
           cache-from: type=gha,scope=buildx-arm64
