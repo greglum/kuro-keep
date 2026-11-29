@@ -353,6 +353,28 @@ impl Config {
             secure_name.trim_start_matches("__Host-")
         }
     }
+
+    /// Refuse development-only bypass flags when `env` names a production runtime.
+    pub fn validate_runtime_env(&self, env: Option<&str>) -> Result<(), ConfigError> {
+        let is_prod = env.is_some_and(|raw| {
+            let normalized = raw.trim();
+            normalized.eq_ignore_ascii_case("prod") || normalized.eq_ignore_ascii_case("production")
+        });
+        if !is_prod {
+            return Ok(());
+        }
+        if self.dev_insecure_cookies {
+            return Err(ConfigError::Invalid(
+                "dev_insecure_cookies cannot be enabled in production runtime env".into(),
+            ));
+        }
+        if self.dev_fixture_providers {
+            return Err(ConfigError::Invalid(
+                "dev_fixture_providers cannot be enabled in production runtime env".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `scheme://host[:port]` with an optional trailing `/`, where the host equals `host` and the
@@ -373,4 +395,50 @@ fn is_bare_origin(public_url: &str, host: &str) -> bool {
 
 pub fn is_local_host(host: &str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host.ends_with(".localhost")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> Config {
+        toml::from_str(
+            r#"
+            listen = "127.0.0.1:8080"
+            database_url = "env:KUROGATE_DATABASE_URL"
+            artifacts_dir = "/tmp/artifacts"
+            staging_dir = "/tmp/staging"
+            console_dir = "/tmp/console"
+            [oidc]
+            issuer = "https://issuer.example.test"
+            client_id = "kurogate"
+            [[origins]]
+            host = "console.localhost"
+            kind = "management"
+            public_url = "https://console.localhost"
+            "#,
+        )
+        .expect("sample config")
+    }
+
+    #[test]
+    fn runtime_env_validation_blocks_dev_flags_in_production() {
+        let mut cfg = sample_config();
+        assert!(cfg.validate_runtime_env(Some("prod")).is_ok());
+        assert!(cfg.validate_runtime_env(Some("PRODUCTION")).is_ok());
+
+        cfg.dev_insecure_cookies = true;
+        for ok in [None, Some("dev"), Some("staging")] {
+            assert!(cfg.validate_runtime_env(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["prod", "  Production "] {
+            assert!(cfg.validate_runtime_env(Some(bad)).is_err(), "{bad}");
+        }
+
+        cfg.dev_insecure_cookies = false;
+        cfg.dev_fixture_providers = true;
+        assert!(cfg.validate_runtime_env(Some("dev")).is_ok());
+        assert!(cfg.validate_runtime_env(Some("PROD")).is_err());
+        assert!(cfg.validate_runtime_env(Some("production")).is_err());
+    }
 }

@@ -8,17 +8,19 @@ use std::{
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request, State},
-    http::{HeaderMap, request::Parts},
+    http::{HeaderMap, Method, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::{
     Kernel,
     config::{Config, OriginConfig, OriginKind},
     error::{ApiError, Code},
+    trace::TraceContext,
 };
 
 #[derive(Debug, Clone)]
@@ -76,7 +78,51 @@ pub struct Session {
     pub csrf_token: String,
 }
 
-/// Resolve the origin from `Host` and attach a request id. Unknown hosts stop here.
+/// Bounded, low-cardinality HTTP method label for spans and access logs.
+pub fn bounded_method(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::PATCH => "PATCH",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+/// Bounded, low-cardinality route surface label for spans and access logs.
+pub fn classify_surface(path: &str, kind: OriginKind) -> &'static str {
+    if path == "/healthz" {
+        "healthz"
+    } else if path == "/readyz" {
+        "readyz"
+    } else if path == "/v1" || path.starts_with("/v1/") {
+        "openai_gateway"
+    } else if path == "/mcp" {
+        "mcp"
+    } else if path.starts_with("/api/") {
+        "admin_api"
+    } else if path.starts_with("/auth/") || path.starts_with("/_mw/auth/") {
+        "auth"
+    } else if path.starts_with("/_mw/") {
+        "app_api"
+    } else if path.starts_with("/_r/") {
+        "release_asset"
+    } else if path.starts_with("/_preview/") {
+        "preview"
+    } else {
+        match kind {
+            OriginKind::Management => "console",
+            OriginKind::App => "app_release",
+            OriginKind::Preview => "preview",
+        }
+    }
+}
+
+/// Resolve the origin from `Host`, attach a request id and W3C `TraceContext`, and wrap the
+/// request inside an `http_request` tracing span. Unknown hosts exit before span creation.
 pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next: Next) -> Response {
     let id = Uuid::now_v7();
     let host = host_of(req.headers());
@@ -91,15 +137,54 @@ pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
     let client_ip = peer.map(|p| client_ip(&kernel.config, p, req.headers()));
+    let trace = TraceContext::from_headers(req.headers());
+    let origin_kind = origin.kind;
+    let app_id = origin.app.as_deref();
+    let bounded_method = bounded_method(req.method());
+    let surface = classify_surface(req.uri().path(), origin_kind);
+    let trace_id = trace.trace_id_hex();
+    let span_id = trace.span_id_hex();
+    let parent_span_id = trace.parent_span_id_hex();
+    let sampled = trace.sampled;
+    let outbound_traceparent = trace.traceparent();
+
+    let span = tracing::info_span!(
+        "http_request",
+        request_id = %id,
+        trace_id = %trace_id,
+        span_id = %span_id,
+        parent_span_id = parent_span_id.as_deref(),
+        sampled = sampled,
+        origin_kind = ?origin_kind,
+        app_id = app_id,
+        method = %bounded_method,
+        surface,
+        status = tracing::field::Empty,
+        latency_ms = tracing::field::Empty
+    );
+
     let ctx = RequestCtx {
         id,
         origin: Arc::new(origin.clone()),
         client_ip,
     };
     req.extensions_mut().insert(ctx);
-    let mut response = crate::error::REQUEST_ID.scope(id, next.run(req)).await;
+    req.extensions_mut().insert(trace.clone());
+
+    let started = std::time::Instant::now();
+    let mut response = crate::error::REQUEST_ID
+        .scope(id, crate::trace::TRACE_CONTEXT.scope(trace, next.run(req)))
+        .instrument(span.clone())
+        .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    span.record("status", response.status().as_u16());
+    span.record("latency_ms", latency_ms);
+
     if let Ok(v) = id.to_string().parse() {
         response.headers_mut().insert("x-mw-request-id", v);
+    }
+    if let Ok(v) = outbound_traceparent.parse() {
+        response.headers_mut().insert("traceparent", v);
     }
     response
 }

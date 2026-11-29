@@ -162,9 +162,18 @@ impl ApiError {
         Self::with_message(Code::ValidationFailed, message)
     }
 
-    /// Log the cause by request id and return a generic internal error.
+    /// Log the cause by request id and trace context and return a generic internal error.
     pub fn internal(cause: impl std::fmt::Display) -> Self {
-        tracing::error!(error = %cause, request_id = ?current_request_id(), "internal error");
+        let request_id = current_request_id().map(|id| id.to_string());
+        let trace_id = crate::trace::current_trace_id_hex();
+        let span_id = crate::trace::current_span_id_hex();
+        tracing::error!(
+            error = %cause,
+            request_id = request_id.as_deref(),
+            trace_id = trace_id.as_deref(),
+            span_id = span_id.as_deref(),
+            "internal error"
+        );
         Self::new(Code::Internal)
     }
 
@@ -203,7 +212,16 @@ impl From<sqlx::Error> for ApiError {
         match e {
             sqlx::Error::RowNotFound => Self::new(Code::NotFound),
             sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
-                tracing::warn!(error = %e, "database unavailable");
+                let request_id = current_request_id().map(|id| id.to_string());
+                let trace_id = crate::trace::current_trace_id_hex();
+                let span_id = crate::trace::current_span_id_hex();
+                tracing::warn!(
+                    error = %e,
+                    request_id = request_id.as_deref(),
+                    trace_id = trace_id.as_deref(),
+                    span_id = span_id.as_deref(),
+                    "database unavailable"
+                );
                 Self::new(Code::Unavailable)
             }
             other => Self::internal(other),
