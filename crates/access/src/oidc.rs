@@ -47,6 +47,8 @@ struct Cache {
     discovery: Option<(Discovery, Instant)>,
     /// Cached key set and the timestamp of the last successful fetch.
     jwks: Option<(JwkSet, Instant)>,
+    /// Recent unknown-`kid` refresh error while valid cached keys remain within TTL.
+    jwks_miss_failure: Option<(Instant, ApiError)>,
     /// Shared result channel so concurrent sign-ins coalesce on one inflight JWKS fetch.
     jwks_inflight: Option<Arc<JwksInflight>>,
 }
@@ -70,8 +72,18 @@ impl JwksRefreshGuard<'_> {
     fn finish(mut self, res: &Result<JwkSet, ApiError>, now: Instant) {
         if let Some(tx) = self.tx.take() {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(set) = res {
-                cache.jwks = Some((set.clone(), now));
+            match res {
+                Ok(set) => {
+                    cache.jwks = Some((set.clone(), now));
+                    cache.jwks_miss_failure = None;
+                }
+                Err(err) => {
+                    let has_fresh = cache
+                        .jwks
+                        .as_ref()
+                        .is_some_and(|(_, at)| now.saturating_duration_since(*at) < JWKS_TTL);
+                    cache.jwks_miss_failure = has_fresh.then(|| (now, err.clone()));
+                }
             }
             Self::clear_inflight(&mut cache, &tx);
             let _ = tx.send(Some(res.clone()));
@@ -373,6 +385,11 @@ impl Oidc {
                 {
                     // Valid fresh keys exist and were fetched recently; do not hammer the IdP for bogus kids.
                     return Err(sign_in_failed());
+                } else if cached_fresh.is_some()
+                    && let Some((failed_at, err)) = cache.jwks_miss_failure.as_ref()
+                    && now.saturating_duration_since(*failed_at) < JWKS_REFETCH_GAP
+                {
+                    return Err(err.clone());
                 } else {
                     let (tx, _) = watch::channel(None);
                     let tx = Arc::new(tx);
@@ -426,13 +443,20 @@ impl Oidc {
             .nonce
             .as_deref()
             .is_some_and(|n| crate::session::constant_time_eq(n.as_bytes(), nonce.as_bytes()));
-        let multi_aud = claims.aud.as_array().is_some_and(|a| a.len() > 1);
+        let (auds_ok, multi_aud) = match &claims.aud {
+            serde_json::Value::String(s) => (s == &self.client_id, false),
+            serde_json::Value::Array(items) => (
+                !items.is_empty() && items.iter().all(|v| v.as_str() == Some(self.client_id.as_str())),
+                items.len() > 1,
+            ),
+            _ => (false, false),
+        };
         let azp_ok = match claims.azp.as_deref() {
             Some(azp) => azp == self.client_id,
             None => !multi_aud,
         };
-        if !nonce_ok || claims.iat > now + CLOCK_LEEWAY || !azp_ok || claims.sub.is_empty() {
-            tracing::warn!("ID token nonce, iat, azp or sub check failed");
+        if !nonce_ok || claims.iat > now + CLOCK_LEEWAY || !auds_ok || !azp_ok || claims.sub.is_empty() {
+            tracing::warn!("ID token nonce, iat, aud, azp or sub check failed");
             return Err(sign_in_failed());
         }
         Ok(claims)

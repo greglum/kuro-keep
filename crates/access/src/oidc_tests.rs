@@ -316,8 +316,16 @@ async fn azp_must_match_client_id_when_present_even_for_single_aud() {
         .expect_err("single-element aud array wrong azp must fail");
     assert_eq!(err.code, Code::Unauthenticated);
 
-    // Multi aud still requires azp to be present and equal to client_id.
-    let multi_missing = sign_test_token(&enc, "k1", json!(["client", "other"]), None);
+    // Additional untrusted audience must be rejected even with matching azp; repeated client_id requires azp == client_id.
+    let untrusted_aud = sign_test_token(&enc, "k1", json!(["client", "other"]), Some("client"));
+    assert_eq!(
+        oidc.validate(&d, &untrusted_aud, "nonce-1")
+            .await
+            .expect_err("untrusted additional audience must fail")
+            .code,
+        Code::Unauthenticated
+    );
+    let multi_missing = sign_test_token(&enc, "k1", json!(["client", "client"]), None);
     assert_eq!(
         oidc.validate(&d, &multi_missing, "nonce-1")
             .await
@@ -325,7 +333,7 @@ async fn azp_must_match_client_id_when_present_even_for_single_aud() {
             .code,
         Code::Unauthenticated
     );
-    let multi_wrong = sign_test_token(&enc, "k1", json!(["client", "other"]), Some("other"));
+    let multi_wrong = sign_test_token(&enc, "k1", json!(["client", "client"]), Some("other"));
     assert_eq!(
         oidc.validate(&d, &multi_wrong, "nonce-1")
             .await
@@ -333,7 +341,7 @@ async fn azp_must_match_client_id_when_present_even_for_single_aud() {
             .code,
         Code::Unauthenticated
     );
-    let multi_ok = sign_test_token(&enc, "k1", json!(["client", "other"]), Some("client"));
+    let multi_ok = sign_test_token(&enc, "k1", json!(["client", "client"]), Some("client"));
     assert!(oidc.validate(&d, &multi_ok, "nonce-1").await.is_ok());
 }
 
@@ -447,7 +455,8 @@ async fn unknown_kid_throttles_after_success_but_retries_after_upstream_error() 
     assert_eq!(err.code, Code::Unauthenticated);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-    // After another 30s gap, a failed refetch returns UpstreamFailed without wiping k1 or locking out k2.
+    // After another 30s gap, a failed refetch returns UpstreamFailed without wiping k1,
+    // bounds unknown-kid upstream retries for JWKS_REFETCH_GAP, and recovers after the cooldown.
     let t_fail = t0 + JWKS_REFETCH_GAP * 2 + Duration::from_secs(10);
     let err = oidc
         .key_for_at(&d, Some("k2"), t_fail)
@@ -461,8 +470,15 @@ async fn unknown_kid_throttles_after_success_but_retries_after_upstream_error() 
         .expect("existing valid cache entry k1 remains usable");
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-    oidc.key_for_at(&d, Some("k2"), t_fail + Duration::from_secs(2))
+    let err_cached = oidc
+        .key_for_at(&d, Some("k2"), t_fail + Duration::from_secs(2))
         .await
-        .expect("rotated k2 succeeds immediately once upstream recovers");
+        .expect_err("cooldown preserves upstream error without hitting upstream");
+    assert_eq!(err_cached.code, Code::UpstreamFailed);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    oidc.key_for_at(&d, Some("k2"), t_fail + JWKS_REFETCH_GAP + Duration::from_secs(1))
+        .await
+        .expect("rotated k2 succeeds after cooldown once upstream recovers");
     assert_eq!(hits.load(Ordering::SeqCst), 4);
 }
