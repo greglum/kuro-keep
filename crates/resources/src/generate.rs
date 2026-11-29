@@ -219,16 +219,7 @@ pub async fn handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ask = Ask {
-        ctx: &ctx,
-        app: &app.app_id,
-        principal: app.session.principal.id,
-        resource: &resource,
-        op: Operation::ModelGenerate,
-        api_key_id: None,
-        key_monthly_budget_micros: None,
-        key_tpm_limit: None,
-    };
+    let ask = Ask::for_app_session(&ctx, &app, &resource, Operation::ModelGenerate);
     let req = match admit(&state, &ask, &headers, &body).await {
         Ok(AdmitOutcome::Ready(r)) => r,
         Ok(AdmitOutcome::Duplicate(dup)) => return dup,
