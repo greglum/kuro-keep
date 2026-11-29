@@ -75,6 +75,20 @@ pub(crate) fn lock_staging(dir: &FsPath, wait: bool) -> std::io::Result<Option<s
     }
 }
 
+/// Transition an unclaimed staged upload to `validated`. Returns `true` only when the row is
+/// still `(state = 'staged', reason IS NULL)`, so a delayed validation cannot validate a row
+/// claimed for restart cleanup.
+pub async fn mark_validated(db: &sqlx::PgPool, upload_id: Uuid) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE releases SET state = 'validated', validated_at = now() \
+         WHERE upload_id = $1 AND state = 'staged' AND reason IS NULL",
+    )
+    .bind(upload_id)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
 async fn stage(
     k: &Kernel,
     app: &str,
@@ -166,16 +180,9 @@ async fn stage(
         .await?;
         return Err(staging_failed(e));
     }
-    let validated = sqlx::query(
-        "UPDATE releases SET state = 'validated', validated_at = now() \
-         WHERE upload_id = $1 AND state = 'staged' AND reason IS NULL",
-    )
-    .bind(upload_id)
-    .execute(&k.db)
-    .await;
-    match validated {
-        Ok(done) if done.rows_affected() == 1 => Ok((release, digest, extracted)),
-        Ok(_) => {
+    match mark_validated(&k.db, upload_id).await {
+        Ok(true) => Ok((release, digest, extracted)),
+        Ok(false) => {
             // Startup reconciliation owns cleanup while `(state='staged', reason IS NOT NULL)`, or
             // already deleted the directory and released `(app, release)` to a newer upload once
             // `rejected`. Never delete `&target` here after losing the claim.

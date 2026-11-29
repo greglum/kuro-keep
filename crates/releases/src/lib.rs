@@ -40,6 +40,8 @@ use kernel::{
 
 pub use app_origin::is_platform;
 use egress::Egress;
+#[doc(hidden)]
+pub use stage::mark_validated;
 
 pub(crate) struct Shared {
     pub kernel: Kernel,

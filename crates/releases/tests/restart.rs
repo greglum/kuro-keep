@@ -85,19 +85,16 @@ async fn interrupted_cleanup_blocks_delayed_validation_and_retries_on_restart() 
 
     // Delayed validation from either interrupted upload must not transition to `validated`.
     for upload_id in [claimed_with_files, claimed_without_files] {
-        let done = sqlx::query(
-            "UPDATE releases SET state = 'validated', validated_at = now() \
-             WHERE upload_id = $1 AND state = 'staged' AND reason IS NULL",
-        )
-        .bind(upload_id)
-        .execute(&e.kernel.db)
-        .await
-        .expect("execute conditional validation");
-        assert_eq!(
-            done.rows_affected(),
-            0,
-            "claimed row must block delayed validation"
-        );
+        let validated = releases::mark_validated(&e.kernel.db, upload_id)
+            .await
+            .expect("execute production validation");
+        assert!(!validated, "claimed row must block delayed production validation");
+        let state: String = sqlx::query_scalar("SELECT state FROM releases WHERE upload_id = $1")
+            .bind(upload_id)
+            .fetch_one(&e.kernel.db)
+            .await
+            .expect("read claimed row state");
+        assert_eq!(state, "staged");
     }
 
     // While still in `(state='staged', reason=INTERRUPTED_REASON)`, `releases_app_release` blocks
