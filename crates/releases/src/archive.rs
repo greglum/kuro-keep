@@ -163,6 +163,11 @@ fn fold_case_key(path: &str) -> String {
     }
     let mut out = String::with_capacity(path.len());
     for ch in path.chars() {
+        // Latin small dotless i stays distinct from ASCII 'I'/'i' under Unicode default case folding.
+        if ch == '\u{0131}' {
+            out.push('\u{0131}');
+            continue;
+        }
         for u1 in ch.to_uppercase() {
             for l1 in u1.to_lowercase() {
                 for u2 in l1.to_uppercase() {

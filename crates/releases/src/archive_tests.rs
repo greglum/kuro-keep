@@ -221,8 +221,36 @@ fn rejects_unicode_case_collisions() {
         &[Entry::File("ß/index.html", b"a"), Entry::Dir("SS")],
         "only by case",
     );
+    assert_rejected(&[Entry::File("ẞ/a.js", b"a"), Entry::Dir("ss")], "only by case");
+    assert_rejected(
+        &[Entry::File("\u{212a}.txt", b"a"), Entry::File("k.txt", b"b")],
+        "only by case",
+    );
     assert_rejected(
         &[Entry::File("straße.txt", b"a"), Entry::File("STRASSE.txt", b"b")],
         "only by case",
     );
+}
+
+#[test]
+fn allows_unicode_distinct_dotless_i_and_ascii_i() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let archive = dir.path().join("distinct.tar");
+    let dest = dir.path().join("dest");
+    std::fs::create_dir(&dest).expect("create dest");
+    let manifest = manifest_bytes(&[("ı.txt", b"dotless"), ("i.txt", b"ascii")]);
+    write_tar(
+        &archive,
+        &[
+            Entry::File("manifest.json", &manifest),
+            Entry::File("ı.txt", b"dotless"),
+            Entry::File("i.txt", b"ascii"),
+        ],
+    );
+    let extracted = match extract(&archive, &dest, "app", &limits()) {
+        Ok(ok) => ok,
+        Err(ExtractError::Rejected(reason)) => panic!("unexpected rejection: {reason}"),
+        Err(ExtractError::Write(e)) => panic!("unexpected write error: {e}"),
+    };
+    assert_eq!(extracted.files.len(), 2);
 }

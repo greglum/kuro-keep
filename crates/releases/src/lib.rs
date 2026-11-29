@@ -166,15 +166,19 @@ async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
         removed.map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
     }
     // A crash between moving a staged tree into artifacts/ and marking it validated leaves that
-    // directory behind, and it would block every later upload of the same release id. A staged
-    // row's directory belongs to it alone (the unique index allows one non-rejected row per id).
-    let staged: Vec<(String, String)> = sqlx::query_as(
-        "SELECT app_id, release_id FROM releases WHERE state = 'staged' AND release_id IS NOT NULL",
+    // directory behind, and it would block every later upload of the same release id. Claim every
+    // remaining `staged` row atomically first (`WHERE state = 'staged'`) so only rows actually
+    // transitioned to `rejected` here can have their directory deleted, never a row whose delayed
+    // `staged -> validated` update committed concurrently.
+    let rejected: Vec<(String, Option<String>)> = sqlx::query_as(
+        "UPDATE releases SET state = 'rejected', reason = 'upload interrupted by a restart' \
+         WHERE state = 'staged' RETURNING app_id, release_id",
     )
     .fetch_all(&kernel.db)
     .await
-    .map_err(|e| format!("cannot list interrupted uploads: {e}"))?;
-    for (app, release) in staged {
+    .map_err(|e| format!("cannot close interrupted uploads: {e}"))?;
+    for (app, release) in rejected {
+        let Some(release) = release else { continue };
         let target = db::release_dir(kernel, &app, &release);
         match tokio::fs::remove_dir_all(&target).await {
             Ok(()) => tracing::warn!(
@@ -186,10 +190,6 @@ async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
             Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
         }
     }
-    sqlx::query("UPDATE releases SET state = 'rejected', reason = 'upload interrupted by a restart' WHERE state = 'staged'")
-        .execute(&kernel.db)
-        .await
-        .map_err(|e| format!("cannot close interrupted uploads: {e}"))?;
     Ok(())
 }
 

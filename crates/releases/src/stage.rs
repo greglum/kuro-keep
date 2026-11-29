@@ -163,44 +163,63 @@ async fn stage(
             .await?;
         return Err(staging_failed(e));
     }
-    let validated =
-        sqlx::query("UPDATE releases SET state = 'validated', validated_at = now() WHERE upload_id = $1")
-            .bind(upload_id)
-            .execute(&k.db)
-            .await;
-    if let Err(e) = validated {
-        // An error does not prove the update did not commit (the reply can be lost after the
-        // commit), so look again. Validated: keep the files. Rejected: remove them. Still staged
-        // or unreadable: preserve the files in case the update transaction still commits
-        // concurrently; startup reconciliation cleans up any row that remains staged.
-        let state: Result<String, _> = sqlx::query_scalar("SELECT state FROM releases WHERE upload_id = $1")
-            .bind(upload_id)
-            .fetch_one(&k.db)
-            .await;
-        match state.as_deref() {
-            Ok("validated") => {
-                tracing::warn!(error = %e, app, release, "release validated although its update reported an error");
-                return Ok((release, digest, extracted));
-            }
-            Ok("rejected") => {
-                if let Err(rm) = tokio::fs::remove_dir_all(&target).await {
-                    tracing::error!(error = %rm, app, release, "cannot remove a rejected release directory");
+    let validated = sqlx::query(
+        "UPDATE releases SET state = 'validated', validated_at = now() WHERE upload_id = $1 AND state = 'staged'",
+    )
+    .bind(upload_id)
+    .execute(&k.db)
+    .await;
+    match validated {
+        Ok(done) if done.rows_affected() == 1 => Ok((release, digest, extracted)),
+        Ok(_) => {
+            match tokio::fs::remove_dir_all(&target).await {
+                Ok(()) => {}
+                Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
+                Err(rm) => {
+                    tracing::error!(error = %rm, app, release, "cannot remove unvalidated release directory");
                 }
             }
-            Ok(other) => {
-                tracing::warn!(
-                    error = %e,
-                    state = other,
-                    app,
-                    release,
-                    "release update outcome uncertain; keeping placed files for reconciliation"
-                );
-            }
-            Err(re) => {
-                tracing::error!(error = %re, app, release, "cannot read the state of an unvalidated release")
-            }
+            Err(Failure::Internal(ApiError::internal(
+                "release upload was interrupted before validation",
+            )))
         }
-        return Err(e.into());
+        Err(e) => {
+            // An error does not prove the update did not commit (the reply can be lost after the
+            // commit), so look again. Validated: keep the files. Rejected: remove them (a restart
+            // or cancellation already closed the row). Still staged or unreadable: preserve the
+            // files because only a transition to `rejected` claims deletion; startup reconciles
+            // rows left `staged`.
+            let state: Result<String, _> =
+                sqlx::query_scalar("SELECT state FROM releases WHERE upload_id = $1")
+                    .bind(upload_id)
+                    .fetch_one(&k.db)
+                    .await;
+            match state.as_deref() {
+                Ok("validated") => {
+                    tracing::warn!(error = %e, app, release, "release validated although its update reported an error");
+                    return Ok((release, digest, extracted));
+                }
+                Ok("rejected") => match tokio::fs::remove_dir_all(&target).await {
+                    Ok(()) => {}
+                    Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(rm) => {
+                        tracing::error!(error = %rm, app, release, "cannot remove a rejected release directory");
+                    }
+                },
+                Ok(other) => {
+                    tracing::warn!(
+                        error = %e,
+                        state = other,
+                        app,
+                        release,
+                        "release update outcome uncertain; keeping placed files for reconciliation"
+                    );
+                }
+                Err(re) => {
+                    tracing::error!(error = %re, app, release, "cannot read the state of an unvalidated release")
+                }
+            }
+            Err(e.into())
+        }
     }
-    Ok((release, digest, extracted))
 }
