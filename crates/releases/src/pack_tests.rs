@@ -215,3 +215,61 @@ fn write_archive_rejects_swapped_subdir_symlink_and_removes_out() {
     assert!(err.contains("sub/app.js"), "{err}");
     assert!(!out.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn pack_preserves_private_mode_on_replace_and_restricts_new_archive() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let build = tmp.path().join("build");
+    write_fixture_build(&build);
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, "{}").expect("write spec");
+
+    let fresh_out = tmp.path().join("fresh.tar.gz");
+    pack(&build, "demo", "v1", &spec, &fresh_out).expect("fresh pack");
+    let fresh_mode = fs::metadata(&fresh_out).expect("fresh meta").permissions().mode() & 0o777;
+    assert_eq!(fresh_mode, 0o600);
+
+    let private_out = tmp.path().join("private.tar.gz");
+    fs::write(&private_out, b"old-private").expect("write private dest");
+    fs::set_permissions(&private_out, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let summary = pack(&build, "demo", "v1", &spec, &private_out).expect("replace private");
+    let private_mode = fs::metadata(&private_out)
+        .expect("private meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(private_mode, 0o600);
+    assert_eq!(
+        summary.archive_sha256,
+        digest_file(&private_out).expect("digest private").sha256
+    );
+
+    let group_out = tmp.path().join("group.tar.gz");
+    fs::write(&group_out, b"old-group").expect("write group dest");
+    fs::set_permissions(&group_out, fs::Permissions::from_mode(0o640)).expect("chmod 0640");
+    pack(&build, "demo", "v1", &spec, &group_out).expect("replace 0640");
+    let group_mode = fs::metadata(&group_out).expect("group meta").permissions().mode() & 0o777;
+    assert_eq!(group_mode, 0o640);
+}
+
+#[test]
+fn pack_supports_255_byte_output_basename() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let build = tmp.path().join("build");
+    write_fixture_build(&build);
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, "{}").expect("write spec");
+
+    let long_name = format!("{}.tar.gz", "a".repeat(248));
+    assert_eq!(long_name.len(), 255);
+    let out = tmp.path().join(&long_name);
+    let summary = pack(&build, "demo", "v1", &spec, &out).expect("pack 255-byte name");
+    assert!(out.exists());
+    assert_eq!(
+        summary.archive_sha256,
+        digest_file(&out).expect("digest long name").sha256
+    );
+}

@@ -355,15 +355,18 @@ fn create_temp_archive(out: &Path) -> Result<(PathBuf, File), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let base = out.file_name().and_then(|n| n.to_str()).unwrap_or("archive");
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        opts.mode(0o600);
+    }
     for _ in 0..8 {
         let nonce = hex::encode(rand::random::<[u8; 8]>());
-        let candidate = parent.join(format!(".{base}.tmp-{nonce}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let candidate = parent.join(format!(".kurogate-pack-{nonce}.tmp"));
+        match opts.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -378,6 +381,26 @@ fn create_temp_archive(out: &Path) -> Result<(PathBuf, File), String> {
         "cannot allocate temporary archive alongside {}",
         out.display()
     ))
+}
+
+#[cfg(unix)]
+fn apply_dest_permissions(file: &File, out: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    match fs::symlink_metadata(out) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let mode = meta.permissions().mode() & 0o666;
+            file.set_permissions(fs::Permissions::from_mode(mode))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_dest_permissions(_file: &File, _out: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn write_archive_inner(
@@ -433,6 +456,7 @@ fn write_archive_inner(
     hw.flush().map_err(io)?;
     let (bw, digest) = hw.finish();
     let file = bw.into_inner().map_err(|e| io(e.into_error()))?;
+    apply_dest_permissions(&file, out).map_err(io)?;
     file.sync_all().map_err(io)?;
     Ok(digest)
 }
