@@ -2,7 +2,7 @@
 //! `POST /v1/messages`.
 
 use axum::http::HeaderMap;
-use kernel::{ApiError, ApiResult, id::is_valid_id};
+use kernel::{ApiError, ApiResult};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -21,7 +21,7 @@ use crate::{
         },
     },
     openai_gateway::{
-        parse::{KurokeepExt, resolve_prompt},
+        parse::{KurokeepExt, resolve_model, resolve_prompt},
         tools::ToolPairingValidator,
     },
     state::State,
@@ -363,14 +363,7 @@ pub(super) async fn parse_and_prepare(
         None => (None, None, None, None),
     };
 
-    let model = raw
-        .model
-        .filter(|m| !m.trim().is_empty())
-        .or(default_model)
-        .ok_or_else(|| ApiError::validation("model is required.").field("model"))?;
-    if !is_valid_id(&model) {
-        return Err(ApiError::validation("Invalid model resource id.").field("model"));
-    }
+    let model = resolve_model(raw.model, default_model)?;
 
     let limits = &state.kernel.config.limits;
     let max_tokens = raw
