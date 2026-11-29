@@ -83,6 +83,34 @@ fn other_site_subresource(req: &HeaderMap) -> bool {
     matches!(header("sec-fetch-site"), "same-site" | "cross-site") && header("sec-fetch-mode") != "navigate"
 }
 
+fn encode_return_to_str(raw: &str) -> String {
+    let candidate = if raw.starts_with("//") {
+        std::borrow::Cow::Owned(format!("/{}", raw.trim_start_matches('/')))
+    } else if raw.starts_with('/') {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        return "%2F".to_owned();
+    };
+    let safe = !candidate.contains('\\')
+        && candidate.len() <= 2048
+        && candidate.bytes().all(|b| (0x21..0x7f).contains(&b));
+    if safe {
+        let encoded: String = url::form_urlencoded::byte_serialize(candidate.as_bytes()).collect();
+        if encoded.len() <= 2048 {
+            return encoded;
+        }
+    }
+    "%2F".to_owned()
+}
+
+fn login_redirect(uri: &axum::http::Uri) -> Response {
+    let raw = uri.path_and_query().map_or("/", |p| p.as_str());
+    let encoded = encode_return_to_str(raw);
+    let mut response = Redirect::to(&format!("/_mw/auth/login?return_to={encoded}")).into_response();
+    headers::set(&mut response, "cache-control", "no-store");
+    response
+}
+
 /// `Some(response)` when the request may not read this protected app's files.
 async fn protected_gate(
     st: &Shared,
@@ -97,9 +125,7 @@ async fn protected_gate(
     let session = session.filter(|s| s.kind == SessionKind::App && s.app_id.as_deref() == Some(app));
     let Some(session) = session else {
         if is_document(&parts.method, &parts.headers) {
-            let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-            let encoded: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
-            return Some(Redirect::to(&format!("/_mw/auth/login?return_to={encoded}")).into_response());
+            return Some(login_redirect(&parts.uri));
         }
         return Some(ctx.err(Code::Unauthenticated).into_response());
     };
@@ -243,11 +269,66 @@ async fn finish(
 
 #[cfg(test)]
 mod tests {
-    use super::private_cache;
+    use super::{encode_return_to_str, login_redirect, private_cache};
 
     #[test]
     fn private_cache_replaces_a_manifest_public_directive() {
         assert_eq!(private_cache("Public,max-age=600"), "private, max-age=600");
         assert_eq!(private_cache("no-cache"), "private, no-cache");
+    }
+
+    #[test]
+    fn login_redirect_normalizes_leading_slashes_and_sets_no_store() {
+        let uri = axum::http::Uri::builder()
+            .path_and_query("//foo/bar?x=1")
+            .build()
+            .expect("valid test uri");
+        let resp = login_redirect(&uri);
+        assert_eq!(resp.status(), axum::http::StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/_mw/auth/login?return_to=%2Ffoo%2Fbar%3Fx%3D1")
+        );
+        assert_eq!(
+            resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let root_slashes = axum::http::Uri::builder()
+            .path_and_query("///")
+            .build()
+            .expect("valid test uri");
+        let root_resp = login_redirect(&root_slashes);
+        assert_eq!(
+            root_resp.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/_mw/auth/login?return_to=%2F")
+        );
+    }
+
+    #[test]
+    fn return_to_falls_back_to_root_when_unsafe_or_over_limit() {
+        let exact_max = format!("/{}", "a".repeat(2045));
+        let exact_uri = axum::http::Uri::builder()
+            .path_and_query(exact_max.as_str())
+            .build()
+            .expect("valid exact uri");
+        let exact_encoded = encode_return_to_str(exact_uri.path_and_query().map_or("/", |p| p.as_str()));
+        assert_eq!(exact_encoded.len(), 2048);
+
+        let too_long = format!("/{}", "a".repeat(2046));
+        let long_uri = axum::http::Uri::builder()
+            .path_and_query(too_long.as_str())
+            .build()
+            .expect("valid long uri");
+        let long_resp = login_redirect(&long_uri);
+        assert_eq!(
+            long_resp.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/_mw/auth/login?return_to=%2F")
+        );
+
+        assert_eq!(encode_return_to_str("/\\evil"), "%2F");
+        assert_eq!(encode_return_to_str("/with space"), "%2F");
+        assert_eq!(encode_return_to_str("/bad\x7f"), "%2F");
+        assert_eq!(encode_return_to_str("relative"), "%2F");
     }
 }
