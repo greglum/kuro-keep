@@ -129,7 +129,8 @@ pub async fn backup(kernel: &Kernel, out_dir: &Path) -> Result<PathBuf, String> 
             tar.append_dir_all(format!("{app}/{release}"), artifacts_dir.join(app).join(release))
                 .map_err(io)?;
         }
-        tar.into_inner().map_err(io)?;
+        let file = finish_tar(tar).map_err(io)?;
+        file.sync_all().map_err(io)?;
         let mut parts = BTreeMap::new();
         for name in [DUMP, ARTIFACTS] {
             parts.insert(name.to_owned(), digest_file(&out.join(name)).map_err(io)?);
@@ -153,6 +154,14 @@ pub async fn backup(kernel: &Kernel, out_dir: &Path) -> Result<PathBuf, String> 
     Ok(path)
 }
 
+/// Finish a tar archive and flush its `BufWriter` so write or flush errors are returned instead
+/// of silently ignored on drop.
+fn finish_tar<W: std::io::Write>(tar: tar::Builder<BufWriter<W>>) -> std::io::Result<W> {
+    let mut writer = tar.into_inner()?;
+    writer.flush()?;
+    writer.into_inner().map_err(std::io::IntoInnerError::into_error)
+}
+
 /// Recompute every part's digest and size against the recovery manifest.
 pub fn verify_backup(dir: &Path) -> Result<RecoveryManifest, String> {
     let text = std::fs::read(dir.join(MANIFEST)).map_err(|e| format!("cannot read {MANIFEST}: {e}"))?;
@@ -171,4 +180,40 @@ pub fn verify_backup(dir: &Path) -> Result<RecoveryManifest, String> {
         }
     }
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, BufWriter, Write};
+
+    use super::finish_tar;
+
+    #[derive(Debug)]
+    struct FailingFlushWriter;
+
+    impl Write for FailingFlushWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("enospc"))
+        }
+    }
+
+    #[test]
+    fn finish_tar_returns_flush_error() {
+        let mut tar = tar::Builder::new(BufWriter::new(FailingFlushWriter));
+        let mut header = tar::Header::new_gnu();
+        let data = b"hello";
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "a.txt", &data[..])
+            .expect("append tar entry");
+
+        let err = finish_tar(tar).expect_err("flush error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(err.to_string(), "enospc");
+    }
 }

@@ -22,6 +22,10 @@ const MAX_RULES: usize = 2_000;
 /// Most entries in `cache` and in `cross_origin_resource`. Both are scanned per request.
 const MAX_SMALL_LIST: usize = 256;
 const MAX_HEADER_VALUE: usize = 256;
+/// Longest route `from` pattern or redirect `to` target, in bytes.
+const MAX_ROUTE_PATTERN: usize = 512;
+/// Most `<param>` placeholder occurrences in a single redirect or rewrite target.
+const MAX_TARGET_PARAMS: usize = 16;
 
 /// A list that stops deserializing at its cap, so an oversized list is refused before it is
 /// built rather than counted after.
@@ -204,7 +208,11 @@ fn printable_ascii(s: &str) -> bool {
 
 /// Parameter names declared in a `from` pattern, or an error.
 fn pattern_params(from: &str) -> Result<Vec<&str>, String> {
-    if !from.starts_with('/') || from.starts_with("//") || !printable_ascii(from) || from.len() > 512 {
+    if !from.starts_with('/')
+        || from.starts_with("//")
+        || !printable_ascii(from)
+        || from.len() > MAX_ROUTE_PATTERN
+    {
         return Err(format!("route pattern {from:?} must be an absolute path"));
     }
     let mut names = Vec::new();
@@ -221,16 +229,22 @@ fn pattern_params(from: &str) -> Result<Vec<&str>, String> {
     Ok(names)
 }
 
-/// Parameters a target uses; each must be declared by the pattern.
+/// Parameters a target uses; each must be declared by the pattern, and total placeholder
+/// occurrences are bounded to prevent multi-megabyte template expansion.
 fn target_params_ok(to: &str, declared: &[&str]) -> bool {
     let mut rest = to;
+    let mut count = 0usize;
     while let Some(start) = rest.find('<') {
+        if count >= MAX_TARGET_PARAMS {
+            return false;
+        }
         let Some(end) = rest[start..].find('>') else {
             return false;
         };
         if !declared.contains(&&rest[start + 1..start + end]) {
             return false;
         }
+        count += 1;
         rest = &rest[start + end + 1..];
     }
     !rest.contains('>')
@@ -288,6 +302,7 @@ impl Manifest {
             let declared = pattern_params(&rd.from)?;
             let to_ok = rd.to.starts_with('/')
                 && !rd.to.starts_with("//")
+                && rd.to.len() <= MAX_ROUTE_PATTERN
                 && printable_ascii(&rd.to)
                 && !rd.to.contains(['#', '\\'])
                 && target_params_ok(&rd.to, &declared);
@@ -352,5 +367,117 @@ impl Manifest {
             .iter()
             .find(|c| key.starts_with(&c.prefix))
             .map(|c| c.cache_control.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_manifest(redirects: Vec<Redirect>, rewrites: Vec<Rewrite>) -> Manifest {
+        let entry = FileEntry {
+            sha256: "a".repeat(64),
+            size: 1,
+        };
+        Manifest {
+            schema: 1,
+            app: "app".to_owned(),
+            release: "r1".to_owned(),
+            base: "/_r/r1/".to_owned(),
+            entry: "index.html".to_owned(),
+            files: BTreeMap::from([("index.html".to_owned(), entry)]),
+            routing: Routing {
+                redirects,
+                rewrites,
+                trailing_slash: TrailingSlash::Preserve,
+                spa_fallback: None,
+            },
+            stable_paths: Vec::new(),
+            cache: Vec::new(),
+            cross_origin_resource: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn redirect_target_enforces_max_route_pattern_length() {
+        let exact = format!("/{}", "a".repeat(MAX_ROUTE_PATTERN - 1));
+        assert_eq!(exact.len(), MAX_ROUTE_PATTERN);
+        let ok = base_manifest(
+            vec![Redirect {
+                from: "/old".to_owned(),
+                to: exact,
+                status: 301,
+            }],
+            Vec::new(),
+        );
+        ok.validate("app", 512)
+            .expect("redirect target at exact MAX_ROUTE_PATTERN should pass");
+
+        let too_long = format!("/{}", "a".repeat(MAX_ROUTE_PATTERN));
+        assert_eq!(too_long.len(), MAX_ROUTE_PATTERN + 1);
+        let bad = base_manifest(
+            vec![Redirect {
+                from: "/old".to_owned(),
+                to: too_long,
+                status: 301,
+            }],
+            Vec::new(),
+        );
+        let err = bad
+            .validate("app", 512)
+            .expect_err("redirect target over MAX_ROUTE_PATTERN must fail");
+        assert!(err.contains("same-origin path"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn redirect_and_rewrite_targets_cap_placeholder_repetitions() {
+        let reuse_with_query = base_manifest(
+            vec![Redirect {
+                from: "/items/<id>".to_owned(),
+                to: "/v2/<id>?ref=<id>".to_owned(),
+                status: 302,
+            }],
+            Vec::new(),
+        );
+        reuse_with_query
+            .validate("app", 512)
+            .expect("redirect reusing <id> twice with query string should pass");
+
+        let at_cap = base_manifest(
+            vec![Redirect {
+                from: "/items/<id>".to_owned(),
+                to: "/<id>".repeat(MAX_TARGET_PARAMS),
+                status: 301,
+            }],
+            Vec::new(),
+        );
+        at_cap
+            .validate("app", 512)
+            .expect("redirect with MAX_TARGET_PARAMS placeholders should pass");
+
+        let over_cap = base_manifest(
+            vec![Redirect {
+                from: "/items/<id>".to_owned(),
+                to: "/<id>".repeat(MAX_TARGET_PARAMS + 1),
+                status: 301,
+            }],
+            Vec::new(),
+        );
+        let err = over_cap
+            .validate("app", 512)
+            .expect_err("redirect with 17 placeholders must fail");
+        assert!(err.contains("same-origin path"), "unexpected error: {err}");
+
+        let rewrite_over_cap = base_manifest(
+            Vec::new(),
+            vec![Rewrite {
+                from: "/items/<id>".to_owned(),
+                to: format!("{}.html", "/<id>".repeat(MAX_TARGET_PARAMS + 1))[1..].to_owned(),
+            }],
+        );
+        let err = rewrite_over_cap
+            .validate("app", 512)
+            .expect_err("rewrite with 17 placeholders must fail");
+        assert!(err.contains("parameter"), "unexpected error: {err}");
     }
 }

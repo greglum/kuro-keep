@@ -142,6 +142,14 @@ pub async fn activate(
     ))
 }
 
+fn audit_release_id(release: &str) -> String {
+    if crate::manifest::valid_release_id(release) {
+        release.to_owned()
+    } else {
+        release.chars().filter(|c| !c.is_control()).take(64).collect()
+    }
+}
+
 /// Compare-and-set activation, shared by the route and the `release-activate` CLI. The caller
 /// has already authorized `actor`. Returns the new `release_version`.
 pub(crate) async fn activate_release(
@@ -160,13 +168,17 @@ pub(crate) async fn activate_release(
     let Some((previous, version)) = head else {
         return Err(ApiError::new(Code::NotFound));
     };
-    let state: Option<String> = sqlx::query_scalar(
-        "SELECT state FROM releases WHERE app_id = $1 AND release_id = $2 AND state <> 'rejected'",
-    )
-    .bind(app)
-    .bind(release)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let state: Option<String> = if crate::manifest::valid_release_id(release) {
+        sqlx::query_scalar(
+            "SELECT state FROM releases WHERE app_id = $1 AND release_id = $2 AND state <> 'rejected'",
+        )
+        .bind(app)
+        .bind(release)
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        None
+    };
     let refused = match state.as_deref() {
         None => Some(ApiError::new(Code::NotFound)),
         Some("validated") if version != expected_version => Some(ApiError::new(Code::Conflict)),
@@ -175,8 +187,11 @@ pub(crate) async fn activate_release(
     };
     if let Some(err) = refused {
         drop(tx);
-        let detail =
-            json!({"release": release, "expected_version": expected_version, "reason": err.code.as_str()});
+        let detail = json!({
+            "release": audit_release_id(release),
+            "expected_version": expected_version,
+            "reason": err.code.as_str(),
+        });
         audit::refused_by(&k.db, actor, "release.activate", ("app", app), detail).await;
         return Err(err);
     }
@@ -200,9 +215,9 @@ pub(crate) async fn activate_release(
     .bind(release)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     let detail = json!({"release": release, "previous": previous, "release_version": new_version});
-    audit::record(&k.db, actor.success("release.activate", ("app", app), detail)).await?;
+    audit::record(&mut *tx, actor.success("release.activate", ("app", app), detail)).await?;
+    tx.commit().await?;
     Ok(new_version)
 }
 
@@ -232,6 +247,9 @@ pub async fn retire(
     PathArgs((app, release)): PathArgs<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     authorize(&st, &ctx, &session, &app).await?;
+    if !crate::manifest::valid_release_id(&release) {
+        return Err(ctx.err(Code::NotFound));
+    }
     let actor = session.0.principal.id;
     let mut tx = st.kernel.db.begin().await?;
     let active: Option<Option<String>> =
@@ -270,9 +288,8 @@ pub async fn retire(
     if done.rows_affected() == 0 {
         return Err(ctx.err(Code::NotFound));
     }
-    tx.commit().await?;
     audit::record(
-        &st.kernel.db,
+        &mut *tx,
         Event::success(
             actor,
             ctx.id,
@@ -282,5 +299,23 @@ pub async fn retire(
         ),
     )
     .await?;
+    tx.commit().await?;
     Ok(Json(json!({"app": app, "release": release, "state": "retired"})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::audit_release_id;
+
+    #[test]
+    fn audit_release_id_keeps_valid_and_bounds_invalid() {
+        assert_eq!(audit_release_id("v1.2.3-rc_1"), "v1.2.3-rc_1");
+
+        let huge = "a".repeat(10_000);
+        let bounded = audit_release_id(&huge);
+        assert_eq!(bounded.len(), 64);
+        assert_eq!(bounded, "a".repeat(64));
+
+        assert_eq!(audit_release_id("v1\0\n\x1b"), "v1");
+    }
 }
