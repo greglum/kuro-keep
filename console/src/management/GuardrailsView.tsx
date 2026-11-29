@@ -197,14 +197,17 @@ export function GuardrailsView() {
                         </>
                       );
                       return (
-                        <InlineConfirm
-                          label={name}
-                          confirm={name}
-                          busy={clearState.status === 'pending'}
-                          onConfirm={() => void clearLock(l.id, document.activeElement)}
-                        >
-                          Clears only this lock. Other active locks for this caller on {l.app_id} still apply.
-                        </InlineConfirm>
+                        <span class="actions">
+                          <InlineConfirm
+                            label={name}
+                            confirm={name}
+                            busy={clearState.status === 'pending'}
+                            onConfirm={() => void clearLock(l.id, document.activeElement)}
+                          >
+                            Clears only this lock. Other active locks for this caller on {l.app_id} still apply.
+                          </InlineConfirm>
+                          <AuditHistoryLink kind="guardrail_lock" id={l.id} />
+                        </span>
                       );
                     },
                   },
