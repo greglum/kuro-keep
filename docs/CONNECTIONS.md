@@ -3,7 +3,7 @@
 Part of the middleware contract (`ARCHITECTURE.md`, "Resources and accounting"). Code:
 `crates/resources/src/connection/` (`secrets.rs` for credential scope), `admin_connections.rs`,
 `egress.rs`, `model/` (`openai.rs`, `anthropic.rs`, `gemini.rs`, `gemini_embed.rs`, `cohere.rs`,
-`sse.rs`, `auth.rs`); migrations `2001_connections.sql` and `2002_connection_protocols.sql` (2005 to 2007 redefine its
+`bedrock.rs`, `sse.rs`, `auth.rs`); migrations `2001_connections.sql` and `2002_connection_protocols.sql` (2005 to 2007 redefine its
 protocol check for search).
 
 Resources are grouped by capability (`model.generate`, `model.embed`, `model.decide`); the vendor or host is a
@@ -22,8 +22,8 @@ update records the changed field names and, when `base_url` changes, its old and
 
 | Route                                  | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET /api/v1/admin/connections`        | List (`limit`, `cursor`); secrets shown as `{ref, set}`                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `POST /api/v1/admin/connections`       | Create: `id`, `display_name`, `protocol`, `preset`, `base_url`, `region`, `api_version`, `auth`, `allow_private_network` (default false), `enabled`                                                                                                                                                                                                                                                                                                                      |
+| `GET /api/v1/admin/connections`        | List (`limit`, `cursor`) answering `{items, next_cursor}`; secrets shown as `{ref, set}`                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `POST /api/v1/admin/connections`       | Create (`201`): `id`, `display_name`, `protocol`, `preset`, `base_url`, `region`, `api_version`, `auth`, `allow_private_network` (default false), `enabled`                                                                                                                                                                                                                                                                                                                      |
 | `PATCH /api/v1/admin/connections/{id}` | Change `display_name`, `base_url`, `region`, `api_version`, `auth`, `allow_private_network`, `enabled`; omitted fields keep their values and an explicit `null` clears `base_url` (back to the preset default), `region` or `api_version`; a null `api_version` on `anthropic` or `azure_ai_search` restores that protocol's default version. An empty patch is `422`. Protocol and preset are fixed. A patch of only `display_name` and `enabled` skips the settings checks, so a row saved under older rules can still be renamed or disabled; admission still refuses it |
 
 ## Protocols and presets
@@ -129,7 +129,8 @@ setup and credential limits: [SEARCH-MANAGED.md](SEARCH-MANAGED.md). Corpus mapp
 ## Credentials
 
 A connection sends its credential to an operator-chosen host, so its reference is scoped away
-from the host's other secrets. `secret` must be `env:MW_CONN_<NAME>` or `file:` a path inside
+from the host's other secrets. `secret` must be `env:KUROKEEP_CONN_<NAME>` (legacy
+`env:KUROGATE_CONN_<NAME>` and `env:MW_CONN_<NAME>` are retained as compatibility aliases) or `file:` a path inside
 `connection_secrets_dir` (deployment config, default `/etc/middleware/connections`; keep it apart
 from `/run/secrets`). Create and patch refuse any other reference, and a file that already
 exists must be a regular file of at most 16 KiB with no symlink anywhere on its path below the

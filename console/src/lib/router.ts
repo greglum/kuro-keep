@@ -4,7 +4,7 @@
  */
 import { useEffect, useState } from 'preact/hooks';
 
-export function currentRoute(): string[] {
+function currentRoute(): string[] {
   const raw = location.hash.replace(/^#\/?/, '');
   return raw
     .split('/')

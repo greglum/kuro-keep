@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { a11yJourney } from "./a11y_journey.mjs";
 import { formsJourney } from "./forms_journey.mjs";
 
 const require = createRequire(import.meta.url);
@@ -19,7 +20,7 @@ const axeSource = fs.readFileSync(
 const task = JSON.parse(fs.readFileSync(0, "utf8"));
 const shots = process.env.E2E_SHOTS;
 const redact = (u) =>
-  u.replace(/\/_preview\/[0-9a-f]{64}/, "/_preview/<token>");
+  u.replace(/\/_preview\/[0-9a-f]{64}/gi, "/_preview/<token>");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const browser = await chromium.launch({
@@ -29,7 +30,7 @@ const browser = await chromium.launch({
 try {
   const handlers = {
     preview,
-    a11y,
+    a11y: (t) => a11yJourney(browser, t, axeSource, shots),
     subpath,
     forms: (t) => formsJourney(browser, t, shots),
   };
@@ -231,7 +232,7 @@ async function preview(t) {
       if (!frame) await sleep(200);
     }
     await sleep(4000);
-    out.iframe = { finalPath: frame ? new URL(frame.url()).pathname : null };
+    out.iframe = { finalPath: frame ? redact(new URL(frame.url()).pathname) : null };
     if (frame) {
       out.iframe.document = await describeDocument(frame);
       out.iframe.probes = await probe(frame, t.apiOrigins);
@@ -255,7 +256,7 @@ async function preview(t) {
     await sleep(4000);
     out.direct = {
       status: resp?.status() ?? null,
-      finalPath: new URL(page.url()).pathname,
+      finalPath: redact(new URL(page.url()).pathname),
     };
     out.direct.document = await describeDocument(page.mainFrame());
     out.direct.probes = await probe(page.mainFrame(), t.apiOrigins);
@@ -264,158 +265,6 @@ async function preview(t) {
     await context.close();
   }
   return out;
-}
-
-async function axeRun(page) {
-  await page.evaluate(axeSource);
-  return page.evaluate(async () => {
-    const r = await window.axe.run(document, {
-      runOnly: {
-        type: "tag",
-        values: [
-          "wcag2a",
-          "wcag2aa",
-          "wcag21a",
-          "wcag21aa",
-          "wcag22aa",
-          "best-practice",
-        ],
-      },
-    });
-    return r.violations.map((v) => ({
-      id: v.id,
-      impact: v.impact,
-      nodes: v.nodes.length,
-      sample: v.nodes[0]?.target.join(" "),
-    }));
-  });
-}
-
-async function runSteps(page, steps = []) {
-  for (const s of steps) {
-    if (s.clickRole)
-      await page
-        .getByRole(s.clickRole.role, { name: s.clickRole.name, exact: true })
-        .click();
-    if (s.fill) await page.locator(s.fill.selector).fill(s.fill.value);
-    if (s.submit) await page.locator(s.submit).click();
-    if (s.wait) await sleep(s.wait);
-  }
-}
-
-async function keyboard(page, presses) {
-  const seq = [];
-  await page.evaluate(() => document.activeElement?.blur());
-  for (let i = 0; i < presses; i++) {
-    await page.keyboard.press("Tab");
-    seq.push(
-      await page.evaluate(() => {
-        const el = document.activeElement;
-        if (!el || el === document.body) return null;
-        const cs = getComputedStyle(el);
-        const visible =
-          (cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth) > 0) ||
-          cs.boxShadow !== "none";
-        const name = (
-          el.getAttribute("aria-label") ||
-          el.textContent ||
-          el.getAttribute("name") ||
-          ""
-        )
-          .trim()
-          .slice(0, 40);
-        return {
-          tag: el.tagName.toLowerCase(),
-          role: el.getAttribute("role"),
-          name,
-          focusVisible: visible,
-        };
-      }),
-    );
-  }
-  return seq.filter(Boolean);
-}
-
-async function a11y(t) {
-  const results = [];
-  for (const target of t.targets) {
-    for (const width of t.widths) {
-      for (const scheme of t.schemes) {
-        const context = await browser.newContext({
-          viewport: { width, height: 900 },
-          colorScheme: scheme,
-        });
-        if (target.cookies?.length) await context.addCookies(target.cookies);
-        const page = await context.newPage();
-        const errors = [];
-        page.on("pageerror", (e) =>
-          errors.push(String(e.message).slice(0, 200)),
-        );
-        // A CSP block of the page's own resources counts as an error too.
-        page.on("console", (m) => {
-          if (m.type() === "error" && /Content Security Policy/.test(m.text()))
-            errors.push(`CSP: ${m.text().slice(0, 200)}`);
-        });
-        const r = { target: target.name, width, scheme };
-        try {
-          await page.goto(target.url, { waitUntil: "load" });
-          await page
-            .waitForSelector("main:not(.solo) h1, main.solo h1", {
-              timeout: 10000,
-            })
-            .catch(() => {});
-          await sleep(800);
-          await runSteps(page, target.steps);
-          await sleep(400);
-          r.state = await page.evaluate(() => {
-            const main = document.querySelector("main");
-            return {
-              h1: document.querySelector("h1")?.textContent.trim() ?? null,
-              notice:
-                document
-                  .querySelector(".notice, [role=alert], [role=status]")
-                  ?.textContent.trim()
-                  .slice(0, 160) ?? null,
-              mainText: main?.innerText.trim().slice(0, 120) ?? null,
-              // Symptoms of server/console contract gaps, named so the ledger shows them.
-              flags: [
-                ["csrf_failed", /csrf_failed/],
-                ["no corpus offered", /No corpus is granted/],
-                ["no SQL operation offered", /No SQL operations are granted/],
-              ]
-                .filter(([, re]) => re.test(document.body.innerText))
-                .map(([n]) => n),
-            };
-          });
-          r.overflowPx = await page.evaluate(
-            () =>
-              document.documentElement.scrollWidth -
-              document.documentElement.clientWidth,
-          );
-          r.violations = await axeRun(page);
-          if (
-            target.keyboard &&
-            width === t.widths.at(-1) &&
-            scheme === "light"
-          )
-            r.keyboard = await keyboard(page, target.keyboard);
-          await page.screenshot({
-            path: path.join(
-              shots,
-              `ac12-${target.name}-${width}-${scheme}.png`,
-            ),
-            fullPage: true,
-          });
-        } catch (err) {
-          r.error = String(err.message).split("\n")[0].slice(0, 200);
-        }
-        r.pageErrors = errors;
-        results.push(r);
-        await context.close();
-      }
-    }
-  }
-  return results;
 }
 
 async function subpath(t) {

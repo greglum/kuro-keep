@@ -193,7 +193,7 @@ pub(crate) async fn create(
 
     let id = Uuid::now_v7();
     let prefix_rand = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 6]>());
-    let key_prefix = format!("kgk_{prefix_rand}");
+    let key_prefix = format!("kkp_{prefix_rand}");
     let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
     let full_token = format!("{key_prefix}.{secret}");
     let secret_hash = sha256_hex(&full_token);

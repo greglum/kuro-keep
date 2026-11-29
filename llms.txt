@@ -1,6 +1,6 @@
-# KuroGate
+# Kurokeep
 
-> Safe Rust (`unsafe_code = "forbid"`) AI, data, and application gateway with an integrated Preact operator console, OpenAI-compatible gateway (`/v1/*`), Streamable HTTP MCP server (`POST /mcp`), read-only SQL broker, vector/managed search with runtime ingestion, microdollar accounting, OIDC + group RBAC, and immutable static app hosting.
+> One Safe Rust (`unsafe_code = "forbid"`) binary and PostgreSQL to govern internal AI apps, LLM routing, read-only SQL, search, and MCP. Replaces separate OIDC proxies, LLM gateways, MCP proxies, RAG/SQL backends, and static frontend hosts with crash-safe microdollar accounting, linear-time guardrails, SSRF IP pinning, immutable compare-and-set releases, and an integrated Preact operator console (single-replica `v0.5.0` in development).
 
 ## Core Documentation
 
@@ -15,7 +15,7 @@
 - [Capabilities](docs/CAPABILITIES.md): Model operation support matrix (`tools`, `response_format`, `provider_options`)
 - [Decisions](docs/DECISIONS.md): Typed decision endpoints (`label`, `score`, `json`)
 - [Releases](docs/RELEASES.md): Immutable frontend archive format, security headers, and public egress limits
-- [Roadmap](docs/ROADMAP.md): Ecosystem comparison and planned `v0.5.0` through `v1.0.0` milestones
+- [Roadmap](docs/ROADMAP.md): Ecosystem comparison, `v0.5.0` OTLP tracing and launch readiness, and `v0.6.0` through `v1.0.0` milestones
 
 ## Data, Search, and Operations
 
@@ -26,5 +26,5 @@
 - [Search Managed](docs/SEARCH-MANAGED.md): Azure AI Search, Bedrock KB, and Vertex AI Search adapters
 - [Connections](docs/CONNECTIONS.md) and [Adapters](docs/ADAPTERS.md): Provider connection presets and wire adapters
 - [Egress](docs/EGRESS.md): Private-network SSRF protection and IP pinning
-- [Operations](docs/OPERATIONS.md) and [Recovery](docs/RECOVERY.md): Promotions, pull-to-deploy, backups, and restores
+- [Operations](docs/OPERATIONS.md), [Configuration](docs/CONFIGURATION.md), [Observability](docs/OBSERVABILITY.md), and [Recovery](docs/RECOVERY.md): Promotions, env precedence, W3C tracing, backups, and restores
 - [Local Demo](docs/LOCAL-DEMO.md): Credential-free Docker Compose stack with fixtures

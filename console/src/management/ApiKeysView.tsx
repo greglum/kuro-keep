@@ -1,7 +1,8 @@
 /**
- * Virtual API key management: issue scoped `kgk_...` tokens for `/v1/*` gateway routes,
- * show the plaintext token once on creation, and revoke active keys cleanly.
+ * Virtual API key management: issue scoped `kkp_...` tokens for `/v1/*` (OpenAI and Anthropic)
+ * and `/mcp` gateway routes, show the plaintext token once on creation, and revoke active keys cleanly.
  */
+import { Fragment } from 'preact';
 import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { dollars, manyIssuers, personLabel } from '../lib/format.ts';
@@ -10,7 +11,7 @@ import type { ApiKey, CreatedApiKey } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { CopyButton, InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { apiKeyStatus, buildApiKeyBody } from './apiKeyBody.ts';
 import type { Options } from './GrantForm.tsx';
 
@@ -29,6 +30,65 @@ function limitsLabel(key: ApiKey): string {
   if (key.tpm_limit != null) parts.push(`${key.tpm_limit} tpm`);
   if (key.monthly_budget_micros != null) parts.push(`${dollars(key.monthly_budget_micros)}/mo`);
   return parts.length > 0 ? parts.join(' · ') : 'App budget';
+}
+
+function jsonArg(value: unknown): string {
+  return JSON.stringify(value).replaceAll("'", "'\\''");
+}
+
+const MCP_SCOPES = new Set([
+  'model.generate',
+  'model.embed',
+  'sql.query',
+  'search.query',
+  'vector.search',
+]);
+
+function buildQuickstartSnippets(origin: string, token: string, scopes: string[]) {
+  const canGenerate = scopes.includes('model.generate');
+  const canDiscover = canGenerate || scopes.includes('model.embed');
+  const canMcp = scopes.some((s) => MCP_SCOPES.has(s));
+  const out = [];
+  if (canDiscover) {
+    out.push({
+      id: 'models',
+      label: 'List models available to this key',
+      copyLabel: 'Copy list models command',
+      cmd: `curl ${origin}/v1/models \\\n  -H "Authorization: Bearer ${token}"`,
+    });
+  }
+  if (canGenerate) {
+    const model = '<model-id>';
+    out.push(
+      {
+        id: 'chat',
+        label: 'OpenAI Chat',
+        copyLabel: 'Copy Chat command',
+        cmd: `curl ${origin}/v1/chat/completions \\\n  -H "Authorization: Bearer ${token}" \\\n  -H "Content-Type: application/json" \\\n  -d '${jsonArg({ model, messages: [{ role: 'user', content: 'Hello' }] })}'`,
+      },
+      {
+        id: 'responses',
+        label: 'OpenAI Responses',
+        copyLabel: 'Copy Responses command',
+        cmd: `curl ${origin}/v1/responses \\\n  -H "Authorization: Bearer ${token}" \\\n  -H "Content-Type: application/json" \\\n  -d '${jsonArg({ model, input: 'Hello' })}'`,
+      },
+      {
+        id: 'anthropic',
+        label: 'Anthropic Messages',
+        copyLabel: 'Copy Anthropic command',
+        cmd: `curl ${origin}/v1/messages \\\n  -H "x-api-key: ${token}" \\\n  -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '${jsonArg({ model, max_tokens: 256, messages: [{ role: 'user', content: 'Hello' }] })}'`,
+      },
+    );
+  }
+  if (canMcp) {
+    out.push({
+      id: 'mcp',
+      label: 'MCP endpoint',
+      copyLabel: 'Copy MCP command',
+      cmd: `curl ${origin}/mcp \\\n  -H "Authorization: Bearer ${token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
+    });
+  }
+  return out;
 }
 
 export function ApiKeysView({ options }: { options: Options }) {
@@ -85,12 +145,10 @@ export function ApiKeysView({ options }: { options: Options }) {
     reload,
   );
 
-  const sampleCurl = revealed
-    ? `curl ${location.origin}/v1/chat/completions \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"your-model-id","messages":[{"role":"user","content":"Hello"}]}'`
-    : '';
-  const sampleMcpCurl = revealed
-    ? `curl ${location.origin}/mcp \\\n  -H "Authorization: Bearer ${revealed.token}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`
-    : '';
+  const fields = useFieldFeedback(createState);
+  const snippets = revealed
+    ? buildQuickstartSnippets(location.origin, revealed.token, revealed.scopes)
+    : [];
 
   return (
     <>
@@ -106,13 +164,15 @@ export function ApiKeysView({ options }: { options: Options }) {
           }}
         >
           <p class="small">
-            Keys authenticate OpenAI-compatible <code>/v1/*</code> and MCP <code>/mcp</code> requests for the chosen person and
-            app. Three-way grants still apply on top of the key scopes.
+            Keys authenticate OpenAI-compatible (<code>/v1/chat/completions</code>, <code>/v1/responses</code>), Anthropic
+            Messages (<code>/v1/messages</code>), and MCP (<code>/mcp</code>) requests for the chosen person and app.
+            Three-way grants still apply on top of the key scopes.
           </p>
           <div class="form-grid">
             <label class="field">
               <span>Name</span>
               <input
+                {...fields.props('name')}
                 type="text"
                 maxLength={80}
                 placeholder="CI runner or SDK client"
@@ -120,10 +180,11 @@ export function ApiKeysView({ options }: { options: Options }) {
                 onInput={(e) => setName(e.currentTarget.value)}
                 required
               />
+              {fields.error('name')}
             </label>
             <label class="field">
               <span>App</span>
-              <select value={appId} onChange={(e) => setAppId(e.currentTarget.value)} required>
+              <select {...fields.props('app_id')} value={appId} onChange={(e) => setAppId(e.currentTarget.value)} required>
                 <option value="">Choose an app</option>
                 {options.apps.map((a) => (
                   <option key={a.id} value={a.id}>
@@ -131,10 +192,11 @@ export function ApiKeysView({ options }: { options: Options }) {
                   </option>
                 ))}
               </select>
+              {fields.error('app_id')}
             </label>
             <label class="field">
               <span>Person</span>
-              <select value={principalId} onChange={(e) => setPrincipalId(e.currentTarget.value)} required>
+              <select {...fields.props('principal_id')} value={principalId} onChange={(e) => setPrincipalId(e.currentTarget.value)} required>
                 <option value="">Choose a person</option>
                 {options.principals.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -142,9 +204,10 @@ export function ApiKeysView({ options }: { options: Options }) {
                   </option>
                 ))}
               </select>
+              {fields.error('principal_id')}
             </label>
           </div>
-          <fieldset class="field">
+          <fieldset {...fields.props('scopes')} class="field">
             <legend>Scopes</legend>
             <div class="check-group">
               <label class="check">
@@ -176,11 +239,13 @@ export function ApiKeysView({ options }: { options: Options }) {
                 <span>vector.search</span>
               </label>
             </div>
+            {fields.error('scopes')}
           </fieldset>
           <div class="form-grid-2">
             <label class="field">
               <span>RPM limit (optional)</span>
               <input
+                {...fields.props('rpm_limit')}
                 type="number"
                 min={1}
                 max={100000}
@@ -188,10 +253,12 @@ export function ApiKeysView({ options }: { options: Options }) {
                 value={rpm}
                 onInput={(e) => setRpm(e.currentTarget.value)}
               />
+              {fields.error('rpm_limit')}
             </label>
             <label class="field">
               <span>TPM limit (optional)</span>
               <input
+                {...fields.props('tpm_limit')}
                 type="number"
                 min={1}
                 max={100000000}
@@ -199,10 +266,12 @@ export function ApiKeysView({ options }: { options: Options }) {
                 value={tpm}
                 onInput={(e) => setTpm(e.currentTarget.value)}
               />
+              {fields.error('tpm_limit')}
             </label>
             <label class="field">
               <span>Monthly budget USD (optional)</span>
               <input
+                {...fields.props('monthly_budget_micros')}
                 type="number"
                 min={0}
                 max={1000000}
@@ -211,10 +280,12 @@ export function ApiKeysView({ options }: { options: Options }) {
                 value={monthlyUsd}
                 onInput={(e) => setMonthlyUsd(e.currentTarget.value)}
               />
+              {fields.error('monthly_budget_micros')}
             </label>
             <label class="field">
               <span>Expires in days (optional)</span>
               <input
+                {...fields.props('expires_in_days')}
                 type="number"
                 min={1}
                 max={3650}
@@ -222,6 +293,7 @@ export function ApiKeysView({ options }: { options: Options }) {
                 value={expiresDays}
                 onInput={(e) => setExpiresDays(e.currentTarget.value)}
               />
+              {fields.error('expires_in_days')}
             </label>
           </div>
           {!built.ok && name.trim() !== '' && <p class="small">{built.error}</p>}
@@ -230,7 +302,7 @@ export function ApiKeysView({ options }: { options: Options }) {
               Create key
             </SubmitButton>
           </div>
-          <ActionStatus state={createState} pending="Creating key" success={() => <p>Created API key.</p>} />
+          <ActionStatus state={createState} inline={['name', 'app_id', 'principal_id', 'rpm_limit', 'tpm_limit', 'monthly_budget_micros', 'expires_in_days', 'scopes']} pending="Creating key" success={() => <p>Created API key.</p>} />
         </form>
         {revealed && (
           <div class="notice notice-ok" role="region" aria-label="Created API key token">
@@ -241,11 +313,20 @@ export function ApiKeysView({ options }: { options: Options }) {
                 Dismiss
               </button>
             </p>
-            <pre class="code-block">{sampleCurl}</pre>
-            <p class="small">
-              MCP endpoint: <CopyButton text={sampleMcpCurl} label="Copy MCP command" />
-            </p>
-            <pre class="code-block">{sampleMcpCurl}</pre>
+            {snippets.map((s) => (
+              <Fragment key={s.id}>
+                <p class="small">
+                  {s.label}: <CopyButton text={s.cmd} label={s.copyLabel} />
+                </p>
+                <pre class="code-block">{s.cmd}</pre>
+                {s.id === 'models' && revealed.scopes.includes('model.generate') && (
+                  <p class="small">
+                    Replace <code>{'<model-id>'}</code> below with an ID from this list that has{' '}
+                    <code>model.generate</code>.
+                  </p>
+                )}
+              </Fragment>
+            ))}
           </div>
         )}
       </Section>

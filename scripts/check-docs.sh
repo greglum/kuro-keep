@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks that KuroGate Markdown documentation names paths, env vars, links, and make targets
+# Checks that Kurokeep Markdown documentation names paths, env vars, links, and make targets
 # that exist in this repository.
 # Usage: scripts/check-docs.sh [--list]
 set -euo pipefail
@@ -118,7 +118,11 @@ def report(path, line, kind, what, ok):
         print(f"{path}:{line}: {kind} not found: {what}")
 
 def vars_in(text, path, lineno):
-    for pat, empty_tok in ((r"MW_[A-Z0-9_]*", "MW_"), (r"KUROGATE_[A-Z0-9_]*", "KUROGATE_")):
+    for pat, empty_tok in (
+        (r"MW_[A-Z0-9_]*", "MW_"),
+        (r"KUROGATE_[A-Z0-9_]*", "KUROGATE_"),
+        (r"KUROKEEP_[A-Z0-9_]*", "KUROKEEP_"),
+    ):
         for m in re.finditer(pat, text):
             name = m.group()
             nxt = text[m.end(): m.end() + 1]
@@ -163,6 +167,17 @@ for md in mds:
         if not target or re.match(r"[a-z]+:", target):
             continue
         report(md, line_of(m.start()), "link", target, exists(target, base))
+
+index = "llms.txt"
+with open(os.path.join(mw, index), encoding="utf-8") as fh:
+    for ln, line in enumerate(fh, 1):
+        for target in re.findall(r"\]\(([^)\s]+)\)", line):
+            report(index, ln, "link", target, exists(target, mw))
+
+init_script = "deploy/postgres/initdb/10-roles.sh"
+chart_script = "deploy/helm/kurokeep/files/10-roles.sh"
+with open(os.path.join(mw, init_script), "rb") as init, open(os.path.join(mw, chart_script), "rb") as chart:
+    report(chart_script, 1, "parity", init_script, init.read() == chart.read())
 
 if failures:
     print(f"check-docs: {failures} broken reference(s) in {len(mds)} files")

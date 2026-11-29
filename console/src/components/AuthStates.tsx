@@ -2,6 +2,7 @@
  * The pages before a working session: signed out, signing in again after a session ended, and
  * signed in without access. Shared by the operator console and the Workbench app.
  */
+import type { ComponentChildren } from 'preact';
 import { useEffect } from 'preact/hooks';
 import { signIn, signOut } from '../lib/api.ts';
 import type { ApiError } from '../lib/api.ts';
@@ -63,7 +64,7 @@ export function LoadFailed({ product, error, retry }: { product: string; error: 
   return (
     <main id="main" class="solo">
       <div class="auth">
-        <h1>{product}</h1>
+        <h1 tabIndex={-1}>{product}</h1>
         <ErrorNotice error={error} retry={retry} />
       </div>
     </main>
@@ -85,6 +86,7 @@ export function NoAccess({
   explain,
   onRecheck,
   requestLink,
+  notice,
 }: {
   product: string;
   title: string;
@@ -93,6 +95,7 @@ export function NoAccess({
   onRecheck: () => void;
   /** A console link that opens the grant form with this person chosen. */
   requestLink?: string;
+  notice?: ComponentChildren;
 }) {
   useTitle(`${title} · ${product}`);
   const name = who.display_name || who.subject || 'this account';
@@ -104,6 +107,7 @@ export function NoAccess({
         <p class="auth-lead">
           You’re signed in as <strong>{name}</strong>. {explain}
         </p>
+        {notice}
         <dl class="identity">
           <div>
             <dt>Principal ID</dt>

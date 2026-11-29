@@ -1,4 +1,4 @@
-SHELL := /usr/bin/env bash
+SHELL := $(shell command -v bash)
 .ONESHELL:
 .SHELLFLAGS := -euo pipefail -c
 
@@ -58,14 +58,17 @@ test-probes:
 	bash deploy/host/tests/pull-update-probe.sh
 
 helm-lint:
-	helm lint deploy/helm/kurogate
-	helm template kurogate deploy/helm/kurogate >/dev/null
+	helm lint deploy/helm/kurokeep
+	helm template kurokeep deploy/helm/kurokeep >/dev/null
+	@if output=$$(helm template kurokeep deploy/helm/kurokeep --set replicaCount=2 2>&1); then \
+		echo "chart unexpectedly allowed multiple replicas" >&2; exit 1; \
+	fi; grep -F "Kurokeep requires replicaCount=1" <<< "$$output"
 
 compose-config:
 	ACME_EMAIL=ops@example.test \
 	CONSOLE_HOST=console.example.test \
 	MIDDLEWARE_HOSTS=site.example.test \
-	MIDDLEWARE_IMAGE=ghcr.io/greglum/kurogate@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+	MIDDLEWARE_IMAGE=ghcr.io/greglum/kurokeep@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
 		docker compose -f deploy/compose.yaml config -q
 	docker compose -f deploy/compose.local.yaml config -q
 	docker compose -f deploy/compose.quickstart.yaml config -q
@@ -77,7 +80,7 @@ deny:
 	cargo deny check advisories bans licenses sources
 
 docker-build:
-	docker build -f deploy/Dockerfile -t kurogate:dev .
+	docker build -f deploy/Dockerfile -t kurokeep:dev .
 
 quickstart:
 	docker compose -f deploy/compose.quickstart.yaml up -d --build

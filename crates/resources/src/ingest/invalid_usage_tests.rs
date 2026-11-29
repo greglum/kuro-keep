@@ -12,10 +12,11 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use super::store::fail_invalid_usage;
+use super::settle::fail_invalid_usage;
 use crate::{
     config::Pricing,
     model::{EmbedResult, Native},
+    process_metrics::ProcessMetrics,
 };
 
 fn test_pricing() -> Pricing {
@@ -112,9 +113,11 @@ async fn setup_ingest_fixture() -> (String, PgPool, Uuid) {
 #[tokio::test]
 async fn negative_input_tokens_settles_unresolved_through_ingest_outcome() {
     let (_url, db, request_id) = setup_ingest_fixture().await;
+    let metrics = ProcessMetrics::new();
 
     let err = super::settle_embed_outcome(
         &db,
+        &metrics,
         request_id,
         (25, 0),
         Some(test_pricing()),
@@ -178,7 +181,8 @@ async fn fail_invalid_usage_propagates_db_error_without_closing_request() {
         .await
         .expect("connect short lock pool");
 
-    let res = fail_invalid_usage(&short_db, request_id, (25, 0), Some(test_pricing())).await;
+    let metrics = ProcessMetrics::new();
+    let res = fail_invalid_usage(&short_db, &metrics, request_id, (25, 0), Some(test_pricing())).await;
     drop(lock_tx);
     let err = res.expect_err("locked paid_operations row must fail fail_invalid_usage");
     assert_eq!(err.code, Code::Internal);

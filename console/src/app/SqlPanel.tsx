@@ -1,7 +1,7 @@
 import { useState } from 'preact/hooks';
 import { useAction } from '../lib/hooks.ts';
 import type { AppResource, SqlOperation, SqlParam, SqlResult } from '../lib/types.ts';
-import { ActionStatus, Empty } from '../components/State.tsx';
+import { ActionStatus, Empty, useFieldFeedback } from '../components/State.tsx';
 import { readParams, runSql, type ParamValue } from './calls.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 import { TableRegion } from '../components/Table.tsx';
@@ -25,12 +25,14 @@ export function SqlChoiceFields({
   onChange,
   prefix,
   idBase,
+  fields,
 }: {
   choices: SqlChoice[];
   value: SqlChoice;
   onChange: (c: SqlChoice) => void;
   prefix: string;
   idBase: string;
+  fields?: ReturnType<typeof useFieldFeedback>;
 }) {
   return (
     <>
@@ -51,7 +53,7 @@ export function SqlChoiceFields({
         </select>
         {value.op.description && <small>{value.op.description}</small>}
       </label>
-      <SqlParamFields params={value.op.params} prefix={prefix} idBase={idBase} keyBase={choiceKey(value)} />
+      <SqlParamFields params={value.op.params} prefix={prefix} idBase={idBase} keyBase={choiceKey(value)} {...(fields ? { fields } : {})} />
     </>
   );
 }
@@ -59,54 +61,66 @@ export function SqlChoiceFields({
 /** A parameter with the bounds an operator set; app mode sees only name, type and required. */
 export type ParamField = SqlParam & { max_len?: number; min?: number; max?: number };
 
+export function sqlParamField(name: string): string {
+  return `/params/${name.replaceAll('~', '~0').replaceAll('/', '~1')}`;
+}
+
 /** Typed inputs for an operation's parameters, named `${prefix}${name}` for readParams. */
 export function SqlParamFields({
   params,
   prefix,
   idBase,
   keyBase,
+  fields,
 }: {
   params: ParamField[];
   prefix: string;
   idBase: string;
   keyBase: string;
+  fields?: ReturnType<typeof useFieldFeedback>;
 }) {
   return (
     <>
-      {params.map((p) => (
-        <label class={p.type === 'bool' ? 'check' : 'field'} key={`${keyBase}-${p.name}`}>
-          {p.type === 'bool' ? (
-            <>
-              <input type="checkbox" name={`${prefix}${p.name}`} id={`${idBase}-${p.name}`} /> {p.name}
-            </>
-          ) : (
-            <>
-              <span>
-                {p.name}{' '}
-                <span class="dim">
-                  ({p.type}
-                  {p.required ? ', required' : ''})
+      {params.map((p) => {
+        const field = sqlParamField(p.name);
+        const feedback = fields?.props(field);
+        return (
+          <label class={p.type === 'bool' ? 'check' : 'field'} key={`${keyBase}-${p.name}`}>
+            {p.type === 'bool' ? (
+              <>
+                <input type="checkbox" name={`${prefix}${p.name}`} id={`${idBase}-${p.name}`} {...feedback} /> {p.name}
+              </>
+            ) : (
+              <>
+                <span>
+                  {p.name}{' '}
+                  <span class="dim">
+                    ({p.type}
+                    {p.required ? ', required' : ''})
+                  </span>
                 </span>
-              </span>
-              {p.type === 'int' ? (
-                <input
-                  name={`${prefix}${p.name}`}
-                  type="number"
-                  step={1}
-                  min={p.min}
-                  max={p.max}
-                  required={p.required}
-                  autocomplete="off"
-                />
-              ) : p.type === 'date' ? (
-                <input name={`${prefix}${p.name}`} type="date" required={p.required} />
-              ) : (
-                <input name={`${prefix}${p.name}`} type="text" maxLength={p.max_len} required={p.required} autocomplete="off" />
-              )}
-            </>
-          )}
-        </label>
-      ))}
+                {p.type === 'int' ? (
+                  <input
+                    name={`${prefix}${p.name}`}
+                    type="number"
+                    step={1}
+                    min={p.min}
+                    max={p.max}
+                    required={p.required}
+                    autocomplete="off"
+                    {...feedback}
+                  />
+                ) : p.type === 'date' ? (
+                  <input name={`${prefix}${p.name}`} type="date" required={p.required} {...feedback} />
+                ) : (
+                  <input name={`${prefix}${p.name}`} type="text" maxLength={p.max_len} required={p.required} autocomplete="off" {...feedback} />
+                )}
+              </>
+            )}
+            {fields?.error(field)}
+          </label>
+        );
+      })}
     </>
   );
 }
@@ -170,6 +184,7 @@ export function SqlPanel({ resources }: { resources: AppResource[] }) {
       data: { result: r.data, opName: c.op.name },
     })),
   );
+  const fields = useFieldFeedback(state);
   if (!activeChoice)
     return (
       <Empty>
@@ -193,7 +208,7 @@ export function SqlPanel({ resources }: { resources: AppResource[] }) {
           void run(activeChoice, r.params);
         }}
       >
-        <SqlChoiceFields choices={choices} value={activeChoice} onChange={setChoice} prefix="p-" idBase="sql" />
+        <SqlChoiceFields choices={choices} value={activeChoice} onChange={setChoice} prefix="p-" idBase="sql" fields={fields} />
         {problem && (
           <p class="field-error" role="alert">
             {problem}
@@ -204,7 +219,7 @@ export function SqlPanel({ resources }: { resources: AppResource[] }) {
         </div>
       </form>
       <ActionStatus
-        state={state}
+        state={state} inline={activeChoice.op.params.map((p) => sqlParamField(p.name))}
         pending="Running"
         announce={({ result }) =>
           `${result.rows.length} ${result.rows.length === 1 ? 'row' : 'rows'}${result.truncated ? ', more not shown' : ''}`

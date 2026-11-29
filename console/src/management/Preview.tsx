@@ -65,6 +65,7 @@ export function PreviewLauncher({
   const release = asked.release;
 
   const openTab = () => {
+    if (tab.status === 'pending') return;
     // Open the tab inside the click so it is not blocked, then point it at the one-time URL.
     const win = window.open('', '_blank');
     if (!win) {
@@ -84,7 +85,7 @@ export function PreviewLauncher({
           once, for 60 seconds.
         </p>
         <div class="form-actions">
-          <button type="button" class="button" disabled={tab.status === 'pending'} onClick={openTab}>
+          <button type="button" class="button" aria-disabled={tab.status === 'pending' || undefined} onClick={openTab}>
             Open <code>{release}</code> in a new tab
           </button>
         </div>

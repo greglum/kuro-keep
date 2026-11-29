@@ -11,7 +11,7 @@ import { useAction, useLoad } from '../lib/hooks.ts';
 import { href, navigate } from '../lib/router.ts';
 import type { Connection, Resource } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
-import { InlineConfirm } from '../components/Controls.tsx';
+import { InlineConfirm, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { ConnectionForm } from './ConnectionForm.tsx';
@@ -34,10 +34,6 @@ function KeyRef({ c }: { c: Connection }) {
       <span class={`badge ${s.set ? 'badge-ok' : 'badge-bad'}`}>{s.set ? 'Resolves' : 'Does not resolve'}</span>
     </>
   );
-}
-
-function Status({ c }: { c: Connection }) {
-  return <span class={`badge ${c.enabled ? 'badge-ok' : 'badge-off'}`}>{c.enabled ? 'Enabled' : 'Disabled'}</span>;
 }
 
 function ConnectionList({ nav }: { nav: ComponentChildren }) {
@@ -73,7 +69,7 @@ function ConnectionList({ nav }: { nav: ComponentChildren }) {
                   { label: 'Provider', cell: (c) => presetOf(c).label },
                   { label: 'Endpoint', cell: (c) => <code>{endpoint(c) ?? ''}</code> },
                   { label: 'Key', cell: (c) => <KeyRef c={c} /> },
-                  { label: 'Status', cell: (c) => <Status c={c} /> },
+                  { label: 'Status', cell: (c) => <StatusBadge enabled={c.enabled} /> },
                 ]}
               />
             )
@@ -226,7 +222,7 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
         <div>
           <dt>Status</dt>
           <dd>
-            <Status c={c} />
+            <StatusBadge enabled={c.enabled} />
           </dd>
         </div>
       </dl>

@@ -23,7 +23,7 @@ async fn connections_validate_redact_and_audit() {
             "auth": { "kind": "bearer", "secret": secret },
         }))
         .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["base_url"], "https://api.openai.com/v1", "preset default");
     assert_eq!(v["auth"]["secret"], json!({ "ref": secret, "set": true }));
     assert!(!v.to_string().contains("sk-test-not-a-real-key"));
@@ -105,7 +105,7 @@ async fn connections_validate_redact_and_audit() {
             .iter()
             .find(|i| i["id"] == id.as_str())
             .cloned();
-        match (found, v["cursor"].as_str()) {
+        match (found, v["next_cursor"].as_str()) {
             (Some(item), _) => break item,
             (None, Some(next)) => page = format!("/api/v1/admin/connections?limit=200&cursor={next}"),
             (None, None) => panic!("connection {id} not listed"),
@@ -169,17 +169,17 @@ async fn model_resources_name_a_connection_that_serves_their_capabilities() {
             "base_url": "https://tei.example.com/v1",
         }))
         .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     // Private but keyed: the key means the provider can charge, so pricing is still required.
     let keyed = unique("keyed-");
     let (s, v) = e
         .create_connection(json!({
             "id": keyed, "display_name": "Keyed LAN", "protocol": "openai_compatible", "preset": "vllm",
             "base_url": "http://127.0.0.1:9/v1", "allow_private_network": true,
-            "auth": { "kind": "bearer", "secret": "env:MW_CONN_NOT_PROVISIONED" },
+            "auth": { "kind": "bearer", "secret": "env:KUROKEEP_CONN_NOT_PROVISIONED" },
         }))
         .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     let embed = json!({ "model": "bge", "version": "1", "dimensions": 8 });
     let pricing = json!({ "input_micros_per_mtok": 1, "output_micros_per_mtok": 1 });
     let cases = [
@@ -211,7 +211,7 @@ async fn model_resources_name_a_connection_that_serves_their_capabilities() {
         ),
         (
             json!({ "connection": tei, "embed": embed, "pricing": pricing }),
-            StatusCode::OK,
+            StatusCode::CREATED,
         ),
         (
             json!({ "connection": keyed, "embed": embed }),
@@ -222,7 +222,7 @@ async fn model_resources_name_a_connection_that_serves_their_capabilities() {
         let body = json!({ "id": unique("res"), "kind": "model", "display_name": "m", "config": config });
         let (s, v) = e.call("POST", "/api/v1/admin/resources", &[], body).await;
         assert_eq!(s, want, "{config}: {v}");
-        if want == StatusCode::OK {
+        if want == StatusCode::CREATED {
             assert_eq!(v["config"]["connection"], tei.as_str());
             assert!(v["config"].get("provider").is_none(), "{v}");
         } else {
@@ -249,8 +249,8 @@ async fn connection_secrets_stay_inside_their_scope() {
                 "base_url": "https://llm.example.com/v1", "auth": { "kind": "bearer", "secret": secret } })
     };
     let refused = [
-        ("env:DATABASE_URL".to_owned(), "env:MW_CONN_"),
-        (file(&outside), "env:MW_CONN_"),
+        ("env:DATABASE_URL".to_owned(), "env:KUROKEEP_CONN_"),
+        (file(&outside), "env:KUROKEEP_CONN_"),
         // Never followed, so where it points is not revealed: refused as a symlink.
         (file(&link), "no symlink"),
         (file(&sub), "regular files"),
@@ -267,12 +267,18 @@ async fn connection_secrets_stay_inside_their_scope() {
         );
     }
 
-    // In scope but not provisioned yet: accepted, shown as unset.
-    let body = conn("env:MW_CONN_NOT_PROVISIONED");
+    // In scope but not provisioned yet (KUROKEEP_CONN_, legacy KUROGATE_CONN_, and MW_CONN_): accepted, shown as unset.
+    let body = conn("env:KUROKEEP_CONN_NOT_PROVISIONED");
     let id = body["id"].as_str().unwrap().to_owned();
     let (s, v) = e.create_connection(body).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["auth"]["secret"]["set"], false);
+
+    for legacy in ["env:KUROGATE_CONN_NOT_PROVISIONED", "env:MW_CONN_NOT_PROVISIONED"] {
+        let (s, v) = e.create_connection(conn(legacy)).await;
+        assert_eq!(s, StatusCode::CREATED, "{legacy}: {v}");
+        assert_eq!(v["auth"]["secret"]["set"], false);
+    }
 
     let path = format!("/api/v1/admin/connections/{id}");
     for (secret, _) in &refused {
@@ -294,13 +300,13 @@ async fn patches_clear_nullable_fields_audit_the_endpoint_and_keep_paid_models_p
             "allow_private_network": true,
         }))
         .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     // A private, keyless connection on a private address may serve unpriced resources.
     let res = unique("res");
     let config = json!({ "connection": id, "generate": { "model": "m" } });
     let body = json!({ "id": res, "kind": "model", "display_name": "m", "config": config });
     let (s, v) = e.call("POST", "/api/v1/admin/resources", &[], body).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
 
     let path = format!("/api/v1/admin/connections/{id}");
     let (s, v) = e.call("PATCH", &path, &[], json!({})).await;

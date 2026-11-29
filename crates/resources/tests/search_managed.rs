@@ -77,7 +77,7 @@ async fn setup(e: &Env, s: &Service, origin: &str, collection: &str) -> (String,
         }
     }
     let (status, v) = e.create_connection(conn.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(status, StatusCode::CREATED, "{v}");
     let (res, corpus) = (unique("ms"), unique("c-"));
     let mut mapping = json!({
         "id": corpus, "title": "Field handbook", "collection": collection,
@@ -392,4 +392,68 @@ async fn a_managed_search_dropped_before_its_owner_closes_its_request_row() {
         .await
         .unwrap();
     assert_eq!((held, rec.all().len()), (0, 0), "nothing reserved or sent");
+}
+
+#[tokio::test]
+async fn a_managed_search_rechecks_access_after_waiting_for_the_budget() {
+    let e = env(|_| {}).await;
+    e.budget(1_000_000, None, 10).await;
+    let (origin, rec) = store_server().await;
+    let (res, corpus) = setup(&e, &SERVICES[0], &origin, SERVICES[0].collection).await;
+    let mut lock = e.hold_budget().await;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    let call = search(&e, &res, json!({ "corpus": corpus, "query": "salary", "k": 3 }));
+    tokio::pin!(call);
+    tokio::select! {
+        biased;
+        _ = &mut call => panic!("search returned before its budget lock was released"),
+        () = common::until(|| async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE datname = current_database()
+                      AND wait_event_type = 'Lock'
+                      AND query LIKE '%app_budgets%'
+                      AND $1 = ANY(pg_blocking_pids(pid))
+                )",
+            )
+            .bind(blocker)
+            .fetch_one(e.db())
+            .await
+            .unwrap()
+        }) => {}
+    }
+
+    sqlx::query(
+        "DELETE FROM user_corpus_grants WHERE principal_id = $1 AND resource_id = $2 AND corpus = $3",
+    )
+    .bind(e.user)
+    .bind(&res)
+    .bind(&corpus)
+    .execute(e.db())
+    .await
+    .unwrap();
+    lock.commit().await.unwrap();
+
+    let (status, body) = call.await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["field"], "/corpus");
+    let (holds, keys): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM paid_operations WHERE resource_id = $1),
+                (SELECT count(*) FROM idempotency_keys WHERE app_id = $2 AND principal_id = $3)",
+    )
+    .bind(&res)
+    .bind(&e.app)
+    .bind(e.user)
+    .fetch_one(e.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        (holds, keys, rec.all().len()),
+        (0, 0, 0),
+        "nothing reserved or sent"
+    );
 }

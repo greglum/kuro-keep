@@ -38,19 +38,25 @@ impl OpenAi {
     }
 
     /// Send `body` to `path`, with Azure OpenAI's `api-version` query when the connection sets one.
-    async fn send(&self, path: &str, body: &Value) -> Result<reqwest::Response, ProviderError> {
+    async fn send(
+        &self,
+        path: &str,
+        body: &Value,
+        trace: Option<&kernel::trace_context::OutboundTrace>,
+    ) -> Result<reqwest::Response, ProviderError> {
         let mut url = format!("{}/{path}", self.base);
         if let Some(v) = &self.api_version {
             url = url::Url::parse_with_params(&url, [("api-version", v)])
                 .map_err(|_| ProviderError::not_sent("connection base_url is invalid"))?
                 .into();
         }
-        auth::send(auth::post(&self.http, &url, self.auth.as_ref(), body)?).await
+        let req = auth::post(&self.http, &url, self.auth.as_ref(), body)?;
+        auth::send(auth::with_trace(req, trace)).await
     }
 
     pub async fn generate(&self, req: GenerateRequest) -> Result<EventStream, ProviderError> {
         let body = chat_body(&req, self.max_completion_tokens, self.structured_output);
-        let resp = self.send("chat/completions", &body).await?;
+        let resp = self.send("chat/completions", &body, req.trace.as_ref()).await?;
         Ok(sse::events(resp, sse::stream_cap(req.max_tokens)))
     }
 
@@ -59,7 +65,7 @@ impl OpenAi {
         if self.sends_dimensions {
             body["dimensions"] = json!(req.dimensions);
         }
-        let resp = self.send("embeddings", &body).await?;
+        let resp = self.send("embeddings", &body, req.trace.as_ref()).await?;
         let v = read_json(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
         embed_result(&v, req.inputs.len(), req.dimensions as usize)
     }
@@ -240,6 +246,7 @@ mod tests {
             }],
             tool_choice: Some(ToolChoice::Auto),
             parallel_tool_calls: Some(false),
+            trace: None,
         };
         let b = chat_body(&req, true, true);
         assert_eq!(b["parallel_tool_calls"], false);

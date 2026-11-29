@@ -92,11 +92,11 @@ pub async fn mark_dispatched(db: &PgPool, id: Uuid) -> Result<bool, sqlx::Error>
     Ok(n == 1)
 }
 
-/// Follows a `moved AS (UPDATE paid_operations ... RETURNING app_id, period, state, input_tokens,
-/// output_tokens, cost_micros)` CTE: adds the tokens and cost of a row that became `settled` to its
-/// app's running total for its period in the same statement, so the total and the row commit
-/// together, and returns how many rows moved. Every transition into `settled` goes through it; a
-/// settled row never changes state, tokens or cost again.
+/// Follows a `moved AS (UPDATE paid_operations ... RETURNING app_id, resource_id, period, state,
+/// input_tokens, output_tokens, cost_micros)` CTE: adds the tokens and cost of a row that became
+/// `settled` to its app's running total for its period in the same statement, so the total and the
+/// row commit together, and returns the transitioned row. Every transition into `settled` goes
+/// through it; a settled row never changes state, tokens or cost again.
 const ADD_SETTLED: &str = ", total AS (
     INSERT INTO paid_app_period_totals AS t (app_id, period, settled_tokens, settled_cost_micros)
     SELECT app_id, period, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0), COALESCE(cost_micros, 0)
@@ -104,16 +104,69 @@ const ADD_SETTLED: &str = ", total AS (
     ON CONFLICT (app_id, period) DO UPDATE
        SET settled_tokens = t.settled_tokens + EXCLUDED.settled_tokens,
            settled_cost_micros = t.settled_cost_micros + EXCLUDED.settled_cost_micros)
-  SELECT count(*) FROM moved";
+  SELECT app_id, resource_id, state,
+         COALESCE(input_tokens, 0)::bigint AS input_tokens,
+         COALESCE(output_tokens, 0)::bigint AS output_tokens,
+         COALESCE(cost_micros, 0)::bigint AS cost_micros
+    FROM moved";
 
 /// What `moved` returns for `ADD_SETTLED`.
-const MOVED: &str = "RETURNING app_id, period, state, input_tokens, output_tokens, cost_micros";
+const MOVED: &str = "RETURNING app_id, resource_id, period, state, input_tokens, output_tokens, cost_micros";
 
-/// Record the owner's terminal state. Returns whether this call changed the row.
-pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Result<bool, sqlx::Error> {
+/// Exact token and cost totals committed on a transition into `settled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledRow {
+    pub app_id: String,
+    pub resource_id: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_micros: i64,
+}
+
+/// Outcome of a `ledger::finish` or `ledger::reconcile` state transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    pub changed: bool,
+    pub settled: Option<SettledRow>,
+}
+
+#[derive(sqlx::FromRow)]
+struct MovedRow {
+    app_id: String,
+    resource_id: String,
+    state: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_micros: i64,
+}
+
+impl MovedRow {
+    fn into_transition(row: Option<Self>) -> Transition {
+        match row {
+            None => Transition {
+                changed: false,
+                settled: None,
+            },
+            Some(r) => Transition {
+                changed: true,
+                settled: (r.state == "settled").then_some(SettledRow {
+                    app_id: r.app_id,
+                    resource_id: r.resource_id,
+                    input_tokens: r.input_tokens,
+                    output_tokens: r.output_tokens,
+                    cost_micros: r.cost_micros,
+                }),
+            },
+        }
+    }
+}
+
+/// Record the owner's terminal state. Returns whether this call changed the row, plus settled
+/// totals when it transitioned into `settled`.
+pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Result<Transition, sqlx::Error> {
     let q = match t {
         Terminal::Settled { input, output, cost } => {
-            let moved: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            let row: Option<MovedRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "WITH moved AS (
                    UPDATE paid_operations
                       SET state = 'settled', input_tokens = $2, output_tokens = $3, cost_micros = $4,
@@ -125,9 +178,9 @@ pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Resul
             .bind(input)
             .bind(output)
             .bind(cost)
-            .fetch_one(db)
+            .fetch_optional(db)
             .await?;
-            return Ok(moved == 1);
+            return Ok(MovedRow::into_transition(row));
         }
         Terminal::NoCharge => sqlx::query(
             "UPDATE paid_operations SET state = 'released_no_charge', finished_at = now()
@@ -147,7 +200,59 @@ pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Resul
         .bind(floor.tokens)
         .bind(floor.cost),
     };
-    Ok(q.execute(db).await?.rows_affected() == 1)
+    Ok(Transition {
+        changed: q.execute(db).await?.rows_affected() == 1,
+        settled: None,
+    })
+}
+
+/// Persist terminal state via [`finish`] and record any committed settlement in Prometheus.
+pub async fn finish_and_record(
+    db: &PgPool,
+    metrics: &crate::process_metrics::ProcessMetrics,
+    id: Uuid,
+    terminal: Terminal,
+) -> Option<Transition> {
+    finish_and_record_confirmed(db, metrics, id, terminal).await.0
+}
+
+/// Persist terminal state with brief idempotent retries on transient DB errors and verify that the
+/// operation reached `terminal.state()` before reporting success.
+pub(crate) async fn finish_and_record_confirmed(
+    db: &PgPool,
+    metrics: &crate::process_metrics::ProcessMetrics,
+    id: Uuid,
+    terminal: Terminal,
+) -> (Option<Transition>, bool) {
+    let target_state = terminal.state();
+    for delay_ms in [0u64, 50, 150] {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        match finish(db, id, terminal).await {
+            Ok(res) => {
+                if let Some(settled) = &res.settled {
+                    metrics.record_settled(settled);
+                }
+                if res.changed {
+                    return (Some(res), true);
+                }
+                let persisted: Result<Option<String>, _> =
+                    sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1")
+                        .bind(id)
+                        .fetch_optional(db)
+                        .await;
+                let confirmed = persisted.ok().flatten().as_deref() == Some(target_state);
+                if !confirmed {
+                    tracing::error!(request_id = %id, "could not record terminal state");
+                }
+                return (Some(res), confirmed);
+            }
+            Err(_) => continue,
+        }
+    }
+    tracing::error!(request_id = %id, "could not record terminal state");
+    (None, false)
 }
 
 /// An operator's resolution of an `unresolved` operation.
@@ -163,19 +268,20 @@ pub enum Reconcile {
 }
 
 /// Move one `unresolved` operation to `settled` or `released_no_charge`, recording who and why.
-/// Returns whether this call changed the row (false when it is not `unresolved`).
+/// Returns whether this call changed the row (false when it is not `unresolved`), plus settled
+/// totals when it transitioned into `settled`.
 pub async fn reconcile<'e>(
     db: impl PgExecutor<'e>,
     id: Uuid,
     to: Reconcile,
     actor: Uuid,
     reason: &str,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Transition, sqlx::Error> {
     let (state, input, output, cost) = match to {
         Reconcile::Settled { input, output, cost } => ("settled", Some(input), Some(output), cost),
         Reconcile::NoCharge => ("released_no_charge", None, None, None),
     };
-    let moved: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    let row: Option<MovedRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH moved AS (
            UPDATE paid_operations
               SET state = $2, input_tokens = COALESCE($3, input_tokens), output_tokens = COALESCE($4, output_tokens),
@@ -191,9 +297,9 @@ pub async fn reconcile<'e>(
     .bind(cost)
     .bind(actor)
     .bind(reason)
-    .fetch_one(db)
+    .fetch_optional(db)
     .await?;
-    Ok(moved == 1)
+    Ok(MovedRow::into_transition(row))
 }
 
 /// Every open operation becomes `unresolved` with `reason`: startup recovery

@@ -11,7 +11,7 @@ import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { Connection, Resource } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps, useFieldFeedback } from '../components/State.tsx';
 import { presetOf, supports } from './connectionPresets.ts';
 import { modelSettings } from './catalog.ts';
 import { pricingRule, type PricingRule } from './pricingRule.ts';
@@ -106,6 +106,7 @@ export function ModelResourceForm({
     );
   };
 
+  const fields = useFieldFeedback(state);
   return (
     <form
       class="form"
@@ -131,7 +132,8 @@ export function ModelResourceForm({
           </label>
           <label class="field">
             <span>Name</span>
-            <input name="display_name" required autocomplete="off" />
+            <input {...fields.props('display_name')} name="display_name" required autocomplete="off" />
+            {fields.error('display_name')}
           </label>
         </div>
       )}
@@ -333,7 +335,7 @@ export function ModelResourceForm({
       )}
       <ActionStatus
         state={state}
-        inline={existing ? [] : ['id']}
+        inline={existing ? ['display_name'] : ['id', 'display_name']}
         pending="Saving"
         success={(r) => <p>Saved revision {r.current_revision}.</p>}
       />

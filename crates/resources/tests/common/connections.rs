@@ -104,7 +104,7 @@ impl Env {
     /// Returns the resource id.
     pub async fn connected_model(&self, connection: Value, model: Value) -> String {
         let (s, v) = self.create_connection(connection.clone()).await;
-        assert_eq!(s, StatusCode::OK, "connection: {v}");
+        assert_eq!(s, StatusCode::CREATED, "connection: {v}");
         let res = unique("res");
         let mut cfg = model;
         cfg["connection"] = connection["id"].clone();

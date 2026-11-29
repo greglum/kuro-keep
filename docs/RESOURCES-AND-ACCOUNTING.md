@@ -1,4 +1,4 @@
-# KuroGate resources and accounting
+# Kurokeep resources and accounting
 
 Part of [ARCHITECTURE.md](ARCHITECTURE.md).
 

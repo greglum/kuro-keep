@@ -10,7 +10,10 @@ use kernel::{
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::config::{ResourceConfig, load_revision};
+use crate::{
+    config::{ResourceConfig, load_revision},
+    process_metrics::ProcessMetrics,
+};
 
 pub struct Admitted {
     pub snapshot: GrantSnapshot,
@@ -63,7 +66,7 @@ pub async fn admit_in(conn: &mut PgConnection, ask: &Ask<'_>) -> ApiResult<Admit
 }
 
 /// Admission for unpaid operations (SQL): one transaction, refusal recorded on failure.
-pub async fn admit(db: &PgPool, ask: &Ask<'_>) -> ApiResult<Admitted> {
+pub async fn admit(db: &PgPool, metrics: &ProcessMetrics, ask: &Ask<'_>) -> ApiResult<Admitted> {
     let result = async {
         let mut tx = db.begin().await?;
         let admitted = admit_in(&mut tx, ask).await?;
@@ -73,12 +76,13 @@ pub async fn admit(db: &PgPool, ask: &Ask<'_>) -> ApiResult<Admitted> {
     .await;
     match result {
         Ok(a) => Ok(a),
-        Err(e) => Err(refused(db, ask, e).await),
+        Err(e) => Err(refused(db, metrics, ask, e).await),
     }
 }
 
 /// Record a refused request (outside the rolled-back transaction) and return the error.
-pub async fn refused(db: &PgPool, ask: &Ask<'_>, e: ApiError) -> ApiError {
+pub async fn refused(db: &PgPool, metrics: &ProcessMetrics, ask: &Ask<'_>, e: ApiError) -> ApiError {
+    let outcome = e.code.as_str();
     let recorded = sqlx::query(
         "INSERT INTO resource_requests
            (id, app_id, principal_id, resource_id, operation, outcome, finished_at, duration_ms, api_key_id)
@@ -90,38 +94,57 @@ pub async fn refused(db: &PgPool, ask: &Ask<'_>, e: ApiError) -> ApiError {
     .bind(ask.principal)
     .bind(ask.resource)
     .bind(ask.op.as_str())
-    .bind(e.code.as_str())
+    .bind(outcome)
     .bind(ask.api_key_id)
     .execute(db)
     .await;
-    if let Err(err) = recorded {
-        tracing::warn!(kind = %crate::state::db_kind(&err), request_id = %ask.ctx.id, "could not record refused request");
+    match recorded {
+        Ok(done) if done.rows_affected() == 1 => {
+            metrics.record_request(ask.app, ask.resource, ask.op.as_str(), outcome);
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(kind = %crate::state::db_kind(&err), request_id = %ask.ctx.id, "could not record refused request");
+        }
     }
     e
 }
 
 /// Close a request row once. `outcome` is `ok`, a stable error code, or a client-side reason
 /// (`client_disconnect`, `slow_client`).
-pub async fn finish(db: &PgPool, id: Uuid, outcome: &str) {
-    finish_native(db, id, outcome, None).await;
+pub async fn finish(db: &PgPool, metrics: &ProcessMetrics, id: Uuid, outcome: &str) {
+    finish_native(db, metrics, id, outcome, None).await;
 }
 
 /// As `finish`, also recording the provider's own finish reason (a plain token of at most 64
 /// characters, checked by `model::Native::finish`).
-pub async fn finish_native(db: &PgPool, id: Uuid, outcome: &str, native_finish: Option<&str>) {
-    let r = sqlx::query(
+pub async fn finish_native(
+    db: &PgPool,
+    metrics: &ProcessMetrics,
+    id: Uuid,
+    outcome: &str,
+    native_finish: Option<&str>,
+) {
+    let r: Result<Option<(String, String, String)>, sqlx::Error> = sqlx::query_as(
         "UPDATE resource_requests
             SET outcome = $2, finished_at = now(), native_finish_reason = $3,
                 duration_ms = (extract(epoch FROM now() - started_at) * 1000)::bigint
-          WHERE id = $1 AND outcome = 'started'",
+          WHERE id = $1 AND outcome = 'started'
+      RETURNING app_id, resource_id, operation",
     )
     .bind(id)
     .bind(outcome)
     .bind(native_finish)
-    .execute(db)
+    .fetch_optional(db)
     .await;
-    if let Err(e) = r {
-        tracing::warn!(kind = %crate::state::db_kind(&e), request_id = %id, "could not finish request row");
+    match r {
+        Ok(Some((app_id, resource_id, operation))) => {
+            metrics.record_request(&app_id, &resource_id, &operation, outcome);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(kind = %crate::state::db_kind(&e), request_id = %id, "could not finish request row");
+        }
     }
 }
 
@@ -153,7 +176,7 @@ impl OpenRow {
     /// Close the row with `outcome` (`ok` or a stable error code), unless it was handed off.
     pub async fn finish(mut self, outcome: &str) {
         if self.open {
-            finish(&self.state.kernel.db, self.id, outcome).await;
+            finish(&self.state.kernel.db, &self.state.metrics, self.id, outcome).await;
             self.open = false;
         }
     }
@@ -167,10 +190,10 @@ impl OpenRow {
 impl Drop for OpenRow {
     fn drop(&mut self) {
         if self.open {
-            let (db, id) = (self.state.kernel.db.clone(), self.id);
+            let (db, metrics, id) = (self.state.kernel.db.clone(), self.state.metrics.clone(), self.id);
             self.state
                 .tracker
-                .spawn(async move { finish(&db, id, CLIENT_GONE).await });
+                .spawn(async move { finish(&db, &metrics, id, CLIENT_GONE).await });
         }
     }
 }

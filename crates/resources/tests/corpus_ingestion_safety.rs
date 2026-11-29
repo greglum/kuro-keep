@@ -441,7 +441,7 @@ async fn ingestion_generation_superseding_receipt_replay_exclusive_ownership_and
             }),
         )
         .await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::CREATED);
     sqlx::query(
         "UPDATE corpus_document_deletions SET store_schema = 'vec' WHERE resource_id = $1 AND corpus = $2 AND document_id = 'guide-1'",
     )

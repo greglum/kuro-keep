@@ -29,17 +29,23 @@
 # promote checks. drill and restore check the copy against recovery-manifest.json: migration version, the active release of every
 # app, and a directory for every release the set lists.
 #
-# MW_ROOT and MW_COMPOSE exist for scripts/e2e (the local stack); production sets neither.
+# KUROKEEP_ROOT and KUROKEEP_COMPOSE (with MW_ROOT and MW_COMPOSE aliases) exist for scripts/e2e (the local stack); production sets neither.
 # Single-quoted `sh -c` scripts expand their arguments inside the container, not here.
 # shellcheck disable=SC2016 # Single-quoted scripts expand inside the container.
 set -euo pipefail
 exec </dev/null
 
-ROOT=${MW_ROOT:-/srv/middleware}
-read -ra compose <<<"${MW_COMPOSE:-docker compose --project-directory $ROOT -f $ROOT/current/compose.yaml}"
+ROOT=${KUROKEEP_ROOT:-${MW_ROOT:-/srv/middleware}}
+read -ra compose <<<"${KUROKEEP_COMPOSE:-${MW_COMPOSE:-docker compose --project-directory $ROOT -f $ROOT/current/compose.yaml}}"
 die() { echo "recovery: $*" >&2; exit 1; }
 log() { echo "recovery: $*"; }
 mw() { "${compose[@]}" exec -T middleware "$@"; }
+# A new host script can run against an image from before the CLI was renamed.
+container_cli='for cli in kurokeep kurogate middleware; do
+  if command -v "$cli" >/dev/null 2>&1; then exec "$cli" "$@"; fi
+done
+echo "recovery: no supported CLI in the container" >&2
+exit 127'
 # The middleware container for restores: the running server when there is one, else a one-off
 # container (after a failed schema-change promotion the server is down). A one-off beside a
 # running server would fail: the service has a static address on the edge network.
@@ -61,12 +67,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SETS=/var/lib/middleware/backups
 RESTORE_DIR=/var/lib/middleware/restore
 
-# Write a set: `kurogate backup` exports a snapshot and waits; pg_dump reads that snapshot as
+# Write a set: `kurokeep backup` exports a snapshot and waits; pg_dump reads that snapshot as
 # the control role and its output goes into the set through the middleware container; `done`
 # lets the backup finish the manifest. Without `done` the backup fails and nothing is verified.
 write_set() {
   local dir=$1 line snapshot="" database="" status=0 pid out in
-  coproc BACKUP { mw kurogate backup "$dir"; }
+  coproc BACKUP { mw sh -c "$container_cli" sh backup "$dir"; }
   # Own copies of the coprocess pipes (bash drops BACKUP once it exits), and close the originals
   # so that closing $in is the only thing that ends the backup's stdin.
   pid=$BACKUP_PID
@@ -99,7 +105,7 @@ write_set() {
   fi
   exec {out}<&-
   ((status == 0)) || die "backup failed with status $status; the set is incomplete"
-  mw kurogate verify-backup "$dir"
+  mw sh -c "$container_cli" sh verify-backup "$dir"
 }
 
 # Fetching, restoring and checking the isolated copy.
@@ -130,7 +136,7 @@ if [[ $mode == recover ]]; then
   # other failure (the *.prev copies it kept).
   if [[ -f $ROOT/.env.failed ]]; then
     # Under the lock, released before the two halves take it again.
-    if [[ -z ${MW_LOCK_HELD:-} ]]; then
+    if [[ -z ${KUROKEEP_LOCK_HELD:-${MW_LOCK_HELD:-}} ]]; then
       exec 9>"$ROOT/state/promote.lock"
       flock -n 9 || die "a promotion, backup or publish holds the lock; not running concurrently"
     fi
@@ -153,7 +159,7 @@ if [[ $mode == recover ]]; then
 fi
 
 stamp=$arg
-if [[ -z ${MW_LOCK_HELD:-} ]]; then
+if [[ -z ${KUROKEEP_LOCK_HELD:-${MW_LOCK_HELD:-}} ]]; then
   exec 9>"$ROOT/state/promote.lock"
   # A scheduled reenable waits for a backup or publish to finish; the others refuse to queue.
   wait=(-n); [[ $mode != reenable ]] || wait=(-w 900)
@@ -271,7 +277,7 @@ fi
 ! box test -e "$RESTORE_DIR" || die "data/restore exists (a previous restore); remove it first (docs/RECOVERY.md)"
 
 box test -d "$SETS/$stamp" || fetch_set "$stamp"
-box kurogate verify-backup "$SETS/$stamp" >/dev/null || die "set $stamp does not verify"
+box sh -c "$container_cli" sh verify-backup "$SETS/$stamp" >/dev/null || die "set $stamp does not verify"
 log "set $stamp verified"
 
 trap 'cleanup_copy' EXIT

@@ -11,7 +11,7 @@ import { SubmitButton, submitOnModEnter, Time } from '../components/Controls.tsx
 import { Loading, Show } from '../components/State.tsx';
 import { positiveInt } from './calls.ts';
 import { MaxTokens, ModelSelect } from './GeneratePanel.tsx';
-import { StreamView } from './StreamView.tsx';
+import { StopButton, StreamView } from './StreamView.tsx';
 import { resolveBranch, shouldShowThreadStream } from './threadTree.ts';
 
 interface ThreadViewProps {
@@ -174,7 +174,11 @@ export function ThreadView({
                   {visible.map((m, idx) => (
                     <li key={m.id} class={`thread-msg thread-msg-${m.role}`}>
                       <div class="thread-msg-head">
-                        <strong>{m.role === 'user' ? 'You' : (m.resource_id ?? 'Assistant')}</strong>
+                        <strong>
+                          {m.role === 'user'
+                            ? 'You'
+                            : (models.find((model) => model.id === m.resource_id)?.display_name ?? m.resource_id ?? 'Assistant')}
+                        </strong>
                         <span class="small dim">
                           <Time value={m.created_at} />
                           {m.output_tokens != null ? ` · ${m.output_tokens} out tokens` : ''}
@@ -227,13 +231,9 @@ export function ThreadView({
                 </div>
                 <div class="form-actions">
                   <SubmitButton busy={busy} disabled={!draft.trim()}>
-                    {busy ? 'Generating...' : 'Send turn'}
+                    {busy ? 'Generating…' : 'Send turn'}
                   </SubmitButton>
-                  {busy && (
-                    <button type="button" class="button" onClick={() => ctrlRef.current?.abort()}>
-                      Stop viewing
-                    </button>
-                  )}
+                  {busy && <StopButton onStop={() => ctrlRef.current?.abort()}>Stop viewing</StopButton>}
                 </div>
               </form>
             </div>

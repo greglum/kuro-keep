@@ -128,7 +128,7 @@ export function RequestsTable() {
   );
   const [notice, setNotice] = useState('');
   const [exportState, runExport] = useAction(async (body: Record<string, string | number>) => {
-    const r = await downloadCsv('/admin/requests/export', body, 'kurogate-requests.csv');
+    const r = await downloadCsv('/admin/requests/export', body, 'kurokeep-requests.csv');
     setNotice(exportNotice(r));
     return { data: r, requestId: r.requestId };
   });
@@ -194,8 +194,9 @@ export function RequestsTable() {
           <button
             type="button"
             class="button button-small"
-            disabled={exportState.status === 'pending'}
+            aria-disabled={exportState.status === 'pending' || undefined}
             onClick={() => {
+              if (exportState.status === 'pending') return;
               setNotice('');
               void runExport(buildRequestsExportBody(filters, exportDays, EXPORT_LIMIT));
             }}
@@ -304,7 +305,7 @@ export function AuditTable() {
   const [people] = useLoad('audit-people', (signal) => requestAll<Principal>('/admin/principals', { signal }));
   const [notice, setNotice] = useState('');
   const [exportState, runExport] = useAction(async (body: Record<string, string | number>) => {
-    const r = await downloadCsv('/admin/audit/export', body, 'kurogate-audit.csv');
+    const r = await downloadCsv('/admin/audit/export', body, 'kurokeep-audit.csv');
     setNotice(exportNotice(r));
     return { data: r, requestId: r.requestId };
   });
@@ -401,8 +402,9 @@ export function AuditTable() {
           <button
             type="button"
             class="button button-small"
-            disabled={exportState.status === 'pending'}
+            aria-disabled={exportState.status === 'pending' || undefined}
             onClick={() => {
+              if (exportState.status === 'pending') return;
               if (actionPending) update({ action: actionDraft.trim() });
               setNotice('');
               void runExport(buildAuditExportBody(effectiveFilters, exportDays, EXPORT_LIMIT));

@@ -58,15 +58,15 @@ async fn the_exemption_needs_a_private_address_on_save() {
             "http://mw-catalog-test.invalid/v1",
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
-        ("http://localhost:9/v1", StatusCode::OK),
-        ("http://10.0.0.9:9/v1", StatusCode::OK),
+        ("http://localhost:9/v1", StatusCode::CREATED),
+        ("http://10.0.0.9:9/v1", StatusCode::CREATED),
     ] {
         let conn = keyless(base_url);
         let (s, v) = e.create_connection(conn.clone()).await;
-        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(s, StatusCode::CREATED, "{v}");
         let (s, v) = create(&e, unpriced(&conn)).await;
         assert_eq!(s, want, "{base_url}: {v}");
-        if want != StatusCode::OK {
+        if want != StatusCode::CREATED {
             assert!(v.to_string().contains("private addresses"), "{v}");
         }
     }
@@ -75,9 +75,9 @@ async fn the_exemption_needs_a_private_address_on_save() {
     // renaming or disabling it is not an address change.
     let conn = keyless("http://127.0.0.1:9/v1");
     let (s, _) = e.create_connection(conn.clone()).await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::CREATED);
     let (s, v) = create(&e, unpriced(&conn)).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     let path = format!("/api/v1/admin/connections/{}", conn["id"].as_str().unwrap());
     let (s, v) = e
         .call("PATCH", &path, &[], json!({ "base_url": "http://8.8.8.8:1/v1" }))

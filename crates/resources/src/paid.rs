@@ -4,6 +4,8 @@
 //! the paid operation, records the request and reserves; then a run slot, dispatch intent,
 //! provider.
 
+mod admission;
+
 use std::{future::Future, sync::Arc};
 
 use axum::{
@@ -24,18 +26,19 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    accounting::{
-        IdemKey, Reservation, Reserve, TOKENS_PER_MESSAGE, estimate_tokens, parse_key, request_hash, reserve,
-        text_tokens,
-    },
+    accounting::{IdemKey, parse_key},
     capabilities::Shape,
     config::{ModelConfig, ResourceConfig, load_revision, model_timeout},
     connection::{self, Settings},
     ledger::{self, Terminal},
     model::Provider,
-    requests::{self, Admitted, Ask},
-    state::{State, TpmDebit},
+    process_metrics::ProcessMetrics,
+    requests::{self, Ask},
+    state::State,
 };
+
+pub(crate) use admission::admit_with_key;
+pub use admission::{admit_with_optional_key, reserve_in};
 
 /// Refuse new paid work when shutting down, when the bounded queue is full, or when the
 /// artifacts disk is below its free-space floor. The permit is held for the request's life.
@@ -77,6 +80,9 @@ pub fn key(state: &State, headers: &HeaderMap) -> ApiResult<IdemKey> {
 /// Everything an owner task needs to dispatch one paid operation.
 pub struct Ticket {
     pub request_id: Uuid,
+    pub trace: kernel::trace_context::TraceContext,
+    pub app_id: String,
+    pub resource_id: String,
     pub revision: i32,
     pub model: ModelConfig,
     pub provider: Arc<Provider>,
@@ -91,24 +97,27 @@ pub enum Paid {
 }
 
 impl Paid {
-    /// The ticket, or (for a duplicate key) the original's status as the response. The
-    /// duplicate request's own row is closed as `duplicate`; nothing is dispatched or replayed.
-    /// The error is the finished response (boxed, as it is large) every caller returns as is,
-    /// once per request.
-    pub async fn ticket(self, db: &PgPool, this_request: Uuid) -> Result<Ticket, Box<Response>> {
+    /// Return the ticket or close the current request and return the duplicate receipt.
+    pub async fn ticket(self, state: &State, this_request: Uuid) -> Result<Ticket, Box<Response>> {
         match self {
             Self::Go(t) => Ok(*t),
-            Self::Duplicate { request_id, state } => {
-                Err(Box::new(duplicate(db, this_request, request_id, &state).await))
-            }
+            Self::Duplicate { request_id, state: s } => Err(Box::new(
+                duplicate(&state.kernel.db, &state.metrics, this_request, request_id, &s).await,
+            )),
         }
     }
 }
 
 /// The answer to a repeated key: the original's status. The duplicate request's own row is closed
 /// as `duplicate`; nothing is dispatched or replayed.
-pub async fn duplicate(db: &PgPool, this_request: Uuid, original: Uuid, state: &str) -> Response {
-    requests::finish(db, this_request, "duplicate").await;
+pub async fn duplicate(
+    db: &PgPool,
+    metrics: &ProcessMetrics,
+    this_request: Uuid,
+    original: Uuid,
+    state: &str,
+) -> Response {
+    requests::finish(db, metrics, this_request, "duplicate").await;
     let body = json!({ "duplicate": true, "request_id": original, "billing_state": state });
     Json(body).into_response()
 }
@@ -207,184 +216,35 @@ async fn authorized(
     Ok((snap.resource_revision, cfg))
 }
 
-/// Inside the caller's transaction: authorize `spec.op` on its resource for this app and
-/// user, confirm `route` was resolved for the same revision, then reserve. The caller resolves
-/// `route` before opening the transaction and commits only when this returns `Ok`, then calls
-/// `TpmDebit::commit` on any returned provisional debit.
-pub async fn reserve_in(
-    conn: &mut PgConnection,
-    state: &State,
-    ask: &Ask<'_>,
-    key: &IdemKey,
-    spec: Spec<'_>,
-    route: Route,
-    queue: OwnedSemaphorePermit,
-) -> ApiResult<(Paid, Option<TpmDebit>)> {
-    reserve_with(conn, state, ask, None, key, spec, route, queue).await
-}
-
-/// `reserve_in`, given this transaction's admission (`requests::admit_in`). When the admission
-/// already authorized `spec.op` on `spec.resource` and checked that capability, its grant
-/// snapshot and revision are used instead of reading them again, so the request row and the
-/// reservation name the same revision.
-#[allow(clippy::too_many_arguments)] // `reserve_in`'s arguments and the admission.
-async fn reserve_with(
-    conn: &mut PgConnection,
-    state: &State,
-    ask: &Ask<'_>,
-    admitted: Option<&Admitted>,
-    key: &IdemKey,
-    spec: Spec<'_>,
-    route: Route,
-    queue: OwnedSemaphorePermit,
-) -> ApiResult<(Paid, Option<TpmDebit>)> {
-    let same = |_: &&Admitted| ask.resource == spec.resource && ask.op == spec.op;
-    let loaded;
-    let (revision, cfg) = match admitted.filter(same) {
-        Some(a) => (a.snapshot.resource_revision, &a.config),
-        None => {
-            let (revision, cfg) = authorized(conn, ask, &spec).await?;
-            loaded = cfg;
-            (revision, &loaded)
-        }
-    };
-    let ResourceConfig::Model(model) = cfg else {
-        return Err(ApiError::new(Code::UnsupportedCapability));
-    };
-    let now = match (&route.routed.connection, &model.connection) {
-        (Some(_), Some(id)) => connection::load(conn, id).await?,
-        _ => None,
-    };
-    route.routed.holds(revision, now.as_ref())?;
-    // A decision's output cap and prompt come from the resource, so its estimate is known only
-    // once the revision is loaded. A decide call on a revision without a decide configuration
-    // is refused here, before anything is reserved.
-    let (max_tokens, input_tokens) = match (spec.op, &model.decide) {
-        (Operation::ModelDecide, Some(d)) => (
-            d.max_tokens(state.kernel.config.limits.model_max_output_tokens),
-            // The system instruction is one more message; the schema goes out with it.
-            spec.input_tokens
-                .saturating_add(text_tokens([d.system_prompt().as_str()]) + TOKENS_PER_MESSAGE)
-                .saturating_add(text_tokens([d.response_schema().schema.to_string().as_str()])),
-        ),
-        (Operation::ModelDecide, None) => return Err(ApiError::new(Code::UnsupportedCapability)),
-        _ => (spec.max_tokens, spec.input_tokens),
-    };
-    let hash = match spec.idempotency_scope {
-        Some(scope) => request_hash(key, spec.op.as_str(), &spec.input_hash, scope, 0),
-        None => request_hash(key, spec.op.as_str(), &spec.input_hash, spec.resource, revision),
-    };
-    let est_tokens = estimate_tokens(input_tokens, max_tokens);
-    let failover_from = spec.failover_from;
-    let r = Reserve {
-        request_id: ask.ctx.id,
-        app: ask.app,
-        principal: ask.principal,
-        resource: spec.resource,
-        revision,
-        operation: spec.op.as_str(),
-        key,
-        request_hash: hash.clone(),
-        est_tokens,
-        est_output: i64::from(max_tokens),
-        pricing: model.pricing,
-        flat_cost_micros: None,
-        api_key_id: ask.api_key_id,
-        key_monthly_budget_micros: ask.key_monthly_budget_micros,
-        failover_from,
-    };
-    Ok(match reserve(conn, r, &state.kernel).await? {
-        Reservation::Duplicate { request_id, state } => (Paid::Duplicate { request_id, state }, None),
-        Reservation::New => {
-            let tpm_debit = if failover_from.is_none()
-                && let (Some(key_id), Some(tpm)) = (ask.api_key_id, ask.key_tpm_limit)
-            {
-                state.debit_key_tpm(key_id, tpm, est_tokens)?
-            } else {
-                None
-            };
-            (
-                Paid::Go(Box::new(Ticket {
-                    request_id: ask.ctx.id,
-                    revision,
-                    model: model.clone(),
-                    provider: route.provider,
-                    request_hash: hash,
-                    deadline: Instant::now() + model_timeout(&state.kernel, model),
-                    _queue: queue,
-                })),
-                tpm_debit,
-            )
-        }
-    })
-}
-
-/// Same as `admit_with_key`, synthesizing a per-request idempotency key when no `Idempotency-Key`
-/// header is present (used by OpenAI-compatible gateway routes).
-pub async fn admit_with_optional_key(
-    state: &State,
-    ask: &Ask<'_>,
-    headers: &HeaderMap,
-    spec: Spec<'_>,
-    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
-) -> ApiResult<(Paid, Admitted)> {
-    let key = if headers.contains_key("idempotency-key") {
-        key(state, headers)?
-    } else {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        IdemKey {
-            raw: format!("v1.{now}.{}", ask.ctx.id.simple()),
-            issued: now,
-        }
-    };
-    admit_with_key(state, ask, &key, spec, check).await
-}
-
-pub(crate) async fn admit_with_key(
-    state: &State,
-    ask: &Ask<'_>,
-    key: &IdemKey,
-    spec: Spec<'_>,
-    check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
-) -> ApiResult<(Paid, Admitted)> {
-    let queue = gate(state)?;
-    let route = route(state, ask, &spec, check).await?;
-    let pending_hits = spec.pending_hits;
-    let mut tx = state.kernel.db.begin().await?;
-    let admitted = requests::admit_in(&mut tx, ask).await?;
-    let (paid, tpm_debit) =
-        reserve_with(&mut tx, state, ask, Some(&admitted), key, spec, route, queue).await?;
-    if let (Paid::Go(ticket), Some(hits)) = (&paid, pending_hits) {
-        hits.record_in(&mut tx, ticket.request_id, ask.app, ask.principal, ask.api_key_id)
-            .await?;
-    }
-    tx.commit().await?;
-    if let Some(debit) = tpm_debit {
-        debit.commit();
-    }
-    Ok((paid, admitted))
-}
-
-/// Wait for a run slot (bounded by the deadline), then persist dispatch intent. Nothing has
-/// been sent on any failure here, so the hold is released with proof of no charge. A caller
-/// that is already `gone` releases the same way. Returns the stable code on release.
-pub async fn dispatch(
+/// Wait for a run slot (bounded by the deadline) and persist dispatch intent without releasing.
+pub async fn dispatch_or_err(
     state: &State,
     t: &Ticket,
     gone: impl Future<Output = ()>,
-) -> Result<OwnedSemaphorePermit, Code> {
-    let (db, id) = (&state.kernel.db, t.request_id);
+) -> Result<OwnedSemaphorePermit, (Code, &'static str)> {
+    let id = t.request_id;
     tokio::pin!(gone);
     let slot = tokio::select! {
         biased;
-        _ = &mut gone => return Err(release(db, id, Code::Unavailable, "client_disconnect").await),
-        _ = state.shutdown.cancelled() => return Err(release(db, id, Code::Unavailable, "unavailable").await),
+        _ = &mut gone => return Err((Code::Unavailable, "client_disconnect")),
+        _ = state.shutdown.cancelled() => return Err((Code::Unavailable, "unavailable")),
         r = timeout_at(t.deadline, state.slots.clone().acquire_owned()) => match r {
             Ok(Ok(p)) => p,
-            _ => return Err(release(db, id, Code::Overloaded, "overloaded").await),
+            _ => return Err((Code::Overloaded, "overloaded")),
         },
     };
-    intend(db, id).await?;
+    match ledger::mark_dispatched(&state.kernel.db, id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(slot);
+            return Err((Code::Conflict, "conflict"));
+        }
+        Err(e) => {
+            tracing::error!(kind = %crate::state::db_kind(&e), "could not persist dispatch intent");
+            drop(slot);
+            return Err((Code::Unavailable, "unavailable"));
+        }
+    }
     // Re-check cancellation and shutdown once dispatch intent commits: nothing has been sent to
     // the provider yet, so a client that left while waiting on the DB row lock still releases
     // without charge (`dispatched -> released_no_charge`).
@@ -392,34 +252,47 @@ pub async fn dispatch(
         biased;
         _ = &mut gone => {
             drop(slot);
-            Err(release(db, id, Code::Unavailable, "client_disconnect").await)
+            Err((Code::Unavailable, "client_disconnect"))
         }
         _ = state.shutdown.cancelled() => {
             drop(slot);
-            Err(release(db, id, Code::Unavailable, "unavailable").await)
+            Err((Code::Unavailable, "unavailable"))
         }
         () = std::future::ready(()) => Ok(slot),
     }
 }
 
+/// Wait for a run slot and persist dispatch intent, releasing without charge on failure.
+pub async fn dispatch(
+    state: &State,
+    t: &Ticket,
+    gone: impl Future<Output = ()>,
+) -> Result<OwnedSemaphorePermit, Code> {
+    match dispatch_or_err(state, t, gone).await {
+        Ok(slot) => Ok(slot),
+        Err((code, outcome)) => Err(release(state, t.request_id, code, outcome).await),
+    }
+}
+
 /// Persist dispatch intent, or release without charge (nothing has been sent).
-pub async fn intend(db: &PgPool, id: Uuid) -> Result<(), Code> {
-    match ledger::mark_dispatched(db, id).await {
+pub async fn intend(state: &State, id: Uuid) -> Result<(), Code> {
+    match ledger::mark_dispatched(&state.kernel.db, id).await {
         Ok(true) => Ok(()),
-        Ok(false) => Err(release(db, id, Code::Conflict, "conflict").await),
+        Ok(false) => Err(release(state, id, Code::Conflict, "conflict").await),
         Err(e) => {
             tracing::error!(kind = %crate::state::db_kind(&e), "could not persist dispatch intent");
-            Err(release(db, id, Code::Unavailable, "unavailable").await)
+            Err(release(state, id, Code::Unavailable, "unavailable").await)
         }
     }
 }
 
 /// Release a hold that never reached a provider and close its request row with `outcome`.
-pub async fn release(db: &PgPool, id: Uuid, code: Code, outcome: &str) -> Code {
+pub async fn release(state: &State, id: Uuid, code: Code, outcome: &str) -> Code {
+    let db = &state.kernel.db;
     if ledger::finish(db, id, Terminal::NoCharge).await.is_err() {
         tracing::error!(request_id = %id, "could not release reservation");
     }
-    requests::finish(db, id, outcome).await;
+    requests::finish(db, &state.metrics, id, outcome).await;
     code
 }
 

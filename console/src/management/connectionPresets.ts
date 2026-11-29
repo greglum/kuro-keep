@@ -311,6 +311,6 @@ export function supports(c: Pick<Connection, 'protocol' | 'preset'>, capability:
   return false;
 }
 
-/** Secret references a connection accepts: an `MW_CONN_` variable or a file. The server also
- *  checks that a file sits inside its configured secrets directory. */
-export const SECRET_REF = /^(env:MW_CONN_[A-Za-z0-9_]+|file:\/\S+)$/;
+/** Secret references a connection accepts: a `KUROKEEP_CONN_` (or legacy `KUROGATE_CONN_` / `MW_CONN_`)
+ *  variable or a file. The server also checks that a file sits inside its configured secrets directory. */
+export const SECRET_REF = /^(env:(?:KUROKEEP|KUROGATE|MW)_CONN_[A-Za-z0-9_]+|file:\/\S+)$/;

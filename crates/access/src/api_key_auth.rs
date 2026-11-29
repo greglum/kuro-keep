@@ -10,7 +10,7 @@ use axum::{
 };
 use kernel::{
     Kernel,
-    api_key::{ApiKeyAuth, classify_path, gateway_error_response as gateway_err},
+    api_key::{ApiKeyAuth, GatewaySurface, classify_path, gateway_error_response as gateway_err},
     audit::{self, Actor},
     authz::Operation,
     config::OriginKind,
@@ -95,14 +95,11 @@ struct KeyRow {
     is_operator: bool,
 }
 
-fn parse_bearer_token(headers: &HeaderMap) -> Option<(&str, &str)> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("bearer ") {
-        return None;
-    }
-    let token = raw[7..].trim();
+fn parse_raw_token(token: &str) -> Option<(&str, &str)> {
     let (prefix, secret) = token.split_once('.')?;
-    let suffix = prefix.strip_prefix("kgk_")?;
+    let suffix = prefix
+        .strip_prefix("kkp_")
+        .or_else(|| prefix.strip_prefix("kgk_"))?;
     let prefix_ok = suffix.len() == 8
         && suffix
             .bytes()
@@ -111,8 +108,58 @@ fn parse_bearer_token(headers: &HeaderMap) -> Option<(&str, &str)> {
     (prefix_ok && secret_ok).then_some((token, prefix))
 }
 
-/// Authenticate `Authorization: Bearer kgk_...` on `/v1/*` and `/mcp` requests and enforce origin
-/// binding and per-key RPM caps. Other paths pass straight through untouched.
+fn parse_bearer_token(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    parse_raw_token(trimmed[7..].trim())
+}
+
+fn extract_gateway_token(headers: &HeaderMap, surface: GatewaySurface) -> Result<(&str, &str), &'static str> {
+    let mut bearer: Option<(&str, &str)> = None;
+    for val in headers.get_all(header::AUTHORIZATION) {
+        let raw = val.to_str().map_err(|_| "Invalid or missing API key.")?;
+        let parsed = parse_bearer_token(raw).ok_or("Invalid or missing API key.")?;
+        if let Some(prev) = bearer {
+            if !constant_time_eq(prev.0.as_bytes(), parsed.0.as_bytes()) {
+                return Err("Conflicting API key headers.");
+            }
+        } else {
+            bearer = Some(parsed);
+        }
+    }
+
+    let mut x_api_key: Option<(&str, &str)> = None;
+    if surface == GatewaySurface::Anthropic {
+        for val in headers.get_all("x-api-key") {
+            let raw = val.to_str().map_err(|_| "Invalid API key.")?;
+            let parsed = parse_raw_token(raw.trim()).ok_or("Invalid API key.")?;
+            if let Some(prev) = x_api_key {
+                if !constant_time_eq(prev.0.as_bytes(), parsed.0.as_bytes()) {
+                    return Err("Conflicting API key headers.");
+                }
+            } else {
+                x_api_key = Some(parsed);
+            }
+        }
+    }
+
+    match (bearer, x_api_key) {
+        (Some(b), Some(x)) => {
+            if !constant_time_eq(b.0.as_bytes(), x.0.as_bytes()) {
+                return Err("Conflicting API key headers.");
+            }
+            Ok(b)
+        }
+        (Some(b), None) => Ok(b),
+        (None, Some(x)) => Ok(x),
+        (None, None) => Err("Invalid or missing API key."),
+    }
+}
+
+/// Authenticate `Authorization: Bearer kkp_...` (or legacy `kgk_...`) on `/v1/*` and `/mcp`
+/// requests, plus `x-api-key` on Anthropic `/v1/messages`, enforcing origin binding and RPM caps.
 pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Request, next: Next) -> Response {
     let Some(surface) = classify_path(req.uri().path()) else {
         return next.run(req).await;
@@ -135,14 +182,17 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             "Not found.",
         );
     }
-    let Some((token, prefix)) = parse_bearer_token(req.headers()) else {
-        return gateway_err(
-            surface,
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "invalid_api_key",
-            "Invalid or missing API key.",
-        );
+    let (token, prefix) = match extract_gateway_token(req.headers(), surface) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            return gateway_err(
+                surface,
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "invalid_api_key",
+                msg,
+            );
+        }
     };
 
     let row: Option<KeyRow> = match sqlx::query_as(
@@ -311,6 +361,53 @@ mod tests {
             buckets
                 .take(key_id, 5.0, 5.0 / 60.0, t0 + Duration::from_secs(13))
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn extract_gateway_token_enforces_anthropic_x_api_key_and_conflict_rules() {
+        let tok1 = "kkp_abcdefgh.secret_token_1234567890";
+        let tok2 = "kkp_ijklmnop.other_secret_token_9876";
+
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", HeaderValue::from_static(tok1));
+        assert_eq!(
+            extract_gateway_token(&h, GatewaySurface::Anthropic),
+            Ok((tok1, "kkp_abcdefgh"))
+        );
+        assert!(extract_gateway_token(&h, GatewaySurface::OpenAi).is_err());
+        assert!(extract_gateway_token(&h, GatewaySurface::Mcp).is_err());
+
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {tok1}")).expect("hv"),
+        );
+        assert_eq!(
+            extract_gateway_token(&h, GatewaySurface::Anthropic),
+            Ok((tok1, "kkp_abcdefgh"))
+        );
+
+        let mut conflict = HeaderMap::new();
+        conflict.insert("x-api-key", HeaderValue::from_static(tok1));
+        conflict.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {tok2}")).expect("hv"),
+        );
+        assert_eq!(
+            extract_gateway_token(&conflict, GatewaySurface::Anthropic),
+            Err("Conflicting API key headers.")
+        );
+
+        let mut dup_x = HeaderMap::new();
+        dup_x.append("x-api-key", HeaderValue::from_static(tok1));
+        dup_x.append("x-api-key", HeaderValue::from_static(tok2));
+        assert_eq!(
+            extract_gateway_token(&dup_x, GatewaySurface::Anthropic),
+            Err("Conflicting API key headers.")
+        );
+        assert_eq!(
+            kernel::api_key::classify_path("/v1/messages/count_tokens"),
+            Some(GatewaySurface::Anthropic)
         );
     }
 }

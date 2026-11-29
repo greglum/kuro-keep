@@ -2,7 +2,7 @@
 //! paid ticket (and any lease) without charge if the client drops before dispatch, drains the
 //! output-guarded stream to completion, persists storage-redacted turns, and clears the lease.
 
-use std::{collections::VecDeque, convert::Infallible, time::Duration};
+use std::{collections::VecDeque, convert::Infallible, sync::Arc, time::Duration};
 
 use axum::response::sse::Event;
 use futures::StreamExt;
@@ -24,6 +24,7 @@ use crate::{
     },
     model::{Message, StreamMsg, tools::ToolParams},
     paid::{self, Ticket},
+    process_metrics::ProcessMetrics,
     sse::{event as sse_event, guarded_to_sse},
     state::{State, db_kind},
 };
@@ -45,10 +46,15 @@ pub(crate) struct TurnDispatch {
     pub explicit_parent: bool,
     pub redacted_user_content: String,
     pub policies: Vec<PolicySpec>,
+    pub turn_start_unix_nano: u128,
 }
 
 struct TurnStreamOwner {
     db: PgPool,
+    metrics: Arc<ProcessMetrics>,
+    telemetry: Arc<crate::telemetry::Telemetry>,
+    trace: kernel::trace_context::TraceContext,
+    turn_start_unix_nano: u128,
     thread_id: Uuid,
     app_id: String,
     principal_id: Uuid,
@@ -90,6 +96,12 @@ pub(crate) async fn own_turn_lifecycle(
 ) {
     let db = d.state.kernel.db.clone();
     let request_id = d.ticket.request_id;
+    let turn_state = d.state.clone();
+    let turn_trace = d.ticket.trace.clone();
+    let turn_app = d.app_id.clone();
+    let turn_res = d.resource_id.clone();
+    let turn_thread = d.thread_id;
+    let turn_start = d.turn_start_unix_nano;
     let expected_generation = match acquire_turn_lease(
         &d.state,
         d.thread_id,
@@ -103,15 +115,34 @@ pub(crate) async fn own_turn_lifecycle(
     {
         Ok(consent_gen) => consent_gen,
         Err(e) => {
-            let _ = paid::release(&db, request_id, e.code, e.code.as_str()).await;
+            let err_code = e.code.as_str();
+            let _ = paid::release(&d.state, request_id, e.code, err_code).await;
             let _ = ready_tx.send(Err(e));
+            turn_state.telemetry.record_thread_turn(
+                &turn_trace,
+                &turn_app,
+                &turn_res,
+                turn_thread,
+                request_id,
+                turn_start,
+                Some(err_code),
+            );
             return;
         }
     };
 
     if ready_tx.is_closed() {
-        let _ = paid::release(&db, request_id, Code::Unavailable, "client_disconnect").await;
+        let _ = paid::release(&d.state, request_id, Code::Unavailable, "client_disconnect").await;
         release_turn_lease(&db, d.thread_id, request_id).await;
+        turn_state.telemetry.record_thread_turn(
+            &turn_trace,
+            &turn_app,
+            &turn_res,
+            turn_thread,
+            request_id,
+            turn_start,
+            Some("client_disconnect"),
+        );
         return;
     }
 
@@ -121,8 +152,17 @@ pub(crate) async fn own_turn_lifecycle(
         .send(Ok((sse_rx, pre_dispatch_cancel.clone().drop_guard())))
         .is_err()
     {
-        let _ = paid::release(&db, request_id, Code::Unavailable, "client_disconnect").await;
+        let _ = paid::release(&d.state, request_id, Code::Unavailable, "client_disconnect").await;
         release_turn_lease(&db, d.thread_id, request_id).await;
+        turn_state.telemetry.record_thread_turn(
+            &turn_trace,
+            &turn_app,
+            &turn_res,
+            turn_thread,
+            request_id,
+            turn_start,
+            Some("client_disconnect"),
+        );
         return;
     }
 
@@ -151,6 +191,10 @@ pub(crate) async fn own_turn_lifecycle(
 
     let owner = TurnStreamOwner {
         db,
+        metrics: d.state.metrics.clone(),
+        telemetry: turn_state.telemetry.clone(),
+        trace: turn_trace,
+        turn_start_unix_nano: turn_start,
         thread_id: d.thread_id,
         app_id: d.app_id,
         principal_id: d.principal_id,
@@ -180,6 +224,7 @@ async fn run_turn_owner(
         VecDeque::new(),
         OutputGuardCtx {
             db: owner.db.clone(),
+            metrics: owner.metrics.clone(),
             request_id: owner.request_id,
             app_id: owner.app_id.clone(),
             principal_id: owner.principal_id,
@@ -193,6 +238,7 @@ async fn run_turn_owner(
     let mut input_tokens: Option<i64> = None;
     let mut output_tokens: Option<i64> = None;
     let mut lease_released = false;
+    let mut turn_error: Option<&'static str> = Some("stream_ended");
 
     while let Some(ev) = stream.next().await {
         match ev {
@@ -274,6 +320,13 @@ async fn run_turn_owner(
                         }
                     }
                 };
+                turn_error = if persisted.is_some() {
+                    None
+                } else if assistant_overflow {
+                    Some("assistant_overflow")
+                } else {
+                    Some("turn_persist_failed")
+                };
                 let mut done = json!({
                     "thread_id": owner.thread_id,
                     "persisted": persisted.is_some(),
@@ -299,6 +352,13 @@ async fn run_turn_owner(
             other => {
                 release_turn_lease(&owner.db, owner.thread_id, owner.request_id).await;
                 lease_released = true;
+                turn_error = Some(match &other {
+                    GuardedEvent::StreamError(code) => *code,
+                    GuardedEvent::Blocked(_) => "content_filter",
+                    GuardedEvent::BufferLimitExceeded => "buffer_limit_exceeded",
+                    GuardedEvent::GuardrailError => "guardrail_error",
+                    _ => "stream_error",
+                });
                 if let Some(sse) = guarded_to_sse(other) {
                     send_sse(&mut sse_tx, owner.stall, sse, &pre_dispatch_cancel).await;
                 }
@@ -309,4 +369,13 @@ async fn run_turn_owner(
     if !lease_released {
         release_turn_lease(&owner.db, owner.thread_id, owner.request_id).await;
     }
+    owner.telemetry.record_thread_turn(
+        &owner.trace,
+        &owner.app_id,
+        &owner.resource_id,
+        owner.thread_id,
+        owner.request_id,
+        owner.turn_start_unix_nano,
+        turn_error,
+    );
 }

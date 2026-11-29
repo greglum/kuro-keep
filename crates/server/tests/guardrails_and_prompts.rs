@@ -300,7 +300,7 @@ async fn guardrails_and_prompts_end_to_end() {
         "content_filter"
     );
 
-    // 5. Prompt Registry CRUD (v1 -> v2), app runtime list/render, and gateway kurogate extension.
+    // 5. Prompt Registry CRUD (v1 -> v2), app runtime list/render, and gateway kurokeep extension.
     let (ps, pv) = h.admin(Method::POST, "/api/v1/admin/prompts", json!({
         "id": "triage", "display_name": "Triage", "description": "Classify queries",
         "app_id": h.app_id, "tags": ["support"],
@@ -336,7 +336,7 @@ async fn guardrails_and_prompts_end_to_end() {
     let count_before = h.rec.prompts().len();
     let (pcs, pcb) = h
         .chat(json!({
-            "kurogate": { "prompt_id": "triage", "prompt_version": 1, "variables": { "topic": "refunds" } }
+            "kurokeep": { "prompt_id": "triage", "prompt_version": 1, "variables": { "topic": "refunds" } }
         }))
         .await;
     assert_eq!(
@@ -348,6 +348,19 @@ async fn guardrails_and_prompts_end_to_end() {
     let last_sent = &h.rec.prompts()[count_before];
     assert_eq!(last_sent["system"], "Role helper");
     assert_eq!(last_sent["messages"][0]["content"], "Ask about refunds");
+
+    // Legacy `kurogate` request extension alias still resolves prompts cleanly.
+    let (lps, lpb) = h
+        .chat(json!({
+            "kurogate": { "prompt_id": "triage", "prompt_version": 1, "variables": { "topic": "legacy" } }
+        }))
+        .await;
+    assert_eq!(
+        lps,
+        StatusCode::OK,
+        "legacy prompt alias chat: {}",
+        String::from_utf8_lossy(&lpb)
+    );
 
     // 6. GET /api/v1/admin/requests exposes api_key_id and api_key_prefix.
     let (rqs, rqv) = h
@@ -362,7 +375,33 @@ async fn guardrails_and_prompts_end_to_end() {
         r["api_key_id"].as_str() == Some(&h.key_id)
             && r["api_key_prefix"]
                 .as_str()
-                .is_some_and(|p| p.starts_with("kgk_"))
+                .is_some_and(|p| p.starts_with("kkp_"))
     });
     assert!(matched, "expected api_key_id + api_key_prefix in requests: {rqv}");
+
+    // 7. Legacy `kgk_` key prefix inserted before Kurokeep rename still authenticates.
+    let legacy_tok = "kgk_LegAcY01.legacysecret0123456789abcd";
+    let legacy_hash = kernel::sha256_hex(legacy_tok);
+    sqlx::query(
+        "INSERT INTO api_keys (id, name, key_prefix, secret_hash, principal_id, app_id, scopes)
+         VALUES ($1, 'legacy-kgk', 'kgk_LegAcY01', $2, $3, $4, ARRAY['model.generate']::text[])",
+    )
+    .bind(sqlx::types::Uuid::now_v7())
+    .bind(&legacy_hash)
+    .bind(h.user_id)
+    .bind(&h.app_id)
+    .execute(&h.db)
+    .await
+    .expect("insert legacy kgk_ key");
+    let auth_hdr = format!("Bearer {legacy_tok}");
+    let (ls, _) = h
+        .send(h.req(
+            Method::GET,
+            &h.app_host,
+            "/v1/models",
+            &[("authorization", auth_hdr.as_str())],
+            None,
+        ))
+        .await;
+    assert_eq!(ls, StatusCode::OK, "legacy kgk_ key should remain valid");
 }

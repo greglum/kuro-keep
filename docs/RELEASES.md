@@ -1,4 +1,4 @@
-# KuroGate releases
+# Kurokeep releases
 
 Part of [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -100,3 +100,5 @@ cookieless release-pinned preview file of a public app, is counted per app per U
 and persisted; past `public_egress_budget_bytes` that app answers `503 egress_budget_exhausted`,
 so a flood cannot exceed the transfer budget. The budget applies to each app separately, so size
 it against the host quota divided by the number of public apps.
+A cookieless preview asset is served only when exactly one public app has an active
+preview for that release ID. A preview with a valid matching cookie uses its own app.

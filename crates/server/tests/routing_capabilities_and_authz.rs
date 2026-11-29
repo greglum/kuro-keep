@@ -242,11 +242,11 @@ async fn capability_aware_failover_and_pre_guardrail_authz_parity() {
     .await;
     assert_eq!(fs, StatusCode::OK, "{fv}");
     assert_eq!(
-        fh.get("x-kurogate-route").and_then(|v| v.to_str().ok()),
+        fh.get("x-kurokeep-route").and_then(|v| v.to_str().ok()),
         Some("smart-chat")
     );
     assert_eq!(
-        fh.get("x-kurogate-model").and_then(|v| v.to_str().ok()),
+        fh.get("x-kurokeep-model").and_then(|v| v.to_str().ok()),
         Some("cap-strict-ok")
     );
     assert!(seen_ollama.lock().expect("lock").is_empty());
@@ -343,11 +343,11 @@ async fn capability_aware_failover_and_pre_guardrail_authz_parity() {
     .await;
     assert_eq!(ms, StatusCode::OK, "{mv}");
     assert_eq!(
-        mh.get("x-kurogate-route").and_then(|v| v.to_str().ok()),
+        mh.get("x-kurokeep-route").and_then(|v| v.to_str().ok()),
         Some("mixed-grant-route")
     );
     assert_eq!(
-        mh.get("x-kurogate-model").and_then(|v| v.to_str().ok()),
+        mh.get("x-kurokeep-model").and_then(|v| v.to_str().ok()),
         Some("cap-strict-ok")
     );
 

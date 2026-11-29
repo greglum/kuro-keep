@@ -4,6 +4,9 @@
 //! Only the response headers fall under the server's request timeout; the stream is bounded
 //! by the model deadline.
 
+#[path = "generate_owner.rs"]
+mod owner;
+
 use std::{collections::VecDeque, convert::Infallible};
 
 use axum::{
@@ -14,18 +17,18 @@ use axum::{
 };
 use futures::StreamExt;
 use kernel::{
-    ApiError, ApiResult, Code, PathArgs,
+    ApiError, ApiResult, PathArgs,
     authz::Operation,
     context::{AppSession, RequestCtx},
     sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{sync::mpsc, time::sleep_until};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounting::{chat_tokens, request_input_bound},
+    accounting::chat_tokens,
     capabilities::{self, ProviderOptions},
     config::ResourceConfig,
     guardrails::{
@@ -34,10 +37,7 @@ use crate::{
         prepared::{check_duplicate_admitted, prepare_or_recheck_parts},
         runtime::load_policies,
     },
-    ledger::{self, End, Terminal},
-    model::{
-        GenerateRequest, Message, Native, ProviderEvent, Role, StreamMsg, TokenBreakdown, tools::ToolParams,
-    },
+    model::{GenerateRequest, Message, Role, StreamMsg, tools::ToolParams},
     paid::{self, Spec, Ticket},
     requests::{self, Ask},
     state::State,
@@ -83,7 +83,7 @@ pub(crate) fn spawn_model_stream(
     start: Value,
     buffer: usize,
 ) -> (String, mpsc::Receiver<StreamMsg>) {
-    spawn_model_stream_with_cancel(
+    spawn_model_stream_inner(
         state,
         ticket,
         config,
@@ -96,6 +96,40 @@ pub(crate) fn spawn_model_stream(
         start,
         buffer,
         None,
+        None,
+    )
+}
+
+/// Launch a tracked `own_stream` task with a dispatch-time continuation chain guard.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_guarded_model_stream(
+    state: &State,
+    ticket: Ticket,
+    config: &ResourceConfig,
+    fallback_model: &str,
+    system: Option<String>,
+    messages: Vec<Message>,
+    max_tokens: u32,
+    provider_options: Option<ProviderOptions>,
+    tool_params: ToolParams,
+    start: Value,
+    buffer: usize,
+    chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
+) -> (String, mpsc::Receiver<StreamMsg>) {
+    spawn_model_stream_inner(
+        state,
+        ticket,
+        config,
+        fallback_model,
+        system,
+        messages,
+        max_tokens,
+        provider_options,
+        tool_params,
+        start,
+        buffer,
+        None,
+        chain_guard,
     )
 }
 
@@ -114,6 +148,41 @@ pub(crate) fn spawn_model_stream_with_cancel(
     buffer: usize,
     pre_dispatch_cancel: Option<CancellationToken>,
 ) -> (String, mpsc::Receiver<StreamMsg>) {
+    spawn_model_stream_inner(
+        state,
+        ticket,
+        config,
+        fallback_model,
+        system,
+        messages,
+        max_tokens,
+        provider_options,
+        tool_params,
+        start,
+        buffer,
+        pre_dispatch_cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_model_stream_inner(
+    state: &State,
+    mut ticket: Ticket,
+    config: &ResourceConfig,
+    fallback_model: &str,
+    system: Option<String>,
+    messages: Vec<Message>,
+    max_tokens: u32,
+    provider_options: Option<ProviderOptions>,
+    tool_params: ToolParams,
+    start: Value,
+    buffer: usize,
+    pre_dispatch_cancel: Option<CancellationToken>,
+    chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
+) -> (String, mpsc::Receiver<StreamMsg>) {
+    ticket.trace = ticket.trace.child();
+    let trace = state.telemetry.outbound_trace(&ticket.trace);
     let model = upstream_model_name(config, fallback_model);
     let req = GenerateRequest {
         model: model.clone(),
@@ -126,15 +195,17 @@ pub(crate) fn spawn_model_stream_with_cancel(
         tools: tool_params.tools,
         tool_choice: tool_params.tool_choice,
         parallel_tool_calls: tool_params.parallel_tool_calls,
+        trace,
     };
     let (tx, rx) = mpsc::channel::<StreamMsg>(buffer);
-    state.tracker.spawn(own_stream(
+    state.tracker.spawn(owner::own_stream(
         state.clone(),
         ticket,
         req,
         start,
         tx,
         pre_dispatch_cancel,
+        chain_guard,
     ));
     (model, rx)
 }
@@ -161,9 +232,13 @@ pub async fn handler(
     let req = match admit(&state, &ask, &headers, &body).await {
         Ok(AdmitOutcome::Ready(r)) => r,
         Ok(AdmitOutcome::Duplicate(dup)) => return dup,
-        Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
+        Err(e) => {
+            return requests::refused(&state.kernel.db, &state.metrics, &ask, e)
+                .await
+                .into_response();
+        }
     };
-    let ticket = match req.paid.ticket(&state.kernel.db, ctx.id).await {
+    let ticket = match req.paid.ticket(&state, ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return *duplicate,
     };
@@ -193,6 +268,7 @@ pub async fn handler(
         VecDeque::new(),
         OutputGuardCtx {
             db: state.kernel.db.clone(),
+            metrics: state.metrics.clone(),
             request_id,
             app_id: app.app_id,
             principal_id: app.session.principal.id,
@@ -237,10 +313,10 @@ fn check_input_chars(body: &GenerateBody, max_chars: usize) -> ApiResult<()> {
 async fn admit(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) -> ApiResult<AdmitOutcome> {
     let limits = &state.kernel.config.limits;
     let mut parsed: GenerateBody = crate::body::parse(body, "generate")?;
-    if parsed.messages.is_empty() || parsed.messages.len() > kernel::config::MODEL_MAX_ITEMS {
+    if parsed.messages.is_empty() || parsed.messages.len() > limits.model_max_items {
         return Err(ApiError::validation("too many messages or too much input")
             .field("/messages")
-            .fix(format!("Send 1 to {} messages.", kernel::config::MODEL_MAX_ITEMS)));
+            .fix(format!("Send 1 to {} messages.", limits.model_max_items)));
     }
     if parsed.messages.iter().any(|m| {
         m.role == Role::Tool || !m.tool_calls.is_empty() || m.tool_call_id.is_some() || m.tool_name.is_some()
@@ -282,14 +358,18 @@ async fn admit(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         ask.resource,
         snap.resource_revision,
     );
-    if let Some(dup) = check_duplicate_admitted(&state.kernel.db, ask, &key, &expected_hash).await? {
+    if let Some(dup) =
+        check_duplicate_admitted(&state.kernel.db, &state.metrics, ask, &key, &expected_hash).await?
+    {
         return Ok(AdmitOutcome::Duplicate(dup));
     }
     let pending_hits = match prepare_or_recheck_parts(
         &state.kernel.db,
+        &state.metrics,
         ask,
         Some((&key, &expected_hash)),
         &mut parsed.system,
+        &mut [],
         &mut parsed.messages,
         &mut [],
         None,
@@ -327,246 +407,4 @@ async fn admit(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         admitted,
         output_policies,
     })))
-}
-
-enum SendErr {
-    Closed,
-    Stalled,
-}
-
-async fn send(state: &State, tx: &mpsc::Sender<StreamMsg>, msg: StreamMsg) -> Result<(), SendErr> {
-    match tokio::time::timeout(state.stall, tx.send(msg)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(SendErr::Closed),
-        Err(_) => Err(SendErr::Stalled),
-    }
-}
-
-/// The owner: dispatch, stream, then record the terminal state exactly once.
-pub(crate) async fn own_stream(
-    state: State,
-    t: Ticket,
-    req: GenerateRequest,
-    start: serde_json::Value,
-    tx: mpsc::Sender<StreamMsg>,
-    pre_dispatch_cancel: Option<CancellationToken>,
-) {
-    let db = &state.kernel.db;
-    let id = t.request_id;
-    // A client already gone (or leaving while queued or while dispatch intent commits) releases
-    // without charge before `start` is emitted or the provider is called.
-    let gone = async {
-        match pre_dispatch_cancel.as_ref() {
-            Some(tok) => tokio::select! {
-                _ = tx.closed() => {}
-                _ = tok.cancelled() => {}
-            },
-            None => tx.closed().await,
-        }
-    };
-    let slot = match paid::dispatch(&state, &t, gone).await {
-        Ok(slot) => slot,
-        Err(code) => {
-            let _ = send(&state, &tx, StreamMsg::Start(start)).await;
-            let _ = send(
-                &state,
-                &tx,
-                StreamMsg::Usage {
-                    usage_json: Terminal::NoCharge.usage(),
-                    input_tokens: None,
-                    output_tokens: None,
-                    breakdown: TokenBreakdown::default(),
-                },
-            )
-            .await;
-            let _ = send(
-                &state,
-                &tx,
-                StreamMsg::Error {
-                    code: code.as_str(),
-                    no_charge: true,
-                },
-            )
-            .await;
-            return;
-        }
-    };
-    let start_err = send(&state, &tx, StreamMsg::Start(start)).await.err();
-    if start_err.is_some()
-        || pre_dispatch_cancel
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-    {
-        drop(slot);
-        let outcome = match start_err {
-            Some(SendErr::Stalled) => "slow_client",
-            _ => "client_disconnect",
-        };
-        let _ = paid::release(db, id, Code::Unavailable, outcome).await;
-        return;
-    }
-    let bound = (request_input_bound(&req), i64::from(req.max_tokens));
-    let Driven {
-        usage,
-        end,
-        client,
-        deltas,
-        native,
-    } = drive(&state, &t, req, &tx).await;
-    drop(slot);
-    let breakdown = native.token_breakdown();
-    let terminal = end.terminal(
-        usage,
-        deltas == 0,
-        client.unwrap_or(end),
-        bound,
-        t.model.pricing,
-        breakdown,
-    );
-    if ledger::finish(db, id, terminal).await.is_err() {
-        tracing::error!(request_id = %id, "could not record terminal state");
-    }
-    let outcome = client.unwrap_or(end).outcome();
-    requests::finish_native(db, id, outcome, native.finish_reason.as_deref()).await;
-    if client.is_some() {
-        return;
-    }
-    let (input_tokens, output_tokens, reported_breakdown) = match terminal {
-        Terminal::Settled { input, output, .. } => (
-            Some(input),
-            Some(output),
-            breakdown.clamp_to_totals(input, output),
-        ),
-        _ => (None, None, TokenBreakdown::default()),
-    };
-    let mut usage_json = terminal.usage();
-    let native_json = native.to_json();
-    if let Some(n) = &native_json {
-        usage_json["native"] = n.clone();
-    }
-    if send(
-        &state,
-        &tx,
-        StreamMsg::Usage {
-            usage_json,
-            input_tokens,
-            output_tokens,
-            breakdown: reported_breakdown,
-        },
-    )
-    .await
-    .is_ok()
-    {
-        let last = match end {
-            End::Done => StreamMsg::Done {
-                finish_reason: native.normalized(),
-                native: native_json,
-            },
-            other => StreamMsg::Error {
-                code: other.outcome(),
-                no_charge: matches!(terminal, Terminal::NoCharge),
-            },
-        };
-        let _ = send(&state, &tx, last).await;
-    }
-}
-
-/// What the provider stream did, and whether the client left first.
-struct Driven {
-    usage: Option<(i64, i64)>,
-    /// How the provider stream ended (never `Disconnected` or `SlowClient`).
-    end: End,
-    /// `Disconnected` or `SlowClient` once the client stopped taking events.
-    client: Option<End>,
-    deltas: usize,
-    native: Native,
-}
-
-/// Stream the provider's answer to the client. When the client leaves or stops reading, nothing
-/// more is sent, but the provider is still read until it ends or the deadline passes: many
-/// providers report usage only at the end, and the ledger must record what was billed.
-async fn drive(state: &State, t: &Ticket, req: GenerateRequest, tx: &mpsc::Sender<StreamMsg>) -> Driven {
-    let mut out = Driven {
-        usage: None,
-        end: End::EndedEarly,
-        client: None,
-        deltas: 0,
-        native: Native::default(),
-    };
-    let call = t.provider.generate(req);
-    tokio::pin!(call);
-    let mut stream = loop {
-        tokio::select! {
-            _ = tx.closed(), if out.client.is_none() => out.client = Some(End::Disconnected),
-            r = &mut call => match r {
-                Ok(s) => break s,
-                Err(e) => {
-                    out.end = End::Failed { no_charge: e.no_charge_proof };
-                    return out;
-                }
-            },
-            _ = sleep_until(t.deadline) => {
-                out.end = End::Deadline;
-                return out;
-            }
-            _ = state.shutdown.cancelled() => {
-                out.end = End::Shutdown;
-                return out;
-            }
-        }
-    };
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = state.shutdown.cancelled() => None,
-            _ = tx.closed(), if out.client.is_none() => {
-                out.client = Some(End::Disconnected);
-                continue;
-            }
-            _ = sleep_until(t.deadline) => {
-                out.end = End::Deadline;
-                return out;
-            }
-            ev = stream.next() => Some(ev),
-        };
-        let Some(next) = next else {
-            out.end = End::Shutdown;
-            return out;
-        };
-        match next {
-            Some(Ok(ProviderEvent::Delta(text))) => {
-                out.deltas += 1;
-                if out.client.is_none() {
-                    match send(state, tx, StreamMsg::Delta(text)).await {
-                        Ok(()) => {}
-                        Err(SendErr::Closed) => out.client = Some(End::Disconnected),
-                        Err(SendErr::Stalled) => out.client = Some(End::SlowClient),
-                    }
-                }
-            }
-            Some(Ok(ProviderEvent::ToolCallDelta(delta))) => {
-                out.deltas += 1;
-                if out.client.is_none() {
-                    match send(state, tx, StreamMsg::ToolCallDelta(delta)).await {
-                        Ok(()) => {}
-                        Err(SendErr::Closed) => out.client = Some(End::Disconnected),
-                        Err(SendErr::Stalled) => out.client = Some(End::SlowClient),
-                    }
-                }
-            }
-            Some(Ok(ProviderEvent::Usage { input, output })) => out.usage = Some((input, output)),
-            Some(Ok(ProviderEvent::Native(n))) => out.native.merge(n),
-            Some(Ok(ProviderEvent::Done)) => {
-                out.end = End::Done;
-                return out;
-            }
-            Some(Err(e)) => {
-                out.end = End::Failed {
-                    no_charge: e.no_charge_proof,
-                };
-                return out;
-            }
-            None => return out,
-        }
-    }
 }

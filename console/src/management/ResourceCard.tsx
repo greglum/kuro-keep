@@ -7,7 +7,7 @@ import { request } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import { credentialsOf, type Connection, type Corpus, type Resource } from '../lib/types.ts';
 import { ActionStatus, Announce, Show } from '../components/State.tsx';
-import { InlineConfirm } from '../components/Controls.tsx';
+import { InlineConfirm, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ResourceForm } from './ResourceForm.tsx';
 import { ModelResourceForm } from './ModelResourceForm.tsx';
@@ -48,7 +48,7 @@ export function ResourceCard({
         <h3 id={`res-${r.id}`}>
           {r.display_name} <code class="dim">{r.id}</code>
         </h3>
-        <span class={`badge ${r.enabled ? 'badge-ok' : 'badge-off'}`}>{r.enabled ? 'Enabled' : 'Disabled'}</span>
+        <StatusBadge enabled={r.enabled} />
       </header>
       <dl class="facts">
         <Facts r={r} connections={connections} connectionsFailed={connectionsFailed} group={group} />
@@ -87,29 +87,18 @@ export function ResourceCard({
           {editing ? 'Close' : 'New revision'}
           <span class="visually-hidden"> of {r.display_name}</span>
         </button>
-        {r.enabled ? (
-          <InlineConfirm
-            label={
-              <>
-                Disable<span class="visually-hidden"> {r.display_name}</span>
-              </>
-            }
-            confirm="Disable"
-            busy={toggle.status === 'pending'}
-            onConfirm={() => void runToggle(false)}
-          >
-            New work is refused.
-          </InlineConfirm>
-        ) : (
-          <button
-            type="button"
-            class="button button-small"
-            disabled={toggle.status === 'pending'}
-            onClick={() => void runToggle(true)}
-          >
-            Enable<span class="visually-hidden"> {r.display_name}</span>
-          </button>
-        )}
+        <InlineConfirm
+          label={
+            <>
+              {r.enabled ? 'Disable' : 'Enable'}<span class="visually-hidden"> {r.display_name}</span>
+            </>
+          }
+          confirm={r.enabled ? 'Disable' : undefined}
+          busy={toggle.status === 'pending'}
+          onConfirm={() => void runToggle(!r.enabled)}
+        >
+          New work is refused.
+        </InlineConfirm>
       </div>
       {!r.enabled && <p class="small">Disabled resources refuse new work. Requests already running keep their deadline.</p>}
       <ActionStatus state={toggle} pending="Saving" />

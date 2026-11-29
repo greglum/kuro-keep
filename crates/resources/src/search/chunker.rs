@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn splits_utf8_on_boundaries_with_overlap_and_strict_forward_progress() {
-        let para1 = "First paragraph about KuroGate policies and security.\n\n";
+        let para1 = "First paragraph about Kurokeep policies and security.\n\n";
         let para2 = "Second paragraph with multi-byte UTF-8: 東京の天気は晴れです 🙂🙂.\n\n";
         let para3 = "Third paragraph with final details and conclusions.";
         let doc = format!("{para1}{para2}{para3}");

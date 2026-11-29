@@ -225,6 +225,7 @@
   overscroll-behavior: contain;
   width: min(32rem, calc(100vw - 2rem));
   max-height: calc(100vh - 2rem);
+  max-height: calc(100dvh - 2rem);
   overflow: auto;
   padding: 1.5rem;
   border: 0;

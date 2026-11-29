@@ -118,7 +118,7 @@ pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
     Ok((Routes { bounded, upload }, Handle { egress }))
 }
 
-/// `kurogate release-stage`: stage a local archive with the upload route's validation,
+/// `kurokeep release-stage`: stage a local archive with the upload route's validation,
 /// audited as the CLI. Prints the same body the route returns.
 pub async fn stage_file(
     kernel: &Kernel,
@@ -134,13 +134,13 @@ pub async fn stage_file(
     upload::stage_release(kernel, &reservations, Actor::Cli, app, source).await
 }
 
-/// `kurogate release-activate`: the route's compare-and-set, audited as the CLI. Returns the
+/// `kurokeep release-activate`: the route's compare-and-set, audited as the CLI. Returns the
 /// new `release_version`.
 pub async fn activate(kernel: &Kernel, app: &str, release: &str, expected_version: i64) -> ApiResult<i64> {
     admin::activate_release(kernel, Actor::Cli, app, release, expected_version).await
 }
 
-/// `kurogate release-status`: active release, `release_version` and visibility. Read only.
+/// `kurokeep release-status`: active release, `release_version` and visibility. Read only.
 pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> {
     admin::app_head(kernel, app).await
 }

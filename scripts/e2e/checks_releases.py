@@ -22,6 +22,7 @@ from stack import (
     Resp,
     Session,
     State,
+    compose,
     expect,
     request,
     sign_in,
@@ -88,6 +89,8 @@ def _pack(dist: Path, app: str, release: str, spec: dict) -> Path:
     out = WORK / f"{app}-{release}.tar.gz"
     out.unlink(missing_ok=True)
     rel = lambda p: f"/w/{p.relative_to(WORK)}"  # noqa: E731
+    images = json.loads(compose("images", "--format", "json", "middleware"))
+    expect(len(images) == 1 and images[0].get("ID"), "expected one running fixture server image")
     p = subprocess.run(  # noqa: S603 - fixed local tools and paths
         [
             DOCKER,
@@ -97,7 +100,7 @@ def _pack(dist: Path, app: str, release: str, spec: dict) -> Path:
             f"{os.getuid()}:{os.getgid()}",
             "-v",
             f"{WORK}:/w",
-            "kurogate-local:dev",
+            images[0]["ID"],
             "pack",
             rel(dist),
             app,
@@ -108,7 +111,7 @@ def _pack(dist: Path, app: str, release: str, spec: dict) -> Path:
         capture_output=True,
         text=True,
     )
-    expect(p.returncode == 0, f"kurogate pack {app} {release}: {p.stderr.strip()[-300:]}")
+    expect(p.returncode == 0, f"kurokeep pack {app} {release}: {p.stderr.strip()[-300:]}")
     return out
 
 
@@ -138,7 +141,7 @@ def _demo_site_dist(release: str) -> Path:
         f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Demo Site {release}</title>'
         f'<link rel="stylesheet" href="/_r/{release}/site.css">'
         f'<script src="/_r/{release}/site.js" defer></script></head>'
-        f"<body><main><h1>KuroGate Synthetic Demo Site</h1>"
+        f"<body><main><h1>Kurokeep Synthetic Demo Site</h1>"
         f"<p>Deterministic static release bundle generated for end-to-end verification of public app hosting, "
         f"immutable release-pinned assets, content security policy headers, and operator preview sandboxes across releases.</p>"
         f"</main></body></html>\n"

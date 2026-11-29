@@ -8,7 +8,7 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import type { AuthKind, Connection } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps, useFieldFeedback } from '../components/State.tsx';
 import { AUTH_LABELS, PRESETS, presetById, presetOf, type PresetId, type PresetSpec } from './connectionPresets.ts';
 import { createBody, patchBody, type Body } from './connectionBody.ts';
 import { SubmitButton } from '../components/Controls.tsx';
@@ -54,6 +54,7 @@ export function ConnectionForm({
     void run(body);
   };
 
+  const fields = useFieldFeedback(state);
   return (
     <form
       class="form"
@@ -104,7 +105,8 @@ export function ConnectionForm({
       )}
       <label class="field">
         <span>Name</span>
-        <input name="display_name" required maxLength={200} autocomplete="off" defaultValue={existing?.display_name ?? ''} />
+        <input {...fields.props('display_name')} name="display_name" required maxLength={200} autocomplete="off" defaultValue={existing?.display_name ?? ''} />
+        {fields.error('display_name')}
       </label>
       {/* Keyed by preset so a new choice starts from that preset's defaults. */}
       <div key={presetId} class="form">
@@ -161,13 +163,13 @@ export function ConnectionForm({
                   name="secret"
                   autocomplete="off"
                   spellcheck={false}
-                  placeholder="env:MW_CONN_NAME"
+                  placeholder="env:KUROKEEP_CONN_NAME"
                   required={!current}
                   aria-describedby={spec.keyNote ? `${formId}-key-note` : undefined}
                 />
                 <small>
-                  Where the server reads the key: <code>env:MW_CONN_&lt;NAME&gt;</code> or a <code>file:</code> path in its
-                  connections directory.
+                  Where the server reads the key: <code>env:KUROKEEP_CONN_&lt;NAME&gt;</code> (legacy{' '}
+                  <code>env:KUROGATE_CONN_*</code> / <code>env:MW_CONN_*</code> also work) or a <code>file:</code> path in its connections directory.
                   {current && (
                     <>
                       {' '}
@@ -191,7 +193,7 @@ export function ConnectionForm({
           {problem}
         </p>
       )}
-      <ActionStatus state={state} inline={existing ? [] : ['id']} pending="Saving" />
+      <ActionStatus state={state} inline={existing ? ['display_name'] : ['id', 'display_name']} pending="Saving" />
       <div class="form-actions">
         <SubmitButton busy={state.status === 'pending'}>{existing ? 'Save changes' : 'Add connection'}</SubmitButton>
         {onCancel && (

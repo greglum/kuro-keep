@@ -46,16 +46,16 @@
 .subnav ul {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
   gap: 0.25rem;
   margin: 0 0 var(--stack-y);
   padding: 0.25rem;
   list-style: none;
   background: var(--muted);
-  border-radius: 980px;
+  border-radius: var(--card-radius);
   width: fit-content;
   max-width: 100%;
   overflow-x: auto;
-  scrollbar-width: none;
 }
 .subnav a {
   display: inline-flex;

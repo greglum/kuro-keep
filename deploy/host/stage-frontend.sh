@@ -8,10 +8,10 @@
 #   2. downloads s3://<bucket>/artifacts/<app>/<release>.tar.gz to data/incoming/ (entered by its
 #      physical path, never through a symlink) with the instance role and checks its SHA-256
 #      against the publisher's;
-#   3. `kurogate release-stage` in the running container (the upload route's validation,
+#   3. `kurokeep release-stage` in the running container (the upload route's validation,
 #      audited as the CLI); the staged release id and digest must match;
-#   4. with activate=1: `kurogate release-status` for the current release_version, then
-#      `kurogate release-activate` with it (compare-and-set), then checks through Caddy that a
+#   4. with activate=1: `kurokeep release-status` for the current release_version, then
+#      `kurokeep release-activate` with it (compare-and-set), then checks through Caddy that a
 #      document on <verify-host> carries `x-mw-release: <app>@<release>`. A protected app answers
 #      anonymous requests with a sign-in redirect and no release header, so the check reports
 #      itself skipped there.
@@ -95,7 +95,7 @@ if not re.fullmatch(sys.argv[3], v, re.ASCII):
     sys.exit("field " + sys.argv[2] + " has an unexpected form")
 print(v)' "$1" "$2" "$3"
 }
-mw() { "${COMPOSE[@]}" exec -T middleware kurogate "$@"; }
+mw() { "${COMPOSE[@]}" exec -T middleware kurokeep "$@"; }
 
 in_container=/var/lib/middleware/incoming/${tmp##*/}
 staged=$(mw release-stage "$app" "$in_container" | result) || die "release-stage refused the archive (see the error above)"

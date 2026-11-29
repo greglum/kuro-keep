@@ -1,10 +1,30 @@
 # Changelog
 
-All notable changes to KuroGate will be documented in this file.
+All notable changes to Kurokeep will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- **OpenAI Responses API (`/v1/responses`)**: Added `POST /v1/responses`, `GET /v1/responses/{id}`, and `DELETE /v1/responses/{id}` (`Authorization: Bearer kkp_...`) supporting JSON and SSE streaming, tool calling, `text.format` structured outputs, capability-gated `reasoning.effort` forwarding (`reasoning.summary` items deferred), opt-in storage via `apps.store_threads` (`store: false` works statelessly), `previous_response_id` chains capped at 64 hops, field-aware PII/secret storage redaction, `apps.threads_generation` fencing, self-erasure `DELETE`, and pre-dispatch billing. Valid `text.verbosity` values are accepted for client compatibility and have no effect on generation.
+- **Native Anthropic Messages API (`/v1/messages`)**: Added `POST /v1/messages` (`x-api-key` or `Authorization: Bearer`, failing closed on conflicts) with Anthropic error envelopes, `system` prompts, `tool_use`/`tool_result`, `tools`/`tool_choice`, capability-gated `thinking` config forwarding (streamed thinking blocks and image/PDF blocks deferred), routing failover, guardrails, and JSON or Anthropic SSE streaming across OpenAI-compatible, Anthropic, Gemini, and Bedrock adapters. Added configurable `[limits].model_max_items`.
+- **Console API key quickstart**: Updated `console/src/management/ApiKeysView.tsx` to show how to list models available to the key and filter curl quickstart snippets by the key's scopes.
+- **OpenTelemetry GenAI (`gen_ai.*`) tracing and metrics**: Added optional `[telemetry]` OTLP/HTTP JSON exporter (`crates/resources/src/telemetry/`) and W3C Trace Context (`traceparent` / `tracestate`) handling (`crates/kernel/src/trace_context.rs`), emitting metadata-only nested spans across model `chat`/`embeddings`/`decide`, `thread.turn`, MCP `execute_tool`, `sql.query`, and `search.query`/`vector.search`, forwarding `traceparent` to outbound HTTP providers, exporting cumulative GenAI histograms (`gen_ai.client.token.usage`, `gen_ai.client.operation.duration`, `gen_ai.server.time_to_first_token`) and `kurokeep.cost.micros`, and reporting `kurokeep_telemetry_dropped_total` in `/api/v1/admin/metrics`.
+
+### Changed
+
+- **Renamed project to Kurokeep**: Updated the server binary (`kurokeep`), Console UI branding, container metadata (`io.kurokeep.schema`), Helm chart (`deploy/helm/kurokeep`), systemd units (`deploy/host/kurokeep-update.service`, `deploy/host/kurokeep-update.timer`), CSV export headers/filenames (`X-Kurokeep-Truncated`, `kurokeep-requests.csv`, `kurokeep-audit.csv`), routing headers (`x-kurokeep-route`, `x-kurokeep-model`), MCP server/URI scheme (`kurokeep://`), and Prometheus metric names (`kurokeep_*`). Host paths and filenames (`/srv/middleware`, `/etc/middleware`, `/var/lib/middleware`, `middleware.toml`), PostgreSQL roles and databases (`mw_control`, `mw_resources`, `mw_sql_reader`, `mw_vector_reader`), and the `/_mw/*` and `x-mw-*` platform namespace are intentionally kept for in-place upgrade compatibility.
+- **API key prefix (`kkp_...`) and secret env prefixes (`KUROKEEP_*`)**: Appended `migrations/2021_api_key_prefix.sql` so newly issued virtual API keys use `kkp_...` while existing legacy `kgk_...` keys keep working seamlessly. Standardized primary connection and database secret prefixes on `env:KUROKEEP_CONN_*` and `env:KUROKEEP_*` (retaining `KUROGATE_*` and `MW_*` as compatibility aliases), alongside `KUROKEEP_CONFIG` and `x-kurokeep-prompt` / `kurokeep` request aliases.
+- **Public API contracts and Prometheus semantics**: Aligned cursor-paged `{items, next_cursor}` admin routes and bounded unpaged `{items}` routes (`api-keys`, `groups`, `routes`, `prompts`, `guardrails`, `budgets/{app}/principals`, `usage`) across [HTTP-ROUTES.md](docs/HTTP-ROUTES.md), standardized `201 Created` on admin create endpoints (returning `200` with `changed: 0` on existing corpus grants), normalized RFC 6901 JSON body `.field` pointers (keeping OpenAI `param` normalization and omitting body `.field` on GET query and DELETE path errors), and separated monotonic in-memory process counters (`kurokeep_*_total`) from retained-window PostgreSQL gauges (`kurokeep_retained_*`).
+- **Bedrock adapter parity and managed search filter pre-validation**: Enforced Bedrock response caps, strict stop-reason/EOF handling, empty tool `{}` completion, and embedding dimension/finite checks; validated Azure AI Search and Vertex AI Search filters before opening paid reservation transactions.
+
+### Fixed
+
+- Enforced a single server per control database and a shared namespace for model routes and resources. Managed search rechecks access before committing a reservation.
+- Kept Console focus through pending actions and streaming, associated validation errors with their fields, and isolated fresh browser test runs.
+- Required CI on the tagged commit before publication and documented how to preserve Kubernetes storage during the chart rename.
 
 ## [0.4.0] - 2026-11-28
 
@@ -82,8 +102,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Standalone KuroGate repository (`MIT OR Apache-2.0`).
 - `KUROGATE_CONFIG` environment variable support (with `MIDDLEWARE_CONFIG` fallback for compatibility).
 - `deploy/compose.quickstart.yaml` for 60-second local demo launches using published container images.
-- Host pull-to-deploy poller (`deploy/host/pull-update.sh`), systemd service/timer (`deploy/host/kurogate-update.service`, `deploy/host/kurogate-update.timer`), and offline probe suite (`deploy/host/tests/pull-update-probe.sh`).
-- Helm chart under `deploy/helm/kurogate` for Kubernetes deployments.
+- Host pull-to-deploy poller (`deploy/host/pull-update.sh`), systemd service/timer (formerly `kurogate-update.service` and `kurogate-update.timer`, now `deploy/host/kurokeep-update.service` and `deploy/host/kurokeep-update.timer`), and offline probe suite (`deploy/host/tests/pull-update-probe.sh`).
+- Helm chart (originally at deploy/helm/kurogate, now `deploy/helm/kurokeep`) for Kubernetes deployments.
 - GitHub Actions CI (`ci.yml`) and multi-arch OCI/Helm release (`release.yml`) workflows.
 - `scripts/test-rust.sh` and root `Makefile` for unified local verification.
 

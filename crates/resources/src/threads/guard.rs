@@ -20,28 +20,128 @@ pub(crate) fn threads_disabled_error() -> ApiError {
     .fix("Ask an operator to enable conversation threads on this app.")
 }
 
-/// Mandatory storage redaction pass applied to every persisted thread title, system prompt,
-/// user message, and assistant reply, independent of optional provider guardrail policies.
-pub(crate) fn redact_for_storage(text: &str) -> Result<String, ApiError> {
-    let policy = PolicySpec::new(
-        "storage-pii".to_owned(),
-        "Storage PII Redaction".to_owned(),
-        GuardrailStage::Both,
-        GuardrailAction::Redact,
-        true,
-        vec![GuardrailRule::Pii {
-            kinds: PiiKind::ALL.to_vec(),
-        }],
-        None,
-    );
-    let out = evaluate_text_bounded(&[policy], EvalStage::Input, text, MAX_EVAL_BYTES);
+const MAX_STORAGE_JSON_DEPTH: usize = 64;
+
+fn storage_pii_policy() -> &'static [PolicySpec; 1] {
+    static POLICY: std::sync::OnceLock<[PolicySpec; 1]> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        [PolicySpec::new(
+            "storage-pii".to_owned(),
+            "Storage PII Redaction".to_owned(),
+            GuardrailStage::Both,
+            GuardrailAction::Redact,
+            true,
+            vec![GuardrailRule::Pii {
+                kinds: PiiKind::ALL.to_vec(),
+            }],
+            None,
+        )]
+    })
+}
+
+fn redact_bounded(text: &str, remaining: &mut usize) -> Result<String, ApiError> {
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let out = evaluate_text_bounded(storage_pii_policy(), EvalStage::Input, text, *remaining);
     if out.blocked {
         return Err(
             ApiError::validation("content exceeds maximum storage evaluation size")
                 .fix("Shorten the message or start a new thread."),
         );
     }
+    *remaining = remaining.saturating_sub(text.len().max(out.text.len()));
     Ok(out.text)
+}
+
+/// Mandatory storage redaction pass applied to every persisted thread title, system prompt,
+/// user message, and assistant reply, independent of optional provider guardrail policies.
+pub(crate) fn redact_for_storage(text: &str) -> Result<String, ApiError> {
+    let mut rem = MAX_EVAL_BYTES;
+    redact_bounded(text, &mut rem)
+}
+
+fn redact_value_inner(
+    value: &serde_json::Value,
+    parse_nested_json: bool,
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<serde_json::Value, ApiError> {
+    if depth > MAX_STORAGE_JSON_DEPTH {
+        return Err(ApiError::validation("Stored JSON exceeds maximum depth."));
+    }
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => Ok(value.clone()),
+        serde_json::Value::Number(n) => {
+            let raw = n.to_string();
+            let clean = redact_bounded(&raw, remaining)?;
+            if clean != raw {
+                return Err(ApiError::validation(
+                    "Stored numeric value matched mandatory PII/secret redaction.",
+                )
+                .field("guardrail"));
+            }
+            Ok(value.clone())
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if parse_nested_json
+                && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+            {
+                if crate::model::tools::has_reserved_serde_json_key(trimmed) {
+                    return Err(
+                        ApiError::validation("Stored JSON string contains a reserved key.")
+                            .field("guardrail"),
+                    );
+                }
+                if let Ok(inner) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    let sanitized = redact_value_inner(&inner, true, depth + 1, remaining)?;
+                    let encoded = serde_json::to_string(&sanitized).map_err(ApiError::internal)?;
+                    return redact_bounded(&encoded, remaining).map(serde_json::Value::String);
+                }
+            }
+            redact_bounded(s, remaining).map(serde_json::Value::String)
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|v| redact_value_inner(v, parse_nested_json, depth + 1, remaining))
+            .collect::<Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let clean_key = redact_bounded(k, remaining)?;
+                if clean_key != *k {
+                    return Err(ApiError::validation(
+                        "Stored JSON key matched mandatory PII/secret redaction.",
+                    )
+                    .field("guardrail"));
+                }
+                out.insert(
+                    clean_key,
+                    redact_value_inner(v, parse_nested_json, depth + 1, remaining)?,
+                );
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+    }
+}
+
+/// Sanitize a JSON value before storage: redacts strings and fails closed if any JSON object
+/// key or numeric scalar matches mandatory PII/secret patterns.
+pub(crate) fn redact_json_for_storage(value: &serde_json::Value) -> Result<serde_json::Value, ApiError> {
+    let mut rem = MAX_EVAL_BYTES;
+    redact_value_inner(value, false, 0, &mut rem)
+}
+
+/// Sanitize a JSON value before storage while also decoding and re-serializing JSON-encoded
+/// string leaves (e.g. tool call arguments and structured JSON outputs).
+pub(crate) fn redact_json_with_nested_for_storage(
+    value: &serde_json::Value,
+) -> Result<serde_json::Value, ApiError> {
+    let mut rem = MAX_EVAL_BYTES;
+    redact_value_inner(value, true, 0, &mut rem)
 }
 
 /// Lock a qualifying direct or group app-access grant `FOR SHARE` inside the caller's transaction
@@ -127,5 +227,52 @@ pub(crate) async fn require_threads_enabled(
         Some(true) => Ok(()),
         Some(false) => Err(threads_disabled_error()),
         None => Err(ApiError::new(Code::Forbidden)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn redact_json_for_storage_masks_nested_pii_and_preserves_non_strings() {
+        let raw = json!({
+            "count": 2,
+            "ok": true,
+            "items": [
+                { "text": "Reach alice@example.com or 555-123-4567" }
+            ]
+        });
+        let clean = redact_json_for_storage(&raw).expect("redacted");
+        assert_eq!(clean["count"], 2);
+        assert_eq!(clean["ok"], true);
+        let text = clean["items"][0]["text"].as_str().expect("string");
+        assert!(!text.contains("alice@example.com"));
+        assert!(!text.contains("555-123-4567"));
+
+        assert!(redact_json_for_storage(&json!({ "alice@example.com": "ok" })).is_err());
+        assert!(redact_json_for_storage(&json!({ "card": 4532015112830366i64 })).is_err());
+
+        let nested = json!({
+            "arguments": "{\"email\":\"alice\\u0040example.com\"}"
+        });
+        let safe_nested = redact_json_with_nested_for_storage(&nested).expect("nested sanitized");
+        let args = safe_nested["arguments"].as_str().expect("string");
+        assert!(!args.contains("alice") && args.contains("[REDACTED:EMAIL]"));
+
+        assert!(
+            redact_json_with_nested_for_storage(&json!({
+                "arguments": "{\"$serde_json::private::RawValue\":\"{}\"}"
+            }))
+            .is_err()
+        );
+        assert!(
+            redact_json_with_nested_for_storage(&json!({
+                "arguments": "{\"card\":4532015112830366}"
+            }))
+            .is_err()
+        );
     }
 }

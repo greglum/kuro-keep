@@ -1,0 +1,406 @@
+//! Shared model gateway dispatch: app access checks, route authorization, pre-guardrail
+//! idempotency replay checks, input guardrails with atomic hit recording, post-redaction size
+//! caps, output policy loading, capability-filtered failover, and stream initialization across
+//! `/v1/chat/completions`, `/v1/messages`, and `/v1/responses`.
+
+use std::collections::VecDeque;
+
+use axum::{http::HeaderMap, response::Response};
+use kernel::{ApiError, ApiResult, Code, api_key::ApiKeyAuth, authz::Operation, context::RequestCtx};
+use serde_json::json;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::{
+    accounting::{IdemKey, chat_input_tokens},
+    capabilities::{self, ProviderOptions},
+    generate,
+    guardrails::{
+        engine::{EvalStage, PolicySpec},
+        prepared::{PendingInputHits, check_duplicate_admitted, prepare_or_recheck_parts},
+        runtime::load_policies,
+    },
+    model::{Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition},
+    openai_gateway::stream::error_from_stream_code,
+    paid::{self, Spec},
+    requests::{self, Ask},
+    responses_gateway::store::ResponseChainGuard,
+    routing,
+    state::State,
+};
+
+/// Refuse with `Forbidden` when the key's principal no longer has access to its app. Gateways
+/// call this before resolving prompts so non-members cannot probe prompt ids or versions.
+pub(crate) async fn check_app_access(state: &State, key: &ApiKeyAuth) -> ApiResult<()> {
+    let mut conn = state.kernel.db.acquire().await?;
+    if kernel::authz::has_app_access(&mut conn, key.principal.id, &key.app_id).await? {
+        Ok(())
+    } else {
+        Err(ApiError::new(Code::Forbidden))
+    }
+}
+
+pub(crate) struct GatewayDispatchInput {
+    pub model: String,
+    pub system: Option<String>,
+    pub system_segments: Vec<String>,
+    pub chain_guard: Option<ResponseChainGuard>,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolDefinition>,
+    pub tool_choice: Option<ToolChoice>,
+    pub parallel_tool_calls: Option<bool>,
+    pub response_format: Option<ResponseFormat>,
+    pub provider_options: Option<ProviderOptions>,
+    pub max_tokens: u32,
+    pub stream: bool,
+    pub raw_input_hash: String,
+    pub estimated_input_tokens: i64,
+    pub has_tool_history: bool,
+}
+
+impl GatewayDispatchInput {
+    /// Message, system, tool, and schema characters, recounted because redaction can expand input.
+    fn total_chars(&self, max_chars: usize) -> ApiResult<usize> {
+        let tool_chars =
+            crate::model::tools::validate_tools(&self.tools, self.tool_choice.as_ref(), max_chars)?;
+        let format_chars = match &self.response_format {
+            Some(ResponseFormat::JsonSchema(rs)) => {
+                rs.name.chars().count()
+                    + rs.description.as_ref().map_or(0, |d| d.chars().count())
+                    + rs.schema.to_string().chars().count()
+            }
+            _ => 0,
+        };
+        Ok(self.messages.iter().map(Message::char_count).sum::<usize>()
+            + self.system.as_ref().map_or(0, |s| s.chars().count())
+            + tool_chars
+            + format_chars)
+    }
+}
+
+pub(crate) enum DispatchResult {
+    Ready {
+        rx: mpsc::Receiver<StreamMsg>,
+        pending: VecDeque<StreamMsg>,
+        req_id: Uuid,
+        target_model: String,
+        route_id: Option<String>,
+        output_policies: Vec<PolicySpec>,
+    },
+    Duplicate(Response),
+    Refused(ApiError),
+}
+
+enum TargetAttempt {
+    Ready {
+        rx: mpsc::Receiver<StreamMsg>,
+        pending: VecDeque<StreamMsg>,
+        req_id: Uuid,
+    },
+    Retry {
+        err: ApiError,
+        released_req_id: Option<Uuid>,
+    },
+    Fatal(ApiError),
+    Duplicate(Response),
+}
+
+struct Target<'a> {
+    model: &'a str,
+    route_scope: Option<&'a str>,
+    failover_from: Option<Uuid>,
+    idem_key: Option<&'a IdemKey>,
+}
+
+fn gateway_ask<'a>(ctx: &'a RequestCtx, key: &'a ApiKeyAuth, resource: &'a str) -> Ask<'a> {
+    Ask {
+        ctx,
+        app: &key.app_id,
+        principal: key.principal.id,
+        resource,
+        op: Operation::ModelGenerate,
+        api_key_id: Some(key.id),
+        key_monthly_budget_micros: key.monthly_budget_micros,
+        key_tpm_limit: key.tpm_limit,
+    }
+}
+
+async fn try_target(
+    state: &State,
+    ctx: &RequestCtx,
+    key: &ApiKeyAuth,
+    headers: &HeaderMap,
+    input: &GatewayDispatchInput,
+    target: Target<'_>,
+    pending_hits: &mut Option<PendingInputHits>,
+) -> TargetAttempt {
+    let Target {
+        model: target_model,
+        route_scope,
+        failover_from,
+        idem_key,
+    } = target;
+    let ask = gateway_ask(ctx, key, target_model);
+    let spec = Spec {
+        resource: target_model,
+        op: Operation::ModelGenerate,
+        input_hash: input.raw_input_hash.clone(),
+        input_tokens: input.estimated_input_tokens,
+        max_tokens: input.max_tokens,
+        idempotency_scope: route_scope,
+        failover_from,
+        pending_hits: pending_hits.as_ref(),
+    };
+    let max_tokens = input.max_tokens;
+    let check = |m: &crate::config::ModelConfig, shape: capabilities::Shape| {
+        shape.check_tools(
+            &input.messages,
+            &input.tools,
+            input.tool_choice.as_ref(),
+            input.parallel_tool_calls,
+            input.has_tool_history,
+        )?;
+        capabilities::checks::check_response_format(shape, input.response_format.as_ref())?;
+        capabilities::check_generate(m, shape, input.provider_options.as_ref(), max_tokens)
+    };
+    let admit_res = match idem_key {
+        Some(k) => paid::admit_with_key(state, &ask, k, spec, check).await,
+        None => paid::admit_with_optional_key(state, &ask, headers, spec, check).await,
+    };
+    let (paid, admitted) = match admit_res {
+        Ok(v) => v,
+        Err(e) => {
+            // Capability mismatches fail before any reservation or upstream dispatch; on a route
+            // alias, fall through to the next authorized target that supports the request.
+            let retryable = matches!(e.code, Code::Unavailable | Code::Overloaded)
+                || (route_scope.is_some() && e.code == Code::UnsupportedCapability);
+            let err = requests::refused(&state.kernel.db, &state.metrics, &ask, e).await;
+            return if retryable {
+                TargetAttempt::Retry {
+                    err,
+                    released_req_id: None,
+                }
+            } else {
+                TargetAttempt::Fatal(err)
+            };
+        }
+    };
+    let ticket = match paid.ticket(state, ctx.id).await {
+        Ok(t) => t,
+        Err(duplicate) => return TargetAttempt::Duplicate(*duplicate),
+    };
+    // Hits were committed atomically in the reservation tx above; clear them before spawning so a
+    // post-ticket no-charge retry onto a fallback target does not record them twice.
+    *pending_hits = None;
+    let req_id = ticket.request_id;
+    let (_, mut rx) = generate::spawn_guarded_model_stream(
+        state,
+        ticket,
+        &admitted.config,
+        target_model,
+        input.system.clone(),
+        input.messages.clone(),
+        input.max_tokens,
+        input.provider_options.clone(),
+        crate::model::tools::ToolParams {
+            tools: input.tools.clone(),
+            tool_choice: input.tool_choice.clone(),
+            parallel_tool_calls: input.parallel_tool_calls,
+            response_format: input.response_format.clone(),
+        },
+        json!({}),
+        if input.stream { generate::BUFFER } else { 64 },
+        input.chain_guard.clone(),
+    );
+
+    let mut pending = VecDeque::new();
+    while let Some(msg) = rx.recv().await {
+        match &msg {
+            StreamMsg::Start(_) => {}
+            StreamMsg::Usage { .. } => pending.push_back(msg),
+            StreamMsg::Delta(_) | StreamMsg::ToolCallDelta(_) | StreamMsg::Done { .. } => {
+                pending.push_back(msg);
+                return TargetAttempt::Ready { rx, pending, req_id };
+            }
+            StreamMsg::Error { code, no_charge } => {
+                let err = error_from_stream_code(code);
+                return if *no_charge && matches!(*code, "upstream_failed" | "overloaded" | "unavailable") {
+                    TargetAttempt::Retry {
+                        err,
+                        released_req_id: Some(req_id),
+                    }
+                } else {
+                    TargetAttempt::Fatal(err)
+                };
+            }
+        }
+    }
+    TargetAttempt::Fatal(ApiError::new(Code::UpstreamFailed))
+}
+
+/// Resolve route candidates, check idempotent replays, run input guardrails, re-check the size
+/// cap after redaction, load output policies, and dispatch with failover across authorized targets.
+pub(crate) async fn execute(
+    state: &State,
+    ctx: &RequestCtx,
+    key: &ApiKeyAuth,
+    headers: &HeaderMap,
+    input: &mut GatewayDispatchInput,
+) -> DispatchResult {
+    // Resolve and authorize candidate targets BEFORE evaluating input guardrails so an
+    // unauthorized caller cannot probe policies or accumulate hits or lockouts against an app;
+    // admission still re-authorizes inside its reservation transaction.
+    let plan = match routing::runtime::resolve_authorized_candidates(
+        &state.kernel.db,
+        &key.app_id,
+        key.principal.id,
+        &input.model,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return DispatchResult::Refused(e),
+    };
+    if plan.targets.is_empty() {
+        let ask = gateway_ask(ctx, key, &input.model);
+        return DispatchResult::Refused(
+            requests::refused(
+                &state.kernel.db,
+                &state.metrics,
+                &ask,
+                ApiError::new(Code::Forbidden),
+            )
+            .await,
+        );
+    }
+
+    let ask = gateway_ask(ctx, key, &plan.targets[0]);
+    let refuse = |e: ApiError| requests::refused(&state.kernel.db, &state.metrics, &ask, e);
+    let route_scope = plan.route_id.as_deref().map(|r| format!("route:{r}"));
+    let (dup_scope, dup_rev) = match route_scope.as_deref() {
+        Some(scope) => (scope, 0),
+        None => (plan.targets[0].as_str(), plan.primary_revision.unwrap_or(0)),
+    };
+    let idem_key = if headers.contains_key("idempotency-key") {
+        match paid::key(state, headers) {
+            Ok(k) => Some(k),
+            Err(e) => return DispatchResult::Refused(refuse(e).await),
+        }
+    } else {
+        None
+    };
+    let expected_hash = idem_key.as_ref().map(|k| {
+        crate::accounting::request_hash(
+            k,
+            Operation::ModelGenerate.as_str(),
+            &input.raw_input_hash,
+            dup_scope,
+            dup_rev,
+        )
+    });
+    if let (Some(k), Some(eh)) = (&idem_key, expected_hash.as_deref()) {
+        match check_duplicate_admitted(&state.kernel.db, &state.metrics, &ask, k, eh).await {
+            Ok(Some(dup)) => return DispatchResult::Duplicate(dup),
+            Ok(None) => {}
+            Err(e) => return DispatchResult::Refused(refuse(e).await),
+        }
+    }
+
+    let mut pending_hits = match prepare_or_recheck_parts(
+        &state.kernel.db,
+        &state.metrics,
+        &ask,
+        idem_key.as_ref().zip(expected_hash.as_deref()),
+        &mut input.system,
+        &mut input.system_segments,
+        &mut input.messages,
+        &mut input.tools,
+        input.response_format.as_mut(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => Some(p),
+        Ok(Err(dup)) => return DispatchResult::Duplicate(dup),
+        Err(e) => return DispatchResult::Refused(refuse(e).await),
+    };
+
+    if !input.system_segments.is_empty() {
+        input.system = Some(input.system_segments.join("\n\n"));
+    }
+    let max_chars = state.kernel.config.limits.model_max_input_chars;
+    match input.total_chars(max_chars) {
+        Ok(chars) if chars <= max_chars => {}
+        Ok(_) => {
+            let err = ApiError::validation(format!(
+                "Keep message and schema text within {max_chars} characters total."
+            ))
+            .field("messages");
+            return DispatchResult::Refused(refuse(err).await);
+        }
+        Err(e) => return DispatchResult::Refused(refuse(e).await),
+    }
+    input.estimated_input_tokens = chat_input_tokens(
+        input.system.as_deref(),
+        &input.messages,
+        &input.tools,
+        input.tool_choice.as_ref(),
+        input.response_format.as_ref(),
+    );
+
+    let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
+        Ok(p) => p,
+        Err(e) => return DispatchResult::Refused(e),
+    };
+
+    let mut last_err: Option<ApiError> = None;
+    let mut failover_from: Option<Uuid> = None;
+    for (idx, target_model) in plan.targets.iter().enumerate() {
+        let attempt_ctx = if idx == 0 {
+            ctx.clone()
+        } else {
+            RequestCtx {
+                id: Uuid::now_v7(),
+                origin: ctx.origin.clone(),
+                preview_label: ctx.preview_label.clone(),
+                client_ip: ctx.client_ip,
+                trace: ctx.trace.clone(),
+            }
+        };
+        match try_target(
+            state,
+            &attempt_ctx,
+            key,
+            headers,
+            input,
+            Target {
+                model: target_model,
+                route_scope: route_scope.as_deref(),
+                failover_from,
+                idem_key: idem_key.as_ref(),
+            },
+            &mut pending_hits,
+        )
+        .await
+        {
+            TargetAttempt::Ready { rx, pending, req_id } => {
+                return DispatchResult::Ready {
+                    rx,
+                    pending,
+                    req_id,
+                    target_model: target_model.clone(),
+                    route_id: plan.route_id,
+                    output_policies,
+                };
+            }
+            TargetAttempt::Duplicate(resp) => return DispatchResult::Duplicate(resp),
+            TargetAttempt::Fatal(e) => return DispatchResult::Refused(e),
+            TargetAttempt::Retry { err, released_req_id } => {
+                if let Some(id) = released_req_id {
+                    failover_from = Some(id);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    DispatchResult::Refused(last_err.unwrap_or_else(|| ApiError::new(Code::UpstreamFailed)))
+}

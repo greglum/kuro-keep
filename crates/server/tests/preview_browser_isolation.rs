@@ -24,7 +24,7 @@ use kernel::{
     Config, Kernel,
     config::Limits,
     context::{Principal, Session, SessionKind, resolve_origin},
-    env::env_var,
+    env::env_var_chain,
     test_db::create_database,
 };
 use serde_json::{Value, json};
@@ -378,8 +378,12 @@ async fn chromium_topology1_and_topology2_sibling_isolation() {
         "CHROME_PATH does not exist: {chrome_path:?}"
     );
 
-    let url = env_var("MW_TEST_DATABASE_URL", "KUROGATE_TEST_DATABASE_URL", None)
-        .unwrap_or_else(|| "postgres://postgres:dev@127.0.0.1:55432/mw_preview_browser_isolation".into());
+    let url = env_var_chain(&[
+        "MW_TEST_DATABASE_URL",
+        "KUROKEEP_TEST_DATABASE_URL",
+        "KUROGATE_TEST_DATABASE_URL",
+    ])
+    .unwrap_or_else(|| "postgres://postgres:dev@127.0.0.1:55432/mw_preview_browser_isolation".into());
     create_database(&url, true).await;
     let db = PgPool::connect(&url).await.expect("connect test db");
     kernel::MIGRATOR.run(&db).await.expect("migrate test db");

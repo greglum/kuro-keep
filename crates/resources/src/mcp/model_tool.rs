@@ -13,7 +13,8 @@ use crate::{
     guardrails::{
         engine::EvalStage,
         output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
-        runtime::{evaluate_input, load_policies},
+        prepared::prepare_input_with_format,
+        runtime::load_policies,
     },
     model::{Message, Role},
     paid::{self, Spec},
@@ -84,26 +85,45 @@ pub(crate) async fn call_model_tool(
             kernel::authz::authorize(&mut auth_conn, ask.principal, ask.app, ask.resource, ask.op).await
         {
             drop(auth_conn);
-            return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &ask, e).await);
+            return api_err_to_tool_or_rpc(
+                requests::refused(&state.kernel.db, &state.metrics, &ask, e).await,
+            );
         }
     }
     let hash_bytes = serde_json::to_vec(&(resource, &system, &messages, max_tokens)).map_err(|e| {
         tracing::warn!(error = %e, "MCP hash serialization failed");
         RpcErr::internal("Internal request preparation error.")
     })?;
-    if let Err(e) = evaluate_input(
+    let pending_hits = match prepare_input_with_format(
         &state.kernel.db,
+        &state.metrics,
         ctx.id,
         &key.app_id,
         key.principal.id,
         Some(key.id),
         &mut system,
+        &mut [],
         &mut messages,
         &mut [],
+        None,
     )
     .await
     {
-        return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &ask, e).await);
+        Ok(p) => p,
+        Err(e) => {
+            return api_err_to_tool_or_rpc(
+                requests::refused(&state.kernel.db, &state.metrics, &ask, e).await,
+            );
+        }
+    };
+    let post_chars: usize = messages.iter().map(|m| m.content.chars().count()).sum::<usize>()
+        + system.as_ref().map_or(0, |s| s.chars().count());
+    if post_chars > limits.model_max_input_chars {
+        let err = kernel::ApiError::validation(format!(
+            "Prompt text exceeds {} characters.",
+            limits.model_max_input_chars
+        ));
+        return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &state.metrics, &ask, err).await);
     }
 
     let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
@@ -123,16 +143,20 @@ pub(crate) async fn call_model_tool(
         max_tokens,
         idempotency_scope: None,
         failover_from: None,
-        pending_hits: None,
+        pending_hits: Some(&pending_hits),
     };
     let check =
         |m: &crate::config::ModelConfig, shape| capabilities::check_generate(m, shape, None, max_tokens);
     let (paid, admitted) =
         match paid::admit_with_optional_key(state, &ask, &HeaderMap::new(), spec, check).await {
             Ok(v) => v,
-            Err(e) => return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &ask, e).await),
+            Err(e) => {
+                return api_err_to_tool_or_rpc(
+                    requests::refused(&state.kernel.db, &state.metrics, &ask, e).await,
+                );
+            }
         };
-    let ticket = match paid.ticket(&state.kernel.db, ctx.id).await {
+    let ticket = match paid.ticket(state, ctx.id).await {
         Ok(t) => t,
         Err(_) => return Err(RpcErr::internal("unexpected idempotency replay")),
     };
@@ -153,6 +177,7 @@ pub(crate) async fn call_model_tool(
     let mut pending = VecDeque::new();
     let guard = OutputGuardRef {
         db: &state.kernel.db,
+        metrics: &state.metrics,
         request_id: req_id,
         app_id: &key.app_id,
         principal_id: key.principal.id,

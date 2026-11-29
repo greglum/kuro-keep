@@ -71,6 +71,11 @@ pub async fn setup() -> Harness {
     // Seed an isolated read-only role and schema for real SQL execution over MCP.
     let reader_role = format!("kg_mcp_reader_{tag}");
     let reader_pw = "McpReaderPw123";
+    let mut seed = db.begin().await.expect("begin SQL fixture setup");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('mcp_test_fixture'), 1)")
+        .execute(&mut *seed)
+        .await
+        .expect("lock shared SQL fixture schema");
     for stmt in [
         "CREATE SCHEMA IF NOT EXISTS mcp_facts".to_owned(),
         "CREATE TABLE IF NOT EXISTS mcp_facts.items (id int PRIMARY KEY, region text NOT NULL, total int NOT NULL)".to_owned(),
@@ -82,10 +87,11 @@ pub async fn setup() -> Harness {
         format!("GRANT SELECT ON mcp_facts.v_items TO {reader_role}"),
     ] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(stmt))
-            .execute(&db)
+            .execute(&mut *seed)
             .await
             .expect("seed sql schema");
     }
+    seed.commit().await.expect("commit SQL fixture setup");
     let reader_secret = secrets_dir.join("sql-reader-url");
     std::fs::write(&reader_secret, reader_db_url(&url, &reader_role, reader_pw))
         .expect("write reader secret");
@@ -210,7 +216,7 @@ pub async fn setup() -> Harness {
                 Some(json!({ "id": id, "kind": "model", "display_name": id, "config": cfg })),
             )
             .await;
-        assert_eq!(s, StatusCode::OK, "create model {id}: {v}");
+        assert_eq!(s, StatusCode::CREATED, "create model {id}: {v}");
     }
 
     let sql_cfg = json!({
@@ -230,7 +236,7 @@ pub async fn setup() -> Harness {
             Some(json!({ "id": &sql_res_id, "kind": "sql", "display_name": "Sales DB", "config": sql_cfg })),
         )
         .await;
-    assert_eq!(s, StatusCode::OK, "create sql: {v}");
+    assert_eq!(s, StatusCode::CREATED, "create sql: {v}");
 
     for (res, op) in [
         (&bad_model_id, "model.generate"),

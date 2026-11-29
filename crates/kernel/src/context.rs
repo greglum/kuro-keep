@@ -20,7 +20,7 @@ use crate::{
     Kernel,
     config::{Config, OriginConfig, OriginKind},
     error::{ApiError, Code},
-    trace::TraceContext,
+    trace_context::TraceContext,
 };
 
 #[derive(Debug, Clone)]
@@ -29,6 +29,7 @@ pub struct RequestCtx {
     pub origin: Arc<OriginConfig>,
     pub preview_label: Option<String>,
     pub client_ip: Option<IpAddr>,
+    pub trace: TraceContext,
 }
 
 impl RequestCtx {
@@ -99,10 +100,14 @@ pub fn classify_surface(path: &str, kind: OriginKind) -> &'static str {
         "healthz"
     } else if path == "/readyz" {
         "readyz"
-    } else if path == "/v1" || path.starts_with("/v1/") {
+    } else if let Some(surface) = crate::api_key::classify_path(path) {
+        match surface {
+            crate::api_key::GatewaySurface::Anthropic => "anthropic_gateway",
+            crate::api_key::GatewaySurface::OpenAi => "openai_gateway",
+            crate::api_key::GatewaySurface::Mcp => "mcp",
+        }
+    } else if path == "/v1" {
         "openai_gateway"
-    } else if path == "/mcp" {
-        "mcp"
     } else if path.starts_with("/api/") {
         "admin_api"
     } else if path.starts_with("/auth/") || path.starts_with("/_mw/auth/") {
@@ -139,7 +144,15 @@ pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
     let client_ip = peer.map(|p| client_ip(&kernel.config, p, req.headers()));
-    let trace = TraceContext::from_headers(req.headers());
+    let trace = if kernel.config.telemetry.is_enabled() {
+        TraceContext::from_headers(
+            req.headers(),
+            kernel.config.telemetry.sample_ratio,
+            kernel.config.telemetry.respect_parent_sampling,
+        )
+    } else {
+        TraceContext::from_headers(req.headers(), 0.0, true)
+    };
     let origin_kind = origin.kind;
     let app_id = origin.app.as_deref();
     let bounded_method = bounded_method(req.method());
@@ -170,13 +183,16 @@ pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next
         origin: Arc::new(origin.clone()),
         preview_label: preview_label.map(str::to_owned),
         client_ip,
+        trace: trace.clone(),
     };
     req.extensions_mut().insert(ctx);
-    req.extensions_mut().insert(trace.clone());
 
     let started = std::time::Instant::now();
     let mut response = crate::error::REQUEST_ID
-        .scope(id, crate::trace::TRACE_CONTEXT.scope(trace, next.run(req)))
+        .scope(
+            id,
+            crate::trace_context::TRACE_CONTEXT.scope(trace, next.run(req)),
+        )
         .instrument(span.clone())
         .await;
     let latency_ms = started.elapsed().as_millis() as u64;

@@ -6,7 +6,7 @@ use kernel::{
     ApiError, ApiResult, Body, Code, Params, PathArgs,
     audit::{self, Event},
     context::{Operator, RequestCtx},
-    id::{invalid_id, is_valid_id},
+    id::{ID_RULE, is_valid_id},
     optional_sql as optional, page_limit,
 };
 use serde::Deserialize;
@@ -39,20 +39,21 @@ pub async fn requests(
     if let Some(app) = q.app.as_deref()
         && !is_valid_id(app)
     {
-        return Err(invalid_id().field("app"));
+        return Err(ApiError::validation(format!("app query parameter: {ID_RULE}")));
     }
     if let Some(res) = q.resource.as_deref()
         && !is_valid_id(res)
     {
-        return Err(invalid_id().field("resource"));
+        return Err(ApiError::validation(format!(
+            "resource query parameter: {ID_RULE}"
+        )));
     }
     if let Some(outcome) = q.outcome.as_deref()
         && !is_valid_outcome(outcome)
     {
-        return Err(
-            ApiError::validation("outcome must be 1-64 lowercase letters, digits, or underscores.")
-                .field("outcome"),
-        );
+        return Err(ApiError::validation(
+            "outcome must be 1-64 lowercase letters, digits, or underscores.",
+        ));
     }
     let limit = page_limit(q.limit);
     let sql = format!(
@@ -86,7 +87,7 @@ pub async fn requests(
         .then(|| rows.last().map(|r| r.0))
         .flatten();
     Ok(Json(
-        json!({ "items": rows.into_iter().map(|r| r.1).collect::<Vec<_>>(), "cursor": next }),
+        json!({ "items": rows.into_iter().map(|r| r.1).collect::<Vec<_>>(), "next_cursor": next }),
     ))
 }
 
@@ -218,7 +219,7 @@ pub async fn operations(
         .then(|| rows.last().map(|r| r.0))
         .flatten();
     Ok(Json(
-        json!({ "items": rows.into_iter().map(|r| r.1).collect::<Vec<_>>(), "cursor": next }),
+        json!({ "items": rows.into_iter().map(|r| r.1).collect::<Vec<_>>(), "next_cursor": next }),
     ))
 }
 
@@ -314,7 +315,8 @@ pub async fn reconcile(
         ("settled", Some(input), Some(output)) => Reconcile::Settled { input, output, cost },
         _ => Reconcile::NoCharge,
     };
-    if !ledger::reconcile(&mut *tx, id, to, actor, reason).await? {
+    let reconciled = ledger::reconcile(&mut *tx, id, to, actor, reason).await?;
+    if !reconciled.changed {
         drop(tx);
         audit::refused(db, actor, ctx.id, action, target, json!({ "code": "conflict" })).await;
         return Err(ApiError::with_message(
@@ -326,5 +328,8 @@ pub async fn reconcile(
                          "output_tokens": b.output_tokens, "cost_micros": cost });
     audit::record(&mut *tx, Event::success(actor, ctx.id, action, target, detail)).await?;
     tx.commit().await?;
+    if let Some(settled) = reconciled.settled {
+        state.metrics.record_settled(&settled);
+    }
     Ok(Json(json!({ "request_id": id, "state": b.to })))
 }

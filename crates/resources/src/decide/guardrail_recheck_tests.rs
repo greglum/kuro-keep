@@ -1,5 +1,5 @@
 //! Deterministic real-Postgres test for the `decide` guardrail-lock duplicate recheck branch.
-//! Exercises `prepare_or_recheck_duplicate` directly with an active `guardrail_locks` row and a
+//! Exercises `prepare_or_recheck_texts` directly with an active `guardrail_locks` row and a
 //! committed `idempotency_keys` row (the exact state after a concurrent retry misses the initial
 //! `lookup_duplicate` while the winner activates a lock), so this test fails if the lock-error
 //! recheck branch is removed.
@@ -186,7 +186,10 @@ async fn lock_error_rechecks_duplicate_key_and_enforces_grant_on_replay() {
         }),
         preview_label: None,
         client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        trace: kernel::trace_context::TraceContext::synthetic(),
     };
+
+    let metrics = crate::process_metrics::ProcessMetrics::new();
 
     // 1. Matching key hits active lock -> recheck resolves to 200 duplicate with winner's request_id.
     let ctx1 = mk_ctx();
@@ -201,9 +204,15 @@ async fn lock_error_rechecks_duplicate_key_and_enforces_grant_on_replay() {
         key_tpm_limit: None,
     };
     let mut texts1 = vec!["Approve".to_owned()];
-    let res1 = prepare_or_recheck_texts(&db, &ask1, Some((&winner_key, &expected_hash)), &mut texts1)
-        .await
-        .expect("recheck must resolve duplicate instead of returning lock error");
+    let res1 = prepare_or_recheck_texts(
+        &db,
+        &metrics,
+        &ask1,
+        Some((&winner_key, &expected_hash)),
+        &mut texts1,
+    )
+    .await
+    .expect("recheck must resolve duplicate instead of returning lock error");
     let dup_resp = res1.err().expect("must return duplicate response");
     assert_eq!(dup_resp.status(), StatusCode::OK);
     let body: Value =
@@ -220,7 +229,7 @@ async fn lock_error_rechecks_duplicate_key_and_enforces_grant_on_replay() {
     let ctx2 = mk_ctx();
     let ask2 = Ask { ctx: &ctx2, ..ask1 };
     let mut texts2 = vec!["Approve".to_owned()];
-    let err2 = prepare_or_recheck_texts(&db, &ask2, Some((&new_key, "other-hash")), &mut texts2)
+    let err2 = prepare_or_recheck_texts(&db, &metrics, &ask2, Some((&new_key, "other-hash")), &mut texts2)
         .await
         .err()
         .expect("new key must remain locked");
@@ -237,9 +246,15 @@ async fn lock_error_rechecks_duplicate_key_and_enforces_grant_on_replay() {
     let ctx3 = mk_ctx();
     let ask3 = Ask { ctx: &ctx3, ..ask1 };
     let mut texts3 = vec!["Approve".to_owned()];
-    let err3 = prepare_or_recheck_texts(&db, &ask3, Some((&winner_key, &expected_hash)), &mut texts3)
-        .await
-        .err()
-        .expect("revoked grant must not return duplicate receipt");
+    let err3 = prepare_or_recheck_texts(
+        &db,
+        &metrics,
+        &ask3,
+        Some((&winner_key, &expected_hash)),
+        &mut texts3,
+    )
+    .await
+    .err()
+    .expect("revoked grant must not return duplicate receipt");
     assert_eq!(err3.code, Code::Forbidden);
 }

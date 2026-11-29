@@ -200,9 +200,9 @@ that depend on its protocol. Corpus ids are 1-64 letters, digits, `-` or `_`.
 
 ## Runtime pgvector ingestion
 
-A pgvector resource may optionally declare `writer_database_url`, a secret reference (`env:MW_*`
-or `file:/path`) to a writable PostgreSQL role for the resource's vector schema. Search and
-listing routes never use `writer_database_url`; they always run on the read-only `database_url`.
+A pgvector resource may optionally declare `writer_database_url`, a secret reference
+(`env:KUROKEEP_*`, legacy `env:KUROGATE_*` / `env:MW_*` aliases, or `file:/path`) to a writable PostgreSQL role for the
+resource's vector schema. Search and listing routes never use `writer_database_url`; they always run on the read-only `database_url`.
 `writer_database_url` is checked under the same secret scope and reserved-secret rules as
 `database_url`, is refused on store resources, and is returned only as `{ref, set}`. Mutable
 pgvector resources must use the primary database for `database_url` (not a streaming read replica)
@@ -212,7 +212,7 @@ deletions take effect immediately with no stale cross-resource grants.
 Operators manage documents in pgvector corpora through three admin endpoints:
 
 - `GET /api/v1/admin/resources/{id}/documents?corpus={corpus}&limit={n}&cursor={doc}` lists
-  documents and chunk counts via the read pool.
+  documents and chunk counts (`{items, next_cursor}`) via the read pool.
 - `POST /api/v1/admin/resources/{id}/documents` pre-flights writer connectivity and table write
   privileges before spending tokens, chunks the document text deterministically, embeds all chunks
   through the accounted `model.embed` pipeline charged to the named `app_id` (requiring normal app

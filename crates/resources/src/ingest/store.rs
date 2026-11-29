@@ -21,7 +21,6 @@ pub use super::writer::{StoreIdentity, WriterOp, load_pgvector, read_db_identity
 use super::writer::{acquire_writer_permit, open_verified_writer_tx};
 use crate::{
     config::load_revision,
-    ledger::{self, Terminal},
     requests,
     search::pgvector::{self, UpsertDocument},
     state::State,
@@ -137,79 +136,6 @@ pub async fn create_pending_job(db: &PgPool, j: &PendingJob<'_>) -> ApiResult<()
     Ok(())
 }
 
-/// Atomically settle/finalize `paid_operations` AND update `corpus_ingest_jobs` in ONE control-DB
-/// transaction, eliminating any window where embedding spend is settled without saved vectors.
-pub async fn settle_and_record_embed(
-    db: &PgPool,
-    request_id: Uuid,
-    terminal: Terminal,
-    vectors: Option<&[Vec<f32>]>,
-    usage_json: Option<&Value>,
-    failure: Option<(&str, &str)>,
-) -> ApiResult<()> {
-    let mut tx = db.begin().await?;
-    ledger::finish(&mut *tx, request_id, terminal).await?;
-    match (vectors, usage_json, failure) {
-        (Some(vecs), Some(usage), None) => {
-            let pending_vectors = serde_json::to_value(vecs).map_err(ApiError::internal)?;
-            sqlx::query(
-                "UPDATE corpus_ingest_jobs
-                    SET state = 'embedded', pending_vectors = $2, usage_json = $3, updated_at = now()
-                  WHERE request_id = $1 AND state = 'pending'",
-            )
-            .bind(request_id)
-            .bind(pending_vectors)
-            .bind(usage)
-            .execute(&mut *tx)
-            .await?;
-        }
-        _ => {
-            let (code, msg) =
-                failure.unwrap_or(("upstream_failed", "Embedding failed before vector persistence."));
-            mark_job_failed(&mut tx, request_id, code, msg).await?;
-        }
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-pub async fn mark_dispatch_failed(db: &PgPool, request_id: Uuid, code: Code) {
-    let _ = sqlx::query(
-        "UPDATE corpus_ingest_jobs
-            SET state = 'failed', pending_chunks = NULL, pending_vectors = NULL,
-                error_code = $2, error_message = $3, updated_at = now()
-          WHERE request_id = $1 AND state = 'pending'",
-    )
-    .bind(request_id)
-    .bind(code.as_str())
-    .bind("Embedding was not dispatched and incurred no charge; retry with a new Idempotency-Key.")
-    .execute(db)
-    .await;
-}
-
-pub async fn fail_invalid_usage(
-    db: &PgPool,
-    request_id: Uuid,
-    bound: (i64, i64),
-    pricing: Option<crate::config::Pricing>,
-) -> ApiResult<ApiError> {
-    let terminal = Terminal::unresolved("invalid_usage", None, bound, pricing);
-    settle_and_record_embed(
-        db,
-        request_id,
-        terminal,
-        None,
-        None,
-        Some((
-            "upstream_failed",
-            "Embedding provider returned negative input_tokens usage.",
-        )),
-    )
-    .await?;
-    requests::finish(db, request_id, Code::UpstreamFailed.as_str()).await;
-    Ok(ApiError::new(Code::UpstreamFailed))
-}
-
 fn job_response(j: &JobRow, duplicate: bool, resumed: bool) -> Response {
     let mut body = json!({
         "request_id": j.request_id,
@@ -252,7 +178,12 @@ fn recorded_failure(j: &JobRow) -> ApiError {
     )
 }
 
-async fn mark_job_failed(tx: &mut PgConnection, request_id: Uuid, code: &str, msg: &str) -> ApiResult<()> {
+pub(super) async fn mark_job_failed(
+    tx: &mut PgConnection,
+    request_id: Uuid,
+    code: &str,
+    msg: &str,
+) -> ApiResult<()> {
     sqlx::query(
         "UPDATE corpus_ingest_jobs
             SET state = 'failed', pending_chunks = NULL, pending_vectors = NULL,
@@ -327,7 +258,7 @@ pub async fn commit_job(
         let msg = "Vector resource was removed before document commit.";
         mark_job_failed(&mut tx, orig_request_id, "conflict", msg).await?;
         tx.commit().await?;
-        requests::finish(&state.kernel.db, orig_request_id, "conflict").await;
+        requests::finish(&state.kernel.db, &state.metrics, orig_request_id, "conflict").await;
         return Err(ApiError::with_message(Code::Conflict, msg));
     };
     if !enabled || cur_rev != job.resource_revision {
@@ -335,7 +266,7 @@ pub async fn commit_job(
             "Vector resource was disabled or revised during ingestion; retry with a new Idempotency-Key.";
         mark_job_failed(&mut tx, orig_request_id, "conflict", msg).await?;
         tx.commit().await?;
-        requests::finish(&state.kernel.db, orig_request_id, "conflict").await;
+        requests::finish(&state.kernel.db, &state.metrics, orig_request_id, "conflict").await;
         return Err(ApiError::with_message(Code::Conflict, msg));
     }
 
@@ -373,7 +304,7 @@ pub async fn commit_job(
         let msg = "Verified vector store destination no longer matches the store admitted for this job.";
         mark_job_failed(&mut tx, orig_request_id, "conflict", msg).await?;
         tx.commit().await?;
-        requests::finish(&state.kernel.db, orig_request_id, "conflict").await;
+        requests::finish(&state.kernel.db, &state.metrics, orig_request_id, "conflict").await;
         return Err(ApiError::with_message(Code::Conflict, msg));
     }
     if let Err(e) = claim_mutable_store(&mut tx, &store_id, &job.resource_id).await {
@@ -436,7 +367,7 @@ pub async fn commit_job(
                 .unwrap_or("Corpus embedding metadata conflicted during commit.");
             mark_job_failed(&mut tx, orig_request_id, "conflict", msg).await?;
             tx.commit().await?;
-            requests::finish(&state.kernel.db, orig_request_id, "conflict").await;
+            requests::finish(&state.kernel.db, &state.metrics, orig_request_id, "conflict").await;
         }
         return Err(e);
     }
@@ -476,7 +407,7 @@ pub async fn commit_job(
     )
     .await?;
     tx.commit().await?;
-    requests::finish(&state.kernel.db, orig_request_id, "ok").await;
+    requests::finish(&state.kernel.db, &state.metrics, orig_request_id, "ok").await;
     Ok(job_response(&job, is_duplicate, is_duplicate))
 }
 
@@ -493,35 +424,43 @@ pub async fn handle_duplicate(
             .bind(orig_request_id)
             .fetch_optional(&state.kernel.db)
             .await?;
+    let (db, metrics) = (&state.kernel.db, &state.metrics);
     match job_state.as_deref() {
         Some("committed") | Some("embedded") | Some("failed") => {
-            let resp = commit_job(state, actor, this_request, orig_request_id, true).await?;
-            requests::finish(&state.kernel.db, this_request, "duplicate").await;
-            Ok(resp)
+            match commit_job(state, actor, this_request, orig_request_id, true).await {
+                Ok(resp) => {
+                    requests::finish(db, metrics, this_request, "duplicate").await;
+                    Ok(resp)
+                }
+                Err(e) => {
+                    requests::finish(db, metrics, this_request, e.code.as_str()).await;
+                    Err(e)
+                }
+            }
         }
         Some("pending") if matches!(billing_state, "reserved" | "dispatched") => {
-            requests::finish(&state.kernel.db, this_request, "conflict").await;
+            requests::finish(db, metrics, this_request, "conflict").await;
             Err(ApiError::with_message(
                 Code::Conflict,
                 "An identical document ingestion is still in progress; retry shortly with the same Idempotency-Key.",
             ))
         }
         None if matches!(billing_state, "reserved" | "dispatched") => {
-            requests::finish(&state.kernel.db, this_request, "conflict").await;
+            requests::finish(db, metrics, this_request, "conflict").await;
             Err(ApiError::with_message(
                 Code::Conflict,
                 "An identical document ingestion is still in progress; retry shortly with the same Idempotency-Key.",
             ))
         }
         _ if billing_state == "released_no_charge" => {
-            requests::finish(&state.kernel.db, this_request, "conflict").await;
+            requests::finish(db, metrics, this_request, "conflict").await;
             Err(ApiError::with_message(
                 Code::Conflict,
                 "Previous ingestion failed without charge; retry with a new Idempotency-Key.",
             ))
         }
         _ => {
-            requests::finish(&state.kernel.db, this_request, "unavailable").await;
+            requests::finish(db, metrics, this_request, "unavailable").await;
             Err(ApiError::with_message(
                 Code::Unavailable,
                 "Embedding did not reach a recoverable state; check Operations ledger before retrying.",

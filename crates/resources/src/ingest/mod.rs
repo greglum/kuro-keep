@@ -5,9 +5,11 @@ pub mod guard;
 #[cfg(test)]
 #[path = "invalid_usage_tests.rs"]
 mod invalid_usage_tests;
+mod settle;
 pub mod store;
 pub mod writer;
 
+use self::settle::{release_dispatch_failed, settle_embed_outcome};
 use axum::{
     Json,
     extract::State as AxState,
@@ -30,10 +32,9 @@ use uuid::Uuid;
 pub use store::{has_pending_deletion, lock_document};
 
 use crate::{
-    accounting::{cost_micros, text_bound, text_tokens},
+    accounting::{text_bound, text_tokens},
     admin_resources::refused,
     config::ResourceConfig,
-    ledger::Terminal,
     model::{EmbedPurpose, EmbedRequest},
     paid::{self, Paid, Spec},
     requests::{self, Ask},
@@ -92,12 +93,12 @@ pub async fn list_documents(
     Params(q): Params<ListDocumentsQuery>,
 ) -> ApiResult<Json<Value>> {
     if !is_corpus_id(&q.corpus) {
-        return Err(
-            ApiError::validation("corpus must be 1-64 ASCII letters, digits, '-' or '_'").field("/corpus"),
-        );
+        return Err(ApiError::validation(
+            "corpus query parameter must be 1-64 ASCII letters, digits, '-' or '_'",
+        ));
     }
     if q.cursor.as_deref().is_some_and(|c| c.contains('\0')) {
-        return Err(ApiError::validation("Invalid cursor.").field("/cursor"));
+        return Err(ApiError::validation("Invalid cursor query parameter."));
     }
     let limit = page_limit(q.limit);
     let (rev, _, cfg) = store::load_pgvector(&state, &id).await?;
@@ -118,7 +119,7 @@ pub async fn list_documents(
         .then(|| rows.last().map(|r| r.0.clone()))
         .flatten();
     let items: Vec<Value> = rows.into_iter().map(|r| r.1).collect();
-    Ok(Json(json!({ "items": items, "cursor": next })))
+    Ok(Json(json!({ "items": items, "next_cursor": next })))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/resources/{id}/documents", tag = "resources", params(("id" = String, Path), ("Idempotency-Key" = Option<String>, Header, description = "Optional v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = UpsertDocumentBody, responses((status = 200, description = "Document ingested with accounted embedding usage", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
@@ -338,13 +339,7 @@ async fn upsert_inner(
     )
     .await
     {
-        paid::release(
-            &state.kernel.db,
-            ticket.request_id,
-            Code::Unavailable,
-            "unavailable",
-        )
-        .await;
+        paid::release(state, ticket.request_id, Code::Unavailable, "unavailable").await;
         return Err(e);
     }
 
@@ -378,10 +373,10 @@ async fn own_ingest(
         .clone()
         .ok_or_else(|| ApiError::new(Code::UnsupportedCapability))?;
 
-    let _slot = match paid::dispatch(state, &ticket, gone.cancelled()).await {
+    let _slot = match paid::dispatch_or_err(state, &ticket, gone.cancelled()).await {
         Ok(s) => s,
-        Err(code) => {
-            store::mark_dispatch_failed(db, request_id, code).await;
+        Err((code, outcome)) => {
+            release_dispatch_failed(db, &state.metrics, request_id, code, outcome).await?;
             return Err(ApiError::new(code));
         }
     };
@@ -393,6 +388,7 @@ async fn own_ingest(
         dimensions: spec.dimensions,
         request_hash: ticket.request_hash.clone(),
         purpose: EmbedPurpose::Document,
+        trace: state.telemetry.outbound_trace(&ticket.trace),
     };
     let result = tokio::select! {
         r = ticket.provider.embed(req) => r.map_err(|e| (e.no_charge_proof, "provider_error")),
@@ -402,6 +398,7 @@ async fn own_ingest(
 
     settle_embed_outcome(
         db,
+        &state.metrics,
         request_id,
         bound,
         ticket.model.pricing,
@@ -413,91 +410,8 @@ async fn own_ingest(
     match store::commit_job(state, actor, ctx_id, request_id, false).await {
         Ok(resp) => Ok(resp),
         Err(e) => {
-            requests::finish(db, request_id, e.code.as_str()).await;
+            requests::finish(db, &state.metrics, request_id, e.code.as_str()).await;
             Err(e)
-        }
-    }
-}
-
-pub(super) async fn settle_embed_outcome(
-    db: &sqlx::PgPool,
-    request_id: Uuid,
-    bound: (i64, i64),
-    pricing: Option<crate::config::Pricing>,
-    chunks_len: usize,
-    expected_dims: usize,
-    result: Result<crate::model::EmbedResult, (bool, &'static str)>,
-) -> ApiResult<()> {
-    match result {
-        Ok(embedded) => {
-            if embedded.input_tokens < 0 {
-                return Err(store::fail_invalid_usage(db, request_id, bound, pricing).await?);
-            }
-            let terminal = Terminal::Settled {
-                input: embedded.input_tokens,
-                output: 0,
-                cost: pricing.map(|p| cost_micros(&p, embedded.input_tokens, 0)),
-            };
-            let mut usage = terminal.usage();
-            if let Some(n) = embedded.native.to_json() {
-                usage["native"] = n;
-            }
-            let valid = embedded.vectors.len() == chunks_len
-                && embedded
-                    .vectors
-                    .iter()
-                    .all(|v| v.len() == expected_dims && v.iter().all(|x| x.is_finite()));
-            if !valid {
-                store::settle_and_record_embed(
-                    db,
-                    request_id,
-                    terminal,
-                    None,
-                    Some(&usage),
-                    Some((
-                        "upstream_failed",
-                        "Embedding provider returned invalid vector shape.",
-                    )),
-                )
-                .await?;
-                requests::finish(db, request_id, Code::UpstreamFailed.as_str()).await;
-                return Err(ApiError::new(Code::UpstreamFailed));
-            }
-            if let Err(e) = store::settle_and_record_embed(
-                db,
-                request_id,
-                terminal,
-                Some(&embedded.vectors),
-                Some(&usage),
-                None,
-            )
-            .await
-            {
-                tracing::error!(request_id = %request_id, "failed atomic embed settlement");
-                return Err(e);
-            }
-            Ok(())
-        }
-        Err((no_charge, reason)) => {
-            let terminal = if no_charge {
-                Terminal::NoCharge
-            } else {
-                Terminal::unresolved(reason, None, bound, pricing)
-            };
-            let failure = if no_charge {
-                (
-                    "released_no_charge",
-                    "Embedding failed without charge; retry with a new Idempotency-Key.",
-                )
-            } else {
-                (
-                    "upstream_failed",
-                    "Embedding provider failed after dispatch; check Operations ledger before retrying.",
-                )
-            };
-            store::settle_and_record_embed(db, request_id, terminal, None, None, Some(failure)).await?;
-            requests::finish(db, request_id, Code::UpstreamFailed.as_str()).await;
-            Err(ApiError::new(Code::UpstreamFailed))
         }
     }
 }
@@ -513,10 +427,12 @@ pub async fn delete_document(
     let target = format!("{id}/{corpus}/{document_id}");
     let res = async {
         if corpus.is_empty() || corpus.contains('\0') {
-            return Err(ApiError::validation("corpus must not be empty").field("/corpus"));
+            return Err(ApiError::validation("corpus path parameter must not be empty"));
         }
         if document_id.is_empty() || document_id.contains('\0') {
-            return Err(ApiError::validation("document_id must not be empty").field("/document_id"));
+            return Err(ApiError::validation(
+                "document_id path parameter must not be empty",
+            ));
         }
         delete::execute_delete(&state, actor, ctx.id, &id, &corpus, &document_id).await
     }

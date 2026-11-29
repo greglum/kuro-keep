@@ -356,18 +356,22 @@ async fn app_previewing(st: &Shared, ctx: &RequestCtx, release: &str) -> Result<
     let Some(label) = ctx.preview_label.as_deref() else {
         return Ok(None);
     };
-    Ok(sqlx::query_scalar(concat!(
-        "SELECT pa.app_id",
+    let apps: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT DISTINCT pa.app_id",
         access_join!(),
         " AND pa.release_id = $1
           AND split_part(pa.access_hash, ':', 1) = $2
           AND a.asset_visibility = 'public'
-        ORDER BY pa.created_at DESC LIMIT 1"
+        LIMIT 2"
     ))
     .bind(release)
     .bind(label)
-    .fetch_optional(&st.kernel.db)
-    .await?)
+    .fetch_all(&st.kernel.db)
+    .await?;
+    Ok(match apps.as_slice() {
+        [app] => Some(app.clone()),
+        _ => None,
+    })
 }
 
 async fn consume(

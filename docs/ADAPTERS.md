@@ -3,7 +3,7 @@
 What each connection protocol sends and reads, its caps, and when a call is charged. Connections
 themselves: [CONNECTIONS.md](CONNECTIONS.md). Addresses they may reach: [EGRESS.md](EGRESS.md).
 Code: `crates/resources/src/model/` (`openai.rs`, `anthropic.rs`, `gemini.rs`, `gemini_embed.rs`,
-`cohere.rs`, `sse.rs`, `auth.rs`).
+`cohere.rs`, `bedrock.rs`, `sse.rs`, `auth.rs`).
 
 ## OpenAI-compatible adapter
 
@@ -91,6 +91,33 @@ Not verified against live services: whether Gemini's `batchEmbedContents` always
 shape of a Gemini or Cohere error sent mid-stream (an `error` field or event is treated as a
 failure; anything else ends without `Done` and stays unresolved), and Vertex `:predict` for
 embedding models other than `gemini-embedding-001`.
+
+## Amazon Bedrock adapter
+
+`model/bedrock.rs` uses the AWS SDK `ConverseStream` for generation and `InvokeModel` (Titan Text
+Embeddings V2) for embeddings, with SDK retries disabled, explicit connect (`min(5s, timeout)`),
+read, and operation attempt timeouts, and default host credentials (the instance role). Only
+request construction, stream event handling, and embed parsing are exercised in unit tests.
+
+- **Generation (`ConverseStream`)**: Unrepresentable JSON numbers (non-finite or precision-lossy) in
+  tool schemas or replayed tool arguments fail before dispatch (`not_sent`). Stream handling
+  enforces `stream_cap` (64 KiB plus 4 KiB per requested output token, 16 MiB ceiling) across
+  `ContentBlockStart` tool ID/name bytes, `ContentBlockDelta::Text` chunks, and
+  `ContentBlockDelta::ToolUse` argument deltas; exceeding the cap fails as ambiguous.
+  `MessageStop` validates `stop_reason` against `NORMAL_STOP` (`end_turn`, `tool_use`,
+  `max_tokens`, `stop_sequence`, `guardrail_intervened`, `content_filtered`,
+  `model_context_window_exceeded`); any other stop reason (such as `malformed_model_output` or
+  `malformed_tool_use`) or EOF before `MessageStop` fails as ambiguous. `Metadata` after
+  `MessageStop` supplies usage (`input_tokens + cache_read_input_tokens + cache_write_input_tokens`
+  and `output_tokens`, keeping `cacheReadInputTokens` and `cacheWriteInputTokens` in native usage).
+  When `ContentBlockStop` ends a tool call block that received no non-empty `ToolUse` argument
+  delta, the adapter emits `"{}"` so zero-argument tool calls produce valid JSON object arguments.
+- **Embeddings (`InvokeModel`)**: Sends one request per input (`{"inputText": ..., "dimensions": ...,
+  "normalize": true}`). Only a pre-dispatch `not_sent` failure on the first input releases without
+  charge; any failure after the first input is ambiguous. Each response body is capped at
+  `embed_cap(1, dimensions)` (64 KiB plus 32 bytes per dimension, 64 MiB ceiling), parsed as
+  `Vec<f32>`, verified for exact `dimensions` length and finite floats only (no `NaN` or
+  infinity), checked for a non-negative `inputTextTokenCount`, and summed with checked arithmetic.
 
 ## Provider options and native values
 

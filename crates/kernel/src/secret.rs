@@ -100,8 +100,20 @@ fn read_small_file(path: &str) -> Option<String> {
 }
 
 fn directional_env_candidates(name: &str) -> Vec<String> {
+    if let Some(rest) = name.strip_prefix("KUROKEEP_")
+        && !rest.is_empty()
+        && !rest.starts_with("CONN_")
+    {
+        return vec![
+            name.to_owned(),
+            format!("KUROGATE_{rest}"),
+            format!("MW_{rest}"),
+            format!("MIDDLEWARE_{rest}"),
+        ];
+    }
     if let Some(rest) = name.strip_prefix("KUROGATE_")
         && !rest.is_empty()
+        && !rest.starts_with("CONN_")
     {
         return vec![
             name.to_owned(),
@@ -119,9 +131,11 @@ impl SecretRef {
         self.resolve_with(|k| std::env::var(k))
     }
 
-    /// Resolve a secret using `lookup`, applying directional fallback only for `KUROGATE_*`
-    /// references (`KUROGATE_<X>` -> `MW_<X>` -> `MIDDLEWARE_<X>`). `MW_*` references never fall
-    /// back so resource scoping remains isolated. Explicit empty primary values fail closed.
+    /// Resolve a secret using `lookup`, applying directional fallback only for non-connection
+    /// `KUROKEEP_*` (`KUROKEEP_<X>` -> `KUROGATE_<X>` -> `MW_<X>` -> `MIDDLEWARE_<X>`) and
+    /// `KUROGATE_*` (`KUROGATE_<X>` -> `MW_<X>` -> `MIDDLEWARE_<X>`) references. `*_CONN_*` and
+    /// `MW_*` references never fall back so resource scoping remains isolated. Explicit empty
+    /// primary values fail closed.
     pub fn resolve_with(
         &self,
         mut lookup: impl FnMut(&str) -> Result<String, std::env::VarError>,
@@ -187,10 +201,37 @@ mod tests {
 
     #[test]
     fn resolve_with_is_directional_and_fails_closed_on_empty_primary() {
+        let keep = env_ref("KUROKEEP_DB_URL");
+        for (vars, want) in [
+            (
+                vec![
+                    ("KUROKEEP_DB_URL", "postgres://keep\n"),
+                    ("KUROGATE_DB_URL", "postgres://primary"),
+                    ("MW_DB_URL", "postgres://compat"),
+                ],
+                Some("postgres://keep"),
+            ),
+            (
+                vec![
+                    ("KUROGATE_DB_URL", "postgres://primary"),
+                    ("MW_DB_URL", "postgres://compat"),
+                ],
+                Some("postgres://primary"),
+            ),
+            (
+                vec![("KUROKEEP_DB_URL", ""), ("KUROGATE_DB_URL", "postgres://primary")],
+                None,
+            ),
+        ] {
+            let got = keep.resolve_with(lookup_from(&vars));
+            assert_eq!(got.as_ref().ok().map(Secret::expose), want, "{vars:?}");
+        }
+
         let kuro = env_ref("KUROGATE_DB_URL");
         for (vars, want) in [
             (
                 vec![
+                    ("KUROKEEP_DB_URL", "postgres://keep"),
                     ("KUROGATE_DB_URL", "postgres://primary\n"),
                     ("MW_DB_URL", "postgres://compat"),
                 ],
@@ -220,10 +261,11 @@ mod tests {
             assert_eq!(got.as_ref().ok().map(Secret::expose), want, "{vars:?}");
         }
 
-        // Strict sandbox: env:MW_* never falls back to KUROGATE_* or MIDDLEWARE_*.
+        // Strict sandbox: env:MW_* and env:*_CONN_* never fall back across prefixes.
         let mw = env_ref("MW_FACTS_READER_URL");
         assert!(
             mw.resolve_with(lookup_from(&[
+                ("KUROKEEP_FACTS_READER_URL", "postgres://keep"),
                 ("KUROGATE_FACTS_READER_URL", "postgres://kuro"),
                 ("MIDDLEWARE_FACTS_READER_URL", "postgres://legacy"),
             ]))
@@ -234,6 +276,16 @@ mod tests {
                 .expect("exact mw")
                 .expose(),
             "postgres://mw"
+        );
+
+        let conn_secret = env_ref("KUROKEEP_CONN_API_KEY");
+        assert!(
+            conn_secret
+                .resolve_with(lookup_from(&[
+                    ("KUROGATE_CONN_API_KEY", "sk-wrong"),
+                    ("MW_CONN_API_KEY", "sk-wrong"),
+                ]))
+                .is_err()
         );
     }
 }

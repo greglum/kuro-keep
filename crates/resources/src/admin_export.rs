@@ -231,5 +231,5 @@ pub async fn export_requests(
     )
     .await?;
 
-    Ok(csv_response("kurogate-requests.csv", csv.finish(), truncated))
+    Ok(csv_response("kurokeep-requests.csv", csv.finish(), truncated))
 }

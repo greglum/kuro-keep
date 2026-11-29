@@ -9,7 +9,7 @@ test('summarizeGateway counts active keys, enabled resources, active locks, and 
     {
       id: 'k1',
       name: 'Active',
-      key_prefix: 'kgk_aaaa1111',
+      key_prefix: 'kkp_aaaa1111',
       principal_id: 'u1',
       app_id: 'workbench',
       scopes: ['model.generate'],
@@ -20,7 +20,7 @@ test('summarizeGateway counts active keys, enabled resources, active locks, and 
     {
       id: 'k2',
       name: 'Expired',
-      key_prefix: 'kgk_bbbb2222',
+      key_prefix: 'kkp_bbbb2222',
       principal_id: 'u1',
       app_id: 'workbench',
       scopes: ['model.generate'],
@@ -31,7 +31,7 @@ test('summarizeGateway counts active keys, enabled resources, active locks, and 
     {
       id: 'k3',
       name: 'Revoked',
-      key_prefix: 'kgk_cccc3333',
+      key_prefix: 'kkp_cccc3333',
       principal_id: 'u1',
       app_id: 'workbench',
       scopes: ['sql.query'],

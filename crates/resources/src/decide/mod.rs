@@ -81,7 +81,9 @@ pub async fn handler(
     };
     match decide(&state, &ask, &headers, &body).await {
         Ok(r) => r,
-        Err(e) => requests::refused(&state.kernel.db, &ask, e).await.into_response(),
+        Err(e) => requests::refused(&state.kernel.db, &state.metrics, &ask, e)
+            .await
+            .into_response(),
     }
 }
 
@@ -123,9 +125,14 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
             snap.resource_revision,
         )
     };
-    if let Some(dup) =
-        crate::guardrails::prepared::check_duplicate_admitted(&state.kernel.db, ask, &key, &expected_hash)
-            .await?
+    if let Some(dup) = crate::guardrails::prepared::check_duplicate_admitted(
+        &state.kernel.db,
+        &state.metrics,
+        ask,
+        &key,
+        &expected_hash,
+    )
+    .await?
     {
         return Ok(dup);
     }
@@ -136,6 +143,7 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
     }
     let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts(
         &state.kernel.db,
+        &state.metrics,
         ask,
         Some((&key, &expected_hash)),
         &mut texts,
@@ -175,7 +183,7 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         pending_hits: Some(&pending_hits),
     };
     let (paid, _) = paid::admit_with_key(state, ask, &key, spec, |_, _| Ok(())).await?;
-    let ticket = match paid.ticket(&state.kernel.db, ask.ctx.id).await {
+    let ticket = match paid.ticket(state, ask.ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return Ok(*duplicate),
     };
@@ -218,20 +226,41 @@ async fn own(
     // decide configuration before reserving.
     let d = (t.model.decide.clone())
         .ok_or_else(|| ApiError::internal("decide ticket has no decide configuration"))?;
-    let _slot = paid::dispatch(&state, &t, gone.cancelled())
-        .await
-        .map_err(ApiError::new)?;
+    let span_trace = t.trace.child();
+    let start_ns = crate::telemetry::Telemetry::now_unix_nano();
+    let started = std::time::Instant::now();
+    let req_max_tokens = d.max_tokens(state.kernel.config.limits.model_max_output_tokens);
+    let _slot = match paid::dispatch(&state, &t, gone.cancelled()).await {
+        Ok(s) => s,
+        Err(code) => {
+            state.telemetry.record_ticket_outcome(
+                &t,
+                &span_trace,
+                "decide",
+                &d.model,
+                Some(req_max_tokens),
+                start_ns,
+                started.elapsed().as_secs_f64(),
+                None,
+                crate::telemetry::record::BillingCommit::ReleasedNoCharge,
+                None,
+                Some(code.as_str()),
+            );
+            return Err(ApiError::new(code));
+        }
+    };
     let req = GenerateRequest {
         model: d.model.clone(),
         system: Some(d.system_prompt()),
         messages: contract::user_message(&body.input, body.context.as_deref()),
-        max_tokens: d.max_tokens(state.kernel.config.limits.model_max_output_tokens),
+        max_tokens: req_max_tokens,
         request_hash: t.request_hash.clone(),
         response_format: Some(crate::model::ResponseFormat::JsonSchema(d.response_schema())),
         provider_options: None,
         tools: Vec::new(),
         tool_choice: None,
         parallel_tool_calls: None,
+        trace: state.telemetry.outbound_trace(&span_trace),
     };
     let bound = (request_input_bound(&req), i64::from(req.max_tokens));
     let (usage, end, text, native) = drive(&state, &t, req).await;
@@ -245,13 +274,29 @@ async fn own(
         t.model.pricing,
         native.token_breakdown(),
     );
-    if ledger::finish(db, id, terminal).await.is_err() {
-        tracing::error!(request_id = %id, "could not record terminal state");
-    }
+    let tr = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
+    let commit = || crate::telemetry::record::BillingCommit::FromLedger {
+        proposed: &terminal,
+        transition: tr.as_ref(),
+        provider_usage: usage,
+    };
     let code = match end {
         End::Done => match text.as_deref().and_then(|text| contract::parse(&d, text)) {
             Some(result) => {
-                requests::finish_native(db, id, "ok", native_finish).await;
+                requests::finish_native(db, &state.metrics, id, "ok", native_finish).await;
+                state.telemetry.record_ticket_outcome(
+                    &t,
+                    &span_trace,
+                    "decide",
+                    &d.model,
+                    Some(req_max_tokens),
+                    start_ns,
+                    started.elapsed().as_secs_f64(),
+                    None,
+                    commit(),
+                    native.normalized(),
+                    None,
+                );
                 return Ok((result, terminal, native));
             }
             None => Code::DecisionInvalid,
@@ -259,7 +304,20 @@ async fn own(
         End::Shutdown => Code::Unavailable,
         _ => Code::UpstreamFailed,
     };
-    requests::finish_native(db, id, code.as_str(), native_finish).await;
+    requests::finish_native(db, &state.metrics, id, code.as_str(), native_finish).await;
+    state.telemetry.record_ticket_outcome(
+        &t,
+        &span_trace,
+        "decide",
+        &d.model,
+        Some(req_max_tokens),
+        start_ns,
+        started.elapsed().as_secs_f64(),
+        None,
+        commit(),
+        native.normalized(),
+        Some(code.as_str()),
+    );
     let err = ApiError::new(code).request(id);
     Err(match code {
         Code::DecisionInvalid => err.fix(

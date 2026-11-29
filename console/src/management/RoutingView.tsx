@@ -7,9 +7,9 @@ import { request, requestAll } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { App, ModelRoute, Resource, RouteStrategy } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
-import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
+import { InlineConfirm, SubmitButton, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { buildRouteBody, type TargetDraft } from './routeBody.ts';
 
 export function RoutingView({ nav }: { nav: JSX.Element }) {
@@ -70,6 +70,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
     setTargets((prev) => prev.map((t, i) => (i === idx ? { ...t, ...patch } : t)));
   }
 
+  const fields = useFieldFeedback(createState);
   return (
     <Page
       title="Model routing"
@@ -117,7 +118,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                   },
                   {
                     label: 'Status',
-                    cell: (r) => <span class={r.enabled ? 'badge badge-ok' : 'badge'}>{r.enabled ? 'Enabled' : 'Disabled'}</span>,
+                    cell: (r) => <StatusBadge enabled={r.enabled} />,
                   },
                   {
                     label: 'Actions',
@@ -128,8 +129,10 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                         <button
                           type="button"
                           class="button button-small"
-                          disabled={toggleState.status === 'pending'}
-                          onClick={() => void toggleRoute(r)}
+                          aria-disabled={toggleState.status === 'pending' || undefined}
+                          onClick={() => {
+                            if (toggleState.status !== 'pending') void toggleRoute(r);
+                          }}
                         >
                           {r.enabled ? 'Disable' : 'Enable'}
                           <span class="visually-hidden"> {r.id}</span>
@@ -172,6 +175,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
             <label class="field">
               <span>Route alias ID</span>
               <input
+                {...fields.props('id')}
                 type="text"
                 maxLength={40}
                 placeholder="chat-prod"
@@ -179,10 +183,12 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                 onInput={(e) => setId(e.currentTarget.value)}
                 required
               />
+              {fields.error('id')}
             </label>
             <label class="field">
               <span>Display name</span>
               <input
+                {...fields.props('display_name')}
                 type="text"
                 maxLength={80}
                 placeholder="Production Chat Failover"
@@ -190,10 +196,11 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                 onInput={(e) => setDisplayName(e.currentTarget.value)}
                 required
               />
+              {fields.error('display_name')}
             </label>
             <label class="field">
               <span>App scope (optional)</span>
-              <select value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
+              <select {...fields.props('app_id')} value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
                 <option value="">All apps (global)</option>
                 {apps.map((a) => (
                   <option key={a.id} value={a.id}>
@@ -201,6 +208,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                   </option>
                 ))}
               </select>
+              {fields.error('app_id')}
             </label>
             <label class="field">
               <span>Strategy</span>
@@ -211,13 +219,14 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
             </label>
           </div>
 
-          <fieldset class="field">
+          <fieldset {...fields.props('targets')} class="field">
             <legend>Ordered target models</legend>
             {targets.map((target, idx) => (
               <div class="form-grid" key={idx}>
                 <label class="field">
                   <span>Target #{idx + 1}</span>
                   <select
+                    {...fields.props(`/targets/${idx}/resource_id`)}
                     value={target.resource_id}
                     onChange={(e) => updateTarget(idx, { resource_id: e.currentTarget.value })}
                     required
@@ -229,16 +238,19 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                       </option>
                     ))}
                   </select>
+                  {fields.error(`/targets/${idx}/resource_id`)}
                 </label>
                 <label class="field">
                   <span>Weight</span>
                   <input
+                    {...fields.props(`/targets/${idx}/weight`)}
                     type="number"
                     min={1}
                     max={1000}
                     value={target.weight}
                     onInput={(e) => updateTarget(idx, { weight: e.currentTarget.value })}
                   />
+                  {fields.error(`/targets/${idx}/weight`)}
                 </label>
                 {targets.length > 1 && (
                   <div class="field">
@@ -264,6 +276,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                 </button>
               </p>
             )}
+            {fields.error('targets')}
           </fieldset>
 
           <label class="check">
@@ -276,7 +289,10 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
               Create route
             </SubmitButton>
           </div>
-          <ActionStatus state={createState} pending="Creating route" success={() => <p>Created model route.</p>} />
+          <ActionStatus state={createState} inline={[
+              'id', 'display_name', 'app_id', 'targets',
+              ...targets.flatMap((_, i) => [`/targets/${i}/resource_id`, `/targets/${i}/weight`]),
+            ]} pending="Creating route" success={() => <p>Created model route.</p>} />
         </form>
       </details>
     </Page>

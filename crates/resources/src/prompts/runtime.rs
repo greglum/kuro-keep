@@ -79,12 +79,12 @@ pub(crate) async fn load_and_render(
     max_chars: usize,
 ) -> ApiResult<RenderedPrompt> {
     if !is_valid_id(prompt_id) {
-        return Err(invalid_id().field("prompt_id"));
+        return Err(invalid_id().field("/prompt_id"));
     }
     if let Some(v) = version
         && v < 1
     {
-        return Err(ApiError::validation("prompt_version must be >= 1").field("prompt_version"));
+        return Err(ApiError::validation("prompt_version must be >= 1").field("/prompt_version"));
     }
     let row: Option<PromptRevRow> = sqlx::query_as(
         "SELECT r.version, r.system_template, r.user_template, r.variables,

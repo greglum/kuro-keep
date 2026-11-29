@@ -3,7 +3,7 @@
  * unavailable and success read the same everywhere.
  */
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import { fieldName, saveReturnHash, signInHref, type ApiError } from '../lib/api.ts';
 import type { ActionState, Load } from '../lib/hooks.ts';
 import { errorStep, focusAfterRetry, isAlert, isFieldConflict, showsMessage, stepAction } from './errorStep.ts';
@@ -182,7 +182,10 @@ export function Show<T>({
 
 /** The server's message for the form control `name`, when the action's error points at it. */
 export function fieldError(state: ActionState<unknown>, name: string): string {
-  return state.status === 'error' && state.error.field !== '' && fieldName(state.error.field) === name ? state.error.message : '';
+  if (state.status !== 'error' || !state.error.field) return '';
+  const pointer = state.error.field;
+  const matches = name.startsWith('/') ? pointer === name || pointer.startsWith(`${name}/`) : fieldName(pointer) === name;
+  return matches ? state.error.message : '';
 }
 
 /** The server's fix for that same refusal, or '' when it gives none. */
@@ -205,7 +208,7 @@ export function fieldProps(message: string, id: string, describedBy?: string) {
 export function FieldError({ id, message, fix = '' }: { id: string; message: string; fix?: string }) {
   const ref = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (message) ref.current?.closest('.field')?.querySelector<HTMLElement>('input, select, textarea')?.focus();
+    if (message) ref.current?.closest('.field, .check')?.querySelector<HTMLElement>('input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')?.focus();
   }, [message]);
   if (!message) return null;
   return (
@@ -214,6 +217,18 @@ export function FieldError({ id, message, fix = '' }: { id: string; message: str
       {fix && <span class="field-error-fix">{fix}</span>}
     </small>
   );
+}
+
+/** Give related controls unique error IDs, with an optional existing help description. */
+export function useFieldFeedback(state: ActionState<unknown>) {
+  const prefix = useId();
+  const errorId = (field: string) => `${prefix}-${encodeURIComponent(field)}`;
+  return {
+    props: (field: string, describedBy?: string) => fieldProps(fieldError(state, field), errorId(field), describedBy),
+    error: (field: string) => (
+      <FieldError id={errorId(field)} message={fieldError(state, field)} fix={fieldFix(state, field)} />
+    ),
+  };
 }
 
 const NO_FIELDS: string[] = [];

@@ -1,5 +1,5 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef } from 'preact/hooks';
+import { useEffect, useId, useRef } from 'preact/hooks';
 
 /**
  * A modal on the native <dialog>: the browser traps focus, Escape closes it, and focus returns to
@@ -30,7 +30,7 @@ export function Dialog({
       d.close();
     }
   }, [open]);
-  const titleId = `dlg-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+  const titleId = useId();
   return (
     <dialog
       ref={ref}

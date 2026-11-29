@@ -1,7 +1,9 @@
 /**
  * Create a resource or a new revision of one. The server takes `{id, kind, display_name, config}`
  * or `{config, expected_revision}` and derives the operations from the config. The database
- * connection is a reference (`env:MW_NAME` or `file:/path`) inside the config; the console never
+ * connection is a reference (`env:KUROKEEP_<NAME>`, legacy `env:KUROGATE_<NAME>` / `env:MW_<NAME>`,
+ * or `file:/path`) inside
+ * the config; the console never
  * receives a credential value, and a blank field on a revision keeps the current reference.
  * A search resource keeps its vectors in pgvector (a database reference and schema) or in a
  * vector store reached through a search connection, with its corpora mapped in the settings.
@@ -10,7 +12,7 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Connection, type Resource, type ResourceKind } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps, useFieldFeedback } from '../components/State.tsx';
 import { supports } from './connectionPresets.ts';
 import { MANAGED, resourceConfig, storeTemplate } from './resourceConfig.ts';
 import { SubmitButton } from '../components/Controls.tsx';
@@ -117,6 +119,7 @@ export function ResourceForm({
     );
   };
 
+  const fields = useFieldFeedback(state);
   return (
     <form
       class="form"
@@ -142,7 +145,8 @@ export function ResourceForm({
           </label>
           <label class="field">
             <span>Name</span>
-            <input name="display_name" required autocomplete="off" />
+            <input {...fields.props('display_name')} name="display_name" required autocomplete="off" />
+            {fields.error('display_name')}
           </label>
         </div>
       )}
@@ -213,11 +217,12 @@ export function ResourceForm({
             type="text"
             autocomplete="off"
             spellcheck={false}
-            placeholder="env:MW_NAME or file:/run/secrets/name"
+            placeholder="env:KUROKEEP_NAME or file:/run/secrets/name"
             required={!existing}
           />
           <small>
-            A reference the server resolves, never the secret itself.
+            A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (legacy{' '}
+            <code>env:KUROGATE_*</code> / <code>env:MW_*</code> also work) or a <code>file:</code> path.
             {current && (
               <>
                 {' '}
@@ -236,10 +241,11 @@ export function ResourceForm({
               type="text"
               autocomplete="off"
               spellcheck={false}
-              placeholder="env:MW_VECTOR_WRITER or file:/run/secrets/vector-writer"
+              placeholder="env:KUROKEEP_VECTOR_WRITER or file:/run/secrets/vector-writer"
             />
             <small>
-              Optional writable PostgreSQL role for runtime document ingestion. Search queries always use the read connection.
+              Optional writable PostgreSQL role for runtime document ingestion (<code>env:KUROKEEP_&lt;NAME&gt;</code>, legacy{' '}
+              <code>env:KUROGATE_*</code> / <code>env:MW_*</code>, or <code>file:</code>). Search queries always use the read connection.
               {currentWriter && (
                 <>
                   {' '}
@@ -296,7 +302,7 @@ export function ResourceForm({
       )}
       <ActionStatus
         state={state}
-        inline={existing ? [] : ['id']}
+        inline={existing ? ['display_name'] : ['id', 'display_name']}
         pending="Saving"
         success={(r) => <p>Saved revision {r.current_revision}.</p>}
       />

@@ -1,19 +1,19 @@
 # Operations
 
-Running KuroGate on one host with Docker Compose. The scripts are the procedure; this page
+Running Kurokeep on one host with Docker Compose. The scripts are the procedure; this page
 says which to run and what they guarantee. Hostnames here are placeholders. Restore and the
 three kinds of rollback are in [RECOVERY.md](RECOVERY.md); the contract is
 [ARCHITECTURE.md](ARCHITECTURE.md). `deploy/promote.sh` and `deploy/host/apply-release.sh`
 handle explicit digest promotions, and `deploy/host/pull-update.sh` automates digest-pinned OCI
-registry polling via `deploy/host/kurogate-update.timer`. One host is not highly available.
+registry polling via `deploy/host/kurokeep-update.timer`. One host is not highly available.
 
 ## Pull-to-deploy from an OCI registry (GHCR / Quay)
 
 Hosts can poll any OCI container registry (GHCR or Quay) using `deploy/host/pull-update.sh`,
-`deploy/host/kurogate-update.service`, and `deploy/host/kurogate-update.timer`:
+`deploy/host/kurokeep-update.service`, and `deploy/host/kurokeep-update.timer`:
 
-1. **Digest resolution**: When `docker buildx` is available, `pull-update.sh` inspects `KUROGATE_IMAGE_REF` (or `IMAGE_REF` in `site.env`) via `docker buildx imagetools inspect` and records the top-level OCI index/manifest `sha256` digest so `docker pull` selects the `MW_PLATFORM` variant cleanly without downloading layers on a no-op; without `buildx`, it pulls `--platform "$MW_PLATFORM"` and records the repo digest from `docker image inspect`. It skips no-ops if already on `state/current` and refuses if `.env.failed` exists from an interrupted schema migration.
-2. **Optional Cosign verification**: Set `KUROGATE_VERIFY_COSIGN=1` (with `KUROGATE_COSIGN_KEY` or
+1. **Digest resolution**: When `docker buildx` is available, `pull-update.sh` inspects `KUROKEEP_IMAGE_REF` (or `IMAGE_REF` in `site.env`) via `docker buildx imagetools inspect` and records the top-level OCI index/manifest `sha256` digest so `docker pull` selects the `MW_PLATFORM` variant cleanly without downloading layers on a no-op; without `buildx`, it pulls `--platform "$MW_PLATFORM"` and records the repo digest from `docker image inspect`. It skips no-ops if already on `state/current` and refuses if `.env.failed` exists from an interrupted schema migration.
+2. **Optional Cosign verification**: Set `KUROKEEP_VERIFY_COSIGN=1` (with `KUROKEEP_COSIGN_KEY` or
    `COSIGN_OIDC_ISSUER` / `COSIGN_IDENTITY_REGEXP`) to require cryptographic signature verification
    before promotion.
 3. **Atomic swap and rollback**: `pull-update.sh` calls `deploy/host/apply-release.sh promote
@@ -28,7 +28,7 @@ Hosts can poll any OCI container registry (GHCR or Quay) using `deploy/host/pull
 | Deploy a digest | `deploy/promote.sh promote <repo@sha256:...> [--config f] [--site-env f]` | `deploy/promote.sh`, `deploy/host/apply-release.sh` |
 | Roll back the image | `deploy/promote.sh rollback` | below |
 | Publish a frontend release (and activate it) | `deploy/publish-frontend.sh <app> <archive.tar.gz> [--activate] [--host <app-host>]` | the script header, "Frontend releases" below |
-| Create or update an app without the console | on the host: `docker compose ... exec -T middleware kurogate app-ensure <app> <name> <public\|protected>` | ARCHITECTURE.md, "Operations" |
+| Create or update an app without the console | on the host: `docker compose ... exec -T middleware kurokeep app-ensure <app> <name> <public\|protected>` | ARCHITECTURE.md, "Operations" |
 | Take a recovery set now | on the host: `bash /srv/middleware/current/host/backup.sh` | `deploy/host/backup.sh` |
 | Prove a recovery set restores (drill) | on the host: `bash /srv/middleware/current/host/recovery.sh drill <stamp>` | RECOVERY.md, "Database and artifact restore" |
 | Restore a recovery set and make it live (restore, then promote) | on the host: `bash /srv/middleware/current/host/recovery.sh recover <stamp>` | RECOVERY.md, "Database and artifact restore" |
@@ -69,7 +69,7 @@ authority** (Let's Encrypt by default); without them no certificate is issued.
    file by hand in an SSM Session Manager shell; never pass a secret through Run Command, which is
    logged.
 3. **First operator:** their `(issuer, subject)` goes in `bootstrap_operators` (empty is accepted
-   and starts with no operator; `kurogate bootstrap-operator <issuer> <subject>` also works). The
+   and starts with no operator; `kurokeep bootstrap-operator <issuer> <subject>` also works). The
    host refuses a config or site.env containing `REPLACE-`, the marker on `client_id` and the
    operator subject in the example config. The issuer and `*.example.test` hosts carry no marker:
    an unreplaced issuer fails OIDC discovery, an unreplaced host never receives requests.
@@ -105,9 +105,9 @@ directory, Caddy serves the configured app and console hosts as usual.
 `apply-release.sh` holds `state/promote.lock` for the whole run (a second promotion or a backup
 fails at once; nothing clears the lock by hand). Before anything live changes it pulls by digest,
 checks the target platform (`MW_PLATFORM`, defaulting to the host architecture), stages config and
-site.env as `*.next`, and runs the new image's `kurogate check-config` (site.env gets the
-`REPLACE-` and `BACKUP_REGION` checks). If the image's schema label (`io.kurogate.schema` or legacy
-`io.middleware.schema`) differs from the running image's, it takes a recovery set first and
+site.env as `*.next`, and runs the new image's `kurokeep check-config` (site.env gets the
+`REPLACE-` and `BACKUP_REGION` checks). If the image's schema label (`io.kurokeep.schema` or legacy
+`io.kurogate.schema` / `io.middleware.schema`) differs from the running image's, it takes a recovery set first and
 stops if that fails. Then it swaps config, site.env, `.env` and `current` (keeping `*.prev`), waits
 for health, recreates Caddy when the Caddyfile changed, and checks `/readyz` and `x-mw-release`
 through Caddy. An image change must not change the active frontend release; if the header
@@ -147,19 +147,19 @@ retention runs as part of host maintenance.
 
 ## Frontend releases
 
-`deploy/publish-frontend.sh` publishes a `kurogate pack` archive without a browser session:
+`deploy/publish-frontend.sh` publishes a `kurokeep pack` archive without a browser session:
 S3 upload, then `deploy/host/stage-frontend.sh` through SSM, which holds `state/promote.lock` and
-runs `kurogate release-stage` (the script headers have the steps and their checks). With
+runs `kurokeep release-stage` (the script headers have the steps and their checks). With
 `--activate` it activates by compare-and-set and checks `x-mw-release` through Caddy and public
 DNS (skipped for a protected app, which redirects to sign-in). Release ids are immutable, and
 archives in S3 expire after 30 days. To go back, activate the previous release (the script prints
-it) from the console or with `kurogate release-activate`.
+it) from the console or with `kurokeep release-activate`.
 
 ## Backups
 
 `mw-backup.timer` runs `current/host/backup.sh` daily (about 03:17 UTC); promotions run it before
-a schema change. Each run writes a set (`kurogate backup` with `pg_dump` run in the postgres
-container; RECOVERY.md, "Backups"), checks it with `kurogate verify-backup`,
+a schema change. Each run writes a set (`kurokeep backup` with `pg_dump` run in the postgres
+container; RECOVERY.md, "Backups"), checks it with `kurokeep verify-backup`,
 uploads the three files to `s3://<bucket>/backups/<UTC stamp>/` create-only (`If-None-Match: *`;
 the host cannot replace or delete objects) with SHA-256 checksums S3 verifies, then writes the
 `BackupSucceeded` metric. Sets live 21 days, then 21 more as noncurrent versions. The script runs as
@@ -177,7 +177,7 @@ stopped run removes its copy, and the next run removes any `state/backup-upload.
 killed run left behind.
 
 Free space: a run needs room on the data volume for the new set in `data/backups/` (written by
-`kurogate backup`) plus a copy of its largest file in `state/`, one file at a time. Each copy
+`kurokeep backup`) plus a copy of its largest file in `state/`, one file at a time. Each copy
 must fit in half the free space left at that moment, and never more than 8 GiB. So the volume
 needs free space of at least the set's size plus twice the size of `artifacts.tar`, usually its
 largest file. Check with `df -h /srv/middleware` and `du -sh /srv/middleware/data/backups/*`.
@@ -217,6 +217,14 @@ release; do not copy the set off by hand as root.
 - No container can reach the instance metadata service: the host drops forwarded traffic to it
   (`metadata_guard`) and the hop limit is 1. Host scripts use the instance role; a model resource
   that calls Bedrock needs a deliberate host-side credential path first.
+
+## OpenTelemetry GenAI export
+
+Optional `[telemetry]` configuration exports OTLP/HTTP JSON (`application/json`) traces to `{endpoint}/v1/traces` and metrics to `{endpoint}/v1/metrics` without altering runtime request latency:
+
+- **Config keys**: `endpoint`, `service_name` (default `"kurokeep"`), `sample_ratio` (0.0 to 1.0, default `1.0`), `export_interval_secs` (1 to 300, default `10`), `export_timeout_secs` (1 to 60, default `5`), `max_queue_size` (default `2048`), `max_batch_size` (default `256`), `allow_private_endpoint` (default `false`), `[telemetry.headers]`, and `[telemetry.resource_attributes]`.
+- **Credentials and egress policy**: Collector headers use `SecretRef` (`file:/run/secrets/otel-auth` or `env:...`) marked sensitive in memory. `endpoint` must use `https://` and public IPs unless `allow_private_endpoint = true` (or `dev_insecure_cookies = true`) permits `http://` or private/loopback collectors; link-local and metadata addresses remain blocked via egress pinning.
+- **Backpressure and shutdown**: Span capture uses non-blocking `try_send`. If the bounded queue overflows or the collector fails, `kurokeep_telemetry_dropped_total` increments in `GET /api/v1/admin/metrics` while gateway traffic continues normally. Process shutdown flushes queued spans and final cumulative metrics up to the drain grace window.
 
 ## Cutover from a previous host
 

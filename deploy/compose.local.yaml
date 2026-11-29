@@ -23,12 +23,12 @@ name: middleware-local
 x-dev-env: &dev-env
   MIDDLEWARE_DATABASE_URL: postgres://mw_control@postgres:5432/mw_control
   MIDDLEWARE_OIDC_CLIENT_SECRET: local-fixture-secret
-  MW_FACTS_READER_URL: postgres://mw_sql_reader:local-dev-reader@postgres:5432/mw_resources
-  MW_VECTOR_READER_URL: postgres://mw_vector_reader:local-dev-reader@postgres:5432/mw_resources
+  KUROKEEP_FACTS_READER_URL: postgres://mw_sql_reader:local-dev-reader@postgres:5432/mw_resources
+  KUROKEEP_VECTOR_READER_URL: postgres://mw_vector_reader:local-dev-reader@postgres:5432/mw_resources
   RUST_LOG: info
 
 x-hardened: &hardened
-  image: kurogate-local:dev
+  image: kurokeep-local:dev
   read_only: true
   user: "10001:10001"
   cap_drop: [ALL]
@@ -125,7 +125,7 @@ services:
     entrypoint: ["bash", "/seed/seed.sh", "corpus"]
     environment:
       <<: *dev-env
-      KUROGATE_CONFIG: /etc/middleware/middleware.toml
+      KUROKEEP_CONFIG: /etc/middleware/middleware.toml
       MW_SEED_RESOURCE_URL: postgres://postgres@postgres:5432/mw_resources
       HOME: /tmp
     volumes:
@@ -144,7 +144,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: fixtures
-    image: kurogate-fixtures:dev
+    image: kurokeep-fixtures:dev
     command:
       - oidc
       - --listen
@@ -175,7 +175,7 @@ services:
     restart: on-failure:5
 
   model:
-    image: kurogate-fixtures:dev
+    image: kurokeep-fixtures:dev
     command: ["model", "--listen", "0.0.0.0:9091"]
     network_mode: "service:middleware"
     read_only: true
@@ -188,7 +188,9 @@ services:
     <<: *hardened
     profiles: [e2e]
     command: ["serve", "--config", "/etc/middleware/middleware.toml"]
-    environment: *dev-env
+    environment:
+      <<: *dev-env
+      MIDDLEWARE_DATABASE_URL: postgres://mw_control@postgres:5432/mw_e2e_subpath
     volumes:
       - ./local/compose.subpath.toml:/etc/middleware/middleware.toml:ro
       - artifacts:/var/lib/middleware

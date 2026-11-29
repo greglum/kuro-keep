@@ -1,5 +1,5 @@
 //! Release staging, shared by `POST /api/v1/admin/apps/{app}/releases` and the
-//! `kurogate release-stage` CLI: take the archive (streamed to staging and counted against
+//! `kurokeep release-stage` CLI: take the archive (streamed to staging and counted against
 //! `upload_compressed_bytes`, or a local file checked against the same limit), extract and verify
 //! it off the async runtime, claim the release id, make files read-only, rename into
 //! `artifacts/<app>/<release>/`, then mark it validated. Extraction runs one upload at a time. Every

@@ -202,7 +202,7 @@ async fn a_decision_whose_client_leaves_after_dispatch_still_closes_its_hold() {
     let connection = json!({ "id": unique("c-"), "display_name": "conn", "protocol": "openai_compatible",
                              "base_url": format!("{origin}/v1"), "allow_private_network": true });
     let (s, v) = e.create_connection(connection.clone()).await;
-    assert_eq!(s, StatusCode::OK, "connection: {v}");
+    assert_eq!(s, StatusCode::CREATED, "connection: {v}");
     let res = unique("dec");
     let cfg = json!({
         "connection": connection["id"],

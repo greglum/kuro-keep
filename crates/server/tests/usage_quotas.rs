@@ -1,6 +1,6 @@
 //! End-to-end integration tests for Wave 2 usage quotas & cache/reasoning pricing:
 //! per-key sliding TPM limits, per-principal monthly app budgets, cache/reasoning settled cost vs
-//! worst-case reservation, and Prometheus `kurogate_budget_utilization_ratio` gauges.
+//! worst-case reservation, and Prometheus `kurokeep_budget_utilization_ratio` gauges.
 
 mod gp_support;
 
@@ -315,7 +315,7 @@ async fn tpm_limits_principal_budgets_cache_pricing_and_utilization_metrics() {
             }),
         )
         .await;
-    assert_eq!(cs, StatusCode::OK, "connection: {cv}");
+    assert_eq!(cs, StatusCode::CREATED, "connection: {cv}");
 
     let cache_model = format!("cache-mod-{tag}");
     let (ms, mv) = h
@@ -340,7 +340,7 @@ async fn tpm_limits_principal_budgets_cache_pricing_and_utilization_metrics() {
             }),
         )
         .await;
-    assert_eq!(ms, StatusCode::OK, "cache model: {mv}");
+    assert_eq!(ms, StatusCode::CREATED, "cache model: {mv}");
     sqlx::query(
         "INSERT INTO app_resource_grants (app_id, resource_id, operation) VALUES ($1, $2, 'model.generate')",
     )
@@ -455,7 +455,7 @@ async fn tpm_limits_principal_budgets_cache_pricing_and_utilization_metrics() {
         "reconcile with explicit cost: {rv_with_cost}"
     );
 
-    // 4. Prometheus metrics export kurogate_budget_utilization_ratio for tokens and cost.
+    // 4. Prometheus metrics export kurokeep_budget_utilization_ratio for tokens and cost.
     let (ms, mb) = h
         .send(h.req(
             Method::GET,
@@ -468,19 +468,19 @@ async fn tpm_limits_principal_budgets_cache_pricing_and_utilization_metrics() {
     assert_eq!(ms, StatusCode::OK);
     let metrics = String::from_utf8(mb).expect("utf8 metrics");
     assert!(
-        metrics.contains("# TYPE kurogate_budget_utilization_ratio gauge"),
+        metrics.contains("# TYPE kurokeep_budget_utilization_ratio gauge"),
         "{metrics}"
     );
     assert!(
         metrics.contains(&format!(
-            "kurogate_budget_utilization_ratio{{app_id=\"{}\",metric=\"tokens\"}}",
+            "kurokeep_budget_utilization_ratio{{app_id=\"{}\",metric=\"tokens\"}}",
             h.app_id
         )),
         "{metrics}"
     );
     assert!(
         metrics.contains(&format!(
-            "kurogate_budget_utilization_ratio{{app_id=\"{}\",metric=\"cost\"}}",
+            "kurokeep_budget_utilization_ratio{{app_id=\"{}\",metric=\"cost\"}}",
             h.app_id
         )),
         "{metrics}"

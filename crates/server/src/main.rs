@@ -1,8 +1,9 @@
-//! `kurogate` binary: `serve`, `migrate`, and operator commands.
+//! `kurokeep` binary: `serve`, `migrate`, and operator commands.
 
 mod admission;
 mod cli;
 mod health;
+mod instance_lock;
 mod management_headers;
 mod openapi;
 mod origin_paths;
@@ -16,7 +17,7 @@ use kernel::{Config, Kernel, context::resolve_origin};
 use sqlx::{PgPool, migrate::Migrator};
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 
-const USAGE: &str = "usage: kurogate <command> --config <path> [args]
+const USAGE: &str = "usage: kurokeep <command> --config <path> [args]
 commands:
   serve | migrate | check-config
   bootstrap-operator <issuer> <subject>
@@ -37,9 +38,14 @@ async fn main() {
     telemetry::init_tracing();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (config_flag, args) = cli::split_flag(&args, "--config").unwrap_or_else(|e| fail(e));
-    let config_path = config_flag
-        .map(PathBuf::from)
-        .or_else(|| kernel::env::env_path("KUROGATE_CONFIG", "MW_CONFIG", Some("MIDDLEWARE_CONFIG")));
+    let config_path = config_flag.map(PathBuf::from).or_else(|| {
+        kernel::env::env_path_chain(&[
+            "KUROKEEP_CONFIG",
+            "KUROGATE_CONFIG",
+            "MW_CONFIG",
+            "MIDDLEWARE_CONFIG",
+        ])
+    });
     let Some(command) = args.first().cloned() else {
         usage()
     };
@@ -64,16 +70,23 @@ async fn main() {
 /// Run `migrator` under `command`'s bound, then `command`, so the bound and the command come
 /// from the same argument.
 async fn run(kernel: Kernel, migrator: &Migrator, command: &str, args: &[String]) -> Result<(), String> {
-    migrate(&kernel.db, migrator, migration_bound(command))
-        .await
-        .map_err(|e| format!("migration failed: {e}"))?;
-    match command {
-        "migrate" => {
-            println!("migrations applied");
-            Ok(())
+    let serve_db = (command == "serve").then(|| kernel.db.clone());
+    let execute = async {
+        migrate(&kernel.db, migrator, migration_bound(command))
+            .await
+            .map_err(|e| format!("migration failed: {e}"))?;
+        match command {
+            "migrate" => {
+                println!("migrations applied");
+                Ok(())
+            }
+            "serve" => serve(kernel).await,
+            _ => cli::run(&kernel, command, args).await,
         }
-        "serve" => serve(kernel).await,
-        _ => cli::run(&kernel, command, args).await,
+    };
+    match serve_db {
+        Some(db) => instance_lock::run(&db, execute).await,
+        None => execute.await,
     }
 }
 
@@ -205,8 +218,8 @@ async fn shutdown_signal() {
 /// `deploy/host/apply-release.sh`'s 180-second `--wait-timeout`; Kubernetes' startup probe allows
 /// 120 s. 75 s leaves room for the rest of startup inside the shorter window, so a stuck
 /// migration fails the deploy, whose rollback then runs, instead of running on in a container
-/// being replaced. A migration that needs longer runs unbounded with `kurogate migrate` in a
-/// maintenance window, with the old image stopped (docs/ARCHITECTURE.md, Operations).
+/// migration that needs longer runs unbounded with `kurokeep migrate` in a maintenance window,
+/// with the old image stopped (docs/ARCHITECTURE.md, Operations).
 const SERVE_MIGRATION_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Only `serve` bounds its migrations: it runs inside a deploy's health window. `migrate`, the
@@ -345,8 +358,12 @@ mod tests {
     /// it never starts serving) and `migrate` under none.
     #[tokio::test]
     async fn a_bounded_migration_run_stops_at_its_bound() {
-        let url = kernel::env::env_var("MW_TEST_DATABASE_URL", "KUROGATE_TEST_DATABASE_URL", None)
-            .unwrap_or_else(|| "postgres://postgres:dev@127.0.0.1:55432/mw_server".into());
+        let url = kernel::env::env_var_chain(&[
+            "MW_TEST_DATABASE_URL",
+            "KUROKEEP_TEST_DATABASE_URL",
+            "KUROGATE_TEST_DATABASE_URL",
+        ])
+        .unwrap_or_else(|| "postgres://postgres:dev@127.0.0.1:55432/mw_server".into());
         kernel::test_db::create_database(&url, false).await;
         drop_tables(&url).await;
         let db = PgPool::connect(&url).await.unwrap();

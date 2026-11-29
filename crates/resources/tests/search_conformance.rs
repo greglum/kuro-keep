@@ -122,7 +122,7 @@ async fn setup(e: &Env, s: &Store, origin: &str, collection: &str) -> (String, S
             "preset": s.protocol, "base_url": origin, "auth": auth, "allow_private_network": true }),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(status, StatusCode::CREATED, "{v}");
     assert!(
         !v.to_string().contains(s.auth.1),
         "the connection answer never carries the secret: {v}"

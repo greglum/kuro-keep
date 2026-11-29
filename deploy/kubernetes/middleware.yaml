@@ -32,8 +32,8 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      # 3 x shutdown_grace_secs + 5 (65 s at the default 20): requests, egress flush, owner drain.
-      terminationGracePeriodSeconds: 70
+      # Three 20s grace windows, up to 5s to cancel owners, and up to 5s for telemetry.
+      terminationGracePeriodSeconds: 80
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -49,6 +49,8 @@ spec:
             - name: http
               containerPort: 8080
           env:
+            - name: KUROKEEP_ENV
+              value: production
             - name: RUST_LOG
               value: info
           securityContext:

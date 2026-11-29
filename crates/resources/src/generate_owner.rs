@@ -1,0 +1,325 @@
+//! Stream owner task for `generate`: dispatch queueing, continuation chain revalidation,
+//! provider stream driving with client-disconnect draining, and confirmed ledger settlement.
+
+use futures::StreamExt;
+use kernel::Code;
+use tokio::{sync::mpsc, time::sleep_until};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    accounting::request_input_bound,
+    ledger::{self, End, Terminal},
+    model::{GenerateRequest, Native, ProviderEvent, StreamMsg, TokenBreakdown},
+    paid::{self, Ticket},
+    requests,
+    state::State,
+};
+
+enum SendErr {
+    Closed,
+    Stalled,
+}
+
+async fn send(state: &State, tx: &mpsc::Sender<StreamMsg>, msg: StreamMsg) -> Result<(), SendErr> {
+    match tokio::time::timeout(state.stall, tx.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(SendErr::Closed),
+        Err(_) => Err(SendErr::Stalled),
+    }
+}
+
+/// The owner: dispatch, stream, then record the terminal state exactly once.
+pub(crate) async fn own_stream(
+    state: State,
+    t: Ticket,
+    req: GenerateRequest,
+    start: serde_json::Value,
+    tx: mpsc::Sender<StreamMsg>,
+    pre_dispatch_cancel: Option<CancellationToken>,
+    chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
+) {
+    let db = &state.kernel.db;
+    let id = t.request_id;
+    let timer = crate::telemetry::record::ChatTimer::start(&req);
+    // A client already gone (or leaving while queued or while dispatch intent commits) releases
+    // without charge before `start` is emitted or the provider is called.
+    let gone = async {
+        match pre_dispatch_cancel.as_ref() {
+            Some(tok) => tokio::select! {
+                _ = tx.closed() => {}
+                _ = tok.cancelled() => {}
+            },
+            None => tx.closed().await,
+        }
+    };
+    let slot = match paid::dispatch(&state, &t, gone).await {
+        Ok(slot) => slot,
+        Err(code) => {
+            state.telemetry.record_chat_drop(&t, &timer, code.as_str());
+            let _ = send(&state, &tx, StreamMsg::Start(start)).await;
+            let _ = send(
+                &state,
+                &tx,
+                StreamMsg::Usage {
+                    usage_json: Terminal::NoCharge.usage(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    breakdown: TokenBreakdown::default(),
+                },
+            )
+            .await;
+            let _ = send(
+                &state,
+                &tx,
+                StreamMsg::Error {
+                    code: code.as_str(),
+                    no_charge: true,
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    if let Some(guard) = chain_guard.as_ref()
+        && let Err(err_code) = crate::responses_gateway::store::revalidate_chain_at_dispatch(db, guard).await
+    {
+        drop(slot);
+        let outcome = "pre_dispatch_revoked";
+        let _ = paid::release(&state, id, err_code, outcome).await;
+        state.telemetry.record_chat_drop(&t, &timer, outcome);
+        let _ = send(
+            &state,
+            &tx,
+            StreamMsg::Usage {
+                usage_json: Terminal::NoCharge.usage(),
+                input_tokens: None,
+                output_tokens: None,
+                breakdown: TokenBreakdown::default(),
+            },
+        )
+        .await;
+        let _ = send(
+            &state,
+            &tx,
+            StreamMsg::Error {
+                code: err_code.as_str(),
+                no_charge: true,
+            },
+        )
+        .await;
+        return;
+    }
+    let start_err = send(&state, &tx, StreamMsg::Start(start)).await.err();
+    if start_err.is_some()
+        || pre_dispatch_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    {
+        drop(slot);
+        let outcome = match start_err {
+            Some(SendErr::Stalled) => "slow_client",
+            _ => "client_disconnect",
+        };
+        let _ = paid::release(&state, id, Code::Unavailable, outcome).await;
+        state.telemetry.record_chat_drop(&t, &timer, outcome);
+        return;
+    }
+    let bound = (request_input_bound(&req), i64::from(req.max_tokens));
+    let Driven {
+        usage,
+        end,
+        client,
+        deltas,
+        native,
+        ttft_secs,
+    } = drive(&state, &t, req, &tx, timer.started).await;
+    drop(slot);
+    let breakdown = native.token_breakdown();
+    let terminal = end.terminal(
+        usage,
+        deltas == 0,
+        client.unwrap_or(end),
+        bound,
+        t.model.pricing,
+        breakdown,
+    );
+    let (tr, settlement_confirmed) =
+        ledger::finish_and_record_confirmed(db, &state.metrics, id, terminal).await;
+    let outcome = client.unwrap_or(end).outcome();
+    requests::finish_native(db, &state.metrics, id, outcome, native.finish_reason.as_deref()).await;
+    let commit = crate::telemetry::record::BillingCommit::FromLedger {
+        proposed: &terminal,
+        transition: tr.as_ref(),
+        provider_usage: usage,
+    };
+    state
+        .telemetry
+        .record_chat(&t, &timer, ttft_secs, commit, native.normalized(), outcome);
+    if client.is_some() {
+        return;
+    }
+    if !settlement_confirmed {
+        let _ = send(
+            &state,
+            &tx,
+            StreamMsg::Error {
+                code: "unavailable",
+                no_charge: false,
+            },
+        )
+        .await;
+        return;
+    }
+    let (input_tokens, output_tokens, reported_breakdown) = match terminal {
+        Terminal::Settled { input, output, .. } => (
+            Some(input),
+            Some(output),
+            breakdown.clamp_to_totals(input, output),
+        ),
+        _ => (None, None, TokenBreakdown::default()),
+    };
+    let mut usage_json = terminal.usage();
+    let native_json = native.to_json();
+    if let Some(n) = &native_json {
+        usage_json["native"] = n.clone();
+    }
+    if send(
+        &state,
+        &tx,
+        StreamMsg::Usage {
+            usage_json,
+            input_tokens,
+            output_tokens,
+            breakdown: reported_breakdown,
+        },
+    )
+    .await
+    .is_ok()
+    {
+        let last = match end {
+            End::Done => StreamMsg::Done {
+                finish_reason: native.normalized(),
+                native: native_json,
+            },
+            other => StreamMsg::Error {
+                code: other.outcome(),
+                no_charge: matches!(terminal, Terminal::NoCharge),
+            },
+        };
+        let _ = send(&state, &tx, last).await;
+    }
+}
+
+/// What the provider stream did, and whether the client left first.
+struct Driven {
+    usage: Option<(i64, i64)>,
+    /// How the provider stream ended (never `Disconnected` or `SlowClient`).
+    end: End,
+    /// `Disconnected` or `SlowClient` once the client stopped taking events.
+    client: Option<End>,
+    deltas: usize,
+    native: Native,
+    ttft_secs: Option<f64>,
+}
+
+/// Stream the provider's answer to the client. When the client leaves or stops reading, nothing
+/// more is sent, but the provider is still read until it ends or the deadline passes: many
+/// providers report usage only at the end, and the ledger must record what was billed.
+async fn drive(
+    state: &State,
+    t: &Ticket,
+    req: GenerateRequest,
+    tx: &mpsc::Sender<StreamMsg>,
+    started: std::time::Instant,
+) -> Driven {
+    let mut out = Driven {
+        usage: None,
+        end: End::EndedEarly,
+        client: None,
+        deltas: 0,
+        native: Native::default(),
+        ttft_secs: None,
+    };
+    let call = t.provider.generate(req);
+    tokio::pin!(call);
+    let mut stream = loop {
+        tokio::select! {
+            _ = tx.closed(), if out.client.is_none() => out.client = Some(End::Disconnected),
+            r = &mut call => match r {
+                Ok(s) => break s,
+                Err(e) => {
+                    out.end = End::Failed { no_charge: e.no_charge_proof };
+                    return out;
+                }
+            },
+            _ = sleep_until(t.deadline) => {
+                out.end = End::Deadline;
+                return out;
+            }
+            _ = state.shutdown.cancelled() => {
+                out.end = End::Shutdown;
+                return out;
+            }
+        }
+    };
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => None,
+            _ = tx.closed(), if out.client.is_none() => {
+                out.client = Some(End::Disconnected);
+                continue;
+            }
+            _ = sleep_until(t.deadline) => {
+                out.end = End::Deadline;
+                return out;
+            }
+            ev = stream.next() => Some(ev),
+        };
+        let Some(next) = next else {
+            out.end = End::Shutdown;
+            return out;
+        };
+        match next {
+            Some(Ok(ProviderEvent::Delta(text))) => {
+                if out.ttft_secs.is_none() {
+                    out.ttft_secs = Some(started.elapsed().as_secs_f64());
+                }
+                out.deltas += 1;
+                if out.client.is_none() {
+                    match send(state, tx, StreamMsg::Delta(text)).await {
+                        Ok(()) => {}
+                        Err(SendErr::Closed) => out.client = Some(End::Disconnected),
+                        Err(SendErr::Stalled) => out.client = Some(End::SlowClient),
+                    }
+                }
+            }
+            Some(Ok(ProviderEvent::ToolCallDelta(delta))) => {
+                if out.ttft_secs.is_none() {
+                    out.ttft_secs = Some(started.elapsed().as_secs_f64());
+                }
+                out.deltas += 1;
+                if out.client.is_none() {
+                    match send(state, tx, StreamMsg::ToolCallDelta(delta)).await {
+                        Ok(()) => {}
+                        Err(SendErr::Closed) => out.client = Some(End::Disconnected),
+                        Err(SendErr::Stalled) => out.client = Some(End::SlowClient),
+                    }
+                }
+            }
+            Some(Ok(ProviderEvent::Usage { input, output })) => out.usage = Some((input, output)),
+            Some(Ok(ProviderEvent::Native(n))) => out.native.merge(n),
+            Some(Ok(ProviderEvent::Done)) => {
+                out.end = End::Done;
+                return out;
+            }
+            Some(Err(e)) => {
+                out.end = End::Failed {
+                    no_charge: e.no_charge_proof,
+                };
+                return out;
+            }
+            None => return out,
+        }
+    }
+}

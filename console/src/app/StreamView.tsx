@@ -4,6 +4,7 @@
  * with the billing state the server reported.
  */
 import type { ComponentChildren } from 'preact';
+import { useLayoutEffect, useRef } from 'preact/hooks';
 import { billing, count, dollars } from '../lib/format.ts';
 import type { StreamState } from '../lib/stream.ts';
 import { CopyButton } from '../components/Controls.tsx';
@@ -33,16 +34,40 @@ function cite(text: string, sources: number, prefix: string): ComponentChildren 
   });
 }
 
+/** Move focus back to the form only if the disappearing Stop button held it. */
+export function StopButton({ onStop, children = 'Stop' }: { onStop: () => void; children?: ComponentChildren }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const stop = ref.current;
+    return () => {
+      if (!stop || document.activeElement !== stop) return;
+      const form = stop.form;
+      // A saved turn may clear its draft and disable its submit button.
+      const target =
+        form?.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)') ??
+        form?.querySelector<HTMLElement>('textarea[required]');
+      target?.focus({ preventScroll: true });
+    };
+  }, []);
+  return (
+    <button ref={ref} class="button" type="button" onClick={onStop}>
+      {children}
+    </button>
+  );
+}
+
 export function StreamView({
   s,
   label,
   sources = 0,
   sourcePrefix = 'src',
+  announceStatus = true,
 }: {
   s: StreamState;
   label: string;
   sources?: number;
   sourcePrefix?: string;
+  announceStatus?: boolean;
 }) {
   if (s.phase === 'idle') return null;
   const streaming = s.phase === 'streaming';
@@ -52,7 +77,7 @@ export function StreamView({
       <div class="stream-head">
         <p class={`stream-status is-${s.phase}`}>
           {streaming && <span class="pulse" aria-hidden="true" />}
-          <span role="status">{ending[s.phase]}</span>
+          <span role={announceStatus ? 'status' : undefined}>{ending[s.phase]}</span>
           {streaming && s.text && (
             <span class="dim" aria-hidden="true">
               {' '}
@@ -62,7 +87,7 @@ export function StreamView({
         </p>
         {!streaming && s.text && <CopyButton text={s.text} label="Copy text" />}
       </div>
-      <div class={`stream-text${partial ? ' is-partial' : ''}`} aria-label={label} aria-live="polite" aria-busy={streaming}>
+      <div class={`stream-text${partial ? ' is-partial' : ''}`} role="region" aria-label={label} aria-busy={streaming}>
         {s.text ? (
           cite(s.text, sources, sourcePrefix)
         ) : streaming ? (

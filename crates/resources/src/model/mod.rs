@@ -9,12 +9,14 @@ pub mod bedrock;
 pub mod cohere;
 pub mod gemini;
 mod gemini_embed;
+mod http;
 pub mod http_fixture;
 mod native;
 pub mod openai;
 mod sse;
 pub mod tools;
 
+pub use self::http::*;
 pub use auth::AuthHeader;
 pub use native::{Native, TokenBreakdown};
 pub use tools::{ToolCall, ToolCallDelta, ToolChoice, ToolDefinition};
@@ -114,6 +116,27 @@ impl Message {
             tool_name: None,
         }
     }
+
+    pub fn char_count(&self) -> usize {
+        let opt = |s: &Option<String>| s.as_ref().map_or(0, |v| v.chars().count());
+        let tc: usize = self
+            .tool_calls
+            .iter()
+            .map(|t| {
+                t.id.chars().count()
+                    + t.name.chars().count()
+                    + t.arguments.chars().count()
+                    + opt(&t.thought_signature)
+            })
+            .sum();
+        self.content.chars().count() + opt(&self.tool_call_id) + opt(&self.tool_name) + tc
+    }
+
+    pub fn has_tool_history(messages: &[Self]) -> bool {
+        messages
+            .iter()
+            .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -144,6 +167,8 @@ pub struct GenerateRequest {
     pub tool_choice: Option<ToolChoice>,
     /// Optional `parallel_tool_calls` constraint (`/v1/chat/completions`).
     pub parallel_tool_calls: Option<bool>,
+    /// W3C `traceparent`/`tracestate` forwarded to outbound HTTP providers when telemetry is active.
+    pub trace: Option<kernel::trace_context::OutboundTrace>,
 }
 
 /// A JSON Schema the answer must match. `strict` is OpenAI's strict mode, set only for schemas it
@@ -171,6 +196,7 @@ pub struct EmbedRequest {
     pub dimensions: u32,
     pub request_hash: String,
     pub purpose: EmbedPurpose,
+    pub trace: Option<kernel::trace_context::OutboundTrace>,
 }
 
 /// What the vectors are for. Cohere (`input_type`) and Gemini (task type) embed queries and
@@ -248,6 +274,18 @@ pub enum Provider {
 }
 
 impl Provider {
+    /// OpenTelemetry GenAI semantic convention `gen_ai.provider.name`.
+    pub fn otel_name(&self) -> &'static str {
+        match self {
+            Self::Bedrock(_) => "aws.bedrock",
+            Self::Fixture(_) => "kurokeep.fixture",
+            Self::OpenAi(_) => "openai",
+            Self::Anthropic(_) => "anthropic",
+            Self::Gemini(_) => "gcp.gemini",
+            Self::Cohere(_) => "cohere",
+        }
+    }
+
     /// Build a client. A connection credential is read under the connection scope from
     /// `secrets_dir`; an unreadable one is `unavailable`, like a resource pool's.
     pub async fn build(
@@ -310,87 +348,6 @@ impl Provider {
     }
 }
 
-/// HTTP client for provider endpoints: no retries, no redirects, no proxy from the
-/// environment. Names resolve through the egress policy, which checks every address and
-/// connects only to the checked ones; IP literals were checked when saved and at admission.
-pub fn http_client(timeout: Duration, reach: egress::Reach) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(5).min(timeout))
-        .read_timeout(timeout)
-        .dns_resolver(std::sync::Arc::new(egress::Pinned { reach }))
-        .https_only(!reach.allow_private)
-        .build()
-        .map_err(|e| format!("cannot build provider client: {e}"))
-}
-
-/// A fixed description of an HTTP failure; error text can echo request content.
-fn http_kind(e: &reqwest::Error) -> &'static str {
-    if e.is_timeout() {
-        "provider request timed out"
-    } else if e.is_connect() {
-        "provider connection failed or was refused by egress policy"
-    } else if e.is_body() || e.is_decode() {
-        "provider body failed"
-    } else {
-        "provider request failed"
-    }
-}
-
-/// A send failure. Only a failure to connect (refused, DNS, egress policy, TLS handshake) or to
-/// build the request proves that no request bytes reached the provider.
-pub(crate) fn send_error(e: reqwest::Error) -> ProviderError {
-    if e.is_connect() || e.is_builder() {
-        ProviderError::not_sent(http_kind(&e))
-    } else {
-        ProviderError::ambiguous(http_kind(&e))
-    }
-}
-
-/// A non-success status. The request arrived, so it is ambiguous; the body is never read
-/// because it can echo the prompt.
-pub(crate) fn status_error(status: reqwest::StatusCode) -> ProviderError {
-    ProviderError::ambiguous(match status.as_u16() {
-        429 => "provider rate limited the request",
-        400..=499 => "provider rejected the request",
-        _ => "provider returned a server error",
-    })
-}
-
-/// Read a whole response body, refusing one larger than `cap` bytes. Too large is ambiguous:
-/// the request arrived.
-pub(crate) async fn read_capped(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, ProviderError> {
-    use futures::StreamExt;
-    let mut body = Vec::new();
-    let mut chunks = resp.bytes_stream();
-    while let Some(chunk) = chunks.next().await {
-        let chunk = chunk.map_err(|e| body_error(&e))?;
-        if body.len() + chunk.len() > cap {
-            return Err(ProviderError::ambiguous("provider response too large"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
-/// Read a whole embed answer as JSON, refusing one larger than `cap` bytes.
-pub(crate) async fn read_json(resp: reqwest::Response, cap: usize) -> Result<Value, ProviderError> {
-    let body = read_capped(resp, cap).await?;
-    serde_json::from_slice(&body).map_err(|_| ProviderError::ambiguous("invalid provider embed body"))
-}
-
-/// Exactly `inputs` vectors of `dims` floats; a server that ignored the dimension fails here.
-pub(crate) fn vectors(v: &Value, inputs: usize, dims: usize) -> Result<Vec<Vec<f32>>, ProviderError> {
-    let vectors: Vec<Vec<f32>> = serde_json::from_value(v.clone())
-        .map_err(|_| ProviderError::ambiguous("invalid provider embedding"))?;
-    if vectors.len() != inputs || vectors.iter().any(|x| x.len() != dims) {
-        return Err(ProviderError::ambiguous("provider embed shape mismatch"));
-    }
-    Ok(vectors)
-}
-
 /// Chat messages with the system prompt first as role `system` (OpenAI-compatible and Cohere).
 fn chat_messages(req: &GenerateRequest) -> Vec<Value> {
     let mut out = Vec::with_capacity(req.messages.len() + usize::from(req.system.is_some()));
@@ -449,17 +406,4 @@ fn chat_messages(req: &GenerateRequest) -> Vec<Value> {
         }
     }
     out
-}
-
-/// Largest embed response accepted: about 32 bytes per JSON number plus room for the envelope,
-/// never more than 64 MiB.
-pub(crate) fn embed_cap(inputs: usize, dimensions: u32) -> usize {
-    (64usize << 10)
-        .saturating_add(inputs.saturating_mul(dimensions as usize).saturating_mul(32))
-        .min(64 << 20)
-}
-
-/// A body read failure after the response started.
-pub(crate) fn body_error(e: &reqwest::Error) -> ProviderError {
-    ProviderError::ambiguous(http_kind(e))
 }

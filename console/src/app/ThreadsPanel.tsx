@@ -8,7 +8,7 @@ import { request } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { AppResource, ThreadDetail, ThreadSummary } from '../lib/types.ts';
 import { InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
-import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { modelChoices, ModelSelect } from './GeneratePanel.tsx';
 import { ThreadView } from './ThreadView.tsx';
 
@@ -61,6 +61,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
     reloadThreads,
   );
 
+  const fields = useFieldFeedback(createState);
   const [deleteState, deleteThread] = useAction(
     (t: ThreadSummary) => {
       setDeletedNotice(null);
@@ -102,7 +103,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
   return (
     <div class="stack">
       <div>
-        <h2>Conversation threads</h2>
+        <h2 id="threads-heading" tabIndex={-1}>Conversation threads</h2>
         <p class="small">
           Stored threads automatically redact built-in PII and secrets before saving and expire with app retention.
         </p>
@@ -130,6 +131,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
             <label class="field">
               <span>Thread title</span>
               <input
+                {...fields.props('title')}
                 type="text"
                 maxLength={200}
                 required
@@ -137,25 +139,28 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
                 value={title}
                 onInput={(e) => setTitle(e.currentTarget.value)}
               />
+              {fields.error('title')}
             </label>
             <ModelSelect models={models} value={activeNewModel} onChange={setNewModel} />
           </div>
           <label class="field">
             <span>System instruction (optional)</span>
             <textarea
+              {...fields.props('system_prompt')}
               rows={2}
               maxLength={16000}
               value={systemPrompt}
               onInput={(e) => setSystemPrompt(e.currentTarget.value)}
               placeholder="Optional instruction saved for every turn in this thread"
             />
+            {fields.error('system_prompt')}
           </label>
           <div class="form-actions">
             <SubmitButton busy={createState.status === 'pending'} disabled={!title.trim()}>
               Create thread
             </SubmitButton>
           </div>
-          <ActionStatus state={createState} pending="Creating thread" />
+          <ActionStatus state={createState} inline={['title', 'system_prompt']} pending="Creating thread" />
         </form>
       </details>
 
@@ -169,7 +174,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
           )}
         </div>
       </div>
-      <Show load={threadsLoad} label="Loading threads" retry={reloadThreads}>
+      <Show load={threadsLoad} label="Loading threads" retry={reloadThreads} retryFocus="threads-heading">
         {(page) =>
           page.items.length === 0 ? (
             <Empty>
@@ -187,7 +192,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
                   >
                     <span class="row-title">{t.title}</span>
                     <span class="row-sub">
-                      {t.message_count} messages · updated <Time value={t.updated_at} />
+                      {t.message_count} {t.message_count === 1 ? 'message' : 'messages'} · updated <Time value={t.updated_at} />
                     </span>
                   </button>
                   <InlineConfirm

@@ -5,7 +5,7 @@
 //! connection, so the next request rebuilds them and re-reads the key (a rotated key in the
 //! same reference included).
 
-use axum::{Json, extract::State as AxState};
+use axum::{Json, extract::State as AxState, http::StatusCode};
 use kernel::{
     ApiError, ApiResult, Body, Code, Params, PathArgs,
     audit::{self, Event},
@@ -54,7 +54,7 @@ pub async fn list(
     for row in &rows {
         items.push(row.redacted(dir).await);
     }
-    Ok(Json(json!({ "items": items, "cursor": next })))
+    Ok(Json(json!({ "items": items, "next_cursor": next })))
 }
 
 #[derive(Deserialize)]
@@ -79,13 +79,13 @@ pub struct CreateBody {
     enabled: bool,
 }
 
-#[utoipa::path(post, path = "/api/v1/admin/connections", tag = "connections", request_body = serde_json::Value, responses((status = 200, description = "The connection", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+#[utoipa::path(post, path = "/api/v1/admin/connections", tag = "connections", request_body = serde_json::Value, responses((status = 201, description = "The connection", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn create(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
     Operator(op): Operator,
     Body(b): Body<CreateBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let actor = op.principal.id;
     let db = &state.kernel.db;
     let result = async {
@@ -135,7 +135,7 @@ pub async fn create(
     }
     .await;
     match result {
-        Ok(v) => Ok(Json(v)),
+        Ok(v) => Ok((StatusCode::CREATED, Json(v))),
         Err(e) => Err(refused(db, actor, "connection.create", ("connection", &b.id), &ctx, e).await),
     }
 }
