@@ -143,6 +143,8 @@ pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> 
     admin::app_head(kernel, app).await
 }
 
+const INTERRUPTED_REASON: &str = "upload interrupted by a restart";
+
 /// Uploads interrupted by a restart never finished validation. Their staging files go, and their
 /// rows are closed so the id is free unless the artifact directory already exists. Both happen
 /// under the staging lock, waiting for a `release-stage` CLI upload already in progress, so a
@@ -165,37 +167,48 @@ async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
         };
         removed.map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
     }
-    // Hold the conditional claim inside a transaction across directory deletion so a crash or I/O
-    // failure mid-cleanup rolls the row back to `staged` and retries on the next startup instead
-    // of leaving a `rejected` row with an orphan directory that permanently blocks the release id.
-    let mut tx = kernel
-        .db
-        .begin()
+    // Commit the claim before deleting any artifact files: `reason IS NOT NULL` permanently
+    // blocks a delayed `stage.rs` validation (`WHERE state = 'staged' AND reason IS NULL`),
+    // while keeping `state = 'staged'` still holds `releases_app_release` so no new upload can
+    // reuse `(app_id, release_id)` until directory removal succeeds and the row becomes
+    // `rejected`. A crash or I/O error mid-cleanup leaves the row claimed for the next startup
+    // to retry.
+    sqlx::query("UPDATE releases SET reason = $1 WHERE state = 'staged' AND reason IS NULL")
+        .bind(INTERRUPTED_REASON)
+        .execute(&kernel.db)
         .await
-        .map_err(|e| format!("cannot start upload reconciliation transaction: {e}"))?;
-    let rejected: Vec<(String, Option<String>)> = sqlx::query_as(
-        "UPDATE releases SET state = 'rejected', reason = 'upload interrupted by a restart' \
-         WHERE state = 'staged' RETURNING app_id, release_id",
+        .map_err(|e| format!("cannot claim interrupted uploads: {e}"))?;
+    let claimed: Vec<(uuid::Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT upload_id, app_id, release_id FROM releases \
+         WHERE state = 'staged' AND reason = $1 ORDER BY upload_id",
     )
-    .fetch_all(&mut *tx)
+    .bind(INTERRUPTED_REASON)
+    .fetch_all(&kernel.db)
     .await
-    .map_err(|e| format!("cannot close interrupted uploads: {e}"))?;
-    for (app, release) in rejected {
-        let Some(release) = release else { continue };
-        let target = db::release_dir(kernel, &app, &release);
-        match tokio::fs::remove_dir_all(&target).await {
-            Ok(()) => tracing::warn!(
-                app,
-                release,
-                "removed the files of an upload interrupted by a restart"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
+    .map_err(|e| format!("cannot list interrupted uploads: {e}"))?;
+    for (upload_id, app, release) in claimed {
+        if let Some(release) = release {
+            let target = db::release_dir(kernel, &app, &release);
+            match tokio::fs::remove_dir_all(&target).await {
+                Ok(()) => tracing::warn!(
+                    app,
+                    release,
+                    "removed the files of an upload interrupted by a restart"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
+            }
         }
-    }
-    tx.commit()
+        sqlx::query(
+            "UPDATE releases SET state = 'rejected' \
+             WHERE upload_id = $1 AND state = 'staged' AND reason = $2",
+        )
+        .bind(upload_id)
+        .bind(INTERRUPTED_REASON)
+        .execute(&kernel.db)
         .await
-        .map_err(|e| format!("cannot commit upload reconciliation: {e}"))?;
+        .map_err(|e| format!("cannot close interrupted upload {upload_id}: {e}"))?;
+    }
     Ok(())
 }
 
