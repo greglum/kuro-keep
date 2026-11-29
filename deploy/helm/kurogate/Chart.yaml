@@ -10,9 +10,12 @@ sources:
 keywords:
   - ai-gateway
   - llm-gateway
+  - mcp
+  - openai
   - rust
   - middleware
   - oidc
   - pgvector
 maintainers:
   - name: Greg Lum
+    url: https://github.com/greglum

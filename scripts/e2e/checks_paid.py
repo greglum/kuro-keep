@@ -38,7 +38,7 @@ from stack import (
 )
 
 RESTORE_CONSOLE = "http://console-restore.localhost:8082"
-RESTORE_PORTFOLIO = "http://portfolio-restore.localhost:8082"
+RESTORE_SITE = "http://site-restore.localhost:8082"
 # recovery.sh names sets by UTC stamp; a fixed one keeps reruns idempotent.
 STAMP = "20000101T000000Z"
 BACKUP = f"/var/lib/middleware/backups/{STAMP}"
@@ -291,16 +291,16 @@ def ac11(st: State) -> dict[str, Any]:
     compose("up", "-d", "--no-deps", "middleware-restore", profile=True)
     wait_http(f"{RESTORE_CONSOLE}/readyz", seconds=90)
 
-    home = request(f"{RESTORE_PORTFOLIO}/")
+    home = request(f"{RESTORE_SITE}/")
     expect(
-        home.status == 200 and home.headers.get("x-mw-release") == "portfolio@5.0.0-test1",
-        f"restored portfolio / {home.status} {home.headers.get('x-mw-release')}",
+        home.status == 200 and home.headers.get("x-mw-release") == "demo-site@1.0.0-test1",
+        f"restored demo-site / {home.status} {home.headers.get('x-mw-release')}",
     )
     asset = next(
         (ln.split('"')[1] for ln in home.body.decode(errors="replace").split("src=")[1:] if ln.startswith('"/_r/')),
         None,
     )
-    pinned = request(f"{RESTORE_PORTFOLIO}{asset}").status if asset else None
+    pinned = request(f"{RESTORE_SITE}{asset}").status if asset else None
     expect(pinned == 200, f"restored pinned asset {asset}: {pinned}")
     ro = sign_in(RESTORE_CONSOLE, "operator-1")
     apps = {a["id"]: a.get("active_release") for a in ro.get("/admin/apps").json["items"]}
@@ -311,14 +311,14 @@ def ac11(st: State) -> dict[str, Any]:
     redispatched = _total() - before
     ev["restored"] = {
         "active_releases": apps,
-        "portfolio_document": home.headers.get("x-mw-release"),
+        "demo_site_document": home.headers.get("x-mw-release"),
         "pinned_asset": pinned,
         "unresolved_operation_present": ids.get(want) == "unresolved",
         "model_resources_enabled": models,
         "dispatches_since_restore_start": redispatched,
     }
     expect(
-        apps.get("portfolio") == "5.0.0-test1" and apps.get("workbench") and apps.get("fixture"),
+        apps.get("demo-site") == "1.0.0-test1" and apps.get("workbench") and apps.get("fixture"),
         f"restored apps {apps}",
     )
     expect(ids.get(want) == "unresolved", f"restored operation state {ids.get(want)}")

@@ -1,6 +1,6 @@
-# AC11 check (deploy/compose.local.yaml profile e2e): a server over a restored recovery set,
-# as docs/RECOVERY.md step 6 would after promotion. Isolated database (mw_restore), isolated artifacts and staging
-# on the same volume (releases move in by rename), non-production host names, port 8082.
+# Restore verification stack (deploy/compose.local.yaml profile e2e): a server over a restored
+# recovery set, per docs/RECOVERY.md step 6. Isolated database (mw_restore), isolated artifacts
+# and staging on the same volume, non-production host names, port 8082.
 listen = "0.0.0.0:8082"
 database_url = "env:MIDDLEWARE_DATABASE_URL"
 artifacts_dir = "/var/lib/middleware/restore/artifacts"
@@ -25,10 +25,10 @@ kind = "management"
 public_url = "http://console-restore.localhost:8082"
 
 [[origins]]
-host = "portfolio-restore.localhost"
+host = "site-restore.localhost"
 kind = "app"
-app = "portfolio"
-public_url = "http://portfolio-restore.localhost:8082"
+app = "demo-site"
+public_url = "http://site-restore.localhost:8082"
 login = true
 
 # The local proof signs in many times from one address.

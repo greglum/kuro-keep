@@ -31,7 +31,7 @@ data:
     [[origins]]
     host = "site.example.test"
     kind = "app"
-    app = "portfolio"
+    app = "demo-app"
     public_url = "https://site.example.test"
 
     [[origins]]

@@ -1,6 +1,4 @@
-"""Checks a-c: operator sign-in, AC01 releases and activation, AC13-local baseline. Each function
-returns evidence or raises Fail; `st` is the shared run state.
-"""
+"""Checks a-b: operator sign-in, independent releases, and activation/rollback lifecycle."""
 
 from __future__ import annotations
 
@@ -8,30 +6,27 @@ import io
 import json
 import os
 import subprocess
-import sys
 import tarfile
 from pathlib import Path
 from typing import Any
 
 from stack import (
     CONSOLE,
+    DEMO_SITE,
     DOCKER,
     FIXTURE,
     MW,
     NPM,
-    PORTFOLIO,
     WORK,
     WORKBENCH,
     Resp,
     Session,
-    Skip,
     State,
     expect,
     request,
     sign_in,
 )
 
-REPO = MW.parents[1]
 # A strict header policy for the protected apps (the console as Workbench, and the fixture app):
 # same-origin scripts, styles and API only, never framed.
 APP_HEADER_POLICY = {
@@ -44,8 +39,7 @@ APP_HEADER_POLICY = {
     "cross-origin-opener-policy": "same-origin",
     "permissions-policy": "camera=(), microphone=(), geolocation=()",
 }
-EVIDENCE = REPO / "docs/specs/middleware-evidence"
-PORTFOLIO_RELEASE = "5.0.0-test1"
+DEMO_SITE_RELEASE = "1.0.0-test1"
 NODE_VERSION = (MW / "console/.nvmrc").read_text().strip()
 NODE_BIN = Path.home() / f".local/share/fnm/node-versions/v{NODE_VERSION}/installation/bin"
 OPS = [
@@ -61,18 +55,12 @@ def op(st: State) -> Session:
     return st["op"]
 
 
-# --- a. operator sign-in ---------------------------------------------------------------------
-
-
 def operator_sign_in(st: State) -> dict[str, Any]:
     s = sign_in(CONSOLE, "operator-1")
     me = s.get("/me")
     expect(me.status == 200 and me.json.get("is_operator") is True, f"/me {me.status}, operator flag missing")
     st["op"] = s
     return {"me": me.status, "is_operator": True, "flow": "authorization code + PKCE via fixture issuer"}
-
-
-# --- b. AC01 ---------------------------------------------------------------------------------
 
 
 def _create_app(st: State, body: dict) -> None:
@@ -105,6 +93,8 @@ def _pack(dist: Path, app: str, release: str, spec: dict) -> Path:
             DOCKER,
             "run",
             "--rm",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
             "-v",
             f"{WORK}:/w",
             "kurogate-local:dev",
@@ -138,6 +128,24 @@ def _build_console(release: str) -> Path:
     return out
 
 
+def _demo_site_dist(release: str) -> Path:
+    d = WORK / f"dist-demo-site-{release}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "robots.txt").write_text("User-agent: *\nAllow: /\n")
+    (d / "site.css").write_text("body { font-family: system-ui, sans-serif; margin: 2rem; }\n")
+    (d / "site.js").write_text(f'document.body.dataset.release = "{release}";\n')
+    (d / "index.html").write_text(
+        f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Demo Site {release}</title>'
+        f'<link rel="stylesheet" href="/_r/{release}/site.css">'
+        f'<script src="/_r/{release}/site.js" defer></script></head>'
+        f"<body><main><h1>KuroGate Synthetic Demo Site</h1>"
+        f"<p>Deterministic static release bundle generated for end-to-end verification of public app hosting, "
+        f"immutable release-pinned assets, content security policy headers, and operator preview sandboxes across releases.</p>"
+        f"</main></body></html>\n"
+    )
+    return d
+
+
 def _fixture_dist(release: str) -> Path:
     d = WORK / f"dist-fixture-{release}"
     d.mkdir(parents=True, exist_ok=True)
@@ -155,7 +163,7 @@ def _bad_archive(release: str) -> Path:
     body = b"tampered\n"
     manifest = {
         "schema": 1,
-        "app": "portfolio",
+        "app": "demo-site",
         "release": release,
         "base": f"/_r/{release}/",
         "entry": "index.html",
@@ -165,7 +173,7 @@ def _bad_archive(release: str) -> Path:
         "cache": [],
         "cross_origin_resource": [],
     }
-    out = WORK / "portfolio-bad.tar.gz"
+    out = WORK / "demo-site-bad.tar.gz"
     with tarfile.open(out, "w:gz") as t:
         for name, data in (("manifest.json", json.dumps(manifest).encode()), ("index.html", body)):
             info = tarfile.TarInfo(name)
@@ -184,10 +192,16 @@ def _release_of(url: str, cookies: dict[str, str] | None = None) -> tuple[Resp, 
     return r, r.headers.get("x-mw-release", "")
 
 
-def ac01(st: State) -> dict[str, Any]:
+def release_lifecycle(st: State) -> dict[str, Any]:
     ev = st["_ev"]
-    policy = json.loads((WORK / "policy.json").read_text())
-    _create_app(st, {"id": "portfolio", **policy})
+    policy_file = WORK / "policy.json"
+    archive_file = WORK / "demo-site.tar.gz"
+    policy = (
+        json.loads(policy_file.read_text())
+        if policy_file.exists()
+        else {"display_name": "Demo Site", "asset_visibility": "public", "header_policy": APP_HEADER_POLICY}
+    )
+    _create_app(st, {"id": "demo-site", **policy})
     for app_id, name in (("workbench", "Workbench"), ("fixture", "Fixture")):
         _create_app(st, {"id": app_id, "display_name": name, "asset_visibility": "protected", "header_policy": APP_HEADER_POLICY})
     opid = op(st).get("/me").json["principal"]["id"]
@@ -195,22 +209,29 @@ def ac01(st: State) -> dict[str, Any]:
     for app in ("workbench", "fixture"):
         _grant(st, {"type": "user_app", "principal_id": opid, "app_id": app})
 
-    r = _upload(st, "portfolio", WORK / "portfolio.tar.gz")
-    expect(r.status == 201 and r.json.get("state") == "validated", f"portfolio upload {r.brief()}")
-    ev["portfolio_upload"] = {k: r.json[k] for k in ("release", "state", "file_count", "unpacked_bytes")}
-    r = _activate(st, "portfolio", PORTFOLIO_RELEASE, 0)
-    expect(r.status == 200, f"activate portfolio {r.brief()}")
-    home, tag = _release_of(f"{PORTFOLIO}/")
-    expect(home.status == 200 and tag == f"portfolio@{PORTFOLIO_RELEASE}", f"portfolio / {home.status} {tag!r}")
+    if not archive_file.exists():
+        archive_file = _pack(
+            _demo_site_dist(DEMO_SITE_RELEASE),
+            "demo-site",
+            DEMO_SITE_RELEASE,
+            {"entry": "index.html", "stable_paths": ["robots.txt"], "routing": {"spa_fallback": "index.html"}},
+        )
+    r = _upload(st, "demo-site", archive_file)
+    expect(r.status == 201 and r.json.get("state") == "validated", f"demo-site upload {r.brief()}")
+    ev["demo_site_upload"] = {k: r.json[k] for k in ("release", "state", "file_count", "unpacked_bytes")}
+    r = _activate(st, "demo-site", DEMO_SITE_RELEASE, 0)
+    expect(r.status == 200, f"activate demo-site {r.brief()}")
+    home, tag = _release_of(f"{DEMO_SITE}/")
+    expect(home.status == 200 and tag == f"demo-site@{DEMO_SITE_RELEASE}", f"demo-site / {home.status} {tag!r}")
 
     # Rejected staging preserves the live release.
-    r = _upload(st, "portfolio", _bad_archive("bad-1"))
+    r = _upload(st, "demo-site", _bad_archive("bad-1"))
     expect(r.status >= 400, f"tampered archive was accepted: {r.brief()}")
-    _, tag = _release_of(f"{PORTFOLIO}/")
-    expect(tag == f"portfolio@{PORTFOLIO_RELEASE}", f"live release changed after a rejected upload: {tag}")
+    _, tag = _release_of(f"{DEMO_SITE}/")
+    expect(tag == f"demo-site@{DEMO_SITE_RELEASE}", f"live release changed after a rejected upload: {tag}")
     ev["rejected_upload"] = {**r.brief(), "live_after": tag}
 
-    # Workbench: the console built as a release-pinned app (two builds, for the AC03 rollback).
+    # Workbench: the console built as a release-pinned app (two builds for rollback verification).
     wb = {}
     for rel in ("wb-1", "wb-2"):
         archive = _pack(_build_console(rel), "workbench", rel, {"entry": "index.html", "routing": {"spa_fallback": "index.html"}})
@@ -258,82 +279,8 @@ def ac01(st: State) -> dict[str, Any]:
     ev["stale_expected_version"] = stale.brief()
 
     # Independence: the other apps did not move.
-    _, ptag = _release_of(f"{PORTFOLIO}/")
+    _, dtag = _release_of(f"{DEMO_SITE}/")
     wtag = _release_of(f"{WORKBENCH}/", sign_in(WORKBENCH, "operator-1", app=True).cookies)[1]
-    expect(ptag == f"portfolio@{PORTFOLIO_RELEASE}" and wtag == "workbench@wb-1", f"apps moved: {ptag} {wtag}")
-    ev["independent"] = {"portfolio": ptag, "workbench": wtag, "fixture": tag}
-    return ev
-
-
-# --- c. AC13-local baseline --------------------------------------------------------------------
-
-
-def _compare(old: Path, new: Path) -> tuple[int, list[str]]:
-    p = subprocess.run(  # noqa: S603 - fixed local tools and paths
-        [sys.executable, str(REPO / "scripts/middleware/site_baseline.py"), "compare", str(old), str(new)],
-        capture_output=True,
-        text=True,
-    )
-    lines = [ln for ln in p.stdout.splitlines() if ln.startswith(("DIFF ", "ACCEPTED "))]
-    # The saved October captures predate the tool's seo fields (#967), so a page read only in the
-    # new capture says nothing about the page. A changed seo value in both captures still counts.
-    kept = [ln for ln in lines if not ln.endswith("seo read only in the new capture")]
-    # A crash prints no DIFF lines: it keeps its own exit status.
-    return (0 if p.returncode == 0 or (lines and not kept) else p.returncode), kept
-
-
-def _category(line: str) -> str:
-    body = line.split(" ", 1)[1]
-    if "header content-type" in body and "charset=utf-8" in body:
-        return "content-type gains charset"
-    if ": status 200 -> 301" in body or ("header location None ->" in body):
-        return "newer Learn pages 301 to canonical path"
-    if body.startswith(("/mele", "/learn/skills/")):
-        return "Amplify quirk (/mele, unknown skill)"
-    if "[bytes=" in body:
-        return "416 range response carries security headers"
-    return "unexpected"
-
-
-def ac13_local(st: State) -> dict[str, Any]:
-    if not (REPO / "scripts/middleware/site_baseline.py").exists() or not EVIDENCE.is_dir():
-        raise Skip("needs the parent repository's baseline tool and captures (not in a clean export)")
-    out = WORK / "baseline-local.json"
-    p = subprocess.run(  # noqa: S603 - fixed local tools and paths
-        [
-            sys.executable,
-            str(REPO / "scripts/middleware/site_baseline.py"),
-            "capture",
-            "--base",
-            PORTFOLIO,
-            "--out",
-            str(out),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    expect(p.returncode == 0, f"capture failed: {p.stdout.strip()} {p.stderr.strip()[-300:]}")
-    captured = json.loads(out.read_text())["results"]
-    ev = {"capture": p.stdout.strip().split(" -> ")[0], "checks": len(captured)}
-    # Against the live site: every difference must fall in a category the delivery record accepts.
-    _, live = _compare(EVIDENCE / "baseline-live-2026-10-29.json", out)
-    cats: dict[str, list[str]] = {}
-    redirected = {ln.split(" ", 1)[1].split(":", 1)[0] for ln in live if ": status 200 -> 301" in ln}
-    for ln in live:
-        path = ln.split(" ", 1)[1].split(":", 1)[0]
-        cat = "newer Learn pages 301 to canonical path" if path in redirected else _category(ln)
-        cats.setdefault(cat, []).append(ln.split(" ", 1)[1])
-    ev["vs_live"] = {
-        "differences": len(live),
-        "by_category": {k: len(v) for k, v in cats.items()},
-        "unexpected": cats.get("unexpected", []),
-    }
-    # Against the earlier local middleware capture of the same release: no differences at all.
-    code, local = _compare(EVIDENCE / "local-middleware-2026-10-29.json", out)
-    ev["vs_local_2026_10_29"] = {"differences": len(local), "lines": local[:20]}
-    st["baseline_out"] = str(out)
-    bad = cats.get("unexpected", [])
-    expect(not bad, f"{len(bad)} unexpected differences vs live: {bad[:5]}")
-    expect(code == 0 and not local, f"{len(local)} differences vs the earlier local capture: {local[:5]}")
+    expect(dtag == f"demo-site@{DEMO_SITE_RELEASE}" and wtag == "workbench@wb-1", f"apps moved: {dtag} {wtag}")
+    ev["independent"] = {"demo-site": dtag, "workbench": wtag, "fixture": tag}
     return ev

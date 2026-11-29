@@ -1,5 +1,5 @@
-# 60-second local quickstart stack for KuroGate.
-# Pulls KUROGATE_IMAGE when available (or builds from local source with `--build`),
+# Local quickstart stack for KuroGate.
+# Pulls KUROGATE_IMAGE when available or builds all images cleanly from local source (`--build`),
 # starts PostgreSQL + pgvector, fixture OIDC issuer, deterministic model provider,
 # and seeds synthetic resources with zero external credentials or spend.
 #
@@ -16,8 +16,19 @@ x-dev-env: &dev-env
   MW_VECTOR_READER_URL: postgres://mw_vector_reader:local-dev-reader@postgres:5432/mw_resources
   RUST_LOG: info
 
+x-runtime-build: &runtime-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+  target: runtime
+
+x-fixtures-build: &fixtures-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+  target: fixtures
+
 x-hardened: &hardened
   image: ${KUROGATE_IMAGE:-ghcr.io/greglum/kurogate:latest}
+  build: *runtime-build
   pull_policy: missing
   read_only: true
   user: "10001:10001"
@@ -46,10 +57,6 @@ services:
 
   middleware:
     <<: *hardened
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-      target: runtime
     command: ["serve", "--config", "/etc/middleware/middleware.toml"]
     environment: *dev-env
     volumes:
@@ -119,11 +126,9 @@ services:
     restart: "no"
 
   oidc:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-      target: fixtures
+    build: *fixtures-build
     image: kurogate-fixtures:dev
+    pull_policy: never
     command:
       - oidc
       - --listen
@@ -137,7 +142,7 @@ services:
       - --redirect
       - http://console.localhost:8080/auth/callback
       - --redirect
-      - http://portfolio.localhost:8080/_mw/auth/callback
+      - http://site.localhost:8080/_mw/auth/callback
       - --redirect
       - http://workbench.localhost:8080/_mw/auth/callback
       - --redirect
@@ -148,7 +153,9 @@ services:
     restart: on-failure:5
 
   model:
+    build: *fixtures-build
     image: kurogate-fixtures:dev
+    pull_policy: never
     command: ["model", "--listen", "0.0.0.0:9091"]
     network_mode: "service:middleware"
     read_only: true

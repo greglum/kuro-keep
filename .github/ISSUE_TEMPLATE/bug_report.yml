@@ -1,0 +1,53 @@
+name: Bug report
+description: Report a reproducible defect or unexpected behavior in KuroGate.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug!
+        **Security notice:** If this issue involves a security vulnerability, authentication bypass, or leaked credential, do **not** open a public issue. Follow [SECURITY.md](../../SECURITY.md) instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal config, API request, or CLI steps to trigger the issue.
+      placeholder: |
+        1. Configure ...
+        2. Send POST /v1/...
+        3. Observe HTTP ... / error ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: KuroGate version / commit
+      description: Tag (e.g. v0.4.0), container digest, or git commit SHA.
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment method
+      options:
+        - Docker Compose (quickstart / local)
+        - Docker Compose (production)
+        - Helm / Kubernetes
+        - Local cargo build / source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error payload (sanitized)
+      description: Remove all API keys, secrets, internal hostnames, and tokens before pasting.
+      render: text

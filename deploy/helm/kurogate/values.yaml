@@ -61,23 +61,27 @@ extraEnv: []
 config:
   listen: "0.0.0.0:8080"
   consoleBasePath: "/"
+  connectionSecretsDir: ""
   probeHost: "console.example.test"
   trustedProxies:
     - "10.0.0.0/8"
   oidc:
     issuer: "https://issuer.example.test"
     clientId: "REPLACE-with-client-id"
+    groupsClaim: ""
   bootstrapOperators: []
   limits:
     publicEgressBudgetBytes: 37580963840
+    modelMonthlyCostMicros: null
   origins:
     - host: "console.example.test"
       kind: "management"
       publicUrl: "https://console.example.test"
     - host: "site.example.test"
       kind: "app"
-      app: "portfolio"
+      app: "demo-app"
       publicUrl: "https://site.example.test"
+      login: true
     - host: "preview.example.test"
       kind: "preview"
       publicUrl: "https://preview.example.test"
@@ -102,6 +106,10 @@ networkPolicy:
 
 postgres:
   enabled: true
+  # Headless Service and StatefulSet.spec.serviceName. Keep "postgres" for in-place upgrades of
+  # existing releases (Kubernetes rejects changing spec.serviceName); override at initial install
+  # when deploying multiple releases into the same namespace.
+  serviceName: "postgres"
   image:
     repository: pgvector/pgvector
     tag: "0.8.7-pg17"

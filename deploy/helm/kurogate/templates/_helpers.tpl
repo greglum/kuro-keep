@@ -40,6 +40,17 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{/*
+Service account name
+*/}}
+{{- define "kurogate.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "kurogate.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+{{- default "default" .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Probe host header: explicit override or first configured origin host
 */}}
 {{- define "kurogate.probeHost" -}}

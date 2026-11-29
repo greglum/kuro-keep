@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from checks_releases import OPS, _activate, _grant, _release_of, _version, op
-from stack import CONSOLE, FIXTURE, PORTFOLIO, WORKBENCH, Session, State, expect, request, sign_in
+from stack import CONSOLE, DEMO_SITE, FIXTURE, WORKBENCH, Session, State, expect, request, sign_in
 
 # --- d. AC02 / AC03 --------------------------------------------------------------------------
 
@@ -81,8 +81,8 @@ def ac02_ac03(st: State) -> dict[str, Any]:
     # Substitution: the workbench session elsewhere, and app sessions against administration.
     sub = {
         "workbench cookie on fixture host /_mw/api/v1/app": request(f"{FIXTURE}/_mw/api/v1/app", cookies=user.cookies).brief(),
-        "workbench cookie on portfolio host /_mw/api/v1/app": request(
-            f"{PORTFOLIO}/_mw/api/v1/app", cookies=user.cookies
+        "workbench cookie on demo-site host /_mw/api/v1/app": request(
+            f"{DEMO_SITE}/_mw/api/v1/app", cookies=user.cookies
         ).brief(),
         "app session on workbench host /api/v1/admin/apps": request(
             f"{WORKBENCH}/api/v1/admin/apps", cookies=user.cookies

@@ -140,7 +140,7 @@ replies without a size bound; replies count against the HTTP stores' cap. Reply 
 declared numbers and booleans are converted for the hit check, but the document id and visibility
 fields stay strings, so a grant for `007` never matches a document `7`.
 
-**MongoDB Atlas Vector Search is deferred** (Greg, 2026-10-30). It has no HTTP query API (the
+**MongoDB Atlas Vector Search is deferred**. It has no HTTP query API (the
 Atlas Data API reached end of life on 2025-09-30), and the `mongodb` crate (3.9.1) resolves every
 host itself, replica-set members included, with no hook for a caller's resolver or socket, so it
 cannot be held to the egress rules. The future route is the crate's `socks5_proxy` option pointed
@@ -148,8 +148,8 @@ at an in-process loopback SOCKS5 proxy that resolves and checks each destination
 refused). Sources: mongodb.com/docs/vector-search/query/aggregation-stages/vector-search-stage.md,
 /docs/atlas/app-services/data-api/data-api-deprecation/ and docs.rs/mongodb/3.9.1 (2026-10-30).
 
-Live checks (2026-10-30, local Docker, one at a time, containers and images removed after). Round
-5a: each request shape the adapters send was replayed with curl against a three-document collection, with and
+Live checks (local Docker, one at a time, containers and images removed after):
+each request shape the adapters send was replayed with curl against a three-document collection, with and
 without a granted restricted id, and the answer shape the adapters read was confirmed.
 
 | Store | Image | Result |
@@ -159,7 +159,7 @@ without a granted restricted id, and the answer shape the adapters read was conf
 | Elasticsearch | `docker.elastic.co/elasticsearch/elasticsearch:9.5.5` | PASS: `knn.filter`, `ApiKey` (401 without it) |
 | Chroma | `chromadb/chroma:1.5.9` | PASS: `where` with `$and`, `$or`, `$in`, `$gte`; a single clause without `$and`. Token auth NOT RUN (server auth not configured) |
 | Weaviate | `semitechnologies/weaviate:1.39.8` | PASS (request replay with curl): `near-vector` with `where` `And`/`Or`, `valueText`, `valueInt` on `int`, `valueNumber` on `number` (the mismatch is a `400`), a hostile text value matched exactly, visibility with and without a grant, answer shape. Bearer auth NOT RUN |
-| Milvus | `milvusdb/milvus:v2.6.25`, `v3.0.3` | NOT RUN: both standalone images crashed at start (SIGSEGV) under Docker on this arm64 Mac, so `exprParams` support is unverified on every version |
+| Milvus | `milvusdb/milvus:v2.6.25`, `v3.0.3` | NOT RUN: both standalone images crashed at start (SIGSEGV) under Docker on arm64, so `exprParams` support is unverified on every version |
 | Pinecone | none (managed only) | NOT RUN: no local image, and no paid call |
 | Redis | `redis:8.2.2` | PASS (the adapter's own `resp.rs` and `redis.rs` code, run from a temporary test against the server, not the full route; and a request replay): visibility with and without a grant, the fixed filter, TAG `in` with hostile values (`a} \| @visibility:{restricted` matched only itself), exclusive and inclusive numeric bounds through parameters, numeric `in`, `*` with no filter, the reply budget, the egress refusal of loopback without the flag. TLS and a successful `AUTH` NOT RUN (a wrong `AUTH` answers an error reply) |
 | MongoDB Atlas | `mongodb/mongodb-atlas-local` | NOT RUN: deferred (above) |

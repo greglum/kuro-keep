@@ -26,10 +26,10 @@ kind = "management"
 public_url = "http://console.localhost:8080"
 
 [[origins]]
-host = "portfolio.localhost"
+host = "site.localhost"
 kind = "app"
-app = "portfolio"
-public_url = "http://portfolio.localhost:8080"
+app = "demo-site"
+public_url = "http://site.localhost:8080"
 login = true
 
 [[origins]]

@@ -25,9 +25,8 @@ impl Outcome {
 pub enum Actor {
     /// A signed-in principal, in one HTTP request.
     Principal { id: Uuid, request: Uuid },
-    /// The `middleware` CLI inside the host's container. There is no principal: only root on
-    /// the host (reached through the scoped SSM deployer role) can run it. Recorded with
-    /// `actor_principal` NULL and `"source": "cli"` in the detail.
+    /// The `kurogate` CLI inside the container. Recorded with `actor_principal` NULL and
+    /// `"source": "cli"` in the detail.
     Cli,
 }
 

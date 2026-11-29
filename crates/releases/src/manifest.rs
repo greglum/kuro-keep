@@ -13,9 +13,8 @@ use serde::{
 };
 
 pub const MANIFEST_FILE: &str = "manifest.json";
-/// Largest `manifest.json` accepted. The portfolio's manifest is about 62 KiB (344 files); this
-/// leaves room for an app near `upload_max_files` (25,000) with ordinary path lengths, and keeps
-/// the parsed manifest to tens of megabytes even when it is all file entries.
+/// Largest `manifest.json` accepted (8 MiB). Leaves headroom for apps near `upload_max_files`
+/// (25,000) while keeping the parsed manifest bounded in memory.
 pub const MAX_MANIFEST_BYTES: u64 = 8 << 20;
 /// Most entries in each of `routing.redirects`, `routing.rewrites` and `stable_paths`, and in
 /// redirects and rewrites together.

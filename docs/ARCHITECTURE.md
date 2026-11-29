@@ -4,8 +4,7 @@ This repository is standalone: it builds, tests, and runs with no external monor
 Nothing here imports downstream application source or hardcodes a production domain. Deployment
 bindings (hosts, issuer, providers, prices, limits) come from configuration.
 
-Original core contracts: AC01-AC18. This file is the implementation contract every module follows.
-Change it in the same commit as any behavior it describes.
+This file is the implementation contract every module follows. Change it in the same commit as any behavior it describes.
 
 ## Layout and ownership
 
@@ -14,7 +13,7 @@ Change it in the same commit as any behavior it describes.
 | `crates/kernel` | Config, errors, DB pool, request context, origin resolution, `api_key`, audit writer, the three-grant `authorize` check |
 | `crates/access` | OIDC login, sessions, CSRF, virtual API keys (`/api/v1/admin/api-keys*` and bearer layer for `/v1/*`), operator/publisher roles, grant and app administration API, audit reads |
 | `crates/releases` | Artifact staging, validation, activation, rollback, release-pinned serving, public egress guard |
-| `crates/resources` | SQL, vector and model resources, admission/accounting, SSE, OpenAI `/v1/*` gateway (`models`, `chat/completions`, `embeddings`), guardrails pipeline and rolling lockouts, versioned prompt registry, reconciliation, app resource API |
+| `crates/resources` | SQL, vector/managed search, runtime ingestion (`ingest`), model adapters, decision models (`decide`), routing (`model_routes`), threads, admission/accounting, SSE, OpenAI `/v1/*` gateway, `POST /mcp`, guardrails, prompts, reconciliation, app resource API |
 | `crates/server` | Binary: router assembly, startup checks, bounded shutdown, health/readiness, CLI |
 | `crates/fixtures` | Binary: protocol-faithful local OIDC issuer, deterministic model provider, OpenAI-compatible provider, other model vendor doubles (`vendors`) and vector store doubles (`stores`) (dev/test only) |
 | `console/` | Portable operator console (Vite + Preact), also the Workbench app release |
@@ -32,8 +31,8 @@ path app ID must equal the resolved app or the request is `403 app_context_misma
 
 | Origin kind | Serves | Session kind |
 | --- | --- | --- |
-| `management` | Console static files at `console_base_path`; `/api/v1/admin/*`; `/auth/*`; `/v1/*` (bearer API keys only) | `management` |
-| `app` | The app's active release; `/_mw/api/v1/*`; `/_mw/auth/*`; `/_r/<release>/*`; `/v1/*` (bearer API keys pinned to that app) | `app` (bound to that app) |
+| `management` | Console static files at `console_base_path`; `/api/v1/admin/*`; `/auth/*`; `/v1/*` and `POST /mcp` (bearer API keys only) | `management` |
+| `app` | The app's active release; `/_mw/api/v1/*`; `/_mw/auth/*`; `/_r/<release>/*`; `/v1/*` and `POST /mcp` (bearer API keys pinned to that app) | `app` (bound to that app) |
 | `preview` | Read-only rendering of a selected release for operators | `preview` (bound to operator) |
 
 Platform paths on app origins live under `/_mw/` and `/_r/`. They never fall through to the
@@ -146,5 +145,5 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 The route table and request and response shapes are in [HTTP-ROUTES.md](HTTP-ROUTES.md).
 
 - Model routing aliases (`model_routes`, `/api/v1/admin/routes*`) resolve ordered `failover` or `weighted` candidates on `/v1/chat/completions`. When an admission gate returns `503`/`429` or an upstream stream fails before sending output, the gateway automatically releases any reservation and tries the next granted target model, reporting `x-kurogate-route` and `x-kurogate-model` headers.
-- Streamable HTTP MCP (`POST /mcp`) authenticates virtual API keys (`Bearer kgk_...`) on management and app origins and reuses the middleware's SQL (`app_api`), search (`search`), model/guardrails (`generate`, `guardrails`), and prompt (`prompts`) pipelines so three-way grants, corpus/document filters, and budgets apply identically.
+- Streamable HTTP MCP (`POST /mcp`) authenticates virtual API keys (`Bearer kgk_...`) on management and app origins and reuses KuroGate's SQL (`app_api`), search (`search`), model/guardrails (`generate`, `guardrails`), and prompt (`prompts`) pipelines so three-way grants, corpus/document filters, and budgets apply identically.
 - Operator observability endpoints (`/api/v1/admin/usage/breakdown` and `/api/v1/admin/metrics`) export aggregate counts, token totals, microdollar costs, and guardrail hit metrics without exposing prompt, response, or SQL row content.

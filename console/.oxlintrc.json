@@ -19,7 +19,6 @@
     "typescript/no-explicit-any": "error",
     "typescript/no-non-null-assertion": "error",
     "typescript/consistent-type-imports": ["error", { "disallowTypeAnnotations": false }],
-    "import/no-cycle": "error",
-    "eslint/no-restricted-imports": ["error", { "patterns": [{ "group": ["**/portfolio/**"], "message": "The console builds without the portfolio checkout." }] }]
+    "import/no-cycle": "error"
   }
 }

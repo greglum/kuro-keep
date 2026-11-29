@@ -40,7 +40,7 @@
 
 {
 	email {$ACME_EMAIL}
-	# Let's Encrypt only: the candidate CAA records refuse every other CA, including ZeroSSL.
+	# Let's Encrypt only (remove if using another ACME CA or broader CAA records).
 	acme_ca https://acme-v02.api.letsencrypt.org/directory
 	admin off
 	servers {

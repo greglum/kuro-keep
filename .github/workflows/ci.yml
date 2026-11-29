@@ -21,9 +21,11 @@ jobs:
       - name: Free runner disk space for Rust test targets
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
+      - id: rust-toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.99.1
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
@@ -96,4 +98,6 @@ jobs:
           docker run --rm --network none --read-only --entrypoint sh kurogate:ci -c \
             'kurogate check-config --config /app/share/middleware.example.toml &&
              ! command -v pg_dump >/dev/null &&
+             test -x /app/deploy/runtime/host/apply-release.sh &&
+             test -x /app/deploy/runtime/host/pull-update.sh &&
              test -f /app/console/index.html && test "$(id -u)" = 10001'

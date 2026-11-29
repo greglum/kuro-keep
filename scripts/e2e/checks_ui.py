@@ -14,15 +14,15 @@ from pathlib import Path
 from typing import Any
 
 from checks_access import generate
-from checks_releases import PORTFOLIO_RELEASE, op
-from stack import CONSOLE, NODE, PORTFOLIO, PREVIEW, WORKBENCH, Session, State, compose, expect, request, sign_in, wait_http
+from checks_releases import DEMO_SITE_RELEASE, op
+from stack import CONSOLE, DEMO_SITE, NODE, PREVIEW, WORKBENCH, Session, State, compose, expect, request, sign_in, wait_http
 
 # Synthetic external origins used to verify preview CSP (connect-src 'none') blocks outbound fetches.
 API_ORIGINS = [
     "https://cdn.example.test",
     "https://api.example.test",
 ]
-PORTFOLIO_APP = "portfolio"
+DEMO_APP = "demo-site"
 SUB_CONSOLE = "http://console-sub.localhost:8081"
 SUB_WORKBENCH = "http://workbench-sub.localhost:8081"
 PLAYWRIGHT_CORE = os.environ.get("PLAYWRIGHT_CORE", "")
@@ -51,9 +51,9 @@ def cookies_for(session: Session) -> list[dict]:
 
 
 def _pinned_asset() -> str:
-    body = request(f"{PORTFOLIO}/").body.decode(errors="replace")
+    body = request(f"{DEMO_SITE}/").body.decode(errors="replace")
     m = re.search(r'(/_r/[^"\']+\.(?:js|css))', body)
-    expect(m is not None, "no release-pinned asset on the portfolio home page")
+    expect(m is not None, "no release-pinned asset on the demo-site home page")
     return m.group(1)
 
 
@@ -68,10 +68,10 @@ def ac14(st: State) -> dict[str, Any]:
         "anonymous GET pinned asset (no preview open)": request(f"{PREVIEW}{asset}").brief(),
         "user-1 app cookie GET /": request(f"{PREVIEW}/", cookies=user.cookies).brief(),
         "user-1 (non-operator) POST /api/v1/admin/previews": nonop.post(
-            "/admin/previews", {"app": "portfolio", "release": PORTFOLIO_RELEASE}
+            "/admin/previews", {"app": DEMO_APP, "release": DEMO_SITE_RELEASE}
         ).brief(),
         "anonymous POST /api/v1/admin/previews": request(
-            f"{CONSOLE}/api/v1/admin/previews", "POST", {"app": "portfolio", "release": PORTFOLIO_RELEASE}
+            f"{CONSOLE}/api/v1/admin/previews", "POST", {"app": DEMO_APP, "release": DEMO_SITE_RELEASE}
         ).brief(),
         "anonymous bogus token": request(f"{PREVIEW}/_preview/{'0' * 64}").brief(),
         "anonymous console deep link /api/v1/admin/apps": request(f"{CONSOLE}/api/v1/admin/apps").brief(),
@@ -80,7 +80,7 @@ def ac14(st: State) -> dict[str, Any]:
     expect(all(v["status"] in (401, 403) for v in refused.values()), f"a refusal was not 401/403: {refused}")
 
     # One-time token: the first use opens a preview session, the second is refused.
-    created = o.post("/admin/previews", {"app": "portfolio", "release": PORTFOLIO_RELEASE})
+    created = o.post("/admin/previews", {"app": DEMO_APP, "release": DEMO_SITE_RELEASE})
     expect(created.status == 201, f"create preview {created.brief()}")
     url = created.json["url"]
     first = request(url)
@@ -108,7 +108,7 @@ def ac14(st: State) -> dict[str, Any]:
     }
     expect(first.status == 302 and second.status == 403, f"token reuse: first {first.status}, second {second.status}")
     expect(
-        with_cookie.status == 200 and with_cookie.headers.get("x-mw-release") == f"portfolio@{PORTFOLIO_RELEASE}",
+        with_cookie.status == 200 and with_cookie.headers.get("x-mw-release") == f"{DEMO_APP}@{DEMO_SITE_RELEASE}",
         f"preview document {with_cookie.status}",
     )
     expect(
@@ -116,7 +116,7 @@ def ac14(st: State) -> dict[str, Any]:
         "a platform path answered",
     )
 
-    direct = o.post("/admin/previews", {"app": "portfolio", "release": PORTFOLIO_RELEASE}).json["url"]
+    direct = o.post("/admin/previews", {"app": DEMO_APP, "release": DEMO_SITE_RELEASE}).json["url"]
     b = browser(
         {
             "task": "preview",
@@ -124,8 +124,8 @@ def ac14(st: State) -> dict[str, Any]:
             "preview": PREVIEW,
             "cookies": cookies_for(o),
             "directUrl": direct,
-            "app": PORTFOLIO_APP,
-            "release": PORTFOLIO_RELEASE,
+            "app": DEMO_APP,
+            "release": DEMO_SITE_RELEASE,
             "apiOrigins": API_ORIGINS,
         }
     )
@@ -151,7 +151,7 @@ def ac14(st: State) -> dict[str, Any]:
             problems.append(f"{where}: requests reached the network: {part['network']['reachedNetwork']}")
         doc = part.get("document") or {}
         if doc.get("textChars", 0) < 200:
-            problems.append(f"{where}: the portfolio did not render ({doc})")
+            problems.append(f"{where}: the demo-site did not render ({doc})")
     expect(not problems, "; ".join(problems))
     st["preview_browser"] = b
     return ev
@@ -191,7 +191,7 @@ def ac12(st: State) -> dict[str, Any]:
     opc, uc = cookies_for(o), cookies_for(user)
     console = [
         ("apps", "#/apps"),
-        ("app-detail", f"#/apps/{PORTFOLIO_APP}"),
+        ("app-detail", f"#/apps/{DEMO_APP}"),
         ("resources", "#/resources"),
         ("access", "#/access"),
         ("overview", "#/overview"),
@@ -371,7 +371,7 @@ def forms(st: State) -> dict[str, Any]:
     conn, res = f"e2e-conn-{run}", f"e2e-model-{run}"
     # One unbroken 200-character name, the longest the server takes: the Grants table must wrap it.
     name = (f"journey-{res}-" + "long" * 50)[:200]
-    grant = {"type": "app_resource", "app_id": PORTFOLIO_APP, "resource_id": res, "operation": "model.generate"}
+    grant = {"type": "app_resource", "app_id": DEMO_APP, "resource_id": res, "operation": "model.generate"}
     try:
         b = browser(
             {
@@ -381,7 +381,7 @@ def forms(st: State) -> dict[str, Any]:
                 "connection": conn,
                 "resource": res,
                 "resourceName": name,
-                "app": PORTFOLIO_APP,
+                "app": DEMO_APP,
                 "baseUrl": "http://127.0.0.1:9091/v1",
             }
         )

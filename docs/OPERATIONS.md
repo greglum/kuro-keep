@@ -1,9 +1,25 @@
 # Operations
 
-Running the middleware on one host with Docker Compose. The scripts are the procedure; this page
+Running KuroGate on one host with Docker Compose. The scripts are the procedure; this page
 says which to run and what they guarantee. Hostnames here are placeholders. Restore and the
 three kinds of rollback are in [RECOVERY.md](RECOVERY.md); the contract is
-[ARCHITECTURE.md](ARCHITECTURE.md). One host is not highly available.
+[ARCHITECTURE.md](ARCHITECTURE.md). `deploy/promote.sh` and `deploy/host/apply-release.sh`
+handle explicit digest promotions, and `deploy/host/pull-update.sh` automates digest-pinned OCI
+registry polling via `deploy/host/kurogate-update.timer`. One host is not highly available.
+
+## Pull-to-deploy from an OCI registry (GHCR / Quay)
+
+Hosts can poll any OCI container registry (GHCR or Quay) using `deploy/host/pull-update.sh`,
+`deploy/host/kurogate-update.service`, and `deploy/host/kurogate-update.timer`:
+
+1. **Digest resolution**: When `docker buildx` is available, `pull-update.sh` inspects `KUROGATE_IMAGE_REF` (or `IMAGE_REF` in `site.env`) via `docker buildx imagetools inspect` and records the top-level OCI index/manifest `sha256` digest so `docker pull` selects the `MW_PLATFORM` variant cleanly without downloading layers on a no-op; without `buildx`, it pulls `--platform "$MW_PLATFORM"` and records the repo digest from `docker image inspect`. It skips no-ops if already on `state/current` and refuses if `.env.failed` exists from an interrupted schema migration.
+2. **Optional Cosign verification**: Set `KUROGATE_VERIFY_COSIGN=1` (with `KUROGATE_COSIGN_KEY` or
+   `COSIGN_OIDC_ISSUER` / `COSIGN_IDENTITY_REGEXP`) to require cryptographic signature verification
+   before promotion.
+3. **Atomic swap and rollback**: `pull-update.sh` calls `deploy/host/apply-release.sh promote
+   <repo@sha256:...> <verify-host>`, reusing `state/promote.lock`, `check-config`, pre-schema
+   backup, `/readyz` health check, and automatic rollback guarantees below. Run
+   `bash deploy/host/tests/pull-update-probe.sh` to verify these paths offline.
 
 | Task | Run | Details in |
 | --- | --- | --- |

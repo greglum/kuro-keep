@@ -1,9 +1,8 @@
 //! Operator commands. Each prints a one-line result; failures exit nonzero.
 //!
 //! The app and release commands call the same functions as the admin API and are audited with
-//! no principal and `"source": "cli"`. They are trusted without a session because only root on
-//! the host, reached through the scoped SSM deployer role, can exec into the container
-//! (docs/ARCHITECTURE.md, "Operator CLI").
+//! no principal and `"source": "cli"`. Only privileged host operators who can exec into the
+//! container should invoke them directly (docs/ARCHITECTURE.md, "Operations").
 
 use std::{path::Path, time::Duration};
 

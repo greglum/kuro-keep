@@ -14,7 +14,7 @@ console_dir = "/app/console"
 console_base_path = "/"
 # Model provider connection credentials: file: refs must sit in this directory (and env: refs
 # must be MW_CONN_*). Keep it apart from /run/secrets so a connection can never send the control
-# database URL or the OIDC secret to its endpoint. No paid connection exists on the host yet.
+# database URL or the OIDC secret to its endpoint.
 connection_secrets_dir = "/etc/middleware/connections"
 # dev_fixture_providers (the inline http_fixture test model provider) stays off in production;
 # local configs set it, and the server refuses it unless every origin is local.
@@ -33,11 +33,11 @@ client_secret = "file:/run/secrets/oidc_client_secret"
 
 [limits]
 # Anonymous static bytes per calendar month before app origins answer 503. Keep it at or below
-# the transfer the cost sheet allows; the host egress quota is the outer bound.
+# your monthly transfer budget; the host egress quota is the outer bound.
 public_egress_budget_bytes = 37580963840   # 35 GiB, under the host egress quota (40 GiB)
 min_free_disk_bytes = 2147483648           # 2 GiB
 # Model spend across every app per calendar month (UTC), in micro-dollars, checked at
-# reservation. Off when absent; set it from the cost sheet's model allowance.
+# reservation. Off when absent; set this ceiling whenever priced model connections are enabled.
 # model_monthly_cost_micros = 5000000      # $5
 
 [[origins]]
@@ -48,14 +48,14 @@ public_url = "https://console.example.test"
 [[origins]]
 host = "site.example.test"
 kind = "app"
-app = "portfolio"
+app = "demo-app"
 public_url = "https://site.example.test"
 
 [[origins]]
-host = "candidate.example.test"
+host = "preview-app.example.test"
 kind = "app"
-app = "portfolio"
-public_url = "https://candidate.example.test"
+app = "demo-app"
+public_url = "https://preview-app.example.test"
 
 [[origins]]
 host = "workbench.example.test"

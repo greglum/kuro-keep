@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -22,15 +26,15 @@ url.workspace = true
 rand.workspace = true
 base64.workspace = true
 sha2.workspace = true
-jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_lc_rs"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "form", "http2"] }
+jsonwebtoken.workspace = true
+reqwest = { workspace = true, features = ["form"] }
 
 [dev-dependencies]
 kernel = { workspace = true, features = ["test-support"] }
 tower.workspace = true
 toml.workspace = true
 # The fixture issuer's signing key (tests include crates/fixtures/src/oidc.rs).
-aws-lc-rs = "1.19.0"
+aws-lc-rs.workspace = true
 
 [lints]
 workspace = true

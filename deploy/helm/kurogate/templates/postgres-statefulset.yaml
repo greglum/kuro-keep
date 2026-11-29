@@ -1,8 +1,9 @@
 {{- if .Values.postgres.enabled }}
+{{- $pgService := .Values.postgres.serviceName | default "postgres" }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: postgres
+  name: {{ $pgService }}
   labels:
     app.kubernetes.io/name: postgres
     app.kubernetes.io/instance: {{ .Release.Name }}
@@ -24,7 +25,7 @@ metadata:
     app.kubernetes.io/name: postgres
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  serviceName: postgres
+  serviceName: {{ $pgService }}
   replicas: 1
   selector:
     matchLabels:

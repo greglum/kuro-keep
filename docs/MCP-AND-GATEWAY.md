@@ -102,7 +102,7 @@ Configure policies under Console -> **Operations -> Guardrails** (`POST /api/v1/
 To try everything locally with deterministic fixture providers and zero external spend:
 
 ```bash
-docker compose -f deploy/compose.quickstart.yaml up -d
+docker compose -f deploy/compose.quickstart.yaml up -d --build
 ```
 
 For production hosts polling an OCI registry (GHCR or Quay) by signed digest, configure `deploy/host/pull-update.sh` with `deploy/host/kurogate-update.timer` and verify image digests and rollback paths as documented in [OPERATIONS.md](OPERATIONS.md).

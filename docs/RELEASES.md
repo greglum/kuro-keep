@@ -6,8 +6,7 @@ Upload: `POST /api/v1/admin/apps/{app}/releases` on the management origin, body 
 `.tar.gz` with `manifest.json` at the root. Limits come from config (defaults: 1 GiB compressed,
 3 GiB unpacked, 25 000 files, path length 512). Rejected: absolute paths, `..`, symlinks/hard
 links/devices, duplicate paths after normalization, case-only collisions, missing or extra files,
-digest or size mismatch, a `release` id already used for the app. `manifest.json` may be at most
-8 MiB (the portfolio's is about 62 KiB) and list no more files than the file limit; each list is
+digest or size mismatch, a `release` id already used for the app. `manifest.json` may be at most 8 MiB (typical web apps are well under 100 KiB) and list no more files than the file limit; each list is
 capped while it is parsed, so an oversized one is refused before it is built: `routing.redirects`,
 `routing.rewrites` (also 2 000 together) and `stable_paths` at 2 000 entries, `cache` and
 `cross_origin_resource` at 256. Stored rejection reasons are cut to 512 characters.
@@ -31,15 +30,15 @@ and rejecting `staged` rows ("upload interrupted by a restart"); upload it again
 ```json
 {
   "schema": 1,
-  "app": "portfolio",
-  "release": "5.0.0-1a2b3c4",
-  "base": "/_r/5.0.0-1a2b3c4/",
+  "app": "demo-app",
+  "release": "1.0.0-1a2b3c4",
+  "base": "/_r/1.0.0-1a2b3c4/",
   "entry": "index.html",
   "files": { "index.html": { "sha256": "<hex>", "size": 2210 } },
   "routing": {
-    "redirects": [{ "from": "/projects", "to": "/work", "status": 301 }],
-    "rewrites": [{ "from": "/work", "to": "pages/work.html" },
-                 { "from": "/learn/skills/<name>", "to": "pages/learn/skills/<name>.html" }],
+    "redirects": [{ "from": "/old-home", "to": "/home", "status": 301 }],
+    "rewrites": [{ "from": "/home", "to": "pages/home.html" },
+                 { "from": "/guides/<name>", "to": "pages/guides/<name>.html" }],
     "trailing_slash": "redirect_strip",
     "spa_fallback": "index.html"
   },

@@ -4,18 +4,18 @@
 #   deploy/publish.sh build          # no AWS credentials in the environment
 #   deploy/publish.sh push           # assumes the publisher role, pushes, records the digest
 #
-# Run from the middleware directory (the export root). Tags are unique and immutable:
+# Run from the repository root. Tags are unique and immutable:
 #   src-<gitsha>                     source revision
 #   rel-<version>-<gitsha>           workspace version + source revision
 # Never `latest`. Deploy by the digest this script records, not by tag.
 #
 # Environment for `push`:
 #   MW_REGISTRY        e.g. 123456789012.dkr.ecr.us-west-2.amazonaws.com
-#   MW_REPOSITORY      repository name, e.g. middleware
+#   MW_REPOSITORY      repository name, e.g. kurogate
 #   MW_PUBLISHER_ROLE  ARN of the scoped publisher role (ECR push to one repository)
 #   AWS_PROFILE        a profile allowed to assume that role (only used to call sts:AssumeRole)
 #   MW_RELEASES_LOCK   digest lock file (default deploy/releases.lock)
-# Optional: MW_SOURCE_SHA when building outside a Git checkout (e.g. from an export).
+# Optional: MW_SOURCE_SHA when building outside a Git checkout (e.g. from a source tarball).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

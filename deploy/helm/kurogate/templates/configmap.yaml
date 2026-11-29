@@ -12,6 +12,9 @@ data:
     staging_dir = "/var/lib/middleware/staging"
     console_dir = "/app/console"
     console_base_path = {{ .Values.config.consoleBasePath | quote }}
+    {{- if .Values.config.connectionSecretsDir }}
+    connection_secrets_dir = {{ .Values.config.connectionSecretsDir | quote }}
+    {{- end }}
     trusted_proxies = [
       {{- range $i, $cidr := .Values.config.trustedProxies }}
       {{- if $i }}, {{ end }}{{ $cidr | quote }}
@@ -29,9 +32,15 @@ data:
     issuer = {{ .Values.config.oidc.issuer | quote }}
     client_id = {{ .Values.config.oidc.clientId | quote }}
     client_secret = "file:/run/secrets/oidc_client_secret"
+    {{- if .Values.config.oidc.groupsClaim }}
+    groups_claim = {{ .Values.config.oidc.groupsClaim | quote }}
+    {{- end }}
 
     [limits]
     public_egress_budget_bytes = {{ .Values.config.limits.publicEgressBudgetBytes | int64 }}
+    {{- if not (kindIs "invalid" .Values.config.limits.modelMonthlyCostMicros) }}
+    model_monthly_cost_micros = {{ .Values.config.limits.modelMonthlyCostMicros | int64 }}
+    {{- end }}
 
     {{- range .Values.config.origins }}
     [[origins]]
@@ -41,6 +50,9 @@ data:
     app = {{ .app | quote }}
     {{- end }}
     public_url = {{ .publicUrl | quote }}
+    {{- if hasKey . "login" }}
+    login = {{ .login }}
+    {{- end }}
     {{- end }}
 {{- if .Values.postgres.enabled }}
 ---

@@ -4,12 +4,19 @@ SHELL := /usr/bin/env bash
 
 NODE_VERSION := $(shell tr -d '[:space:]' < console/.nvmrc)
 FNM_NODE_BIN := $(HOME)/.local/share/fnm/node-versions/v$(NODE_VERSION)/installation/bin
+NVM_NODE_BIN := $(HOME)/.nvm/versions/node/v$(NODE_VERSION)/bin
+VOLTA_BIN := $(HOME)/.volta/bin
+MISE_NODE_BIN := $(HOME)/.local/share/mise/installs/node/$(NODE_VERSION)/bin
+ARGS ?=
 
-.PHONY: check test test-rust test-console fmt-check clippy check-docs check-shell audit docker-build quickstart demo
+.PHONY: check test test-rust console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint compose-config audit docker-build quickstart demo
 
 check: fmt-check clippy test-rust test-console check-docs check-shell
 
 test: test-rust test-console
+
+fmt:
+	cargo fmt --all
 
 fmt-check:
 	cargo fmt --all --check
@@ -18,15 +25,26 @@ clippy:
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 
 test-rust:
-	bash scripts/test-rust.sh
+	bash scripts/test-rust.sh $(ARGS)
+
+console-install:
+	@for dir in "$(FNM_NODE_BIN)" "$(NVM_NODE_BIN)" "$(VOLTA_BIN)" "$(MISE_NODE_BIN)"; do \
+		if [ -d "$$dir" ]; then export PATH="$$dir:$$PATH"; fi; \
+	done; \
+	unset NODE_USE_SYSTEM_CA; \
+	npm --prefix console ci --ignore-scripts --no-audit --no-fund
 
 test-console:
-	if [ -d "$(FNM_NODE_BIN)" ]; then export PATH="$(FNM_NODE_BIN):$$PATH"; fi
-	unset NODE_USE_SYSTEM_CA
-	npm --prefix console ci --ignore-scripts --no-audit --no-fund
-	npm --prefix console run typecheck
-	npm --prefix console run lint
-	npm --prefix console run build
+	@for dir in "$(FNM_NODE_BIN)" "$(NVM_NODE_BIN)" "$(VOLTA_BIN)" "$(MISE_NODE_BIN)"; do \
+		if [ -d "$$dir" ]; then export PATH="$$dir:$$PATH"; fi; \
+	done; \
+	unset NODE_USE_SYSTEM_CA; \
+	if [ ! -f console/node_modules/.package-lock.json ] || [ console/package-lock.json -nt console/node_modules/.package-lock.json ]; then \
+		npm --prefix console ci --ignore-scripts --no-audit --no-fund; \
+	fi && \
+	npm --prefix console run typecheck && \
+	npm --prefix console run lint && \
+	npm --prefix console run build && \
 	npm --prefix console test
 
 check-docs:
@@ -35,6 +53,23 @@ check-docs:
 check-shell:
 	find scripts deploy -type f -name '*.sh' -exec shellcheck -S warning {} +
 
+test-probes:
+	bash deploy/host/tests/apply-release-probe.sh
+	bash deploy/host/tests/pull-update-probe.sh
+
+helm-lint:
+	helm lint deploy/helm/kurogate
+	helm template kurogate deploy/helm/kurogate >/dev/null
+
+compose-config:
+	ACME_EMAIL=ops@example.test \
+	CONSOLE_HOST=console.example.test \
+	MIDDLEWARE_HOSTS=site.example.test \
+	MIDDLEWARE_IMAGE=ghcr.io/greglum/kurogate@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+		docker compose -f deploy/compose.yaml config -q
+	docker compose -f deploy/compose.local.yaml config -q
+	docker compose -f deploy/compose.quickstart.yaml config -q
+
 audit:
 	cargo audit
 
@@ -42,7 +77,7 @@ docker-build:
 	docker build -f deploy/Dockerfile -t kurogate:dev .
 
 quickstart:
-	docker compose -f deploy/compose.quickstart.yaml up -d
+	docker compose -f deploy/compose.quickstart.yaml up -d --build
 
 demo:
 	docker compose -f deploy/compose.local.yaml up --build -d

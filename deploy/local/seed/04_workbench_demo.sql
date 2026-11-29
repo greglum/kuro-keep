@@ -1,7 +1,7 @@
 -- Optional host-run demo: a protected workbench app with grants for the fixture operator, a
--- budget and corpus grants, after 03_resources.sql. seed.sh runs it when MW_SEED_DEMO_APP=1.
--- The Compose stack skips it; scripts/e2e-local.sh creates apps and grants through the API.
--- Idempotent. Synthetic only.
+-- budget and corpus grants, after 03_resources.sql. seed.sh runs it when MW_SEED_DEMO_APP=1
+-- (enabled in deploy/compose.quickstart.yaml; compose.local.yaml skips it so scripts/e2e-local.sh
+-- can create apps and grants through the API). Idempotent. Synthetic only.
 --   :'op_issuer' :'op_subject'  the operator principal to grant
 
 INSERT INTO apps (id, display_name, asset_visibility) VALUES ('workbench', 'Workbench', 'protected') ON CONFLICT (id) DO NOTHING;

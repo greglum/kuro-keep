@@ -1,9 +1,9 @@
-# Credential-free local stack, built from source. From the middleware directory (or an export):
+# Credential-free local stack, built from source. From the repository root:
 #
 #   docker compose -f deploy/compose.local.yaml up --build -d
 #
-# Then open http://console.localhost:8080 (sign in as the fixture operator) and
-# http://portfolio.localhost:8080. The OIDC issuer fixture listens on http://127.0.0.1:19090 and the
+# Then open http://console.localhost:8080 (sign in as `operator-1`) and
+# http://site.localhost:8080. The OIDC issuer fixture listens on http://127.0.0.1:19090 and the
 # deterministic model provider on http://127.0.0.1:9091. Nothing here reaches a paid service.
 # The one-shot `seed` service loads the synthetic SQL, vector and model resources
 # (deploy/local/seed). docs/LOCAL-DEMO.md has the walkthrough and the end-to-end proof.
@@ -158,7 +158,7 @@ services:
       - --redirect
       - http://console.localhost:8080/auth/callback
       - --redirect
-      - http://portfolio.localhost:8080/_mw/auth/callback
+      - http://site.localhost:8080/_mw/auth/callback
       - --redirect
       - http://workbench.localhost:8080/_mw/auth/callback
       - --redirect
@@ -183,7 +183,7 @@ services:
     depends_on: [oidc]
     restart: on-failure:5
 
-  # AC15: the same core and console at console_base_path = "/platform/" on port 8081.
+  # Console at console_base_path = "/platform/" on port 8081.
   middleware-subpath:
     <<: *hardened
     profiles: [e2e]
@@ -194,8 +194,8 @@ services:
       - artifacts:/var/lib/middleware
     network_mode: "service:middleware"
 
-  # AC11: a restored copy (database mw_restore, artifacts under /var/lib/middleware/restore) on
-  # port 8082, created by scripts/e2e-local.sh per docs/RECOVERY.md.
+  # Restored copy check (database mw_restore, artifacts under /var/lib/middleware/restore) on
+  # port 8082, used by scripts/e2e-local.sh per docs/RECOVERY.md.
   middleware-restore:
     <<: *hardened
     profiles: [e2e]

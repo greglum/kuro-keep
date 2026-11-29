@@ -10,7 +10,7 @@
 FROM node:26.12.1-bookworm-slim@sha256:88e480776c6149ff1d098cd304f44bf18057fb5d284a3329b78162d29821e28c AS console
 WORKDIR /console
 COPY console/package.json console/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY console/ ./
 RUN npm run build
 
@@ -63,9 +63,10 @@ COPY --from=console /console/dist /app/console
 COPY deploy/compose.yaml /app/deploy/runtime/compose.yaml
 COPY deploy/caddy/Caddyfile /app/deploy/runtime/caddy/Caddyfile
 COPY deploy/postgres/initdb/ /app/deploy/runtime/postgres/initdb/
-COPY deploy/host/backup.sh deploy/host/recovery.sh deploy/host/recovery-copy.sh \
-     deploy/host/pull-update.sh deploy/host/revocations-read.sql \
-     deploy/host/revocations-apply.sql /app/deploy/runtime/host/
+COPY deploy/host/apply-release.sh deploy/host/backup.sh deploy/host/recovery.sh \
+     deploy/host/recovery-copy.sh deploy/host/pull-update.sh \
+     deploy/host/revocations-read.sql deploy/host/revocations-apply.sql \
+     /app/deploy/runtime/host/
 # Smoke check input (deploy/publish.sh build): must pass check-config with no network.
 COPY deploy/middleware.example.toml /app/share/middleware.example.toml
 WORKDIR /var/lib/middleware

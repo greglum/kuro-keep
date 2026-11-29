@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -27,7 +31,7 @@ tar = "0.4.46"
 flate2 = "1.1.10"
 mime_guess = "2.0.5"
 percent-encoding = "2.3.2"
-rustix = { version = "1.1.5", features = ["fs"] }
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 kernel = { workspace = true, features = ["test-support"] }
@@ -35,7 +39,7 @@ tower = { workspace = true }
 http-body-util = "0.1.5"
 tempfile = "3.27.0"
 # The disk-full test sets the process file-size limit (`RLIMIT_FSIZE`).
-rustix = { version = "1.1.5", features = ["process"] }
+rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

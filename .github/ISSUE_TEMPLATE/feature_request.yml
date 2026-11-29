@@ -1,0 +1,36 @@
+name: Feature request
+description: Propose a new capability, adapter, protocol, or improvement for KuroGate.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow, safety boundary, or operational need does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: How should it behave across HTTP/MCP routes, authorization, budgets, and docs?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Roadmap or subsystem area
+      options:
+        - OpenAI / Responses / Anthropic gateway
+        - MCP server or upstream MCP federation
+        - Guardrails, budgets, or accounting
+        - SQL, vector search, or RAG ingestion
+        - Console UI or Workbench
+        - Packaging, Helm, or observability (OTel/Prometheus)
+        - Other
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or trade-offs you evaluated.
