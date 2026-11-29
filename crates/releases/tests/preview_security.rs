@@ -441,6 +441,11 @@ async fn non_navigation_token_probe_preserves_token_for_operator() {
     let e = setup(&[(&app, "public")]).await;
     let p = stage_preview(&e, &app, &rel, &[("index.html", b"<html>ok</html>")]).await;
 
+    let absent = send_hdrs(&e, "GET", PREVIEW, &p, HeaderMap::new()).await;
+    assert_denied(&absent, "absent-probe");
+    assert!(absent.headers.get("set-cookie").is_none());
+    assert!(!token_used(&e, &p).await);
+
     assert_denied(
         &get(&e, &p, "cross-site", "no-cors", "image", None).await,
         "probe",
@@ -500,6 +505,14 @@ async fn malformed_partial_duplicate_and_non_ascii_fetch_metadata_rejected() {
                 (dest, "script"),
                 ("service-worker", "script"),
             ]),
+        ),
+        (
+            "comma-dest",
+            hdrs(&[(site, "cross-site"), (mode, "no-cors"), (dest, "script, iframe")]),
+        ),
+        (
+            "unknown-dest",
+            hdrs(&[(site, "cross-site"), (mode, "no-cors"), (dest, "bogus")]),
         ),
     ];
     let mut bad_site = hdrs(&[(mode, "no-cors"), (dest, "image")]);

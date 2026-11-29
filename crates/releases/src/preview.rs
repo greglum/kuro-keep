@@ -154,7 +154,12 @@ fn fetch_hdr<'a>(h: &'a HeaderMap, name: &'static str) -> Result<Option<&'a str>
     if vals.next().is_some() {
         return Err(());
     }
-    first.to_str().ok().filter(|s| s.is_ascii()).map(Some).ok_or(())
+    first
+        .to_str()
+        .ok()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+        .map(Some)
+        .ok_or(())
 }
 
 fn parse_fetch_meta(headers: &HeaderMap) -> Result<FetchMeta<'_>, ()> {
@@ -210,9 +215,25 @@ fn nav_mode(site: &str, dest: &str) -> Option<PreviewMode> {
     }
 }
 
+const SUBRESOURCE_DESTS: &[&str] = &[
+    "audio",
+    "audioworklet",
+    "empty",
+    "font",
+    "image",
+    "json",
+    "manifest",
+    "paintworklet",
+    "script",
+    "style",
+    "track",
+    "video",
+    "xslt",
+];
+
 fn consume_policy(meta: FetchMeta<'_>) -> Option<(PreviewMode, bool, bool)> {
     match meta {
-        FetchMeta::Absent => Some((PreviewMode::TopLevel, false, false)),
+        FetchMeta::Absent => None,
         FetchMeta::Present(site, "navigate", dest) => {
             let m = nav_mode(site, dest)?;
             Some((m, m == PreviewMode::TopLevel, m == PreviewMode::Framed))
@@ -222,17 +243,6 @@ fn consume_policy(meta: FetchMeta<'_>) -> Option<(PreviewMode, bool, bool)> {
 }
 
 fn serve_policy(meta: FetchMeta<'_>) -> Option<PolicyKind> {
-    let bad = [
-        "document",
-        "iframe",
-        "frame",
-        "fencedframe",
-        "object",
-        "embed",
-        "worker",
-        "sharedworker",
-        "serviceworker",
-    ];
     match meta {
         FetchMeta::Absent => Some(PolicyKind::Absent),
         FetchMeta::Present(site, "navigate", dest) => match nav_mode(site, dest)? {
@@ -240,7 +250,7 @@ fn serve_policy(meta: FetchMeta<'_>) -> Option<PolicyKind> {
             PreviewMode::Framed => Some(PolicyKind::FramedNav),
         },
         FetchMeta::Present(site, mode, dest)
-            if matches!(mode, "no-cors" | "cors" | "same-origin") && !bad.contains(&dest) =>
+            if matches!(mode, "no-cors" | "cors" | "same-origin") && SUBRESOURCE_DESTS.contains(&dest) =>
         {
             match site {
                 "same-origin" => Some(PolicyKind::SameOriginSub),
@@ -504,6 +514,7 @@ mod tests {
         h.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
         assert_eq!(parse_fetch_meta(&h), Err(()));
 
+        assert!(consume_policy(FetchMeta::Absent).is_none());
         assert_eq!(
             consume_policy(m("none", "navigate", "document")),
             Some((PreviewMode::TopLevel, true, false))
@@ -516,6 +527,12 @@ mod tests {
         assert_ne!(PreviewMode::TopLevel.hash("t"), PreviewMode::Framed.hash("t"));
         assert!(serve_policy(m("same-site", "no-cors", "script")).is_none());
         assert!(serve_policy(m("cross-site", "cors", "worker")).is_none());
+        assert!(serve_policy(m("cross-site", "no-cors", "bogus")).is_none());
+        let mut comma = HeaderMap::new();
+        comma.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        comma.insert("sec-fetch-mode", HeaderValue::from_static("no-cors"));
+        comma.insert("sec-fetch-dest", HeaderValue::from_static("script, iframe"));
+        assert_eq!(parse_fetch_meta(&comma), Err(()));
         let framed = serve_policy(m("cross-site", "navigate", "iframe")).expect("framed");
         assert_eq!(framed.flags(StatusCode::FOUND, false), (false, true));
         assert_eq!(framed.flags(StatusCode::NOT_FOUND, false), (false, false));
