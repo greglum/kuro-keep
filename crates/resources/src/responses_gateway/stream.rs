@@ -1,16 +1,16 @@
 //! Streaming SSE builder for `POST /v1/responses`, emitting named OpenAI Responses events
 //! with strictly monotonic `sequence_number` and committing persisted rows before `response.completed`.
 
-use std::{collections::VecDeque, convert::Infallible, pin::Pin, time::Duration};
+use std::{collections::VecDeque, convert::Infallible, time::Duration};
 
 use axum::{
     http::HeaderValue,
     response::{
         IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
+        sse::{KeepAlive, Sse},
     },
 };
-use futures::{Stream, StreamExt};
+use futures::StreamExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -18,9 +18,7 @@ use uuid::Uuid;
 
 use super::{
     store,
-    wire::{
-        ResponseMeta, build_function_call_item, build_message_item, completion_status, responses_usage_json,
-    },
+    wire::{ResponseMeta, build_function_call_item, completion_status, responses_usage_json},
 };
 use crate::{
     guardrails::{
@@ -31,6 +29,12 @@ use crate::{
     openai_gateway::stream::attach_routing_headers,
     process_metrics::ProcessMetrics,
 };
+use fold::{
+    StreamFold, StreamToolItem, close_message_item, collect_ordered_outputs, open_message_item, push_failed,
+    push_sse,
+};
+
+mod fold;
 
 pub(super) struct StreamParams {
     pub rx: mpsc::Receiver<StreamMsg>,
@@ -40,161 +44,6 @@ pub(super) struct StreamParams {
     pub output_policies: Vec<PolicySpec>,
     pub response_format: Option<ResponseFormat>,
     pub meta: ResponseMeta,
-}
-
-struct StreamToolItem {
-    output_index: usize,
-    item_id: String,
-    call_id: String,
-    name: String,
-    arguments: String,
-}
-
-struct MessageItem {
-    output_index: usize,
-    item_id: String,
-    text: String,
-}
-
-struct StreamFold {
-    inner: Pin<Box<dyn Stream<Item = GuardedEvent> + Send>>,
-    db: PgPool,
-    meta: Option<ResponseMeta>,
-    in_progress_snapshot: Value,
-    queue: VecDeque<Event>,
-    next_seq: u64,
-    next_output_index: usize,
-    active_msg: Option<MessageItem>,
-    completed_msgs: Vec<MessageItem>,
-    tool_items: Vec<Option<StreamToolItem>>,
-    input_tokens: i64,
-    output_tokens: i64,
-    breakdown: TokenBreakdown,
-    finished: bool,
-}
-
-fn openai_failed_code(code: &str) -> &'static str {
-    match code {
-        "overloaded" | "rate_limit_exceeded" => "rate_limit_exceeded",
-        "content_filter" | "guardrail" => "content_filter",
-        "forbidden" => "invalid_request_error",
-        "not_found" => "previous_response_not_found",
-        "invalid_prompt" => "invalid_prompt",
-        _ => "server_error",
-    }
-}
-
-fn push_sse(queue: &mut VecDeque<Event>, next_seq: &mut u64, event_type: &str, mut body: Value) {
-    let seq = *next_seq;
-    *next_seq = next_seq.saturating_add(1);
-    body["type"] = json!(event_type);
-    body["sequence_number"] = json!(seq);
-    queue.push_back(Event::default().event(event_type).data(body.to_string()));
-}
-
-fn open_message_item(st: &mut StreamFold) {
-    if st.active_msg.is_some() {
-        return;
-    }
-    let output_index = st.next_output_index;
-    st.next_output_index += 1;
-    let item_id = format!("msg_{}", Uuid::now_v7().simple());
-    push_sse(
-        &mut st.queue,
-        &mut st.next_seq,
-        "response.output_item.added",
-        json!({
-            "output_index": output_index,
-            "item": { "id": item_id, "type": "message", "status": "in_progress", "role": "assistant", "content": [] },
-        }),
-    );
-    push_sse(
-        &mut st.queue,
-        &mut st.next_seq,
-        "response.content_part.added",
-        json!({
-            "item_id": item_id,
-            "output_index": output_index,
-            "content_index": 0,
-            "part": { "type": "output_text", "text": "", "annotations": [] },
-        }),
-    );
-    st.active_msg = Some(MessageItem {
-        output_index,
-        item_id,
-        text: String::new(),
-    });
-}
-
-fn close_message_item(st: &mut StreamFold) {
-    let Some(msg) = st.active_msg.take() else {
-        return;
-    };
-    push_sse(
-        &mut st.queue,
-        &mut st.next_seq,
-        "response.output_text.done",
-        json!({ "item_id": msg.item_id, "output_index": msg.output_index, "content_index": 0, "text": msg.text }),
-    );
-    push_sse(
-        &mut st.queue,
-        &mut st.next_seq,
-        "response.content_part.done",
-        json!({
-            "item_id": msg.item_id,
-            "output_index": msg.output_index,
-            "content_index": 0,
-            "part": { "type": "output_text", "text": msg.text, "annotations": [] },
-        }),
-    );
-    push_sse(
-        &mut st.queue,
-        &mut st.next_seq,
-        "response.output_item.done",
-        json!({ "output_index": msg.output_index, "item": build_message_item(&msg.item_id, &msg.text) }),
-    );
-    st.completed_msgs.push(msg);
-}
-
-fn collect_ordered_outputs(st: &StreamFold) -> Vec<Value> {
-    let mut indexed: Vec<(usize, Value)> = Vec::new();
-    for msg in &st.completed_msgs {
-        indexed.push((msg.output_index, build_message_item(&msg.item_id, &msg.text)));
-    }
-    if let Some(msg) = &st.active_msg {
-        indexed.push((msg.output_index, build_message_item(&msg.item_id, &msg.text)));
-    }
-    for tc in st.tool_items.iter().flatten() {
-        indexed.push((
-            tc.output_index,
-            build_function_call_item(&tc.item_id, &tc.call_id, &tc.name, &tc.arguments),
-        ));
-    }
-    indexed.sort_by_key(|(idx, _)| *idx);
-    indexed.into_iter().map(|(_, v)| v).collect()
-}
-
-fn push_failed(st: &mut StreamFold, code: &str, message: &str) {
-    let err_obj = json!({ "code": openai_failed_code(code), "message": message });
-    let partial_outputs = Value::Array(collect_ordered_outputs(st));
-    let resp_json = match st.meta.take() {
-        Some(meta) => meta.to_json("failed", partial_outputs, None, None, Some(err_obj)),
-        None => {
-            let mut snap = st.in_progress_snapshot.clone();
-            snap["status"] = json!("failed");
-            snap["output"] = partial_outputs;
-            snap["usage"] = Value::Null;
-            snap["error"] = err_obj;
-            snap
-        }
-    };
-    push_sse(
-        &mut st.queue,
-        &mut st.next_seq,
-        "response.failed",
-        json!({ "response": resp_json }),
-    );
-    st.finished = true;
 }
 
 pub(super) fn stream_response(p: StreamParams) -> Response {
