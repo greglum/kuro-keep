@@ -205,6 +205,7 @@ fn parse_text_format(raw: Option<Value>) -> ApiResult<(Option<ResponseFormat>, u
     };
     let parsed: ResponsesText =
         serde_json::from_value(val).map_err(|_| bad("Invalid text specification.", "text"))?;
+    // Accept valid values for client compatibility. Providers do not receive this option.
     if let Some(v) = &parsed.verbosity
         && !matches!(v.as_str(), "low" | "medium" | "high")
     {

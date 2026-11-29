@@ -181,6 +181,33 @@ fn flush_assistant(
     Ok(())
 }
 
+fn push_stored_output(
+    items: &[NormalizedItem],
+    messages: &mut Vec<Message>,
+    pairing: &mut ToolPairingValidator,
+) -> ApiResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    // Streaming can interleave text and function calls within one assistant turn.
+    let mut message = Message::text(Role::Assistant, String::new());
+    for item in items {
+        match item {
+            NormalizedItem::Message { role, text } if role == "assistant" => {
+                message.content.push_str(text);
+            }
+            NormalizedItem::FunctionCall(call) => message.tool_calls.push(call.clone()),
+            _ => return Err(ApiError::internal("stored response output had an invalid item")),
+        }
+    }
+    if message.tool_calls.len() > MAX_TOOLS {
+        return Err(bad("Too many function calls in one assistant turn.", "input"));
+    }
+    pairing.on_assistant(&message.tool_calls)?;
+    messages.push(message);
+    Ok(())
+}
+
 fn push_items(
     items: &[NormalizedItem],
     sys_parts: &mut Vec<String>,
@@ -292,15 +319,8 @@ pub(super) fn assemble_turn(
             &mut pairing,
             false,
         )?;
-        let _ = push_items(
-            &turn.output_items,
-            &mut sys_parts,
-            &mut pending,
-            &mut messages,
-            &mut pairing,
-            false,
-        )?;
         flush_assistant(&mut pending, &mut messages, &mut pairing)?;
+        push_stored_output(&turn.output_items, &mut messages, &mut pairing)?;
     }
 
     let raw_input_items = Value::Array(parsed.input_items.iter().map(item_to_json).collect());

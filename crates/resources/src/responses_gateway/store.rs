@@ -94,6 +94,18 @@ pub(super) async fn commit_response(
     let safe_inst = meta.instructions.as_deref().map(redact_for_storage).transpose()?;
     let safe_in = redact_json_with_nested_for_storage(&meta.input_items)?;
     let safe_out = redact_json_with_nested_for_storage(&output_items)?;
+    for (original, safe) in [(&meta.input_items, &safe_in), (&output_items, &safe_out)] {
+        if let (Some(original), Some(safe)) = (original.as_array(), safe.as_array()) {
+            for (item, safe_item) in original.iter().zip(safe) {
+                ensure_immutable_fields(
+                    item,
+                    safe_item,
+                    &["id", "call_id", "name"],
+                    "Stored response item",
+                )?;
+            }
+        }
+    }
     let safe_tools = redact_json_for_storage(&meta.tools)?;
     if let (Some(orig_arr), Some(safe_arr)) = (meta.tools.as_array(), safe_tools.as_array()) {
         for (o, s) in orig_arr.iter().zip(safe_arr.iter()) {

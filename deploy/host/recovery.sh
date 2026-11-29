@@ -40,6 +40,12 @@ read -ra compose <<<"${KUROKEEP_COMPOSE:-${MW_COMPOSE:-docker compose --project-
 die() { echo "recovery: $*" >&2; exit 1; }
 log() { echo "recovery: $*"; }
 mw() { "${compose[@]}" exec -T middleware "$@"; }
+# A new host script can run against an image from before the CLI was renamed.
+container_cli='for cli in kurokeep kurogate middleware; do
+  if command -v "$cli" >/dev/null 2>&1; then exec "$cli" "$@"; fi
+done
+echo "recovery: no supported CLI in the container" >&2
+exit 127'
 # The middleware container for restores: the running server when there is one, else a one-off
 # container (after a failed schema-change promotion the server is down). A one-off beside a
 # running server would fail: the service has a static address on the edge network.
@@ -66,7 +72,7 @@ RESTORE_DIR=/var/lib/middleware/restore
 # lets the backup finish the manifest. Without `done` the backup fails and nothing is verified.
 write_set() {
   local dir=$1 line snapshot="" database="" status=0 pid out in
-  coproc BACKUP { mw kurokeep backup "$dir"; }
+  coproc BACKUP { mw sh -c "$container_cli" sh backup "$dir"; }
   # Own copies of the coprocess pipes (bash drops BACKUP once it exits), and close the originals
   # so that closing $in is the only thing that ends the backup's stdin.
   pid=$BACKUP_PID
@@ -99,7 +105,7 @@ write_set() {
   fi
   exec {out}<&-
   ((status == 0)) || die "backup failed with status $status; the set is incomplete"
-  mw kurokeep verify-backup "$dir"
+  mw sh -c "$container_cli" sh verify-backup "$dir"
 }
 
 # Fetching, restoring and checking the isolated copy.
@@ -271,7 +277,7 @@ fi
 ! box test -e "$RESTORE_DIR" || die "data/restore exists (a previous restore); remove it first (docs/RECOVERY.md)"
 
 box test -d "$SETS/$stamp" || fetch_set "$stamp"
-box kurokeep verify-backup "$SETS/$stamp" >/dev/null || die "set $stamp does not verify"
+box sh -c "$container_cli" sh verify-backup "$SETS/$stamp" >/dev/null || die "set $stamp does not verify"
 log "set $stamp verified"
 
 trap 'cleanup_copy' EXIT

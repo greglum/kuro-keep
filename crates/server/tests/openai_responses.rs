@@ -152,6 +152,23 @@ async fn openai_responses_stateless_streaming_tools_and_opt_in_persistence() {
     );
     assert!(!gv["output"].to_string().contains("alice@example.com"));
     assert!(!gv["metadata"].to_string().contains("bob@example.com"));
+
+    let before = count_resp(&h).await;
+    let err = bad(
+        &h,
+        json!({
+            "model": h.model_id, "tools": tools_payload(), "max_output_tokens": 32,
+            "input": [
+                { "type": "message", "role": "user", "content": "Weather?" },
+                { "type": "function_call", "call_id": "call@example.com", "name": "get_weather", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call@example.com", "output": "54F cloudy" }
+            ]
+        }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(err["error"]["code"], "content_filter");
+    assert_eq!(count_resp(&h).await, before);
 }
 
 #[tokio::test]
@@ -168,6 +185,17 @@ async fn openai_responses_chaining_idor_optout_guardrail_and_failover() {
     let done1 = &evs1.last().expect("done1").1["response"];
     let r1_id = done1["id"].as_str().expect("r1").to_owned();
     let cid = done1["output"][0]["call_id"].as_str().expect("cid").to_owned();
+
+    // A provider can stream an assistant text segment after a function call.
+    sqlx::query("UPDATE responses SET output_items = output_items || $2::jsonb WHERE id = $1")
+        .bind(resp_uuid(&r1_id))
+        .bind(json!([{
+            "type": "message", "role": "assistant",
+            "content": [{ "type": "output_text", "text": "Checking the forecast." }]
+        }]))
+        .execute(&h.db)
+        .await
+        .expect("append streamed text item");
 
     let v2 = ok(&h, json!({ "model": h.model_id, "previous_response_id": r1_id, "input": [{ "type": "function_call_output", "call_id": cid, "output": "54F sunny" }], "tools": tools_payload(), "max_output_tokens": 32 })).await;
     let r2_id = v2["id"].as_str().expect("r2").to_owned();

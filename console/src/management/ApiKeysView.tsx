@@ -36,14 +36,6 @@ function jsonArg(value: unknown): string {
   return JSON.stringify(value).replaceAll("'", "'\\''");
 }
 
-function pickSampleModel(resources: Options['resources']): string {
-  return (
-    resources.find(
-      (r) => r.kind === 'model' && r.enabled && r.capabilities.includes('model.generate'),
-    )?.id ?? '<model-resource-id>'
-  );
-}
-
 const MCP_SCOPES = new Set([
   'model.generate',
   'model.embed',
@@ -52,11 +44,21 @@ const MCP_SCOPES = new Set([
   'vector.search',
 ]);
 
-function buildQuickstartSnippets(origin: string, token: string, model: string, scopes: string[]) {
+function buildQuickstartSnippets(origin: string, token: string, scopes: string[]) {
   const canGenerate = scopes.includes('model.generate');
+  const canDiscover = canGenerate || scopes.includes('model.embed');
   const canMcp = scopes.some((s) => MCP_SCOPES.has(s));
   const out = [];
+  if (canDiscover) {
+    out.push({
+      id: 'models',
+      label: 'List models available to this key',
+      copyLabel: 'Copy list models command',
+      cmd: `curl ${origin}/v1/models \\\n  -H "Authorization: Bearer ${token}"`,
+    });
+  }
   if (canGenerate) {
+    const model = '<model-id>';
     out.push(
       {
         id: 'chat',
@@ -144,9 +146,8 @@ export function ApiKeysView({ options }: { options: Options }) {
   );
 
   const fields = useFieldFeedback(createState);
-  const sampleModel = pickSampleModel(options.resources);
   const snippets = revealed
-    ? buildQuickstartSnippets(location.origin, revealed.token, sampleModel, revealed.scopes)
+    ? buildQuickstartSnippets(location.origin, revealed.token, revealed.scopes)
     : [];
 
   return (
@@ -318,6 +319,12 @@ export function ApiKeysView({ options }: { options: Options }) {
                   {s.label}: <CopyButton text={s.cmd} label={s.copyLabel} />
                 </p>
                 <pre class="code-block">{s.cmd}</pre>
+                {s.id === 'models' && revealed.scopes.includes('model.generate') && (
+                  <p class="small">
+                    Replace <code>{'<model-id>'}</code> below with an ID from this list that has{' '}
+                    <code>model.generate</code>.
+                  </p>
+                )}
               </Fragment>
             ))}
           </div>
