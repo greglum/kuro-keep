@@ -168,6 +168,17 @@ for md in mds:
             continue
         report(md, line_of(m.start()), "link", target, exists(target, base))
 
+index = "llms.txt"
+with open(os.path.join(mw, index), encoding="utf-8") as fh:
+    for ln, line in enumerate(fh, 1):
+        for target in re.findall(r"\]\(([^)\s]+)\)", line):
+            report(index, ln, "link", target, exists(target, mw))
+
+init_script = "deploy/postgres/initdb/10-roles.sh"
+chart_script = "deploy/helm/kurokeep/files/10-roles.sh"
+with open(os.path.join(mw, init_script), "rb") as init, open(os.path.join(mw, chart_script), "rb") as chart:
+    report(chart_script, 1, "parity", init_script, init.read() == chart.read())
+
 if failures:
     print(f"check-docs: {failures} broken reference(s) in {len(mds)} files")
     sys.exit(1)

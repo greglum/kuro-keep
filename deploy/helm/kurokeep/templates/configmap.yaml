@@ -42,6 +42,12 @@ data:
 
     [limits]
     public_egress_budget_bytes = {{ .Values.config.limits.publicEgressBudgetBytes | int64 }}
+    {{- with .Values.config.limits }}
+    request_body_bytes = {{ .requestBodyBytes | int64 }}
+    model_max_input_chars = {{ .modelMaxInputChars | int64 }}
+    model_max_output_tokens = {{ .modelMaxOutputTokens | int64 }}
+    model_max_items = {{ .modelMaxItems | int64 }}
+    {{- end }}
     {{- if not (kindIs "invalid" .Values.config.limits.modelMonthlyCostMicros) }}
     model_monthly_cost_micros = {{ .Values.config.limits.modelMonthlyCostMicros | int64 }}
     {{- end }}

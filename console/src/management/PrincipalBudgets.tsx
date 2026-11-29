@@ -8,7 +8,7 @@ import { count, dollars, manyIssuers, personLabel } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { Principal, PrincipalBudgetRow } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
-import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
 
@@ -55,6 +55,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
     reload,
   );
 
+  const fields = useFieldFeedback(saveState);
   if (apps.length === 0) return null;
 
   const people = principals.status === 'ok' ? principals.data.items : [];
@@ -92,13 +93,14 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
             <div class="form-grid-2">
               <label class="field">
                 <span>App</span>
-                <select value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
+                <select {...fields.props('app_id')} value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
                   {apps.map((id) => (
                     <option key={id} value={id}>
                       {id}
                     </option>
                   ))}
                 </select>
+                {fields.error('app_id')}
               </label>
               <label class="field">
                 <span>Person</span>
@@ -140,7 +142,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
                 Save user allowance
               </SubmitButton>
             </div>
-            <ActionStatus state={saveState} pending="Saving user allowance" success={() => <p>Saved user allowance.</p>} />
+            <ActionStatus state={saveState} inline={['app_id']} pending="Saving user allowance" success={() => <p>Saved user allowance.</p>} />
           </form>
         </div>
         <ActionStatus state={deleteState} pending="Removing user allowance" />

@@ -64,7 +64,13 @@ Probe host header: explicit override or first configured origin host
 {{- if .Values.config.probeHost -}}
 {{- .Values.config.probeHost -}}
 {{- else -}}
-{{- (index .Values.config.origins 0).host -}}
+{{- $host := "" -}}
+{{- range .Values.config.origins -}}
+{{- if eq .kind "management" -}}
+{{- $host = .host -}}
+{{- end -}}
+{{- end -}}
+{{- required "Set a management origin host in config.origins." $host -}}
 {{- end -}}
 {{- end -}}
 

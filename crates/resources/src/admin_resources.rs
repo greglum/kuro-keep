@@ -135,7 +135,16 @@ pub async fn create(
         }
         let cfg = ResourceConfig::parse(&b.kind, b.config.clone())?;
         kernel::id::check_display_name(&b.display_name)?;
-        let mut tx = db.begin().await?;
+        let mut tx = crate::routing::begin_shared_id_creation(db, &b.id).await?;
+        let route_exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM model_routes WHERE id = $1)",
+        )
+        .bind(&b.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if route_exists {
+            return Err(kernel::id::id_taken("A model route", &b.id));
+        }
         check_connection(&state, &mut tx, &cfg).await?;
         let inserted = sqlx::query(
             "INSERT INTO resources (id, kind, display_name, enabled, current_revision) VALUES ($1, $2, $3, $4, 1)

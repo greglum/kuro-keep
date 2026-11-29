@@ -1,10 +1,10 @@
 # Subpath verification stack (deploy/compose.local.yaml profile e2e): the same image and console,
-# served at console_base_path = "/platform/" on port 8081, against the control database and
-# artifacts. Own host names, so its cookies never mix with the :8080 origins.
+# served at console_base_path = "/platform/" on port 8081, against a copy of the control
+# database and artifacts. Its own host names keep its cookies separate from the :8080 origins.
 listen = "0.0.0.0:8081"
 database_url = "env:MIDDLEWARE_DATABASE_URL"
-artifacts_dir = "/var/lib/middleware/artifacts"
-staging_dir = "/var/lib/middleware/staging"
+artifacts_dir = "/var/lib/middleware/subpath/artifacts"
+staging_dir = "/var/lib/middleware/subpath/staging"
 console_dir = "/app/console"
 console_base_path = "/platform/"
 dev_insecure_cookies = true

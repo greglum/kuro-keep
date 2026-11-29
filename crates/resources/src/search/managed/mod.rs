@@ -27,7 +27,7 @@ use call::{PREPARE_MAX, charged, parse, prepare, read, url_with, validate_filter
 use std::time::Duration;
 
 use axum::response::Response;
-use kernel::{ApiError, ApiResult, Code};
+use kernel::{ApiError, ApiResult, Code, authz::authorize};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -36,8 +36,9 @@ use uuid::Uuid;
 use super::{
     Found,
     config::{self, StoreCorpus, Visibility},
+    execute::corpus_scope,
     filter::Checked,
-    store::{Plan, StoreWire},
+    store::{self, Plan, StoreWire},
     view,
 };
 use crate::{
@@ -173,6 +174,7 @@ pub fn max_query_chars(protocol: Protocol) -> Option<usize> {
 pub(super) async fn run(
     state: &State,
     ask: &Ask<'_>,
+    connection: &str,
     r: Ready,
     row: &mut OpenRow,
     telemetry_owned: &mut bool,
@@ -187,7 +189,7 @@ pub(super) async fn run(
             .fix(format!("Send a query of 1-{max} characters.")));
     }
     validate_filter(protocol, &r.plan())?;
-    let mut tx = db.begin().await?;
+    let mut tx = db.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     let reservation = Reserve {
         request_id: ask.ctx.id,
         app: ask.app,
@@ -206,6 +208,19 @@ pub(super) async fn run(
         failover_from: None,
     };
     let reserved = reserve(&mut tx, reservation, &state.kernel).await?;
+    // Reserve can wait for the budget lock. Read fresh grants and configuration after
+    // that wait, and roll back a reservation whose access or validated plan changed.
+    let snapshot = authorize(&mut tx, ask.principal, ask.app, ask.resource, ask.op).await?;
+    let changed =
+        || ApiError::new(Code::Conflict).fix("The search resource or its access changed. Retry the request.");
+    if snapshot.resource_revision != r.revision {
+        return Err(changed());
+    }
+    if corpus_scope(&mut tx, ask, &r.corpus.id).await? != r.restricted
+        || store::resolve(&mut tx, connection, state.kernel.config.dev_fixture_providers).await? != r.wire
+    {
+        return Err(changed());
+    }
     tx.commit().await?;
     if let Reservation::Duplicate { request_id, state: s } = reserved {
         return Ok(Err(paid::duplicate(

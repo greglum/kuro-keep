@@ -3,7 +3,7 @@ import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import type { App, GuardrailAction, GuardrailPolicy, GuardrailStage, PiiKind } from '../lib/types.ts';
 import { SubmitButton } from '../components/Controls.tsx';
-import { ActionStatus } from '../components/State.tsx';
+import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
 import { buildGuardrailBody } from './guardrailBody.ts';
 
 const ALL_PII: Array<{ id: PiiKind; label: string }> = [
@@ -66,6 +66,8 @@ export function GuardrailPolicyForm({ apps, reloadAll }: { apps: App[]; reloadAl
     setPiiKinds((prev) => (checked ? [...new Set([...prev, kind])] : prev.filter((k) => k !== kind)));
   };
 
+  const fields = useFieldFeedback(createState);
+  const regexRule = `/rules/${Number(piiKinds.length > 0) + Number(promptInjection)}`;
   return (
     <details class="disclosure">
       <summary>Create guardrail policy</summary>
@@ -82,20 +84,23 @@ export function GuardrailPolicyForm({ apps, reloadAll }: { apps: App[]; reloadAl
         <div class="form-grid">
           <label class="field">
             <span>Policy ID</span>
-            <input value={id} onInput={(e) => setId(e.currentTarget.value)} placeholder="pii-input-guard" required />
+            <input {...fields.props('id')} value={id} onInput={(e) => setId(e.currentTarget.value)} placeholder="pii-input-guard" required />
+            {fields.error('id')}
           </label>
           <label class="field">
             <span>Display name</span>
             <input
+              {...fields.props('display_name')}
               value={name}
               onInput={(e) => setName(e.currentTarget.value)}
               placeholder="PII input redaction"
               required
             />
+            {fields.error('display_name')}
           </label>
           <label class="field">
             <span>App scope</span>
-            <select value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
+            <select {...fields.props('app_id')} value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
               <option value="">All apps (global)</option>
               {apps.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -103,6 +108,7 @@ export function GuardrailPolicyForm({ apps, reloadAll }: { apps: App[]; reloadAl
                 </option>
               ))}
             </select>
+            {fields.error('app_id')}
           </label>
           <label class="field">
             <span>Stage</span>
@@ -122,11 +128,12 @@ export function GuardrailPolicyForm({ apps, reloadAll }: { apps: App[]; reloadAl
           </label>
           <label class="field">
             <span>Priority (lower runs first)</span>
-            <input value={priority} onInput={(e) => setPriority(e.currentTarget.value)} inputMode="numeric" />
+            <input {...fields.props('priority')} value={priority} onInput={(e) => setPriority(e.currentTarget.value)} inputMode="numeric" />
+            {fields.error('priority')}
           </label>
         </div>
 
-        <fieldset class="field">
+        <fieldset {...fields.props('rules')} class="field">
           <legend>Built-in detectors</legend>
           <div class="check-group">
             {ALL_PII.map((k) => (
@@ -148,28 +155,34 @@ export function GuardrailPolicyForm({ apps, reloadAll }: { apps: App[]; reloadAl
               <span>Prompt injection</span>
             </label>
           </div>
+          {fields.error('rules')}
         </fieldset>
 
         <div class="form-grid">
           <label class="field">
             <span>Custom regex name (optional)</span>
-            <input value={regexName} onInput={(e) => setRegexName(e.currentTarget.value)} placeholder="internal-id" />
+            <input {...fields.props(`${regexRule}/name`)} value={regexName} onInput={(e) => setRegexName(e.currentTarget.value)} placeholder="internal-id" />
+            {fields.error(`${regexRule}/name`)}
           </label>
           <label class="field">
             <span>Custom regex pattern</span>
             <input
+              {...fields.props(`${regexRule}/pattern`)}
               value={regexPattern}
               onInput={(e) => setRegexPattern(e.currentTarget.value)}
               placeholder="INT-\d{6}"
             />
+            {fields.error(`${regexRule}/pattern`)}
           </label>
           <label class="field">
             <span>Redaction replacement</span>
             <input
+              {...fields.props(`${regexRule}/replacement`)}
               value={regexReplacement}
               onInput={(e) => setRegexReplacement(e.currentTarget.value)}
               placeholder="[REDACTED]"
             />
+            {fields.error(`${regexRule}/replacement`)}
           </label>
         </div>
 
@@ -185,33 +198,43 @@ export function GuardrailPolicyForm({ apps, reloadAll }: { apps: App[]; reloadAl
           <div class="form-grid">
             <label class="field">
               <span>Max hits</span>
-              <input value={maxHits} onInput={(e) => setMaxHits(e.currentTarget.value)} inputMode="numeric" />
+              <input {...fields.props('/hit_limit/max_hits')} value={maxHits} onInput={(e) => setMaxHits(e.currentTarget.value)} inputMode="numeric" />
+              {fields.error('/hit_limit/max_hits')}
             </label>
             <label class="field">
               <span>Window (minutes)</span>
               <input
+                {...fields.props('/hit_limit/window_minutes')}
                 value={windowMinutes}
                 onInput={(e) => setWindowMinutes(e.currentTarget.value)}
                 inputMode="numeric"
               />
+              {fields.error('/hit_limit/window_minutes')}
             </label>
             <label class="field">
               <span>Lock duration (minutes)</span>
-              <input value={lockMinutes} onInput={(e) => setLockMinutes(e.currentTarget.value)} inputMode="numeric" />
+              <input {...fields.props('/hit_limit/lock_minutes')} value={lockMinutes} onInput={(e) => setLockMinutes(e.currentTarget.value)} inputMode="numeric" />
+              {fields.error('/hit_limit/lock_minutes')}
             </label>
             <label class="field">
               <span>Lockout message</span>
               <input
+                {...fields.props('/hit_limit/message')}
                 value={lockMessage}
                 onInput={(e) => setLockMessage(e.currentTarget.value)}
                 placeholder="Account temporarily locked by safety policy"
               />
+              {fields.error('/hit_limit/message')}
             </label>
           </div>
         )}
 
         {!built.ok && (id.trim() !== '' || name.trim() !== '') && <p class="small">{built.error}</p>}
-        <ActionStatus state={createState} pending="Creating policy" />
+        <ActionStatus state={createState} inline={[
+            'id', 'display_name', 'app_id', 'priority', 'rules',
+            ...(regexPattern ? [`${regexRule}/name`, `${regexRule}/pattern`, `${regexRule}/replacement`] : []),
+            ...(enableHitLimit ? ['/hit_limit/max_hits', '/hit_limit/window_minutes', '/hit_limit/lock_minutes', '/hit_limit/message'] : []),
+          ]} pending="Creating policy" />
         <div class="form-actions">
           <SubmitButton busy={createState.status === 'pending'} disabled={!built.ok}>
             Create policy

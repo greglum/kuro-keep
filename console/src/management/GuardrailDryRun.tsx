@@ -4,7 +4,7 @@ import { useAction } from '../lib/hooks.ts';
 import type { App, GuardrailEvalResult } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { SubmitButton } from '../components/Controls.tsx';
-import { ActionStatus } from '../components/State.tsx';
+import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
 
 export function GuardrailDryRun({ apps }: { apps: App[] }) {
   const [evalApp, setEvalApp] = useState('');
@@ -24,6 +24,7 @@ export function GuardrailDryRun({ apps }: { apps: App[] }) {
     () => {},
   );
 
+  const fields = useFieldFeedback(evalState);
   return (
     <Section title="Test guardrails (dry run)">
       <form
@@ -36,7 +37,7 @@ export function GuardrailDryRun({ apps }: { apps: App[] }) {
         <div class="form-grid">
           <label class="field">
             <span>App context</span>
-            <select value={evalApp} onChange={(e) => setEvalApp(e.currentTarget.value)}>
+            <select {...fields.props('app_id')} value={evalApp} onChange={(e) => setEvalApp(e.currentTarget.value)}>
               <option value="">Global only</option>
               {apps.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -44,6 +45,7 @@ export function GuardrailDryRun({ apps }: { apps: App[] }) {
                 </option>
               ))}
             </select>
+            {fields.error('app_id')}
           </label>
           <label class="field">
             <span>Stage</span>
@@ -56,13 +58,15 @@ export function GuardrailDryRun({ apps }: { apps: App[] }) {
         <label class="field">
           <span>Sample text</span>
           <textarea
+            {...fields.props('text')}
             rows={3}
             value={evalText}
             onInput={(e) => setEvalText(e.currentTarget.value)}
             placeholder="Paste text containing sample SSNs, emails, keys, or injection phrases"
           />
+          {fields.error('text')}
         </label>
-        <ActionStatus state={evalState} pending="Evaluating" />
+        <ActionStatus state={evalState} inline={['app_id', 'text']} pending="Evaluating" />
         <div class="form-actions">
           <SubmitButton busy={evalState.status === 'pending'} disabled={!evalText}>
             Run dry-run check

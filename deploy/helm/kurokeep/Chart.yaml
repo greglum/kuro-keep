@@ -2,8 +2,8 @@ apiVersion: v2
 name: kurokeep
 description: Safe Rust AI, data, and application gateway with integrated operator console
 type: application
-version: 0.4.0
-appVersion: "0.4.0"
+version: 0.5.0
+appVersion: "0.5.0"
 home: https://github.com/greglum/kurokeep
 sources:
   - https://github.com/greglum/kurokeep

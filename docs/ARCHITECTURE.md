@@ -44,6 +44,11 @@ and databases (`mw_control`, `mw_resources`, `mw_sql_reader`, `mw_vector_reader`
 `/_mw/*` and `x-mw-*` platform namespace are intentionally preserved so existing deployments can
 upgrade in place without breaking volumes, databases, or app bindings.
 
+Run one `serve` process per control database. It takes a PostgreSQL session lock before migrations
+and startup recovery, keeps it through shutdown, and exits if it cannot confirm ownership. Use a
+direct database connection or a session-mode pooler for the control database. Lock loss is detected
+by polling, so operators should wait for shutdown before starting a replacement.
+
 ## Identity and sessions
 
 - One OIDC issuer. Authorization code flow with PKCE (S256), `state` and `nonce`, run by the
@@ -103,10 +108,11 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 - `GET /healthz` and `GET /readyz`: [HTTP-ROUTES.md](HTTP-ROUTES.md).
 - Shutdown: stop accepting, wait `shutdown_grace_secs` for in-flight requests, flush the egress
   counters (also bounded by `shutdown_grace_secs`), wait up to `shutdown_grace_secs` plus 5 seconds
-  for paid owners to drain, then mark still-open paid operations `unresolved` before exit. The
-  worst case is 3 × `shutdown_grace_secs` + 5 (65 seconds at the default 20), so Compose and
-  Kubernetes allow 70 seconds before they kill the process. A kill before the last step is still
-  safe: startup marks operations left `reserved` or `dispatched` `unresolved` with reason
+  for paid owners to drain, then mark still-open paid operations `unresolved` and flush telemetry
+  for up to five seconds. The configured waits total up to 70 seconds at the default grace of 20,
+  plus the ledger write. Compose and Kubernetes allow 80 seconds. Increase that limit when
+  increasing `shutdown_grace_secs`. If the process is killed first, startup marks operations left
+  `reserved` or `dispatched` `unresolved` with reason
   `process_restart`, and closes request rows left `started` as `process_restart`.
 - Control database: a pool of 16 connections, a 5-second acquire wait, and a 120-second session
   `statement_timeout` on every connection (`kernel::Kernel::connect`).

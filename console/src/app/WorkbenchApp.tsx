@@ -2,7 +2,7 @@
  * App mode: the governed Workbench. Shows only the tools this person can use through this app,
  * as the server reports them. Every run is still authorized on the server.
  */
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, rememberSession, request, runtime, setCsrfToken, signOut, takeEndedSession } from '../lib/api.ts';
 import { href } from '../lib/router.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
@@ -62,10 +62,32 @@ export function WorkbenchApp() {
   });
   const [chosen, setChosen] = useState<string>(savedTab);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const eraseArea = useRef<HTMLDivElement>(null);
+  const eraseResult = useRef<HTMLParagraphElement>(null);
+  const [returnEraseFocus, setReturnEraseFocus] = useState(false);
   const [eraseState, eraseThreads] = useAction(
     () => request<{ deleted: number }>('/threads', { method: 'DELETE' }),
-    reload,
+    () => {
+      setReturnEraseFocus(eraseArea.current?.contains(document.activeElement) ?? false);
+      reload();
+    },
   );
+  const loadedApp = info.status === 'ok' ? info.data : null;
+  const appName = loadedApp?.app.display_name;
+  const storeThreads = Boolean(loadedApp?.app.store_threads);
+  const storedThreadCount = loadedApp?.stored_thread_count ?? 0;
+  const tabs = loadedApp ? TABS.filter((t) => t.has(loadedApp.resources, storeThreads)) : [];
+  const noAccess = tabs.length === 0 && !!loadedApp?.principal && storedThreadCount === 0;
+  useEffect(() => {
+    if (appName && !noAccess) document.title = `${appName} · Kurokeep`;
+  }, [appName, noAccess]);
+  useLayoutEffect(() => {
+    if (eraseState.status !== 'ok') return;
+    if (returnEraseFocus || document.activeElement === document.body) {
+      eraseResult.current?.focus({ preventScroll: true });
+    }
+    if (returnEraseFocus) setReturnEraseFocus(false);
+  }, [eraseState.status, noAccess, returnEraseFocus]);
 
   if (info.status === 'loading') return <Checking product={'Workbench'} />;
   if (info.status === 'error') {
@@ -84,13 +106,21 @@ export function WorkbenchApp() {
   const app = info.data;
   const { managementOrigin, managementBasePath } = runtime();
   const management = managementOrigin ? `${managementOrigin}${managementBasePath}` : '';
-  const storeThreads = Boolean(app.app.store_threads);
-  const storedThreadCount = app.stored_thread_count ?? 0;
-  const tabs = TABS.filter((t) => t.has(app.resources, storeThreads));
+  const eraseStatus = (
+    <ActionStatus
+      state={eraseState}
+      pending="Deleting stored threads"
+      success={(r) => (
+        <p ref={eraseResult} tabIndex={-1}>
+          Deleted {r.deleted} stored {r.deleted === 1 ? 'thread' : 'threads'}.
+        </p>
+      )}
+    />
+  );
   const hasThreadsTab = tabs.some((t) => t.id === 'threads');
   const storedThreadsNotice =
     !hasThreadsTab && storedThreadCount > 0 ? (
-      <div class="notice notice-row" role="region" aria-label="Stored conversation threads">
+      <div ref={eraseArea} class="notice notice-row" role="region" aria-label="Stored conversation threads">
         <p>
           You have {storedThreadCount} stored conversation {storedThreadCount === 1 ? 'thread' : 'threads'} in{' '}
           {app.app.display_name}
@@ -108,7 +138,7 @@ export function WorkbenchApp() {
         </InlineConfirm>
       </div>
     ) : null;
-  if (tabs.length === 0 && app.principal && storedThreadCount === 0)
+  if (noAccess && app.principal)
     return (
       <NoAccess
         product={app.app.display_name}
@@ -116,6 +146,7 @@ export function WorkbenchApp() {
         who={app.principal}
         explain="You can open this app, but no data or models are granted to you through it yet."
         onRecheck={reload}
+        notice={eraseState.status === 'ok' ? eraseStatus : undefined}
         {...(management ? { requestLink: `${management}${href('access', 'grant', app.principal.id)}` } : {})}
       />
     );
@@ -151,7 +182,11 @@ export function WorkbenchApp() {
           </span>
         )}
         <div class="who">
-          {app.principal && <span class="who-name">{app.principal.display_name || 'Signed in'}</span>}
+          {app.principal && (
+            <span class="who-name" title={app.principal.display_name || 'Signed in'}>
+              {app.principal.display_name || 'Signed in'}
+            </span>
+          )}
           {management && (
             <a class="button button-quiet button-small" href={management}>
               Operator console
@@ -166,17 +201,13 @@ export function WorkbenchApp() {
       </header>
       <main id="main" class="sheet" tabIndex={-1}>
         <header class="page-head">
-          <h1>Workbench</h1>
+          <h1 tabIndex={-1}>Workbench</h1>
           <p class="page-intro">
             Every run is checked against your grants and the app’s allowance. Results show their request ID.
           </p>
         </header>
         {storedThreadsNotice}
-        <ActionStatus
-          state={eraseState}
-          pending="Deleting stored threads"
-          success={(r) => <p>Deleted {r.deleted} stored {r.deleted === 1 ? 'thread' : 'threads'}.</p>}
-        />
+        {eraseStatus}
         {tabs.length === 0 && (
           <p class="state">No data or model operations are currently granted to you through this app.</p>
         )}

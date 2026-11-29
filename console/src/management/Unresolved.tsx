@@ -13,7 +13,7 @@ const REASONS: Record<string, string> = { client_disconnect: 'the client disconn
 const reasonText = (r: string) => REASONS[r] ?? r.replace(/_/g, ' ');
 import { Section } from '../components/Page.tsx';
 import { CopyButton, SubmitButton } from '../components/Controls.tsx';
-import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Announce, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { reconcileBody, type Outcome } from './accountingBody.ts';
 
 export function UnresolvedPanel() {
@@ -116,6 +116,7 @@ function ReconcileForm({ op, onDone }: { op: PaidOperation; onDone: (outcome: Ou
       request<unknown>(`/admin/operations/${encodeURIComponent(op.request_id)}/reconcile`, { method: 'POST', body }),
     () => onDone(outcome),
   );
+  const fields = useFieldFeedback(state);
   return (
     <form
       id={`rec-${op.request_id}`}
@@ -162,14 +163,15 @@ function ReconcileForm({ op, onDone }: { op: PaidOperation; onDone: (outcome: Ou
           <label class="field">
             <span>Charged, US dollars</span>
             <input
+              {...fields.props('cost_micros', `cost-${op.request_id}`)}
               name="cost"
               type="number"
               min={0}
               step={0.000001}
               inputMode="decimal"
-              aria-describedby={`cost-${op.request_id}`}
             />
             <small id={`cost-${op.request_id}`}>Blank to price the tokens at the resource’s rates.</small>
+            {fields.error('cost_micros')}
           </label>
         </div>
       )}
@@ -178,7 +180,7 @@ function ReconcileForm({ op, onDone }: { op: PaidOperation; onDone: (outcome: Ou
         <textarea name="reason" rows={2} required minLength={10} maxLength={500} />
         <small>What you checked, such as the provider’s usage page and its request ID. It goes in the audit log.</small>
       </label>
-      <ActionStatus state={state} pending="Reconciling" />
+      <ActionStatus state={state} inline={outcome === 'settled' ? ['cost_micros'] : []} pending="Reconciling" />
       <div class="form-actions">
         <SubmitButton busy={state.status === 'pending'}>
           {outcome === 'settled' ? 'Settle charge' : 'Release with no charge'}

@@ -6,7 +6,7 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { PromptRenderResult, PromptSummary } from '../lib/types.ts';
-import { ActionStatus } from '../components/State.tsx';
+import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
 
 function initialVars(prompt: PromptSummary): Record<string, string> {
   const out: Record<string, string> = {};
@@ -41,6 +41,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
     },
   );
 
+  const fields = useFieldFeedback(renderState);
   if (loaded.status !== 'ok' || items.length === 0 || !active) return null;
 
   const choose = (nextId: string) => {
@@ -81,6 +82,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
                     ) : null}
                   </span>
                   <input
+                    {...fields.props(`/variables/${v.name}`)}
                     type="text"
                     value={cur}
                     placeholder={v.default ?? ''}
@@ -88,6 +90,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
                     onInput={(e) => setVars((prev) => ({ ...prev, [v.name]: e.currentTarget.value }))}
                   />
                   {v.description && <small>{v.description}</small>}
+                  {fields.error(`/variables/${v.name}`)}
                 </label>
               );
             })}
@@ -105,7 +108,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
             {renderState.status === 'pending' ? 'Rendering…' : 'Apply prompt'}
           </button>
         </div>
-        <ActionStatus state={renderState} pending="Rendering template" success={() => <p>Applied {active.id}.</p>} />
+        <ActionStatus state={renderState} inline={active.variables.map((v) => `/variables/${v.name}`)} pending="Rendering template" success={() => <p>Applied {active.id}.</p>} />
       </div>
     </details>
   );

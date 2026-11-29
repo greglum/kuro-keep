@@ -33,7 +33,8 @@ def browser(task: dict) -> dict | list:
         text=True,
         timeout=900,
     )
-    expect(p.returncode == 0, f"browser task {task['task']} exited {p.returncode}: {p.stderr.strip()[-600:]}")
+    stderr = re.sub(r"(/_preview/)[0-9a-f]{64}", r"\1<token>", p.stderr, flags=re.IGNORECASE)
+    expect(p.returncode == 0, f"browser task {task['task']} exited {p.returncode}: {stderr.strip()[-600:]}")
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
@@ -159,7 +160,7 @@ def ac14_render(st: State) -> dict[str, Any]:
         out[where] = {
             "byStatus": net["byStatus"],
             "failed": len(net["failed"]),
-            "failed_examples": [f"{f['error']} {f['url'].split('8080', 1)[1]}" for f in net["failed"][:5]],
+            "failed_examples": [f"{f['error']} {f['url'].removeprefix(PREVIEW)}" for f in net["failed"][:5]],
             "imagesLoaded": f"{doc['imagesLoaded']}/{doc['images']}",
         }
         if net["failed"]:

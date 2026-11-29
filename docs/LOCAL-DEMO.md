@@ -35,11 +35,19 @@ bootstrap operator), `user-1`, and `user-2`.
 ## End-to-end proof
 
 ```
-CHROME_PATH=<chrome-headless-shell> PLAYWRIGHT_CORE=<playwright-core dir> AXE_CORE=<axe-core dir> scripts/e2e-local.sh --fresh
+CHROME_PATH=<chrome-headless-shell> PLAYWRIGHT_CORE=<playwright-core dir> AXE_CORE=<axe-core dir> \
+  scripts/e2e-local.sh --fresh --build --project kurokeep-e2e-example
 ```
 
+Choose a new Compose project name for each fresh run. The runner refuses a name with existing
+containers, volumes, or networks. It leaves the new stack available for inspection. To run
+alongside another stack, pass `--compose-override FILE` with alternate published ports and set
+`E2E_APP_PORT`, `E2E_SUBPATH_PORT`, `E2E_RESTORE_PORT`, `E2E_OIDC_PORT`, and `E2E_MODEL_PORT`
+to match. Update the fixture issuer and public URLs in the overridden configs and redirect list.
+
 By default `scripts/e2e-local.sh` generates synthetic demo release archives with `kurokeep pack`
-using the local `kurokeep-local:dev` image. Optionally place a custom `demo-site.tar.gz` and
-`policy.json` in `.local/e2e/` to test a custom frontend bundle. The script records PASS, FAIL, or
-SKIPPED per check in `.local/e2e/` (with no cookies, tokens, keys, or preview URLs) and exits
-non-zero unless every check passes.
+using the running fixture server image. With a named project, the script writes evidence to
+that project's subdirectory under `.local/e2e/`. Optionally place a custom `demo-site.tar.gz`
+and `policy.json` there to test a custom frontend bundle. Evidence records PASS, FAIL, or
+SKIPPED per check (with no cookies, tokens, keys, or preview URLs). The script exits non-zero
+unless every check passes.

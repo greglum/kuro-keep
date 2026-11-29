@@ -14,7 +14,7 @@ import { manyIssuers, personLabel } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { App, Corpus, Operation, Principal, Resource } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
-import { ActionStatus, ErrorNotice } from '../components/State.tsx';
+import { ActionStatus, ErrorNotice, useFieldFeedback } from '../components/State.tsx';
 import { GOALS, USE, operationsOf, planGrants, type Goal, type Step } from './grantPlan.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 
@@ -79,6 +79,7 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
     return { data: list.length, requestId };
   }, onDone);
 
+  const fields = useFieldFeedback(state);
   return (
     <Section title="Grant access" id="grant-form">
       <form
@@ -200,7 +201,7 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
                   <option>No corpora loaded</option>
                 </select>
               ) : (
-                <select name="corpus" value={chosenCorpus?.id ?? ''} onChange={(e) => setCorpus(e.currentTarget.value)} required>
+                <select {...fields.props('corpus')} name="corpus" value={chosenCorpus?.id ?? ''} onChange={(e) => setCorpus(e.currentTarget.value)} required>
                   <option value="">Choose a corpus</option>
                   {corpusList.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -209,6 +210,7 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
                   ))}
                 </select>
               )}
+              {corporaFresh && corpusList.length > 0 && fields.error('corpus')}
             </label>
           )}
         </div>
@@ -238,7 +240,7 @@ export function GrantForm({ options, preset, onDone }: { options: Options; prese
           </SubmitButton>
         </div>
         <ActionStatus
-          state={state}
+          state={state} inline={needsCorpus && corporaFresh && corpusList.length > 0 ? ['corpus'] : []}
           pending="Granting"
           success={(n) => (
             <p>

@@ -19,13 +19,16 @@ Cursor-paged lists (`apps`, `apps/{app}/releases`, `resources`, `connections`, `
 `corpus-grants`, `principals`, `grants`, `requests`, `operations`, `audit`) take `limit`
 (default 50, clamped to 1-200) and an opaque `cursor`, and answer `{items, next_cursor}` where
 `next_cursor` is null once a page comes back short (a full last page still carries a cursor, and
-the page after it is empty). Bounded unpaged lists return `{items}` without `next_cursor`:
-`api-keys`, `groups`, `routes`, `prompts`, `guardrails`, `guardrails/hits`, and `guardrails/locks`
-take `limit` (default 50, clamped to 1-200); `groups/{id}/members` returns up to 500 rows;
+the page after it is empty). Group lists also return `{items, next_cursor}`, with a limit of 50
+by default and up to 200. Group member lists use the same shape and allow up to 500 rows per page
+(default 500). Both group lists return a cursor only if another page exists. Bounded unpaged lists
+such as `api-keys`, `routes`, `prompts`, `guardrails`, `guardrails/hits`, and `guardrails/locks`
+return `{items}` and take `limit` (default 50, clamped to 1-200);
 `budgets/{app}/principals` returns up to 200 rows; and `usage` returns one row per app (up to 200
 apps). Also unpaged: `GET /admin/resources/{id}/schema` (bounded, see [SQL.md](SQL.md)) and
 `GET /admin/resources/{id}/corpora` (every corpus). `GET /admin/grants` requires `type`; there is
-no list of every grant type at once.
+no list of every grant type at once. Resource IDs and model route IDs share a namespace.
+Creating either kind with an ID already in use returns `409` with `field: "/id"`.
 
 Errors share one body: `{"error": {code, message, request_id, field?, fix?}}`, except the HTTP
 layer's bare `408` (past `request_timeout_secs`) and `413` (a `Content-Length` over the body
@@ -65,7 +68,7 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `GET /admin/resources/{id}/documents?corpus=`; `POST /admin/resources/{id}/documents`; `DELETE /admin/resources/{id}/documents/{corpus}/{document_id}` | operator | Runtime document ingestion and management on writable `pgvector` resources: chunking, embedding billing, idempotent outbox persistence, and destination-bound deletion tombstones ([SEARCH.md](SEARCH.md)) |
 | `GET /admin/corpus-grants?resource=`; `POST, DELETE` `{type, resource, corpus, app?, principal?, group?, document?}` | operator | `type` `app` needs `app`; `user` needs `principal`; `group` needs `group`; `document` needs `principal` and `document`. Paged in (resource, corpus, type, grantee, document) order (`{items, next_cursor}`); list items carry the same fields plus `granted_at`. `POST` answers `201` when created or `200` when already present (`changed: 0`); `DELETE` answers `200`; both return `{type, app, principal, group, document, changed}` |
 | `GET /admin/principals`; `PATCH /admin/principals/{id}` `{is_operator}` | operator | Items `{id, issuer, subject, display_name, is_operator, last_login_at}`; the last operator cannot be removed |
-| `GET, POST /admin/groups`; `PATCH, DELETE /admin/groups/{id}`; `GET, POST /admin/groups/{id}/members`; `DELETE /admin/groups/{id}/members/{principal_id}` | operator | Named groups (`{items}`, up to `limit`, default 50, max 200) and manual memberships (`{items}`, up to 500; `source = 'manual'`; optional OIDC claim sync adds/removes `source = 'oidc'` rows matching pre-created groups only) |
+| `GET, POST /admin/groups`; `PATCH, DELETE /admin/groups/{id}`; `GET, POST /admin/groups/{id}/members`; `DELETE /admin/groups/{id}/members/{principal_id}` | operator | Named groups and memberships (both cursor-paged; `source = 'manual'`; optional OIDC claim sync adds/removes `source = 'oidc'` rows matching pre-created groups only) |
 | `GET, POST /admin/api-keys`; `POST /admin/api-keys/{id}/revoke` | operator | Virtual API keys (`kkp_...`, legacy `kgk_...` accepted) bound to a principal and app (`model.generate`, `model.embed`, `sql.query`, `search.query`, `vector.search`, optional `rpm_limit`, `tpm_limit`, `monthly_budget_micros`, `expires_in_days`); list returns `{items}` (up to `limit`, default 50, max 200); create returns plaintext `token` once |
 | `GET, POST /admin/guardrails`; `PATCH, DELETE /admin/guardrails/{id}` | operator | Input/output guardrail policies (`{items}`, up to `limit`, default 50, max 200; `pii`, `prompt_injection`, `regex` rules with `block`/`redact`/`audit` and optional `hit_limit` lockouts) |
 | `POST /admin/guardrails/evaluate` `{app_id?, stage, text}` | operator | Dry-run evaluation against enabled policies without writing hits or locks |

@@ -22,6 +22,7 @@ from stack import (
     Resp,
     Session,
     State,
+    compose,
     expect,
     request,
     sign_in,
@@ -88,6 +89,8 @@ def _pack(dist: Path, app: str, release: str, spec: dict) -> Path:
     out = WORK / f"{app}-{release}.tar.gz"
     out.unlink(missing_ok=True)
     rel = lambda p: f"/w/{p.relative_to(WORK)}"  # noqa: E731
+    images = json.loads(compose("images", "--format", "json", "middleware"))
+    expect(len(images) == 1 and images[0].get("ID"), "expected one running fixture server image")
     p = subprocess.run(  # noqa: S603 - fixed local tools and paths
         [
             DOCKER,
@@ -97,7 +100,7 @@ def _pack(dist: Path, app: str, release: str, spec: dict) -> Path:
             f"{os.getuid()}:{os.getgid()}",
             "-v",
             f"{WORK}:/w",
-            "kurokeep-local:dev",
+            images[0]["ID"],
             "pack",
             rel(dist),
             app,

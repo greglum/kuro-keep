@@ -2,27 +2,33 @@
 # Local end-to-end verification suite for Kurokeep against the Compose stack
 # (deploy/compose.local.yaml): fixture OIDC issuer, deterministic model provider, no spend.
 #
-#   scripts/e2e-local.sh [--fresh] [--build] [--stack-dir DIR] [--only a,b,...] [--out FILE]
+#   scripts/e2e-local.sh [--fresh --project NAME] [--build] [--stack-dir DIR]
+#                        [--compose-override FILE] [--only a,b,...] [--out FILE]
 #
-#   --fresh      docker compose down -v, then up -d (seeded) before the checks
+#   --fresh      start a new seeded stack. Refuses any existing resources for --project.
+#   --project    explicit Compose project name (required with --fresh)
+#   --compose-override  second Compose file, for example to publish alternate fixture ports
 #   --build      with --fresh: rebuild the images first
 #   --stack-dir  directory holding deploy/compose.local.yaml (default: this repository root).
 #                Colima shares only $HOME with containers, so it must live under $HOME.
 #   --only       run a subset (iteration only; full verification runs from --fresh)
 #   --out        evidence file (default: .local/e2e/e2e-local-<UTC date>.json)
 #
-# Optional inputs in .local/e2e/: demo-site.tar.gz and policy.json (otherwise synthesized via
-# `kurokeep pack`). Browser checks need Node (console/.nvmrc), chrome-headless-shell ($CHROME_PATH),
-# playwright-core ($PLAYWRIGHT_CORE), and axe-core ($AXE_CORE). Screenshots go to .local/e2e-shots/.
+# Optional inputs in .local/e2e/ (inside the project subdirectory if named): demo-site.tar.gz
+# and policy.json (otherwise synthesized via `kurokeep pack`). Browser checks need Node
+# (console/.nvmrc), chrome-headless-shell ($CHROME_PATH), playwright-core ($PLAYWRIGHT_CORE),
+# and axe-core ($AXE_CORE). Screenshots go to .local/e2e-shots/ (same project subdirectory).
 # Exit status: 0 only if every check is PASS.
 set -euo pipefail
 
 mw=$(cd "$(dirname "$0")/.." && pwd)
-stack=$mw fresh=0 build=0 only="" out=""
+stack=$mw fresh=0 build=0 only="" out="" project="" override=""
 while (($#)); do
   case $1 in
     --fresh) fresh=1 ;;
     --build) build=1 ;;
+    --project) project=${2:?}; shift ;;
+    --compose-override) override=$(cd "$(dirname "${2:?}")" && pwd)/$(basename "$2"); shift ;;
     --stack-dir) stack=$(cd "${2:?}" && pwd); shift ;;
     --only) only=${2:?}; shift ;;
     --out) out=${2:?}; shift ;;
@@ -30,6 +36,19 @@ while (($#)); do
   esac
   shift
 done
+
+if ((fresh)) && [[ -z $project ]]; then
+  echo "e2e: --fresh requires --project with a new Compose project name" >&2
+  exit 2
+fi
+if [[ -n $project && ! $project =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+  echo "e2e: invalid Compose project name: $project" >&2
+  exit 2
+fi
+if [[ -n $override && ! -f $override ]]; then
+  echo "e2e: Compose override file not found: $override" >&2
+  exit 2
+fi
 
 : "${PLAYWRIGHT_CORE:?set PLAYWRIGHT_CORE to a playwright-core package directory (see the header)}"
 : "${AXE_CORE:?set AXE_CORE to an axe-core package directory (see the header)}"
@@ -50,32 +69,34 @@ command -v node >/dev/null 2>&1 || { echo "e2e tool: node not found" >&2; exit 2
 command -v python3 >/dev/null 2>&1 || { echo "e2e tool: python3 not found" >&2; exit 2; }
 echo "e2e tools: node $(node --version), python3 $(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
 
-work=$mw/.local/e2e
-mkdir -p "$work" "$mw/.local/e2e-shots"
+work=$mw/.local/e2e${project:+/$project}
+shots=$mw/.local/e2e-shots${project:+/$project}
+mkdir -p "$work" "$shots"
 if [[ -z $out ]]; then
   out=$work/e2e-local-$(date -u +%F).json
 fi
 
 compose=(docker compose -f "$stack/deploy/compose.local.yaml")
+[[ -n $override ]] && compose+=(-f "$override")
+[[ -n $project ]] && compose+=(-p "$project")
 if ((fresh)); then
-  "${compose[@]}" --profile e2e down -v --remove-orphans
-  ((build)) && "${compose[@]}" build
+  label="label=com.docker.compose.project=$project"
+  containers=$(docker container ls -aq --filter "$label")
+  volumes=$(docker volume ls -q --filter "$label")
+  networks=$(docker network ls -q --filter "$label")
+  if [[ -n $containers || -n $volumes || -n $networks ]]; then
+    echo "e2e: Compose project $project already has resources. Choose a new name." >&2
+    exit 2
+  fi
+  if ((build)); then
+    "${compose[@]}" build
+  fi
   "${compose[@]}" up -d
 fi
 
-# Wait for the server, then for the one-shot seed to finish successfully.
-for _ in $(seq 1 90); do
-  curl -fsS -o /dev/null http://console.localhost:8080/readyz 2>/dev/null && break
-  sleep 1
-done
-for _ in $(seq 1 120); do
-  state=$("${compose[@]}" ps -a seed --format '{{.State}} {{.ExitCode}}' 2>/dev/null || true)
-  [[ $state == "exited 0" ]] && break
-  [[ $state == exited* ]] && { echo "seed failed: $state" >&2; "${compose[@]}" logs seed | tail -20 >&2; exit 1; }
-  sleep 1
-done
-
-export E2E_STACK_DIR=$stack E2E_WORK=$work E2E_SHOTS=$mw/.local/e2e-shots
+export E2E_PROJECT=$project E2E_COMPOSE_OVERRIDE=$override
+export E2E_FRESH=$fresh
+export E2E_STACK_DIR=$stack E2E_WORK=$work E2E_SHOTS=$shots
 args=(--out "$out")
 [[ -n $only ]] && args+=(--only "$only")
 exec python3 "$mw/scripts/e2e/run.py" "${args[@]}"

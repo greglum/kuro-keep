@@ -199,6 +199,7 @@ function UploadRelease({
   const ctrlRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const start = async (file: File) => {
+    if (ctrlRef.current) return;
     ctrlRef.current = new AbortController();
     const signal = ctrlRef.current.signal;
     setUp({ status: 'uploading', progress: 0, name: file.name });
@@ -219,6 +220,7 @@ function UploadRelease({
       if (err instanceof DOMException && err.name === 'AbortError') setUp({ status: 'idle' });
       else setUp({ status: 'error', error: err instanceof ApiError ? err : new ApiError(0, '', 'Upload failed.', '') });
     } finally {
+      ctrlRef.current = null;
       if (inputRef.current) inputRef.current.value = '';
     }
   };
@@ -241,13 +243,21 @@ function UploadRelease({
         <input
           ref={inputRef}
           class="dropzone-input"
-          onDragEnter={() => setOver(true)}
+          onDragEnter={() => {
+            if (!ctrlRef.current) setOver(true);
+          }}
           onDragLeave={() => setOver(false)}
-          onDrop={() => setOver(false)}
+          onDrop={(e) => {
+            if (ctrlRef.current) e.preventDefault();
+            setOver(false);
+          }}
           type="file"
           name="archive"
           accept=".tar,.tar.gz,.tgz,application/x-tar,application/gzip"
-          disabled={busy}
+          aria-disabled={busy || undefined}
+          onClick={(e) => {
+            if (ctrlRef.current) e.preventDefault();
+          }}
           onChange={(e) => pick(e.currentTarget.files)}
         />
         <span class="dropzone-title">{busy ? `Uploading ${up.name}` : 'Upload a release'}</span>

@@ -14,7 +14,7 @@ import { positiveInt, readParams, runSearch, runSql } from './calls.ts';
 import { formatCell, sqlChoices, SqlChoiceFields, SqlTable, type SqlChoice } from './SqlPanel.tsx';
 import { corpusChoices, CorpusSelect, Matches, type CorpusChoice } from './SearchPanel.tsx';
 import { MaxTokens, ModelSelect, modelChoices } from './GeneratePanel.tsx';
-import { StreamView } from './StreamView.tsx';
+import { StopButton, StreamView } from './StreamView.tsx';
 import { useStream } from './useStream.ts';
 
 type Step<T> =
@@ -209,11 +209,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
         )}
         <div class="form-actions">
           <SubmitButton busy={running}>{running ? 'Answering…' : 'Answer'}</SubmitButton>
-          {running && (
-            <button class="button" type="button" onClick={stop}>
-              Stop
-            </button>
-          )}
+          {running && <StopButton onStop={stop} />}
         </div>
       </form>
       {(sqlStep.status !== 'idle' || searchStep.status !== 'idle') && (
@@ -230,13 +226,14 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
         </ol>
       )}
       {stream.s.phase !== 'idle' && (
-        <section class="step" aria-labelledby="answer-step">
-          <h3 id="answer-step">Answer</h3>
+        <section class="step">
+          <h3>Answer</h3>
           <StreamView
             s={stream.s}
             label="Answer"
             sources={searchStep.status === 'ok' ? searchStep.data.matches.length : 0}
             sourcePrefix="answer-src"
+            announceStatus={false}
           />
         </section>
       )}

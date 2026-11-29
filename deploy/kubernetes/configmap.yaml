@@ -13,7 +13,7 @@ data:
     console_dir = "/app/console"
     console_base_path = "/"
     # Replace with the ingress controller's pod CIDR.
-    trusted_proxies = ["10.0.0.0/8"]
+    trusted_proxies = []
 
     [oidc]
     issuer = "https://issuer.example.test"

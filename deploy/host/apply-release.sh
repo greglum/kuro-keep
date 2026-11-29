@@ -135,7 +135,7 @@ fi
 for s in postgres_password control_db_url sql_reader_url oidc_client_secret; do
   [[ -s $ROOT/secrets/$s ]] || { discard_next; die "missing secret file $ROOT/secrets/$s (see OPERATIONS.md)"; }
 done
-if ! docker run --rm --network none --read-only --user 10001:10001 \
+if ! docker run --rm --network none --read-only --user 10001:10001 -e KUROKEEP_ENV=production \
     -v "$use_config:/etc/middleware/middleware.toml:ro" \
     "$image" check-config --config /etc/middleware/middleware.toml >/dev/null; then
   discard_next; die "image rejected the configuration; nothing changed"

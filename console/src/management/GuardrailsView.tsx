@@ -5,7 +5,7 @@ import { request, requestAll } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { App, GuardrailHit, GuardrailLock, GuardrailPolicy } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
-import { InlineConfirm, Time } from '../components/Controls.tsx';
+import { InlineConfirm, Time, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show } from '../components/State.tsx';
 import { summarizeRules } from './guardrailBody.ts';
@@ -48,7 +48,13 @@ export function GuardrailsView() {
     reloadAll,
   );
   const [clearState, clearLock] = useAction(
-    (lockId: string) => request(`/admin/guardrails/locks/${encodeURIComponent(lockId)}`, { method: 'DELETE' }),
+    async (lockId: string, button: HTMLButtonElement) => {
+      const result = await request(`/admin/guardrails/locks/${encodeURIComponent(lockId)}`, { method: 'DELETE' });
+      if (document.activeElement === button) {
+        button.closest('section')?.querySelector<HTMLElement>('h2')?.focus({ preventScroll: true });
+      }
+      return result;
+    },
     reloadLocks,
   );
 
@@ -102,7 +108,7 @@ export function GuardrailsView() {
                   {
                     label: 'Status',
                     cell: (p) => (
-                      <span class={p.enabled ? 'badge badge-ok' : 'badge'}>{p.enabled ? 'Enabled' : 'Disabled'}</span>
+                      <StatusBadge enabled={p.enabled} />
                     ),
                   },
                   {
@@ -172,8 +178,10 @@ export function GuardrailsView() {
                       <button
                         type="button"
                         class="button button-small"
-                        disabled={clearState.status === 'pending'}
-                        onClick={() => void clearLock(l.id)}
+                        aria-disabled={clearState.status === 'pending' || undefined}
+                        onClick={(e) => {
+                          if (clearState.status !== 'pending') void clearLock(l.id, e.currentTarget);
+                        }}
                       >
                         Clear lock<span class="visually-hidden"> for {l.policy_id} on {l.app_id}</span>
                       </button>

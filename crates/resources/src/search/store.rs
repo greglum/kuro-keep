@@ -38,6 +38,7 @@ use crate::{
 pub const MAX_RESTRICTED: usize = 1024;
 
 /// Where a store resource's requests go, read at admission.
+#[derive(PartialEq, Eq)]
 pub struct StoreWire {
     pub protocol: Protocol,
     pub(super) base_url: String,

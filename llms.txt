@@ -1,6 +1,6 @@
 # Kurokeep
 
-> One Safe Rust (`unsafe_code = "forbid"`) binary and PostgreSQL to govern internal AI apps, LLM routing, read-only SQL, search, and MCP. Replaces separate OIDC proxies, LLM gateways, MCP proxies, RAG/SQL backends, and static frontend hosts with crash-safe microdollar accounting, linear-time guardrails, SSRF IP pinning, immutable compare-and-set releases, and an integrated Preact operator console (`v0.4.0` single-replica today).
+> One Safe Rust (`unsafe_code = "forbid"`) binary and PostgreSQL to govern internal AI apps, LLM routing, read-only SQL, search, and MCP. Replaces separate OIDC proxies, LLM gateways, MCP proxies, RAG/SQL backends, and static frontend hosts with crash-safe microdollar accounting, linear-time guardrails, SSRF IP pinning, immutable compare-and-set releases, and an integrated Preact operator console (single-replica `v0.5.0` in development).
 
 ## Core Documentation
 

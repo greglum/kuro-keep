@@ -5,7 +5,10 @@ metadata:
   labels:
     {{- include "kurokeep.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicaCount }}
+  {{- if ne (toString .Values.replicaCount) "1" }}
+  {{- fail "Kurokeep requires replicaCount=1. Use one serving instance per control database." }}
+  {{- end }}
+  replicas: 1
   # Single instance owns the artifacts volume; stop the old Pod before starting the replacement.
   strategy:
     type: Recreate
@@ -51,10 +54,14 @@ spec:
               containerPort: {{ include "kurokeep.listenPort" . | int }}
               protocol: TCP
           env:
+            - name: KUROKEEP_ENV
+              value: production
             - name: RUST_LOG
               value: info
-            {{- with .Values.extraEnv }}
-            {{- toYaml . | nindent 12 }}
+            {{- range .Values.extraEnv }}
+            {{- if ne .name "KUROKEEP_ENV" }}
+            {{- toYaml (list .) | nindent 12 }}
+            {{- end }}
             {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}

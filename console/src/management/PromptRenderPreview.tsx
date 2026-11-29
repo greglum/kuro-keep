@@ -7,7 +7,7 @@ import type { ActionState } from '../lib/hooks.ts';
 import { asApiError } from '../lib/loadState.ts';
 import type { PromptRenderResult, PromptRevision } from '../lib/types.ts';
 import { SubmitButton } from '../components/Controls.tsx';
-import { ActionStatus } from '../components/State.tsx';
+import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
 import { buildRenderBody, resolveRenderTarget, type RenderTarget } from './promptBody.ts';
 
 export function PromptRenderPreview({
@@ -24,6 +24,7 @@ export function PromptRenderPreview({
   const [renderVer, setRenderVer] = useState('');
   const [rendered, setRendered] = useState<PromptRenderResult | null>(null);
 
+  const fields = useFieldFeedback(renderState);
   useEffect(() => () => renderAbortRef.current?.abort(), []);
 
   if (!revisions) return null;
@@ -68,10 +69,12 @@ export function PromptRenderPreview({
           <label class="field">
             <span>Version (blank = latest)</span>
             <input
+              {...fields.props('version')}
               value={renderVer}
               onInput={(e) => setRenderVer(e.currentTarget.value)}
               inputMode="numeric"
             />
+            {fields.error('version')}
           </label>
           {activeVars.map((v) => (
             <label key={v.name} class="field">
@@ -84,17 +87,19 @@ export function PromptRenderPreview({
                     : '(optional)'}
               </span>
               <input
+                {...fields.props(`/variables/${v.name}`)}
                 value={Object.hasOwn(renderVars, v.name) ? (renderVars[v.name] ?? '') : ''}
                 onInput={(e) => {
                   const nextVal = e.currentTarget.value;
                   setRenderVars((prev) => Object.fromEntries([...Object.entries(prev), [v.name, nextVal]]));
                 }}
               />
+              {fields.error(`/variables/${v.name}`)}
             </label>
           ))}
         </div>
         {renderTarget.invalid && <p class="small">Version must be a positive integer.</p>}
-        <ActionStatus state={renderState} pending="Rendering" />
+        <ActionStatus state={renderState} inline={['version', ...activeVars.map((v) => `/variables/${v.name}`)]} pending="Rendering" />
         <div class="form-actions">
           <SubmitButton busy={renderState.status === 'pending'} disabled={renderTarget.invalid}>
             Render prompt

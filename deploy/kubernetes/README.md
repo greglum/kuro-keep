@@ -18,7 +18,9 @@ Before applying:
    ```
 2. Edit `configmap.yaml`: the hosts and public URLs, the `[oidc]` issuer and `client_id` (it ships
    as `REPLACE-with-client-id`, and nothing here refuses it), and a `bootstrap_operators` entry for
-   the first operator. Set the image digest in `deploy/kustomization.yaml` (`images[0].digest`).
+   the first operator. Set the startup, liveness, and readiness Host headers in `middleware.yaml`
+   to the configured management host. Scope gateway ingress in `networkpolicy.yaml` to your
+   ingress controller and add only its source CIDRs to `trusted_proxies`. Set the image digest in `deploy/kustomization.yaml` (`images[0].digest`).
 3. SQL and vector resources: Kubernetes stores each secret key as a symlink, and resource
    `database_url` files are opened without following symlinks. Add an `env` entry to
    `middleware.yaml` named `KUROKEEP_<NAME>`, set from `middleware-secrets` with `secretKeyRef`, and

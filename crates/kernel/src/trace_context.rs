@@ -1,7 +1,7 @@
 //! W3C Trace Context propagation (`traceparent` and bounded `tracestate`), head sampling,
 //! and task-local/request-part extraction across request execution.
 
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -161,11 +161,6 @@ impl TraceContext {
     pub fn traceparent(&self) -> String {
         let flags = if self.sampled { "01" } else { "00" };
         format!("00-{}-{}-{flags}", self.trace_id_hex(), self.span_id_hex())
-    }
-
-    /// Encode outbound `traceparent` as an HTTP header value.
-    pub fn header_value(&self) -> Option<HeaderValue> {
-        HeaderValue::from_str(&self.traceparent()).ok()
     }
 }
 

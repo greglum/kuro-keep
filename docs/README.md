@@ -1,6 +1,6 @@
 # Kurokeep Documentation Index
 
-One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, read-only SQL, search, and MCP (`v0.4.0` single-replica today; see [ROADMAP.md](ROADMAP.md) for `v0.5.0` OTLP tracing and `v0.6.0` agent protocol milestones). All technical documentation, contracts, runbooks, and planning guides live under `docs/`.
+One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, read-only SQL, search, and MCP (single-replica `v0.5.0` in development). All technical documentation, contracts, runbooks, and planning guides live under `docs/`.
 
 > Looking for an LLM/agent-friendly single index? See [llms.txt](../llms.txt) at the repository root.
 
@@ -8,7 +8,7 @@ One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, rea
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) - Workspace crates, origins, OIDC sessions, three-way `authorize`, error codes, operations, and shutdown behavior.
 - [HTTP-ROUTES.md](HTTP-ROUTES.md) - Shared request/error rules and operator management endpoints (`/api/v1/*`).
-- [HTTP-ROUTES-APP.md](HTTP-ROUTES-APP.md) - App origin (`/_mw/api/v1/*`), health probes (`/healthz`, `/readyz`), OpenAI gateway (`/v1/*`), MCP (`POST /mcp`), and preview routes (`/_preview/{token}`).
+- [HTTP-ROUTES-APP.md](HTTP-ROUTES-APP.md) - App origin (`/_mw/api/v1/*`), health probes (`/healthz`, `/readyz`), OpenAI-compatible and Anthropic Messages gateways (`/v1/*`), MCP (`POST /mcp`), and preview routes (`/_preview/{token}`).
 - [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md) - Resource lifecycle, microdollar reservations, idempotency, budgets, concurrency, and startup/shutdown reconciliation.
 - [RELEASES.md](RELEASES.md) - Static frontend archive format, upload limits, activation, rollback, security headers, and public egress metering.
 

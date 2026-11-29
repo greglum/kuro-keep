@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,13 +25,24 @@ STACK = Path(os.environ.get("E2E_STACK_DIR", MW))
 # Absolute tool paths (ruff S607); each falls back to its bare name so a missing tool fails loudly.
 DOCKER, NPM, NODE, GIT = (shutil.which(t) or t for t in ("docker", "npm", "node", "git"))
 COMPOSE = [DOCKER, "compose", "-f", str(STACK / "deploy/compose.local.yaml")]
+if override := os.environ.get("E2E_COMPOSE_OVERRIDE"):
+    COMPOSE.extend(("-f", override))
+if project := os.environ.get("E2E_PROJECT"):
+    COMPOSE.extend(("-p", project))
 WORK = Path(os.environ.get("E2E_WORK", MW / ".local/e2e"))
-CONSOLE = "http://console.localhost:8080"
-DEMO_SITE = "http://site.localhost:8080"
-WORKBENCH = "http://workbench.localhost:8080"
-FIXTURE = "http://fixture.localhost:8080"
-PREVIEW = "http://preview.localhost:8080"
-MODEL = "http://127.0.0.1:9091"
+
+APP_PORT = int(os.environ.get("E2E_APP_PORT", 8080))
+SUBPATH_PORT = int(os.environ.get("E2E_SUBPATH_PORT", 8081))
+RESTORE_PORT = int(os.environ.get("E2E_RESTORE_PORT", 8082))
+OIDC_PORT = int(os.environ.get("E2E_OIDC_PORT", 19090))
+MODEL_PORT = int(os.environ.get("E2E_MODEL_PORT", 9091))
+CONSOLE = f"http://console.localhost:{APP_PORT}"
+DEMO_SITE = f"http://site.localhost:{APP_PORT}"
+WORKBENCH = f"http://workbench.localhost:{APP_PORT}"
+FIXTURE = f"http://fixture.localhost:{APP_PORT}"
+PREVIEW = f"http://preview.localhost:{APP_PORT}"
+OIDC = f"http://127.0.0.1:{OIDC_PORT}"
+MODEL = f"http://127.0.0.1:{MODEL_PORT}"
 
 
 State = dict[str, Any]  # shared run state passed to every check
@@ -186,23 +198,23 @@ class Session:
 
 def sign_in(origin: str, subject: str, *, app: bool = False) -> Session:
     """Sign in through the fixture issuer with scripts/dev-login.sh (authorization code + PKCE)."""
-    jar = WORK / f"jar-{urlsplit(origin).hostname}-{subject}.txt"
-    args = [str(MW / "scripts/dev-login.sh"), origin, subject, str(jar)]
-    if app:
-        args.append("/_mw/auth/login")
-    # The server limits sign-in requests per client (burst 10, 1/s); the proof signs in often from
-    # one address, so a refused start waits for the bucket to refill. The local configs raise
-    # limits.login_starts_burst for the same reason.
-    for _ in range(6):
-        p = subprocess.run(args, capture_output=True, text=True, timeout=60)  # noqa: S603 - fixed local script
-        # The callback shares the per-client sign-in bucket, so it can be refused (503) too.
-        if p.returncode == 0 or not any(m in p.stderr for m in ("did not redirect", "HTTP 503")):
-            break
-        time.sleep(3)
-    if p.returncode != 0:
-        raise Fail(f"dev-login.sh {origin} {subject} exited {p.returncode}: {p.stderr.strip()[:300]}")
-    cookies = parse_jar(jar)
-    jar.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="kurokeep-e2e-session-") as directory:
+        jar = Path(directory) / "cookies.txt"
+        args = [str(MW / "scripts/dev-login.sh"), origin, subject, str(jar)]
+        if app:
+            args.append("/_mw/auth/login")
+        # The server limits sign-in requests per client (burst 10, 1/s); the proof signs in often from
+        # one address, so a refused start waits for the bucket to refill. The local configs raise
+        # limits.login_starts_burst for the same reason.
+        for _ in range(6):
+            p = subprocess.run(args, capture_output=True, text=True, timeout=60)  # noqa: S603 - fixed local script
+            # The callback shares the per-client sign-in bucket, so it can be refused (503) too.
+            if p.returncode == 0 or not any(m in p.stderr for m in ("did not redirect", "HTTP 503")):
+                break
+            time.sleep(3)
+        if p.returncode != 0:
+            raise Fail(f"dev-login.sh {origin} {subject} exited {p.returncode}: {p.stderr.strip()[:300]}")
+        cookies = parse_jar(jar)
     csrf = p.stdout.strip()
     # An app session learns its CSRF token from GET /_mw/api/v1/app, which needs user-app access:
     # a signed-in user without access has a session but no token (and nothing to call).
@@ -210,7 +222,7 @@ def sign_in(origin: str, subject: str, *, app: bool = False) -> Session:
     return Session(origin, subject, cookies, csrf, app)
 
 
-def compose(*args: str, check: bool = True, timeout: int = 600, profile: bool = False) -> str:
+def compose(*args: str, check: bool = True, timeout: float = 600, profile: bool = False) -> str:
     cmd = COMPOSE + (["--profile", "e2e"] if profile else []) + list(args)
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)  # noqa: S603 - docker compose, fixed file
     if check and p.returncode != 0:
@@ -226,11 +238,11 @@ def psql(db: str, sql: str) -> str:
 
 
 def wait_http(url: str, ok: tuple[int, ...] = (200,), seconds: int = 60) -> None:
-    deadline = time.time() + seconds
+    deadline = time.monotonic() + seconds
     last = ""
-    while time.time() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            r = request(url, timeout=5)
+            r = request(url, timeout=min(5, remaining))
             if r.status in ok:
                 return
             last = str(r.status)
@@ -238,6 +250,32 @@ def wait_http(url: str, ok: tuple[int, ...] = (200,), seconds: int = 60) -> None
             last = str(e)
         time.sleep(1)
     raise Fail(f"{url} not ready after {seconds}s ({last})")
+
+
+def wait_for_fixture() -> None:
+    for target, port in ((8080, APP_PORT), (8081, SUBPATH_PORT), (8082, RESTORE_PORT), (OIDC_PORT, OIDC_PORT), (9091, MODEL_PORT)):
+        binding = compose("port", "middleware", str(target), timeout=5).strip()
+        expected = f"127.0.0.1:{port}"
+        expect(binding == expected, f"fixture port {target}: expected {expected}, got {binding!r}")
+    wait_http(f"{CONSOLE}/readyz", seconds=90)
+
+    seeds = ("seed-migrate", "seed-sql", "seed")
+    deadline = time.monotonic() + 120
+    last = ""
+    while (remaining := deadline - time.monotonic()) > 0:
+        last = compose(
+            "ps", "-a", "--format", "{{.Service}} {{.State}} {{.ExitCode}}", *seeds,
+            timeout=min(5, remaining),
+        ).strip()
+        complete = 0
+        for line in last.splitlines():
+            if line.startswith(tuple(f"{service} exited " for service in seeds)):
+                expect(line.endswith(" 0"), f"fixture seed failed: {line}")
+                complete += 1
+        if complete == len(seeds):
+            return
+        time.sleep(1)
+    raise Fail(f"fixture seed did not finish after 120s ({last or 'no seed containers'})")
 
 
 def dispatches() -> dict:

@@ -5,6 +5,9 @@
 mod support;
 
 use axum::http::StatusCode;
+#[path = "releases/preview.rs"]
+mod preview;
+
 use support::{PREVIEW, Raw, app_host, env, manifest_json, raw_tar, release, unique};
 
 fn media() -> Vec<u8> {

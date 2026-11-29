@@ -183,7 +183,7 @@ async fn invalid_managed_filters_fail_with_422_before_db_transaction() {
         };
         let mut row = OpenRow::new(&state, id);
         let mut owned = false;
-        let err = run(&state, &ask, ready, &mut row, &mut owned)
+        let err = run(&state, &ask, "unused-connection", ready, &mut row, &mut owned)
             .await
             .err()
             .expect("refused");

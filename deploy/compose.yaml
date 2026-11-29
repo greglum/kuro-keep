@@ -62,6 +62,7 @@ services:
     cap_drop: [ALL]
     command: ["serve", "--config", "/etc/middleware/middleware.toml"]
     environment:
+      KUROKEEP_ENV: production
       RUST_LOG: ${RUST_LOG:-info}
       MW_HEALTH_HOST: ${CONSOLE_HOST:?set CONSOLE_HOST in .env}
     secrets:
@@ -94,8 +95,8 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
-    # 3 x shutdown_grace_secs + 5 (65 s at the default 20): requests, egress flush, owner drain.
-    stop_grace_period: 70s
+    # Three 20s grace windows, up to 5s to cancel owners, and up to 5s for telemetry.
+    stop_grace_period: 80s
     mem_limit: ${MIDDLEWARE_MEM_LIMIT:-512m}
     pids_limit: 512
 

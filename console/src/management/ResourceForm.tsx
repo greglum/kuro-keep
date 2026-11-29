@@ -12,7 +12,7 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Connection, type Resource, type ResourceKind } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps, useFieldFeedback } from '../components/State.tsx';
 import { supports } from './connectionPresets.ts';
 import { MANAGED, resourceConfig, storeTemplate } from './resourceConfig.ts';
 import { SubmitButton } from '../components/Controls.tsx';
@@ -119,6 +119,7 @@ export function ResourceForm({
     );
   };
 
+  const fields = useFieldFeedback(state);
   return (
     <form
       class="form"
@@ -144,7 +145,8 @@ export function ResourceForm({
           </label>
           <label class="field">
             <span>Name</span>
-            <input name="display_name" required autocomplete="off" />
+            <input {...fields.props('display_name')} name="display_name" required autocomplete="off" />
+            {fields.error('display_name')}
           </label>
         </div>
       )}
@@ -300,7 +302,7 @@ export function ResourceForm({
       )}
       <ActionStatus
         state={state}
-        inline={existing ? [] : ['id']}
+        inline={existing ? ['display_name'] : ['id', 'display_name']}
         pending="Saving"
         success={(r) => <p>Saved revision {r.current_revision}.</p>}
       />

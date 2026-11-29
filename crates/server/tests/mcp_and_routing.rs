@@ -368,3 +368,56 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
     .execute(&h.db)
     .await;
 }
+
+#[tokio::test]
+async fn route_and_resource_creation_share_one_id_namespace() {
+    let h = mcp_support::setup().await;
+    let routes = "/api/v1/admin/routes";
+    let resources = "/api/v1/admin/resources";
+    let route = |id: &str| {
+        Some(json!({
+            "id": id,
+            "display_name": id,
+            "app_id": h.app_id,
+            "strategy": "failover",
+            "targets": [{ "resource_id": h.good_model_id }],
+            "enabled": false
+        }))
+    };
+    let model = |id: &str| {
+        Some(json!({
+            "id": id,
+            "kind": "model",
+            "display_name": id,
+            "config": {
+                "provider": "http_fixture",
+                "endpoint": "http://127.0.0.1:9",
+                "generate": { "model": "fixture-gen" }
+            }
+        }))
+    };
+    let assert_conflict = |(status, body): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "conflict");
+        assert_eq!(body["error"]["field"], "/id");
+    };
+
+    assert_conflict(h.admin(Method::POST, routes, route(&h.sql_res_id)).await);
+
+    let existing_route = format!("alias-{}", h.good_model_id);
+    let (status, body) = h.admin(Method::POST, routes, route(&existing_route)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_conflict(h.admin(Method::POST, resources, model(&existing_route)).await);
+
+    let shared = format!("race-{}", h.good_model_id);
+    let (new_route, new_resource) = tokio::join!(
+        h.admin(Method::POST, routes, route(&shared)),
+        h.admin(Method::POST, resources, model(&shared)),
+    );
+    if new_route.0 == StatusCode::CREATED {
+        assert_conflict(new_resource);
+    } else {
+        assert_eq!(new_resource.0, StatusCode::CREATED, "{}", new_resource.1);
+        assert_conflict(new_route);
+    }
+}

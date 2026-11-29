@@ -99,12 +99,14 @@ pub fn classify_surface(path: &str, kind: OriginKind) -> &'static str {
         "healthz"
     } else if path == "/readyz" {
         "readyz"
-    } else if path == "/v1/messages" || path.starts_with("/v1/messages/") {
-        "anthropic_gateway"
-    } else if path == "/v1" || path.starts_with("/v1/") {
+    } else if let Some(surface) = crate::api_key::classify_path(path) {
+        match surface {
+            crate::api_key::GatewaySurface::Anthropic => "anthropic_gateway",
+            crate::api_key::GatewaySurface::OpenAi => "openai_gateway",
+            crate::api_key::GatewaySurface::Mcp => "mcp",
+        }
+    } else if path == "/v1" {
         "openai_gateway"
-    } else if path == "/mcp" {
-        "mcp"
     } else if path.starts_with("/api/") {
         "admin_api"
     } else if path.starts_with("/auth/") || path.starts_with("/_mw/auth/") {

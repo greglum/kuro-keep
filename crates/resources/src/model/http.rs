@@ -98,3 +98,37 @@ pub(crate) fn embed_cap(inputs: usize, dimensions: u32) -> usize {
 pub(crate) fn body_error(e: &reqwest::Error) -> ProviderError {
     ProviderError::ambiguous(http_kind(e))
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::{Router, http::StatusCode, response::Redirect, routing::get};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn provider_http_returns_redirect_without_following_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture listener");
+        let addr = listener.local_addr().expect("fixture address");
+        let app = Router::new()
+            .route("/", get(|| async { Redirect::to("/other") }))
+            .route("/other", get(|| async { StatusCode::NO_CONTENT }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = http_client(
+            Duration::from_secs(2),
+            egress::Reach {
+                allow_private: true,
+                ..Default::default()
+            },
+        )
+        .expect("provider client");
+        let response = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("fixture redirect");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        server.abort();
+    }
+}

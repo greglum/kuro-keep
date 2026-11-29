@@ -16,12 +16,22 @@ Single-replica Helm chart for Kurokeep with NetworkPolicy isolation, read-only r
 
 ```bash
 helm install kurokeep oci://ghcr.io/greglum/charts/kurokeep \
-  --version 0.4.0 \
+  --version 0.5.0 \
   --set config.oidc.issuer=https://issuer.example.com \
   --set config.oidc.clientId=kurokeep-app
 ```
 
+Install chart version 0.5.0 once the release workflow publishes it. For a checkout build, point Helm at the local chart directory and set the image reference explicitly.
+
 For production deployments, set `image.digest` to a verified `sha256:...` digest from the release workflow instead of relying on floating tags.
+
+## Upgrading from the KuroGate 0.4 chart
+
+Keep the existing release name and namespace. Back up the control database and artifacts before upgrading. If you use the bundled PostgreSQL, take a verified PostgreSQL backup and record the StatefulSet and its claims.
+
+Start from the values used by the existing release. Set `nameOverride` to the previous chart name `kurogate` if it was empty, or keep the old override. Preserve any `fullnameOverride`, both existing secret names (previous defaults `kurogate-secrets` and `postgres-secrets`) and persistence settings. Set `postgres.serviceName` to the name in the installed StatefulSet. The published 0.4.0 chart always sets it to `postgres` even if its values specify another name. Set `image.repository` and `image.digest` to the signed Kurokeep image. Keep the artifact claim under the same ownership. Changing a chart-managed claim to `existingClaim` may cause Helm to remove it on upgrade.
+
+Render the new chart using those values and compare it with the installed manifest before running `helm upgrade`. Confirm the Deployment and StatefulSet names, selectors, PostgreSQL service name, secret references, and claim names match. If any storage or selector identity must change, use a new release and restore the backups before switching traffic.
 
 ## Key values
 
@@ -32,8 +42,11 @@ For production deployments, set `image.digest` to a verified `sha256:...` digest
 - `config.extraToml`: optional raw TOML snippet inserted at root scope before `[oidc]` for additional top-level keys (such as `experimental_sqlserver = true`) or extra `[[origins]]`
 - `config.telemetry.*`: optional OpenTelemetry GenAI (`[telemetry]`) OTLP/HTTP JSON exporter settings (`endpoint`, `serviceName`, `sampleRatio`, `respectParentSampling`, `exportIntervalSecs`, `exportTimeoutSecs`, `maxQueueSize`, `maxBatchSize`, `allowPrivateEndpoint`, `headers`, `resourceAttributes`)
 - `config.oidc.groupsClaim`: optional JWT/userinfo claim name for pre-created group membership sync
+- `config.limits.requestBodyBytes`, `modelMaxInputChars`, `modelMaxOutputTokens`, and `modelMaxItems`: set request and model bounds for your coding agent.
 - `config.limits.modelMonthlyCostMicros`: optional global monthly USD microdollar ceiling across all apps
 - `config.origins[]`: host bindings (`management`, `app`, `preview`) with optional `login: true|false` on app origins
+- `config.probeHost`: optional Host header override for the HTTP probes. The default uses the management origin.
+- `config.trustedProxies`: trust forwarded addresses only from the ingress controller CIDRs. Set `networkPolicy.ingressFrom` to restrict gateway traffic to those controllers.
 - `networkPolicy.ingressFrom` / `networkPolicy.egress443Except` / `networkPolicy.extraEgress`: optional ingress peer restrictions, CIDR exclusions from TCP `443` egress (such as `169.254.169.254/32`), and extra egress rules
 
 ## Telemetry and NetworkPolicy example
@@ -52,6 +65,7 @@ config:
   telemetry:
     endpoint: "https://otel-collector.monitoring.svc.cluster.local:4318"
     serviceName: "kurokeep"
+    allowPrivateEndpoint: true
     sampleRatio: 1.0
     respectParentSampling: false
     headers:

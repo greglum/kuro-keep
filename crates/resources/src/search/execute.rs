@@ -57,32 +57,7 @@ pub(super) async fn search(
     let ResourceConfig::Vector(vcfg) = admitted.config.clone() else {
         return Err(ApiError::new(Code::UnsupportedCapability));
     };
-    let granted: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM app_corpus_grants WHERE app_id = $1 AND resource_id = $3 AND corpus = $4)
-            AND (EXISTS (SELECT 1 FROM user_corpus_grants WHERE principal_id = $2 AND resource_id = $3 AND corpus = $4)
-                 OR EXISTS (SELECT 1 FROM group_members gm
-                              JOIN group_corpus_grants gc ON gc.group_id = gm.group_id
-                             WHERE gm.principal_id = $2 AND gc.resource_id = $3 AND gc.corpus = $4))",
-    )
-    .bind(ask.app)
-    .bind(ask.principal)
-    .bind(ask.resource)
-    .bind(&b.corpus)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !granted {
-        return Err(ApiError::new(Code::Forbidden)
-            .field("/corpus")
-            .fix("Ask an operator for app and user corpus grants on this corpus."));
-    }
-    let restricted: Vec<String> = sqlx::query_scalar(
-        "SELECT document_id FROM document_grants WHERE principal_id = $1 AND resource_id = $2 AND corpus = $3",
-    )
-    .bind(ask.principal)
-    .bind(ask.resource)
-    .bind(&b.corpus)
-    .fetch_all(&mut *tx)
-    .await?;
+    let restricted = corpus_scope(&mut tx, ask, &b.corpus).await?;
     // A store connection is read here, before anything is reserved: disabled is `503`.
     let store_wire = match &vcfg.connection {
         Some(id) => Some(store::resolve(&mut tx, id, state.kernel.config.dev_fixture_providers).await?),
@@ -232,7 +207,11 @@ pub(super) async fn search(
                     wire,
                     corpus,
                 };
-                managed::run(state, ask, ready, &mut row, &mut telemetry_owned).await
+                let connection = vcfg
+                    .connection
+                    .as_deref()
+                    .ok_or_else(|| ApiError::internal("managed search resource has no connection"))?;
+                managed::run(state, ask, connection, ready, &mut row, &mut telemetry_owned).await
             }
             (target, Some(meta)) => {
                 let ready = vector_tier::Ready {
@@ -280,4 +259,38 @@ pub(super) async fn search(
     })
     .await;
     result
+}
+
+/// Verify app and principal access to the corpus and return its sorted restricted-document grants.
+pub(super) async fn corpus_scope(
+    conn: &mut sqlx::PgConnection,
+    ask: &Ask<'_>,
+    corpus: &str,
+) -> ApiResult<Vec<String>> {
+    let granted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM app_corpus_grants WHERE app_id = $1 AND resource_id = $3 AND corpus = $4)
+            AND (EXISTS (SELECT 1 FROM user_corpus_grants WHERE principal_id = $2 AND resource_id = $3 AND corpus = $4)
+                 OR EXISTS (SELECT 1 FROM group_members gm
+                              JOIN group_corpus_grants gc ON gc.group_id = gm.group_id
+                             WHERE gm.principal_id = $2 AND gc.resource_id = $3 AND gc.corpus = $4))",
+    )
+    .bind(ask.app)
+    .bind(ask.principal)
+    .bind(ask.resource)
+    .bind(corpus)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !granted {
+        return Err(ApiError::new(Code::Forbidden)
+            .field("/corpus")
+            .fix("Ask an operator for app and user corpus grants on this corpus."));
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT document_id FROM document_grants WHERE principal_id = $1 AND resource_id = $2 AND corpus = $3 ORDER BY document_id",
+    )
+    .bind(ask.principal)
+    .bind(ask.resource)
+    .bind(corpus)
+    .fetch_all(conn)
+    .await?)
 }

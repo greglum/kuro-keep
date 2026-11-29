@@ -14,9 +14,9 @@ import type {
   PromptVariable,
 } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
-import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
+import { InlineConfirm, SubmitButton, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ActionStatus, Empty, Loading, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, Loading, Show, useFieldFeedback } from '../components/State.tsx';
 import { buildRevisionBody, extractAllPlaceholders } from './promptBody.ts';
 import { CreatePromptForm } from './CreatePromptForm.tsx';
 import { PromptRenderPreview } from './PromptRenderPreview.tsx';
@@ -175,6 +175,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
     reloadList,
   );
 
+  const fields = useFieldFeedback(reviseState);
   return (
     <Page
       title="Prompts"
@@ -219,7 +220,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                   {
                     label: 'Status',
                     cell: (p) => (
-                      <span class={p.enabled ? 'badge badge-ok' : 'badge'}>{p.enabled ? 'Enabled' : 'Disabled'}</span>
+                      <StatusBadge enabled={p.enabled} />
                     ),
                   },
                   {
@@ -293,6 +294,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                     <label class="field">
                       <span>System template</span>
                       <textarea
+                        {...fields.props('system_template')}
                         ref={revSysRef}
                         rows={3}
                         value={revSys}
@@ -301,10 +303,12 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                           setRevSys(e.currentTarget.value);
                         }}
                       />
+                      {fields.error('system_template')}
                     </label>
                     <label class="field">
                       <span>User template</span>
                       <textarea
+                        {...fields.props('user_template')}
                         rows={3}
                         value={revUsr}
                         onInput={(e) => {
@@ -312,21 +316,25 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                           setRevUsr(e.currentTarget.value);
                         }}
                       />
+                      {fields.error('user_template')}
                     </label>
                     <div class="form-grid">
                       <label class="field">
                         <span>Default model</span>
                         <input
+                          {...fields.props('default_model')}
                           value={revModel}
                           onInput={(e) => {
                             markDraftEdited();
                             setRevModel(e.currentTarget.value);
                           }}
                         />
+                        {fields.error('default_model')}
                       </label>
                       <label class="field">
                         <span>Default max tokens</span>
                         <input
+                          {...fields.props('default_max_tokens')}
                           value={revMaxTokens}
                           onInput={(e) => {
                             markDraftEdited();
@@ -334,10 +342,11 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                           }}
                           inputMode="numeric"
                         />
+                        {fields.error('default_max_tokens')}
                       </label>
                     </div>
                     {!builtRev.ok && <p class="small">{builtRev.error}</p>}
-                    <ActionStatus state={reviseState} pending="Publishing revision" />
+                    <ActionStatus state={reviseState} inline={['system_template', 'user_template', 'default_model', 'default_max_tokens']} pending="Publishing revision" />
                     <div class="form-actions">
                       <SubmitButton busy={reviseState.status === 'pending'} disabled={!builtRev.ok}>
                         Publish v{detail.current_version + 1}

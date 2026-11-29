@@ -194,8 +194,9 @@ export function RequestsTable() {
           <button
             type="button"
             class="button button-small"
-            disabled={exportState.status === 'pending'}
+            aria-disabled={exportState.status === 'pending' || undefined}
             onClick={() => {
+              if (exportState.status === 'pending') return;
               setNotice('');
               void runExport(buildRequestsExportBody(filters, exportDays, EXPORT_LIMIT));
             }}
@@ -401,8 +402,9 @@ export function AuditTable() {
           <button
             type="button"
             class="button button-small"
-            disabled={exportState.status === 'pending'}
+            aria-disabled={exportState.status === 'pending' || undefined}
             onClick={() => {
+              if (exportState.status === 'pending') return;
               if (actionPending) update({ action: actionDraft.trim() });
               setNotice('');
               void runExport(buildAuditExportBody(effectiveFilters, exportDays, EXPORT_LIMIT));

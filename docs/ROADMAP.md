@@ -1,12 +1,12 @@
 # Kurokeep Product Roadmap and Ecosystem Comparison
 
-One Safe Rust (`unsafe_code = "forbid"`) binary and PostgreSQL to govern internal AI apps, LLM routing, read-only SQL, search, and MCP, paired with an integrated Preact operator console. This document outlines how Kurokeep compares to the broader open-source ecosystem, the architectural lessons it draws from peer gateways and platforms, and the planned milestones from `0.4.0` (single-replica today) through `1.0.0`.
+One Safe Rust (`unsafe_code = "forbid"`) binary and PostgreSQL to govern internal AI apps, LLM routing, read-only SQL, search, and MCP, paired with an integrated Preact operator console. This document outlines how Kurokeep compares to the broader open-source ecosystem, the architectural lessons it draws from peer gateways and platforms, and the planned milestones from the single-replica `0.5.0` target through `1.0.0`.
 
 > Items below describe planned future milestones rather than guaranteed release dates or frozen APIs. Implemented behavior lives in [ARCHITECTURE.md](ARCHITECTURE.md), [HTTP-ROUTES.md](HTTP-ROUTES.md), [HTTP-ROUTES-APP.md](HTTP-ROUTES-APP.md), and [MCP-AND-GATEWAY.md](MCP-AND-GATEWAY.md).
 
 ---
 
-## 1. What Kurokeep Unifies Today (`0.4.0`)
+## 1. What Kurokeep Unifies Today
 
 Most teams stitch together separate tools for LLM routing, MCP tool governance, enterprise search/SQL brokering, user authentication, spend accounting, and frontend hosting. Kurokeep unifies those layers in a single statically verifiable Rust binary backed by PostgreSQL:
 

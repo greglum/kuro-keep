@@ -14,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from checks_access import generate, idem
 from checks_releases import op
@@ -22,6 +23,8 @@ from stack import (
     CONSOLE,
     FIXTURE,
     MODEL,
+    OIDC,
+    RESTORE_PORT,
     STACK,
     WORK,
     WORKBENCH,
@@ -37,8 +40,8 @@ from stack import (
     wait_http,
 )
 
-RESTORE_CONSOLE = "http://console-restore.localhost:8082"
-RESTORE_SITE = "http://site-restore.localhost:8082"
+RESTORE_CONSOLE = f"http://console-restore.localhost:{RESTORE_PORT}"
+RESTORE_SITE = f"http://site-restore.localhost:{RESTORE_PORT}"
 # recovery.sh names sets by UTC stamp; a fixed one keeps reruns idempotent.
 STAMP = "20000101T000000Z"
 BACKUP = f"/var/lib/middleware/backups/{STAMP}"
@@ -129,14 +132,15 @@ def ac07(st: State) -> dict[str, Any]:
 
 def _hang(w: Session, out: dict) -> None:
     """Open a [[hang]] generation and keep reading until the server goes away."""
-    conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=120)
+    origin = urlsplit(w.origin)
+    conn = http.client.HTTPConnection("127.0.0.1", origin.port, timeout=120)
     body = json.dumps({"messages": [{"role": "user", "content": "[[hang]] wait"}], "max_tokens": 16})
     conn.request(
         "POST",
         "/_mw/api/v1/models/fixture-model/generate",
         body=body,
         headers={
-            "Host": "workbench.localhost:8080",
+            "Host": origin.netloc,
             "content-type": "application/json",
             "accept": "text/event-stream",
             "Origin": WORKBENCH,
@@ -191,7 +195,7 @@ def ac09_kill(st: State) -> dict[str, Any]:
     # The fixtures share the middleware's network namespace, which the kill destroyed.
     compose("up", "-d", "--no-deps", "--force-recreate", "oidc", "model")
     wait_http(f"{CONSOLE}/readyz")
-    wait_http("http://127.0.0.1:19090/.well-known/openid-configuration")
+    wait_http(f"{OIDC}/.well-known/openid-configuration")
     wait_http(f"{MODEL}/v1/dispatches")
     ops = op(st).get("/admin/operations?state=unresolved").json["items"]
     mine = [x for x in ops if x.get("request_id") == rid]

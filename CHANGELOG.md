@@ -20,6 +20,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Public API contracts and Prometheus semantics**: Aligned cursor-paged `{items, next_cursor}` admin routes and bounded unpaged `{items}` routes (`api-keys`, `groups`, `routes`, `prompts`, `guardrails`, `budgets/{app}/principals`, `usage`) across [HTTP-ROUTES.md](docs/HTTP-ROUTES.md), standardized `201 Created` on admin create endpoints (returning `200` with `changed: 0` on existing corpus grants), normalized RFC 6901 JSON body `.field` pointers (keeping OpenAI `param` normalization and omitting body `.field` on GET query and DELETE path errors), and separated monotonic in-memory process counters (`kurokeep_*_total`) from retained-window PostgreSQL gauges (`kurokeep_retained_*`).
 - **Bedrock adapter parity and managed search filter pre-validation**: Enforced Bedrock response caps, strict stop-reason/EOF handling, empty tool `{}` completion, and embedding dimension/finite checks; validated Azure AI Search and Vertex AI Search filters before opening paid reservation transactions.
 
+### Fixed
+
+- Enforced a single server per control database and a shared namespace for model routes and resources. Managed search rechecks access before committing a reservation.
+- Kept Console focus through pending actions and streaming, associated validation errors with their fields, and isolated fresh browser test runs.
+- Required CI on the tagged commit before publication and documented how to preserve Kubernetes storage during the chart rename.
+
 ## [0.4.0] - 2026-11-28
 
 ### Added

@@ -3,7 +3,7 @@ import type { AppResource, PromptRenderResult } from '../lib/types.ts';
 import { Empty } from '../components/State.tsx';
 import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
 import { PromptPicker } from './PromptPicker.tsx';
-import { StreamView } from './StreamView.tsx';
+import { StopButton, StreamView } from './StreamView.tsx';
 import { useStream } from './useStream.ts';
 
 export function modelChoices(resources: AppResource[]): AppResource[] {
@@ -133,12 +133,8 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
           <MaxTokens value={maxTokens} onInput={setMaxTokens} />
         </div>
         <div class="form-actions">
-          <SubmitButton busy={busy}>{busy ? 'Generating...' : 'Generate'}</SubmitButton>
-          {busy && (
-            <button class="button" type="button" onClick={cancel}>
-              Stop
-            </button>
-          )}
+          <SubmitButton busy={busy}>{busy ? 'Generating…' : 'Generate'}</SubmitButton>
+          {busy && <StopButton onStop={cancel} />}
         </div>
       </form>
       <StreamView s={s} label="Generated text" />

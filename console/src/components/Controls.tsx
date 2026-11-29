@@ -56,8 +56,10 @@ const FOCUSABLE = 'button:not(:disabled), a[href], input:not(:disabled), select:
 /**
  * First press arms the action, second press runs it. Escape or Cancel disarms. Focus moves to
  * Cancel, as in a Dialog, so a repeated Enter or Space disarms instead of confirming; the confirm
- * button sits just before it (Shift+Tab). The confirm text describes both buttons. After confirming, the confirm button stays until the action stops being busy; then
- * focus returns to the opener, or to the row's next control if the opener stays disabled. A row
+ * button sits just before it (Shift+Tab). The confirm text describes both buttons. If no confirmation
+ * label is provided, the opener runs the action directly. After confirming, the confirm button
+ * stays until the action stops being busy. Then focus returns to the opener, or to the row's next
+ * control if the opener stays disabled. A row
  * that goes away with the change leaves focus to the view's own announcement.
  */
 export function InlineConfirm({
@@ -69,7 +71,7 @@ export function InlineConfirm({
   children,
 }: {
   label: ComponentChildren;
-  confirm: ComponentChildren;
+  confirm?: ComponentChildren;
   onConfirm: () => void;
   busy?: boolean;
   disabled?: boolean;
@@ -107,8 +109,13 @@ export function InlineConfirm({
         ref={openerRef}
         type="button"
         class="button button-small"
-        disabled={disabled || busy}
-        onClick={() => setPhase('armed')}
+        disabled={disabled}
+        aria-disabled={busy || undefined}
+        onClick={() => {
+          if (busy) return;
+          if (confirm == null) onConfirm();
+          else setPhase('armed');
+        }}
       >
         {label}
       </button>
@@ -158,6 +165,11 @@ export function InlineConfirm({
       )}
     </span>
   );
+}
+
+/** Binary administrative state uses the same colors and labels throughout the Console. */
+export function StatusBadge({ enabled }: { enabled: boolean }) {
+  return <span class={enabled ? 'badge badge-ok' : 'badge badge-off'}>{enabled ? 'Enabled' : 'Disabled'}</span>;
 }
 
 /** Relative time ("5 minutes ago") with the exact time as its title and machine value. */

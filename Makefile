@@ -1,4 +1,4 @@
-SHELL := /usr/bin/env bash
+SHELL := $(shell command -v bash)
 .ONESHELL:
 .SHELLFLAGS := -euo pipefail -c
 
@@ -60,6 +60,9 @@ test-probes:
 helm-lint:
 	helm lint deploy/helm/kurokeep
 	helm template kurokeep deploy/helm/kurokeep >/dev/null
+	@if output=$$(helm template kurokeep deploy/helm/kurokeep --set replicaCount=2 2>&1); then \
+		echo "chart unexpectedly allowed multiple replicas" >&2; exit 1; \
+	fi; grep -F "Kurokeep requires replicaCount=1" <<< "$$output"
 
 compose-config:
 	ACME_EMAIL=ops@example.test \

@@ -7,7 +7,7 @@ import { useState } from 'preact/hooks';
 import { useAction } from '../lib/hooks.ts';
 import { billing, count, dollars } from '../lib/format.ts';
 import type { AppDecideOutput, AppResource, DecideResult } from '../lib/types.ts';
-import { ActionStatus, Empty, RequestId } from '../components/State.tsx';
+import { ActionStatus, Empty, RequestId, useFieldFeedback } from '../components/State.tsx';
 import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
 import { ModelSelect } from './GeneratePanel.tsx';
 import { runDecide } from './calls.ts';
@@ -92,6 +92,7 @@ export function DecidePanel({ resources }: { resources: AppResource[] }) {
   const models = decideChoices(resources);
   const [model, setModel] = useState(models[0]?.id ?? '');
   const [state, run] = useAction((id: string, input: string, context: string) => runDecide(id, input, context));
+  const fields = useFieldFeedback(state);
   if (models.length === 0)
     return (
       <Empty>
@@ -118,8 +119,9 @@ export function DecidePanel({ resources }: { resources: AppResource[] }) {
       >
         <label class="field">
           <span>Input</span>
-          <textarea name="input" rows={4} required maxLength={20000} onKeyDown={submitOnModEnter} aria-describedby="dec-keys" />
+          <textarea {...fields.props('input', 'dec-keys')} name="input" rows={4} required maxLength={20000} onKeyDown={submitOnModEnter} />
           <small id="dec-keys">Ctrl+Enter or Command+Enter runs it.</small>
+          {fields.error('input')}
         </label>
         <label class="field">
           <span>Context (optional)</span>
@@ -147,7 +149,7 @@ export function DecidePanel({ resources }: { resources: AppResource[] }) {
         )}
       </div>
       <ActionStatus
-        state={invalid ? { status: 'idle' } : state}
+        state={invalid ? { status: 'idle' } : state} inline={['input']}
         pending="Deciding"
         announce={(r) => summary(r.result, kind)}
         success={(r) => (

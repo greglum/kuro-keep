@@ -188,7 +188,9 @@ services:
     <<: *hardened
     profiles: [e2e]
     command: ["serve", "--config", "/etc/middleware/middleware.toml"]
-    environment: *dev-env
+    environment:
+      <<: *dev-env
+      MIDDLEWARE_DATABASE_URL: postgres://mw_control@postgres:5432/mw_e2e_subpath
     volumes:
       - ./local/compose.subpath.toml:/etc/middleware/middleware.toml:ro
       - artifacts:/var/lib/middleware

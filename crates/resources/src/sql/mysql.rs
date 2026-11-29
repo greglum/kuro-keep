@@ -181,9 +181,9 @@ pub async fn run(
         }
     }
     if !out.truncated {
-        sqlx::raw_sql("ROLLBACK")
-            .execute(&mut **c)
+        timeout_at(deadline, sqlx::raw_sql("ROLLBACK").execute(&mut **c))
             .await
+            .map_err(|_| timed_out())?
             .map_err(db_error)?;
         g.clean = true;
     }

@@ -32,6 +32,8 @@
   background: var(--primary);
   border-color: var(--primary);
   color: var(--primary-foreground);
+  /* Switch ink and fill together when a busy button becomes available. */
+  transition-property: border-color;
 }
 .button-primary:hover {
   background: var(--primary-hover);
@@ -143,7 +145,8 @@ textarea[aria-invalid='true'] {
   border-color: var(--destructive);
 }
 input:disabled,
-select:disabled {
+select:disabled,
+textarea:disabled {
   color: var(--muted-foreground);
   border-color: var(--border);
 }

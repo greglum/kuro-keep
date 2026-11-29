@@ -3,6 +3,7 @@
 mod admission;
 mod cli;
 mod health;
+mod instance_lock;
 mod management_headers;
 mod openapi;
 mod origin_paths;
@@ -69,16 +70,23 @@ async fn main() {
 /// Run `migrator` under `command`'s bound, then `command`, so the bound and the command come
 /// from the same argument.
 async fn run(kernel: Kernel, migrator: &Migrator, command: &str, args: &[String]) -> Result<(), String> {
-    migrate(&kernel.db, migrator, migration_bound(command))
-        .await
-        .map_err(|e| format!("migration failed: {e}"))?;
-    match command {
-        "migrate" => {
-            println!("migrations applied");
-            Ok(())
+    let serve_db = (command == "serve").then(|| kernel.db.clone());
+    let execute = async {
+        migrate(&kernel.db, migrator, migration_bound(command))
+            .await
+            .map_err(|e| format!("migration failed: {e}"))?;
+        match command {
+            "migrate" => {
+                println!("migrations applied");
+                Ok(())
+            }
+            "serve" => serve(kernel).await,
+            _ => cli::run(&kernel, command, args).await,
         }
-        "serve" => serve(kernel).await,
-        _ => cli::run(&kernel, command, args).await,
+    };
+    match serve_db {
+        Some(db) => instance_lock::run(&db, execute).await,
+        None => execute.await,
     }
 }
 

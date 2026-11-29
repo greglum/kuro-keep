@@ -49,7 +49,7 @@ function SchemaLoaded({ resourceId }: { resourceId: string }) {
   const [query, setQuery] = useState('');
   const filterId = `schema-filter-${resourceId}`;
   return (
-    <div class="sql-schema">
+    <div>
       <Show load={load} label="Reading the schema" retry={reload}>
         {(s) => {
           const q = query.trim().toLowerCase();

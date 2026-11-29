@@ -88,7 +88,7 @@ export function signIn(): void {
   location.assign(signInHref());
 }
 
-export function signOutPath(): string {
+function signOutPath(): string {
   return runtime().mode === 'app' ? '/_mw/auth/logout' : '/auth/logout';
 }
 

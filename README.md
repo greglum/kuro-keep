@@ -1,6 +1,6 @@
 # Kurokeep
 
-[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](CHANGELOG.md)
+[![Release target](https://img.shields.io/badge/release_target-0.5.0-blue.svg)](CHANGELOG.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-APACHE)
 [![Safe Rust](https://img.shields.io/badge/unsafe__code-forbid-orange.svg)](Cargo.toml)
 
@@ -11,7 +11,7 @@ One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, rea
 - **Zero split-brain between AI and enterprise data:** Replaces five stitched tools (OIDC proxy, LLM gateway, MCP proxy, RAG/SQL backend, static frontend host) with one binary and PostgreSQL, without forcing a fixed chat UI.
 - **Crash-safe pre-dispatch accounting:** Idempotent microdollar holds, RPM/TPM/monthly principal limits, and startup/shutdown reconciliation instead of best-effort post-response logs.
 - **Auditable, low-ops footprint:** `unsafe_code = "forbid"`, linear-time guardrails, SSRF IP pinning, immutable compare-and-set frontend releases, and a 60-second zero-credential local quickstart.
-- **Honest current stage:** `v0.4.0` single-replica today; unreleased pre-launch work adds OTLP tracing, OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`). See [docs/ROADMAP.md](docs/ROADMAP.md) for upcoming upstream MCP federation and `v0.7.0+` milestones.
+- **Release status:** The single-replica `v0.5.0` is in development. It adds OTLP tracing, OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`). See [docs/ROADMAP.md](docs/ROADMAP.md) for upcoming upstream MCP federation and `v0.7.0+` milestones.
 
 ```
                          +-----------------------------+

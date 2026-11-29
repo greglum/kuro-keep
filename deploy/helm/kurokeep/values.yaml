@@ -19,7 +19,7 @@ serviceAccount:
 podAnnotations: {}
 podLabels: {}
 
-terminationGracePeriodSeconds: 70
+terminationGracePeriodSeconds: 80
 
 podSecurityContext:
   runAsNonRoot: true
@@ -65,9 +65,9 @@ config:
   listen: "0.0.0.0:8080"
   consoleBasePath: "/"
   connectionSecretsDir: ""
-  probeHost: "console.example.test"
-  trustedProxies:
-    - "10.0.0.0/8"
+  # Defaults to the configured management origin.
+  probeHost: ""
+  trustedProxies: []
   oidc:
     issuer: "https://issuer.example.test"
     clientId: "REPLACE-with-client-id"
@@ -75,6 +75,10 @@ config:
   bootstrapOperators: []
   limits:
     publicEgressBudgetBytes: 37580963840
+    requestBodyBytes: 1048576
+    modelMaxInputChars: 32000
+    modelMaxOutputTokens: 1024
+    modelMaxItems: 64
     modelMonthlyCostMicros: null
   telemetry:
     endpoint: ""
