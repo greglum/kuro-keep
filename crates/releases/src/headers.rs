@@ -132,7 +132,15 @@ pub fn release_tag(response: &mut Response, app: &str, release: &str) {
 /// paths (`/images/...`) could never load. The preview cookie stays `HttpOnly`, `connect-src
 /// 'none'` still blocks every script request, and service-worker scripts are refused
 /// ([`crate::preview`]), so the origin gains no API and no persistent control.
-pub fn preview_policy(response: &mut Response, management_url: &str, top_level: bool) {
+///
+/// `cross-origin-resource-policy` is `"cross-origin"` only when `!top_level &&
+/// cross_origin_resource`; all other preview responses get `"same-origin"`.
+pub fn preview_policy_with_corp(
+    response: &mut Response,
+    management_url: &str,
+    top_level: bool,
+    cross_origin_resource: bool,
+) {
     let sandbox = if top_level {
         "sandbox allow-scripts allow-same-origin"
     } else {
@@ -149,13 +157,23 @@ pub fn preview_policy(response: &mut Response, management_url: &str, top_level: 
     set(response, "cache-control", "no-store");
     set(response, "x-robots-tag", "noindex");
     set(response, "x-content-type-options", "nosniff");
-    // The sandboxed document has an opaque origin, which `same-site` would block.
-    set(response, "cross-origin-resource-policy", "cross-origin");
+    let corp = if !top_level && cross_origin_resource {
+        "cross-origin"
+    } else {
+        "same-origin"
+    };
+    set(response, "cross-origin-resource-policy", corp);
+}
+
+/// Apply [`preview_policy_with_corp`] with cross-origin CORP enabled only when not top-level.
+pub fn preview_policy(response: &mut Response, management_url: &str, top_level: bool) {
+    preview_policy_with_corp(response, management_url, top_level, !top_level);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{http::StatusCode, response::IntoResponse};
     use serde_json::json;
 
     #[test]
@@ -177,5 +195,35 @@ mod tests {
         assert_eq!(h["cache-control"], "no-cache");
         assert_eq!(h["x-frame-options"], "DENY");
         assert!(check_policy(policy.as_object().expect("object")).is_err());
+    }
+
+    #[test]
+    fn preview_policy_with_corp_enforces_sandbox_and_corp_matrix() {
+        for (top_level, cross_origin, want_corp, want_allow_same_origin) in [
+            (false, true, "cross-origin", false),
+            (false, false, "same-origin", false),
+            (true, true, "same-origin", true),
+            (true, false, "same-origin", true),
+        ] {
+            let mut resp = StatusCode::OK.into_response();
+            preview_policy_with_corp(&mut resp, "https://console.example.com", top_level, cross_origin);
+            let h = resp.headers();
+            assert_eq!(h["cross-origin-resource-policy"], want_corp);
+            assert_eq!(h["referrer-policy"], "no-referrer");
+            assert_eq!(h["cache-control"], "no-store");
+            assert_eq!(h["x-robots-tag"], "noindex");
+            assert_eq!(h["x-content-type-options"], "nosniff");
+            let csp = h["content-security-policy"].to_str().expect("csp");
+            assert_eq!(csp.contains("allow-same-origin"), want_allow_same_origin);
+            assert!(csp.contains("sandbox allow-scripts"));
+        }
+
+        let mut framed = StatusCode::OK.into_response();
+        preview_policy(&mut framed, "https://console.example.com", false);
+        assert_eq!(framed.headers()["cross-origin-resource-policy"], "cross-origin");
+
+        let mut top = StatusCode::OK.into_response();
+        preview_policy(&mut top, "https://console.example.com", true);
+        assert_eq!(top.headers()["cross-origin-resource-policy"], "same-origin");
     }
 }
