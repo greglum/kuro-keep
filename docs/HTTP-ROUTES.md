@@ -82,47 +82,4 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `POST /admin/previews` `{app, release}` | operator | `{url, expires_in}`: a one-time URL on the preview origin, valid for `expires_in` seconds |
 | `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` (no `/api/v1` prefix) | any | OIDC. Logout (CSRF) revokes the session, clears the cookie and answers `{redirect}`: the issuer's sign-out URL, or `/` when it has none. The client navigates the browser there, because only a top-level visit carries the issuer's cookies and ends its session |
 
-App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need CSRF):
-
-| Route | Purpose |
-| --- | --- |
-| `GET /app` | `{app: {id, display_name, active_release}, release, principal: {id, display_name}, csrf_token, resources}`. Each resource lists the operations all three grants allow; SQL resources add `sql_operations` (`name`, `description`, typed `params`; never the statement), vector resources add `corpora` (`id`, `name`, `filters`) granted to both app and user and, with `search.query`, a `capabilities` entry for it ([SEARCH.md](SEARCH.md)), decision models add `decide_output`, the output kind: `{kind: label, labels}`, `{kind: score}` or `{kind: json}` (never the operator's schema or descriptions), and model resources add `capabilities`, the matrix of the granted operations ([CAPABILITIES.md](CAPABILITIES.md)). A SQL or model resource whose stored revision fails a save rule, or whose connection cannot be read, is left out of the list (logged); calls to it still fail closed |
-| `GET /openapi.json` | The app surface's OpenAPI document |
-| `POST /sql/{resource}/{operation}` `{params}` | Named SQL read on the resource's engine: `{columns: [name], rows: [[value]], truncated, request_id}`. Value mapping per engine: [SQL.md](SQL.md) |
-| `POST /search/{resource}/query` (`Idempotency-Key`) `{corpus, query, k, filter?}` | `search.query` on any store: `{request_id, corpus, results: [{text, source: {document_id, title, uri, chunk}, score, metadata}], trace: {tier, adapter, score_order, visibility, k_requested, k_returned}, usage}`. Typed filters; contract: [SEARCH.md](SEARCH.md) |
-| `POST /vector/{resource}/search` (`Idempotency-Key`) `{corpus, query, k, filters}` | The original pgvector search (`vector.search` grants): `{corpus, matches: [{document_id, title, source_ref, chunk, text, score}], usage, request_id}`. A store resource answers `422 unsupported_capability` |
-| `POST /models/{resource}/generate` (SSE, `Idempotency-Key`) `{system?, messages: [{role, content}], max_tokens, provider_options?}` | Streamed generation. `role` is `user` or `assistant`; the system prompt goes in `system`; `provider_options` only as the resource's matrix allows. Events: `start`, `delta`, `usage` (`{input_tokens, output_tokens, cost_micros, state, native?}`), then `done` (`{finish_reason?, native?}`) or `error` |
-| `POST /models/{resource}/embed` (`Idempotency-Key`) `{inputs, purpose?, dimensions?}` | Embeddings: `{request_id, model, embeddings, usage}` (`usage.native` where the provider reports counts). `dimensions`, if sent, must equal the resource's. `purpose` is `document` (default) or `query`; Cohere and Gemini embed the two differently ([ADAPTERS.md](ADAPTERS.md)) |
-| `POST /models/{resource}/decide` (`Idempotency-Key`) `{input, context?}` | One typed decision (`model.decide`): `{request_id, result, finish_reason?, usage}` (`usage.native` as for generate). `result` is a label (string), a score (number in [0, 1]) or JSON matching the resource's schema. An answer outside the contract is still charged and answers `422 decision_invalid` without the model's text; a provider failure is `502 upstream_failed`. Contract and billing: [DECISIONS.md](DECISIONS.md) |
-| `GET /prompts` | Enabled prompts scoped globally or to this app, with variables and default model/tokens |
-| `POST /prompts/{id}/render` `{version?, variables?}` | Render a stored prompt revision for this app into `{prompt_id, version, system, user, default_model, default_max_tokens}` |
-| `GET, POST, DELETE /threads`; `GET, PATCH, DELETE /threads/{id}`; `POST /threads/{id}/turns` | Opt-in per-app persistent conversation threads (`apps.store_threads`, default false), mandatory PII/secret storage redaction, branching turns over SSE (`Idempotency-Key`), and self-erasure even after opt-out or grant loss |
-| `GET /requests/{id}`; `GET /usage` | Caller's own request status and the app's period usage |
-
-Also on app origins: `/_mw/auth/login|callback|logout` (logout answers as on the management
-origin). Public apps never need a session to read files. Every origin answers `GET /healthz`
-(process up) and `GET /readyz` (database reachable, migrations current, artifact directory
-present), with no auth and no detail.
-
-OpenAI-compatible gateway on management and app origins, prefix `/v1` (`Authorization: Bearer kgk_...`,
-never browser cookies; `404` on preview origins; errors use OpenAI JSON format):
-
-| Route | Scope | Purpose |
-| --- | --- | --- |
-| `GET /v1/models` | `model.generate` or `model.embed` | List enabled model resources and `model.generate` routing aliases granted to the key's principal and app |
-| `POST /v1/chat/completions` | `model.generate` | OpenAI chat completions (`stream: false` JSON or `stream: true` SSE with `stream_options.include_usage`), route alias resolution (`x-kurogate-route` / `x-kurogate-model`), automatic failover on retryable saturation or pre-delta upstream failure, guardrails, and prompt rendering |
-| `POST /v1/embeddings` | `model.embed` | OpenAI embeddings (`input` string or array), attributed to the API key |
-| `POST /mcp` | key scopes + grants | Governed Streamable HTTP MCP server (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` for `sql__*`, `search__*`, and `model__*`, `prompts/list`, `prompts/get`, `resources/list`, and `resources/read`) |
-
-Preview origin: `GET /_preview/{token}` exchanges a one-time token (60 s, single use, bound to the
-operator principal, app and release) for a preview session, then serves only that release's files.
-It has no API routes and refuses service-worker scripts. Responses carry a restrictive CSP
-(`connect-src 'none'`, `form-action 'none'`, `sandbox` without forms or popups and without
-`allow-top-navigation`, so a framed preview cannot navigate the console; a top-level document can
-still navigate itself, `frame-ancestors` set to the management origin). Framed in the console the
-document is an opaque origin (`sandbox allow-scripts`); a top-level visit (`Sec-Fetch-Dest:
-document`) adds `allow-same-origin`, because a top-level opaque document sends no cookie on its
-own subresource requests. Top-level previews of different releases therefore share the preview
-origin's storage, so the token exchange's `302` sends `Clear-Site-Data: "storage", "cache"` and
-each preview starts empty. The preview cookie is `HttpOnly`, so scripts still cannot read it or
-call anything.
+App origin (`/_mw/api/v1`), health probes (`GET /healthz`, `GET /readyz`), OpenAI-compatible gateway (`/v1/*`, `/mcp`), and preview origin (`/_preview/{token}`) routes are documented in [HTTP-ROUTES-APP.md](HTTP-ROUTES-APP.md).
