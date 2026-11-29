@@ -195,7 +195,7 @@ mod tests {
         );
         let csp = get(served.headers(), "content-security-policy").expect("csp header");
         assert!(csp.contains("frame-ancestors https://console.example.com;"));
-        assert!(csp.ends_with("; sandbox allow-scripts"));
+        assert!(csp.ends_with("; sandbox allow-scripts allow-same-origin"));
         assert_eq!(
             get(served.headers(), "cross-origin-resource-policy"),
             Some("cross-origin")

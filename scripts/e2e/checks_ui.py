@@ -137,7 +137,7 @@ def ac14(st: State) -> dict[str, Any]:
     )
     ev["browser"] = b
     problems = []
-    if b.get("iframeSandbox") != "allow-scripts":
+    if b.get("iframeSandbox") != "allow-scripts allow-same-origin":
         problems.append(f"iframe sandbox {b.get('iframeSandbox')!r}")
     for where in ("iframe", "direct"):
         part = b.get(where, {})

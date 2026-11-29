@@ -1,11 +1,11 @@
 //! Operator-only, read-only preview of one validated release on the preview origin.
 //!
 //! Framed previews use `__Host-mw_preview_frame` (`SameSite=None; Partitioned`, DB prefix
-//! `"frame:"`) in `sandbox="allow-scripts"`; top-level previews use `__Host-mw_preview`
-//! (`SameSite=Lax`, DB prefix `"top:"`) with `allow-same-origin`. Strict Fetch Metadata enforces
-//! mode isolation, blocks `same-site` subresources before egress, and keeps `CORP: same-origin`
-//! on top-level responses, sibling blocks, and errors. Cookieless `cross-site` CORS requests on
-//! `/_r/<release>/` of public apps charge the app's public egress budget.
+//! `"frame:"`) inside `sandbox="allow-scripts allow-same-origin"`; top-level previews use
+//! `__Host-mw_preview` (`SameSite=Lax`, DB prefix `"top:"`). Fetch Metadata restricts
+//! cookie-authenticated subresources to `same-origin` (`CORP: same-origin`), blocking `same-site`
+//! and `cross-site` sibling access while cookieless `cross-site` CORS on public `/_r/` assets
+//! meters public egress.
 
 use axum::{
     Json,
@@ -180,29 +180,31 @@ enum PolicyKind {
     TopNav,
     FramedNav,
     SameOriginSub,
-    CrossSiteSub,
+    CrossSiteCors,
 }
 
 impl PolicyKind {
-    fn cookie_mode(self) -> PreviewMode {
+    fn cookie_modes(self) -> &'static [PreviewMode] {
+        const BOTH: &[PreviewMode] = &[PreviewMode::Framed, PreviewMode::TopLevel];
         match self {
-            Self::FramedNav | Self::CrossSiteSub => PreviewMode::Framed,
-            Self::Absent | Self::TopNav | Self::SameOriginSub => PreviewMode::TopLevel,
+            Self::TopNav => &[PreviewMode::TopLevel],
+            Self::FramedNav => &[PreviewMode::Framed],
+            Self::SameOriginSub => BOTH,
+            Self::Absent | Self::CrossSiteCors => &[],
         }
     }
 
     fn allow_metered(self) -> bool {
-        matches!(self, Self::Absent | Self::CrossSiteSub)
+        matches!(self, Self::Absent | Self::CrossSiteCors)
     }
 
     fn flags(self, status: StatusCode, metered: bool) -> (bool, bool) {
         let ok = status.is_success() || status == StatusCode::NOT_MODIFIED;
         match self {
-            Self::Absent => (false, metered && ok),
+            Self::Absent | Self::CrossSiteCors => (false, metered && ok),
             Self::TopNav => (true, false),
             Self::FramedNav => (false, ok || status.is_redirection()),
             Self::SameOriginSub => (false, false),
-            Self::CrossSiteSub => (false, ok),
         }
     }
 }
@@ -242,21 +244,22 @@ fn consume_policy(meta: FetchMeta<'_>) -> Option<(PreviewMode, bool, bool)> {
     }
 }
 
-fn serve_policy(meta: FetchMeta<'_>) -> Option<PolicyKind> {
+fn serve_policy(meta: FetchMeta<'_>, has_cookie: bool) -> Option<PolicyKind> {
     match meta {
         FetchMeta::Absent => Some(PolicyKind::Absent),
         FetchMeta::Present(site, "navigate", dest) => match nav_mode(site, dest)? {
             PreviewMode::TopLevel => Some(PolicyKind::TopNav),
             PreviewMode::Framed => Some(PolicyKind::FramedNav),
         },
-        FetchMeta::Present(site, mode, dest)
+        FetchMeta::Present("same-origin", mode, dest)
             if matches!(mode, "no-cors" | "cors" | "same-origin") && SUBRESOURCE_DESTS.contains(&dest) =>
         {
-            match site {
-                "same-origin" => Some(PolicyKind::SameOriginSub),
-                "cross-site" => Some(PolicyKind::CrossSiteSub),
-                _ => None,
-            }
+            Some(PolicyKind::SameOriginSub)
+        }
+        FetchMeta::Present("cross-site", "cors", dest)
+            if !has_cookie && SUBRESOURCE_DESTS.contains(&dest) =>
+        {
+            Some(PolicyKind::CrossSiteCors)
         }
         FetchMeta::Present(..) => None,
     }
@@ -274,22 +277,31 @@ macro_rules! access_join {
     };
 }
 
-async fn access_by_cookie(
+async fn access_by_cookies(
     st: &Shared,
     headers: &HeaderMap,
-    mode: PreviewMode,
+    modes: &[PreviewMode],
+    release: Option<&str>,
 ) -> Result<Option<(String, String)>, ApiError> {
-    let Some(value) =
-        kernel::context::cookie(headers, mode.cookie_name(&st.kernel.config)).filter(|v| !v.is_empty())
-    else {
+    let hashes: Vec<String> = modes
+        .iter()
+        .filter_map(|m| {
+            let v = kernel::context::cookie(headers, m.cookie_name(&st.kernel.config))?;
+            (v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).then(|| m.hash(v))
+        })
+        .collect();
+    if hashes.is_empty() {
         return Ok(None);
-    };
+    }
     Ok(sqlx::query_as(concat!(
         "SELECT pa.app_id, pa.release_id",
         access_join!(),
-        " AND pa.access_hash = $1"
+        " AND pa.access_hash = ANY($1)
+          AND ($2::text IS NULL OR pa.release_id = $2)
+        ORDER BY pa.created_at DESC LIMIT 1"
     ))
-    .bind(mode.hash(value))
+    .bind(&hashes)
+    .bind(release)
     .fetch_optional(&st.kernel.db)
     .await?)
 }
@@ -335,8 +347,8 @@ async fn consume(
     };
     let access = random_token();
     sqlx::query(
-        "INSERT INTO preview_access (access_hash, principal_id, app_id, release_id, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+        "INSERT INTO preview_access (access_hash, principal_id, app_id, release_id, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, clock_timestamp(), now() + make_interval(secs => $5))",
     )
     .bind(mode.hash(&access))
     .bind(principal)
@@ -359,7 +371,7 @@ async fn consume(
     tx.commit().await?;
     let mut r = redirect("/", 302);
     headers::set(&mut r, "set-cookie", &mode.set_cookie(&st.kernel.config, &access));
-    // Top-level previews share the preview origin's storage (`allow-same-origin`), so start empty.
+    // Previews share storage under `allow-same-origin`, so clear storage and cache on open.
     // Cookies are not cleared: the preview cookie is set on this same response.
     headers::set(&mut r, "clear-site-data", "\"storage\", \"cache\"");
     Ok((r, (top_level, corp)))
@@ -404,12 +416,14 @@ async fn inner(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Result<(Response
     if parts.method != Method::GET && parts.method != Method::HEAD {
         return Err(ctx.err(Code::Forbidden));
     }
-    let policy = serve_policy(meta).ok_or_else(|| ctx.err(Code::Forbidden))?;
-    let access = access_by_cookie(st, &parts.headers, policy.cookie_mode()).await?;
+    let has_cookie = parts.headers.contains_key(axum::http::header::COOKIE);
+    let policy = serve_policy(meta, has_cookie).ok_or_else(|| ctx.err(Code::Forbidden))?;
     let Some(path) = files::decode_path(raw) else {
         return Err(ctx.err(Code::Forbidden));
     };
-    if let Some((release, key)) = pinned(&path) {
+    let pin = pinned(&path);
+    let access = access_by_cookies(st, &parts.headers, policy.cookie_modes(), pin.map(|(r, _)| r)).await?;
+    if let Some((release, key)) = pin {
         let (app, metered) = match access {
             Some((app, r)) if r == release => (Some(app), false),
             _ if policy.allow_metered() => (app_previewing(st, release).await?, true),
@@ -473,68 +487,5 @@ async fn file(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::http::HeaderValue;
-
-    #[test]
-    fn preview_policy_and_pinned_cors() {
-        let mut r = StatusCode::OK.into_response();
-        apply_preview_policy(&mut r, "https://console.example.com///", false, true);
-        let csp = r.headers()["content-security-policy"].to_str().expect("csp");
-        assert!(csp.contains("frame-ancestors https://console.example.com;") && !csp.contains("com/;"));
-        assert!(csp.ends_with("; sandbox allow-scripts"));
-        assert_eq!(r.headers()["cross-origin-resource-policy"], "cross-origin");
-        apply_pinned_cors(&mut r, true);
-        assert_eq!(r.headers()["access-control-allow-origin"], "*");
-
-        let mut top = StatusCode::OK.into_response();
-        apply_preview_policy(&mut top, "https://console.example.com/", true, false);
-        assert!(
-            top.headers()["content-security-policy"]
-                .to_str()
-                .expect("csp")
-                .ends_with("allow-same-origin")
-        );
-        assert_eq!(top.headers()["cross-origin-resource-policy"], "same-origin");
-        apply_pinned_cors(&mut top, false);
-        assert!(!top.headers().contains_key("access-control-allow-origin"));
-    }
-
-    #[test]
-    fn fetch_meta_and_policies_enforce_mode_isolation() {
-        let m = FetchMeta::Present;
-        assert_eq!(parse_fetch_meta(&HeaderMap::new()), Ok(FetchMeta::Absent));
-        let mut h = HeaderMap::new();
-        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert_eq!(parse_fetch_meta(&h), Err(()));
-        h.insert("sec-fetch-mode", HeaderValue::from_static("no-cors"));
-        h.insert("sec-fetch-dest", HeaderValue::from_static("image"));
-        assert_eq!(parse_fetch_meta(&h), Ok(m("cross-site", "no-cors", "image")));
-        h.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
-        assert_eq!(parse_fetch_meta(&h), Err(()));
-
-        assert!(consume_policy(FetchMeta::Absent).is_none());
-        assert_eq!(
-            consume_policy(m("none", "navigate", "document")),
-            Some((PreviewMode::TopLevel, true, false))
-        );
-        assert_eq!(
-            consume_policy(m("same-site", "navigate", "iframe")),
-            Some((PreviewMode::Framed, false, true))
-        );
-        assert!(consume_policy(m("same-origin", "navigate", "iframe")).is_none());
-        assert_ne!(PreviewMode::TopLevel.hash("t"), PreviewMode::Framed.hash("t"));
-        assert!(serve_policy(m("same-site", "no-cors", "script")).is_none());
-        assert!(serve_policy(m("cross-site", "cors", "worker")).is_none());
-        assert!(serve_policy(m("cross-site", "no-cors", "bogus")).is_none());
-        let mut comma = HeaderMap::new();
-        comma.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        comma.insert("sec-fetch-mode", HeaderValue::from_static("no-cors"));
-        comma.insert("sec-fetch-dest", HeaderValue::from_static("script, iframe"));
-        assert_eq!(parse_fetch_meta(&comma), Err(()));
-        let framed = serve_policy(m("cross-site", "navigate", "iframe")).expect("framed");
-        assert_eq!(framed.flags(StatusCode::FOUND, false), (false, true));
-        assert_eq!(framed.flags(StatusCode::NOT_FOUND, false), (false, false));
-    }
-}
+#[path = "preview_tests.rs"]
+mod tests;

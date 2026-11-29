@@ -126,11 +126,10 @@ pub fn release_tag(response: &mut Response, app: &str, release: &str) {
 /// The preview origin's fixed policy: nothing can connect out, submit forms, open popups or
 /// navigate the top window, and only the management origin may frame it.
 ///
-/// Framed (the console's `sandbox="allow-scripts"` iframe) the document keeps an opaque origin.
-/// A top-level visit (`top_level`, from `Sec-Fetch-Dest: document`) adds `allow-same-origin`:
-/// a top-level opaque document sends no cookie on its own subresource requests, so its stable
-/// paths (`/images/...`) could never load. The preview cookie stays `HttpOnly`, `connect-src
-/// 'none'` still blocks every script request, and service-worker scripts are refused
+/// Both framed and top-level previews carry `sandbox allow-scripts allow-same-origin` on the
+/// separate preview origin so subresources arrive as `Sec-Fetch-Site: same-origin` alongside the
+/// partitioned `HttpOnly` preview cookie. Cross-origin framing is restricted by `frame-ancestors`,
+/// `connect-src 'none'` blocks script requests, and service-worker scripts are refused
 /// ([`crate::preview`]), so the origin gains no API and no persistent control.
 ///
 /// `cross-origin-resource-policy` is `"cross-origin"` only when `!top_level &&
@@ -141,11 +140,7 @@ pub fn preview_policy_with_corp(
     top_level: bool,
     cross_origin_resource: bool,
 ) {
-    let sandbox = if top_level {
-        "sandbox allow-scripts allow-same-origin"
-    } else {
-        "sandbox allow-scripts"
-    };
+    let sandbox = "sandbox allow-scripts allow-same-origin";
     let csp = format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
          img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'none'; \
@@ -199,11 +194,11 @@ mod tests {
 
     #[test]
     fn preview_policy_with_corp_enforces_sandbox_and_corp_matrix() {
-        for (top_level, cross_origin, want_corp, want_allow_same_origin) in [
-            (false, true, "cross-origin", false),
-            (false, false, "same-origin", false),
-            (true, true, "same-origin", true),
-            (true, false, "same-origin", true),
+        for (top_level, cross_origin, want_corp) in [
+            (false, true, "cross-origin"),
+            (false, false, "same-origin"),
+            (true, true, "same-origin"),
+            (true, false, "same-origin"),
         ] {
             let mut resp = StatusCode::OK.into_response();
             preview_policy_with_corp(&mut resp, "https://console.example.com", top_level, cross_origin);
@@ -214,8 +209,10 @@ mod tests {
             assert_eq!(h["x-robots-tag"], "noindex");
             assert_eq!(h["x-content-type-options"], "nosniff");
             let csp = h["content-security-policy"].to_str().expect("csp");
-            assert_eq!(csp.contains("allow-same-origin"), want_allow_same_origin);
-            assert!(csp.contains("sandbox allow-scripts"));
+            assert!(
+                csp.ends_with("; sandbox allow-scripts allow-same-origin"),
+                "{csp}"
+            );
         }
 
         let mut framed = StatusCode::OK.into_response();

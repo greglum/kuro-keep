@@ -1,165 +1,13 @@
 //! Preview-origin security hardening against real PostgreSQL (MW_TEST_DATABASE_URL):
-//! mode-bound cookies, Fetch Metadata isolation, sibling same-site subresource blocks,
-//! non-navigation token probe protection, and cookieless CORS module imports.
+//! mode-bound cookies, Fetch Metadata isolation, sibling same-site and cross-site subresource
+//! blocks, non-navigation token probe protection, and cookieless CORS module imports.
 
+mod preview_security_support;
 mod support;
 
-use axum::{
-    body::Body,
-    http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri},
-};
-use http_body_util::BodyExt;
-use kernel::sha256_hex;
-use support::{CONSOLE, Env, PREVIEW, Reply, env, release, unique};
-use tower::ServiceExt;
-
-static SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-async fn setup(apps: &[(&str, &str)]) -> Env {
-    let _guard = SETUP_LOCK.lock().await;
-    env(apps).await
-}
-
-async fn send_hdrs(e: &Env, method: &str, host: &str, path: &str, headers: HeaderMap) -> Reply {
-    let uri: Uri = Uri::builder().path_and_query(path).build().expect("valid uri");
-    let mut req = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("host", host)
-        .body(Body::empty())
-        .expect("request");
-    for (k, v) in &headers {
-        req.headers_mut().append(k.clone(), v.clone());
-    }
-    let res = e.router.clone().oneshot(req).await.expect("router response");
-    let (parts, body) = res.into_parts();
-    Reply {
-        status: parts.status,
-        headers: parts.headers,
-        body: body.collect().await.expect("collect body").to_bytes(),
-    }
-}
-
-fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
-    let mut h = HeaderMap::new();
-    for (k, v) in pairs {
-        h.append(
-            HeaderName::from_bytes(k.as_bytes()).expect("header name"),
-            HeaderValue::from_str(v).expect("header value"),
-        );
-    }
-    h
-}
-
-fn fetch(site: &str, mode: &str, dest: &str, cookie: Option<&str>) -> HeaderMap {
-    let mut h = hdrs(&[
-        ("sec-fetch-site", site),
-        ("sec-fetch-mode", mode),
-        ("sec-fetch-dest", dest),
-    ]);
-    if let Some(c) = cookie {
-        h.insert("cookie", HeaderValue::from_str(c).expect("cookie header"));
-    }
-    h
-}
-
-async fn get(e: &Env, path: &str, site: &str, mode: &str, dest: &str, cookie: Option<&str>) -> Reply {
-    send_hdrs(e, "GET", PREVIEW, path, fetch(site, mode, dest, cookie)).await
-}
-
-async fn create_preview(e: &Env, app: &str, rel: &str) -> String {
-    let session = format!("management:{}:", e.operator);
-    let body = serde_json::json!({ "app": app, "release": rel })
-        .to_string()
-        .into_bytes();
-    let r = e
-        .send(
-            "POST",
-            CONSOLE,
-            "/api/v1/admin/previews",
-            &[("x-test-session", &session), ("content-type", "application/json")],
-            body,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    r.json()["url"]
-        .as_str()
-        .expect("preview url")
-        .strip_prefix(&format!("https://{PREVIEW}"))
-        .expect("preview path")
-        .to_owned()
-}
-
-async fn stage_preview(e: &Env, app: &str, rel: &str, files: &[(&str, &[u8])]) -> String {
-    assert_eq!(
-        e.upload(app, release(app, rel, files)).await.status,
-        StatusCode::CREATED
-    );
-    create_preview(e, app, rel).await
-}
-
-fn single_set_cookie(r: &Reply) -> String {
-    let vals: Vec<&str> = r
-        .headers
-        .get_all("set-cookie")
-        .iter()
-        .map(|v| v.to_str().expect("utf8"))
-        .collect();
-    assert_eq!(vals.len(), 1, "expected 1 set-cookie header, got {vals:?}");
-    vals[0].to_owned()
-}
-
-fn cookie_pair(sc: &str) -> String {
-    sc.split(';').next().expect("cookie pair").to_owned()
-}
-
-async fn open(e: &Env, path: &str, site: &str, dest: &str) -> (Reply, String) {
-    let r = get(e, path, site, "navigate", dest, None).await;
-    assert_eq!(r.status, StatusCode::FOUND, "{:?}", r.body);
-    let sc = single_set_cookie(&r);
-    (r, sc)
-}
-
-async fn open_c(e: &Env, path: &str, site: &str, dest: &str) -> String {
-    cookie_pair(&open(e, path, site, dest).await.1)
-}
-
-async fn egress_bytes(e: &Env, app: &str) -> Option<i64> {
-    sqlx::query_scalar("SELECT bytes FROM public_egress WHERE app_id = $1")
-        .bind(app)
-        .fetch_optional(&e.kernel.db)
-        .await
-        .expect("query public_egress")
-}
-
-async fn token_used(e: &Env, preview_path: &str) -> bool {
-    let token = preview_path.strip_prefix("/_preview/").expect("token path");
-    sqlx::query_scalar::<_, bool>("SELECT used_at IS NOT NULL FROM preview_tokens WHERE token_hash = $1")
-        .bind(sha256_hex(token))
-        .fetch_one(&e.kernel.db)
-        .await
-        .expect("query preview_tokens")
-}
-
-fn assert_sandbox(r: &Reply, allow_same_origin: bool) {
-    let csp = r.header("content-security-policy");
-    assert!(csp.contains("sandbox allow-scripts"), "{csp}");
-    assert_eq!(csp.contains("allow-same-origin"), allow_same_origin, "{csp}");
-}
-
-fn assert_ok(r: &Reply, body: &[u8], corp: &str, allow_same_origin: bool) {
-    assert_eq!((r.status, r.body.as_ref()), (StatusCode::OK, body));
-    assert_eq!(r.header("cross-origin-resource-policy"), corp);
-    assert_sandbox(r, allow_same_origin);
-}
-
-fn assert_denied(r: &Reply, ctx: &str) {
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{ctx}");
-    assert_eq!(r.header("cross-origin-resource-policy"), "same-origin", "{ctx}");
-    assert!(!r.headers.contains_key("access-control-allow-origin"), "{ctx}");
-    assert!(!r.headers.contains_key("set-cookie"), "{ctx}");
-    assert_sandbox(r, false);
-}
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use preview_security_support::*;
+use support::{PREVIEW, unique};
 
 #[tokio::test]
 async fn framed_lifecycle() {
@@ -176,7 +24,7 @@ async fn framed_lifecycle() {
     assert_eq!(consume.header("location"), "/");
     assert_eq!(consume.header("cross-origin-resource-policy"), "cross-origin");
     assert_eq!(consume.header("clear-site-data"), "\"storage\", \"cache\"");
-    assert_sandbox(&consume, false);
+    assert_sandbox(&consume);
     assert!(sc.starts_with("__Host-mw_preview_frame="), "{sc}");
     for attr in ["HttpOnly", "Secure", "SameSite=None", "Partitioned"] {
         assert!(sc.contains(attr), "missing {attr} in {sc}");
@@ -184,16 +32,16 @@ async fn framed_lifecycle() {
 
     let c = cookie_pair(&sc);
     let doc = get(&e, "/", "cross-site", "navigate", "iframe", Some(&c)).await;
-    assert_ok(&doc, b"<html>framed</html>", "cross-origin", false);
+    assert_ok(&doc, b"<html>framed</html>", "cross-origin");
     assert_eq!(doc.header("x-mw-release"), format!("{app}@{rel}"));
 
     let pinned_js = format!("/_r/{rel}/app.js");
-    for (path, dest, want) in [
-        (pinned_js.as_str(), "script", b"framed-js".as_ref()),
-        ("/media/clip.bin", "image", b"clip-bytes".as_ref()),
+    for (path, mode, dest, want) in [
+        (pinned_js.as_str(), "cors", "script", b"framed-js".as_ref()),
+        ("/media/clip.bin", "no-cors", "image", b"clip-bytes".as_ref()),
     ] {
-        let r = get(&e, path, "cross-site", "no-cors", dest, Some(&c)).await;
-        assert_ok(&r, want, "cross-origin", false);
+        let r = get(&e, path, "same-origin", mode, dest, Some(&c)).await;
+        assert_ok(&r, want, "same-origin");
         assert!(!r.headers.contains_key("access-control-allow-origin"));
     }
 
@@ -216,7 +64,7 @@ async fn top_level_lifecycle() {
     assert_eq!(consume.header("location"), "/");
     assert_eq!(consume.header("cross-origin-resource-policy"), "same-origin");
     assert_eq!(consume.header("clear-site-data"), "\"storage\", \"cache\"");
-    assert_sandbox(&consume, true);
+    assert_sandbox(&consume);
     assert!(sc.starts_with("__Host-mw_preview="), "{sc}");
     for attr in ["HttpOnly", "Secure", "SameSite=Lax"] {
         assert!(sc.contains(attr), "missing {attr} in {sc}");
@@ -225,7 +73,7 @@ async fn top_level_lifecycle() {
 
     let c = cookie_pair(&sc);
     let doc = get(&e, "/", "same-origin", "navigate", "document", Some(&c)).await;
-    assert_ok(&doc, b"<html>top</html>", "same-origin", true);
+    assert_ok(&doc, b"<html>top</html>", "same-origin");
 
     let pinned_js = format!("/_r/{rel}/app.js");
     for (path, mode, dest, want) in [
@@ -233,13 +81,13 @@ async fn top_level_lifecycle() {
         ("/media/clip.bin", "no-cors", "image", b"top-clip".as_ref()),
     ] {
         let r = get(&e, path, "same-origin", mode, dest, Some(&c)).await;
-        assert_ok(&r, want, "same-origin", false);
+        assert_ok(&r, want, "same-origin");
         assert!(!r.headers.contains_key("access-control-allow-origin"));
     }
 }
 
 #[tokio::test]
-async fn sibling_same_site_subresource_block() {
+async fn sibling_same_site_and_cross_site_cookie_subresources_blocked() {
     let (pub_app, prot_app) = (unique("sspub"), unique("ssprot"));
     let (r_pub, r_prot) = (unique("rspub"), unique("rsprot"));
     let e = setup(&[(&pub_app, "public"), (&prot_app, "protected")]).await;
@@ -290,16 +138,27 @@ async fn sibling_same_site_subresource_block() {
     ] {
         let pinned = format!("/_r/{rel}/app.js");
         for cookie in cookies {
-            for (path, mode, dest) in [
-                (pinned.as_str(), "no-cors", "script"),
-                (pinned.as_str(), "cors", "script"),
-                ("/media/clip.bin", "no-cors", "image"),
-                ("/", "no-cors", "image"),
+            for (site, path, mode, dest) in [
+                ("same-site", pinned.as_str(), "no-cors", "script"),
+                ("same-site", pinned.as_str(), "cors", "script"),
+                ("same-site", "/media/clip.bin", "no-cors", "image"),
+                ("same-site", "/", "no-cors", "image"),
+                ("cross-site", pinned.as_str(), "no-cors", "script"),
+                ("cross-site", "/media/clip.bin", "no-cors", "image"),
+                ("cross-site", "/", "no-cors", "image"),
             ] {
                 assert_denied(
-                    &get(&e, path, "same-site", mode, dest, cookie).await,
-                    &format!("{rel} {path}"),
+                    &get(&e, path, site, mode, dest, cookie).await,
+                    &format!("{site} {rel} {path}"),
                 );
+            }
+            if cookie.is_some() {
+                for (path, dest) in [(pinned.as_str(), "script"), ("/", "script")] {
+                    assert_denied(
+                        &get(&e, path, "cross-site", "cors", dest, cookie).await,
+                        &format!("cookie cors {rel} {path}"),
+                    );
+                }
             }
         }
     }
@@ -343,24 +202,31 @@ async fn cross_mode_cookie_isolation() {
     for (path, site, mode, dest, cookie) in [
         ("/", "cross-site", "navigate", "iframe", top_c.as_str()),
         (p_prot.as_str(), "cross-site", "no-cors", "script", top_c.as_str()),
-        ("/", "same-origin", "navigate", "document", frame_c.as_str()),
-        (
-            p_prot.as_str(),
-            "same-origin",
-            "no-cors",
-            "script",
-            frame_c.as_str(),
-        ),
         (
             p_pub.as_str(),
-            "same-origin",
-            "no-cors",
+            "cross-site",
+            "cors",
             "script",
             pub_frame_c.as_str(),
         ),
+        ("/", "same-origin", "navigate", "document", frame_c.as_str()),
+        ("/", "same-site", "navigate", "document", frame_c.as_str()),
     ] {
         assert_denied(&get(&e, path, site, mode, dest, Some(cookie)).await, path);
     }
+
+    let mut h_prot = HeaderMap::new();
+    h_prot.insert("cookie", HeaderValue::from_str(&frame_c).expect("cookie"));
+    assert_denied(
+        &send_hdrs(&e, "GET", PREVIEW, &p_prot, h_prot).await,
+        "absent protected pinned",
+    );
+    let mut h_doc = HeaderMap::new();
+    h_doc.insert("cookie", HeaderValue::from_str(&frame_c).expect("cookie"));
+    assert_denied(
+        &send_hdrs(&e, "GET", PREVIEW, "/", h_doc).await,
+        "absent frame doc",
+    );
 
     let top_val = top_c.split_once('=').expect("top kv").1;
     let frame_val = frame_c.split_once('=').expect("frame kv").1;
@@ -385,14 +251,22 @@ async fn simultaneous_console_iframe_and_new_tab_preview() {
         &e,
         &app,
         &rel_a,
-        &[("index.html", b"<html>a</html>"), ("media/clip.bin", b"media-a")],
+        &[
+            ("index.html", b"<html>a</html>"),
+            ("app.js", b"js-a"),
+            ("media/clip.bin", b"media-a"),
+        ],
     )
     .await;
     let p_b = stage_preview(
         &e,
         &app,
         &rel_b,
-        &[("index.html", b"<html>b</html>"), ("media/clip.bin", b"media-b")],
+        &[
+            ("index.html", b"<html>b</html>"),
+            ("app.js", b"js-b"),
+            ("media/clip.bin", b"media-b"),
+        ],
     )
     .await;
 
@@ -403,10 +277,23 @@ async fn simultaneous_console_iframe_and_new_tab_preview() {
     );
 
     let doc_a = get(&e, "/", "same-origin", "navigate", "document", Some(&both)).await;
-    assert_ok(&doc_a, b"<html>a</html>", "same-origin", true);
+    assert_ok(&doc_a, b"<html>a</html>", "same-origin");
     assert_eq!(doc_a.header("x-mw-release"), format!("{app}@{rel_a}"));
 
-    let media_a = get(
+    let doc_b = get(&e, "/", "cross-site", "navigate", "iframe", Some(&both)).await;
+    assert_ok(&doc_b, b"<html>b</html>", "cross-origin");
+    assert_eq!(doc_b.header("x-mw-release"), format!("{app}@{rel_b}"));
+
+    for (path, want, rel) in [
+        (format!("/_r/{rel_a}/app.js"), b"js-a".as_ref(), &rel_a),
+        (format!("/_r/{rel_b}/app.js"), b"js-b".as_ref(), &rel_b),
+    ] {
+        let js = get(&e, &path, "same-origin", "cors", "script", Some(&both)).await;
+        assert_ok(&js, want, "same-origin");
+        assert_eq!(js.header("x-mw-release"), format!("{app}@{rel}"));
+    }
+
+    let media_latest = get(
         &e,
         "/media/clip.bin",
         "same-origin",
@@ -415,24 +302,8 @@ async fn simultaneous_console_iframe_and_new_tab_preview() {
         Some(&both),
     )
     .await;
-    assert_ok(&media_a, b"media-a", "same-origin", false);
-    assert_eq!(media_a.header("x-mw-release"), format!("{app}@{rel_a}"));
-
-    let doc_b = get(&e, "/", "cross-site", "navigate", "iframe", Some(&both)).await;
-    assert_ok(&doc_b, b"<html>b</html>", "cross-origin", false);
-    assert_eq!(doc_b.header("x-mw-release"), format!("{app}@{rel_b}"));
-
-    let media_b = get(
-        &e,
-        "/media/clip.bin",
-        "cross-site",
-        "no-cors",
-        "image",
-        Some(&both),
-    )
-    .await;
-    assert_ok(&media_b, b"media-b", "cross-origin", false);
-    assert_eq!(media_b.header("x-mw-release"), format!("{app}@{rel_b}"));
+    assert_ok(&media_latest, b"media-b", "same-origin");
+    assert_eq!(media_latest.header("x-mw-release"), format!("{app}@{rel_b}"));
 }
 
 #[tokio::test]
@@ -578,7 +449,7 @@ async fn cookieless_cors_module_import() {
         None,
     )
     .await;
-    assert_ok(&ok, pub_js, "cross-origin", false);
+    assert_ok(&ok, pub_js, "cross-origin");
     assert_eq!(ok.header("access-control-allow-origin"), "*");
 
     assert_denied(
