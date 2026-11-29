@@ -352,6 +352,12 @@ function ReconcileForm({
 
 /** What will be sent, beside the estimate held when the list was loaded. */
 function ReviewFacts({ op, body }: { op: PaidOperation; body: Readonly<ReconcileBody> }) {
+  const heldCost = op.est_cost_micros;
+  const estimate = heldCost == null
+    ? 'no cost estimate'
+    : Number.isSafeInteger(heldCost)
+      ? exactDollars(heldCost)
+      : 'cost estimate cannot be shown exactly';
   const facts: [string, string][] = [
     ['App', op.app_id],
     ['Operation', `${op.operation} on ${op.resource_id}`],
@@ -362,11 +368,11 @@ function ReviewFacts({ op, body }: { op: PaidOperation; body: Readonly<Reconcile
     [
       'Estimated hold, as loaded',
       [
-        op.est_cost_micros != null ? exactDollars(op.est_cost_micros) : 'no cost estimate',
+        estimate,
         op.est_tokens != null ? `${count(op.est_tokens)} tokens` : 'no token estimate',
       ].join(', '),
     ],
-    ['Result', body.to === 'settled' ? 'It was charged' : 'No charge: the hold is released'],
+    ['Result', body.to === 'settled' ? 'It was charged' : 'No charge. The hold is released.'],
   ];
   if (body.to === 'settled') {
     const revision = op.resource_revision != null ? `resource revision ${op.resource_revision}` : 'the recorded resource revision';
