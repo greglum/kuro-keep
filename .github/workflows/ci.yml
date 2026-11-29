@@ -104,6 +104,11 @@ jobs:
           tmp_bare=$(mktemp -d)
           trap 'rm -rf "$tmp_cfg" "$tmp_ign" "$tmp_bare"' EXIT
           printf '[extend]\nuseDefault = true\n' > "$tmp_cfg"
+          # Exempt only two verified historical doc placeholder examples in commit 01767821.
+          printf '%s\n' \
+            '0176782137f4d7faa8f4bebfddac7e28ec7fd8ae:docs/MCP-AND-GATEWAY.md:curl-auth-header:14' \
+            '0176782137f4d7faa8f4bebfddac7e28ec7fd8ae:docs/MCP-AND-GATEWAY.md:curl-auth-header:71' \
+            > "$tmp_ign/.gitleaksignore"
 
           if [[ ! -d .git ]]; then
             echo "Expected a .git directory from actions/checkout" >&2
@@ -120,10 +125,10 @@ jobs:
               ;;
             push)
               git --git-dir="$tmp_bare/repo.git" cat-file -e "${PUSH_AFTER_SHA}^{commit}"
-              if [[ -z "$PUSH_BEFORE_SHA" || "$PUSH_BEFORE_SHA" == "0000000000000000000000000000000000000000" ]]; then
+              if [[ -z "$PUSH_BEFORE_SHA" || "$PUSH_BEFORE_SHA" == "0000000000000000000000000000000000000000" ]] \
+                || ! git --git-dir="$tmp_bare/repo.git" cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
                 range="${PUSH_AFTER_SHA}"
               else
-                git --git-dir="$tmp_bare/repo.git" cat-file -e "${PUSH_BEFORE_SHA}^{commit}"
                 range="${PUSH_BEFORE_SHA}..${PUSH_AFTER_SHA}"
               fi
               ;;
@@ -136,7 +141,7 @@ jobs:
           gitleaks git --redact --no-banner \
             --ignore-gitleaks-allow \
             --config "$tmp_cfg" \
-            --gitleaks-ignore-path "$tmp_ign" \
+            --gitleaks-ignore-path "$tmp_ign/.gitleaksignore" \
             --log-opts="--diff-merges=first-parent ${range}" \
             "$tmp_bare/repo.git"
       - run: bash scripts/check-docs.sh
