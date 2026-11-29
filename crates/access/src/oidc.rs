@@ -118,7 +118,8 @@ pub(crate) struct IdClaims {
     pub sub: String,
     pub nonce: Option<String>,
     pub iat: u64,
-    pub azp: Option<String>,
+    #[serde(default, deserialize_with = "kernel::nullable")]
+    pub azp: Option<Option<String>>,
     pub aud: serde_json::Value,
     pub email: Option<String>,
     pub name: Option<String>,
@@ -348,14 +349,24 @@ impl Oidc {
     }
 
     async fn key_for(&self, d: &Discovery, kid: Option<&str>) -> Result<DecodingKey, ApiError> {
-        self.key_for_at(d, kid, Instant::now()).await
+        self.key_for_with_clock(d, kid, Instant::now).await
     }
 
+    #[cfg(test)]
     async fn key_for_at(
         &self,
         d: &Discovery,
         kid: Option<&str>,
         now: Instant,
+    ) -> Result<DecodingKey, ApiError> {
+        self.key_for_with_clock(d, kid, || now).await
+    }
+
+    async fn key_for_with_clock(
+        &self,
+        d: &Discovery,
+        kid: Option<&str>,
+        mut clock: impl FnMut() -> Instant,
     ) -> Result<DecodingKey, ApiError> {
         let jwks_url = validate_endpoint_url(&d.jwks_uri, self.allow_http_endpoints)?;
         let find = |set: &JwkSet| match kid {
@@ -369,6 +380,7 @@ impl Oidc {
                 Fetch(Arc<JwksInflight>),
             }
             let step = {
+                let now = clock();
                 let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 let cached_fresh = cache
                     .jwks
@@ -412,7 +424,7 @@ impl Oidc {
                         tx: Some(tx),
                     };
                     let res: Result<JwkSet, ApiError> = self.get_json(jwks_url.as_str()).await;
-                    guard.finish(&res, now);
+                    guard.finish(&res, clock());
                     break res?;
                 }
             }
@@ -451,8 +463,9 @@ impl Oidc {
             ),
             _ => (false, false),
         };
-        let azp_ok = match claims.azp.as_deref() {
-            Some(azp) => azp == self.client_id,
+        let azp_ok = match &claims.azp {
+            Some(Some(azp)) => azp == &self.client_id,
+            Some(None) => false,
             None => !multi_aud,
         };
         if !nonce_ok || claims.iat > now + CLOCK_LEEWAY || !auds_ok || !azp_ok || claims.sub.is_empty() {

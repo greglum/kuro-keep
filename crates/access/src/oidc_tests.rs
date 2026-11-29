@@ -262,6 +262,10 @@ fn rsa_signing_pair(kid: &str) -> (jsonwebtoken::EncodingKey, Value) {
 }
 
 fn sign_test_token(enc: &jsonwebtoken::EncodingKey, kid: &str, aud: Value, azp: Option<&str>) -> String {
+    sign_test_token_azp(enc, kid, aud, azp.map(|v| json!(v)))
+}
+
+fn sign_test_token_azp(enc: &jsonwebtoken::EncodingKey, kid: &str, aud: Value, azp: Option<Value>) -> String {
     let now = jsonwebtoken::get_current_timestamp();
     let mut claims = json!({
         "iss": "https://issuer.test",
@@ -272,7 +276,7 @@ fn sign_test_token(enc: &jsonwebtoken::EncodingKey, kid: &str, aud: Value, azp: 
         "nonce": "nonce-1",
     });
     if let Some(azp) = azp {
-        claims["azp"] = json!(azp);
+        claims["azp"] = azp;
     }
     let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
     header.kid = Some(kid.to_owned());
@@ -301,7 +305,14 @@ async fn azp_must_match_client_id_when_present_even_for_single_aud() {
     let ok_single_arr = sign_test_token(&enc, "k1", json!(["client"]), None);
     assert!(oidc.validate(&d, &ok_single_arr, "nonce-1").await.is_ok());
 
-    // Single aud (string or 1-element array) with wrong azp is rejected.
+    // Single aud (string or 1-element array) with wrong or explicit null azp is rejected.
+    let bad_null = sign_test_token_azp(&enc, "k1", json!("client"), Some(Value::Null));
+    let err = oidc
+        .validate(&d, &bad_null, "nonce-1")
+        .await
+        .expect_err("explicit null azp must fail");
+    assert_eq!(err.code, Code::Unauthenticated);
+
     let bad_single = sign_test_token(&enc, "k1", json!("client"), Some("other-client"));
     let err = oidc
         .validate(&d, &bad_single, "nonce-1")
@@ -455,30 +466,39 @@ async fn unknown_kid_throttles_after_success_but_retries_after_upstream_error() 
     assert_eq!(err.code, Code::Unauthenticated);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-    // After another 30s gap, a failed refetch returns UpstreamFailed without wiping k1,
-    // bounds unknown-kid upstream retries for JWKS_REFETCH_GAP, and recovers after the cooldown.
+    // After another 30s gap, a 10s slow failed refetch records completion time (`t_done`):
+    // k1 stays usable, `t_fail + 31s` stays throttled (only 21s after completion), and
+    // `t_done + 31s` retries upstream and succeeds.
     let t_fail = t0 + JWKS_REFETCH_GAP * 2 + Duration::from_secs(10);
+    let t_done = t_fail + Duration::from_secs(10);
+    let tick = AtomicUsize::new(0);
     let err = oidc
-        .key_for_at(&d, Some("k2"), t_fail)
+        .key_for_with_clock(&d, Some("k2"), || {
+            if tick.fetch_add(1, Ordering::SeqCst) == 0 {
+                t_fail
+            } else {
+                t_done
+            }
+        })
         .await
         .expect_err("failed rotation fetch");
     assert_eq!(err.code, Code::UpstreamFailed);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-    oidc.key_for_at(&d, Some("k1"), t_fail + Duration::from_secs(1))
+    oidc.key_for_at(&d, Some("k1"), t_done + Duration::from_secs(1))
         .await
         .expect("existing valid cache entry k1 remains usable");
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
     let err_cached = oidc
-        .key_for_at(&d, Some("k2"), t_fail + Duration::from_secs(2))
+        .key_for_at(&d, Some("k2"), t_fail + JWKS_REFETCH_GAP + Duration::from_secs(1))
         .await
-        .expect_err("cooldown preserves upstream error without hitting upstream");
+        .expect_err("cooldown runs from completion time, not fetch start");
     assert_eq!(err_cached.code, Code::UpstreamFailed);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-    oidc.key_for_at(&d, Some("k2"), t_fail + JWKS_REFETCH_GAP + Duration::from_secs(1))
+    oidc.key_for_at(&d, Some("k2"), t_done + JWKS_REFETCH_GAP + Duration::from_secs(1))
         .await
-        .expect("rotated k2 succeeds after cooldown once upstream recovers");
+        .expect("rotated k2 succeeds 31s after completion once upstream recovers");
     assert_eq!(hits.load(Ordering::SeqCst), 4);
 }
