@@ -134,7 +134,8 @@ Configure policies under Console -> **Operations -> Guardrails** (`POST /api/v1/
 
 - Linear-time rule types: `pii` (`ssn`, `credit_card`, `email`, `phone`, `secret_key` with Luhn verification), `prompt_injection`, and bounded `regex` patterns.
 - Actions: `block`, `redact`, or `audit` on `input`, `output`, or `both` stages.
-- Rolling `hit_limit` lockouts automatically block repeat offenders (`guardrail_locked`) until cleared by an operator or expiry.
+- **Dry runs** evaluate enabled policies for the selected stage. With an app selected, the test uses global policies and policies for that app. With no app selected, it uses policies across all apps and global policies. The test skips lockout checks and writes no hit records.
+- Rolling `hit_limit` lockouts block calls with `guardrail_locked`. Disabling a policy stops it from evaluating new calls and leaves its locks active until they expire or are cleared. Deleting a policy removes its locks and hit history. Clearing one lock leaves other active locks in effect and keeps its hit history. Another hit can trigger a new lock while earlier hits are still inside the rolling window.
 - Hit logs (`GET /api/v1/admin/guardrails/hits`) record only policy/stage/action counts and never store prompt or completion text.
 
 ---

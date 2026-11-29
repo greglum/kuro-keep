@@ -19,7 +19,10 @@ use super::{
     },
     runtime::load_policies,
 };
-use crate::{admin_resources::yes, state::State};
+use crate::{
+    admin_resources::{delete_audited, yes},
+    state::State,
+};
 
 #[derive(Deserialize)]
 pub struct ListQuery {
@@ -261,30 +264,9 @@ pub async fn remove(
     Operator(op): Operator,
     PathArgs(id): PathArgs<String>,
 ) -> ApiResult<Json<Value>> {
-    if !is_valid_id(&id) {
-        return Err(invalid_id());
-    }
-    let mut tx = state.kernel.db.begin().await?;
-    let done = sqlx::query("DELETE FROM guardrail_policies WHERE id = $1")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    if done.rows_affected() == 0 {
-        return Err(ApiError::new(Code::NotFound));
-    }
-    audit::record(
-        &mut *tx,
-        Event::success(
-            op.principal.id,
-            ctx.id,
-            "guardrail.delete",
-            ("guardrail_policy", &id),
-            json!({}),
-        ),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(json!({ "deleted": true, "id": id })))
+    let sql = "DELETE FROM guardrail_policies WHERE id = $1";
+    let audit = ("guardrail.delete", "guardrail_policy");
+    delete_audited(&state, &ctx, op.principal.id, id, sql, audit).await
 }
 
 #[derive(Deserialize)]

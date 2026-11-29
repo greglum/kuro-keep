@@ -18,7 +18,7 @@ use super::{
     openai_error,
     parse::parse_and_prepare,
     stream::{
-        StreamParams, attach_routing_headers, error_from_stream_code, map_finish_reason, openai_usage_json,
+        StreamParams, attach_routing_headers, collected_failure_error, map_finish_reason, openai_usage_json,
         stream_chat_response,
     },
     tools::openai_tool_calls_json,
@@ -229,18 +229,6 @@ async fn collect_json_response(
             attach_routing_headers(&mut resp, route_id, target_model);
             resp
         }
-        CollectedOutput::Blocked(msg) => {
-            openai_error(ApiError::with_message(Code::ValidationFailed, msg).field("guardrail"))
-        }
-        CollectedOutput::BufferLimitExceeded => openai_error(
-            ApiError::with_message(
-                Code::ValidationFailed,
-                "Response exceeded guardrail buffer limit.",
-            )
-            .field("guardrail"),
-        ),
-        CollectedOutput::GuardrailError(e) => openai_error(e),
-        CollectedOutput::StreamError(code) => openai_error(error_from_stream_code(code)),
-        CollectedOutput::UnexpectedEof => openai_error(ApiError::new(Code::UpstreamFailed)),
+        failed => openai_error(collected_failure_error(failed)),
     }
 }

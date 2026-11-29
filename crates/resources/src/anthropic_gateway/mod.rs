@@ -29,7 +29,7 @@ use crate::{
         output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
     },
     model::{StreamMsg, tools::parse_arguments_object},
-    openai_gateway::stream::{attach_routing_headers, error_from_stream_code},
+    openai_gateway::stream::{attach_routing_headers, collected_failure_error},
     state::State,
 };
 
@@ -266,18 +266,6 @@ async fn collect_json_response(
             attach_routing_headers(&mut resp, route_id, target_model);
             resp
         }
-        CollectedOutput::Blocked(msg) => {
-            anthropic_error(ApiError::with_message(Code::ValidationFailed, msg).field("guardrail"))
-        }
-        CollectedOutput::BufferLimitExceeded => anthropic_error(
-            ApiError::with_message(
-                Code::ValidationFailed,
-                "Response exceeded guardrail buffer limit.",
-            )
-            .field("guardrail"),
-        ),
-        CollectedOutput::GuardrailError(e) => anthropic_error(e),
-        CollectedOutput::StreamError(code) => anthropic_error(error_from_stream_code(code)),
-        CollectedOutput::UnexpectedEof => anthropic_error(ApiError::new(Code::UpstreamFailed)),
+        failed => anthropic_error(collected_failure_error(failed)),
     }
 }

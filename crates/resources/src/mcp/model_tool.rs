@@ -64,16 +64,7 @@ pub(crate) async fn call_model_tool(
             limits.model_max_input_chars
         )));
     }
-    let ask = Ask {
-        ctx,
-        app: &key.app_id,
-        principal: key.principal.id,
-        resource,
-        op: Operation::ModelGenerate,
-        api_key_id: Some(key.id),
-        key_monthly_budget_micros: key.monthly_budget_micros,
-        key_tpm_limit: key.tpm_limit,
-    };
+    let ask = Ask::for_api_key(ctx, key, resource, Operation::ModelGenerate);
     // Authorize before evaluating guardrails so an unauthorized caller cannot probe policies
     // or accumulate hits/lockouts; paid::admit_with_optional_key re-checks inside its tx.
     {

@@ -1,7 +1,7 @@
 //! Request parsing, item normalization, and tool/schema/metadata validation for `/v1/responses`.
 
 use axum::http::HeaderMap;
-use kernel::{ApiError, ApiResult, id::is_valid_id};
+use kernel::{ApiError, ApiResult};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -15,7 +15,7 @@ use crate::{
         ResponseFormat, ToolChoice, ToolDefinition,
         tools::{MAX_RAW_JSON_DEPTH, check_raw_json_body, has_reserved_serde_json_key, validate_tools},
     },
-    openai_gateway::parse::{KurokeepExt, parse_json_schema_format, resolve_prompt},
+    openai_gateway::parse::{KurokeepExt, parse_json_schema_format, resolve_model, resolve_prompt},
     state::State,
 };
 pub(crate) use items::*;
@@ -315,14 +315,8 @@ pub(super) async fn parse_request(
         Some(p) => (p.system, p.user, p.default_model, p.default_max_tokens),
         None => (None, None, None, None),
     };
-    let model = raw
-        .model
-        .filter(|m| !m.trim().is_empty())
-        .or(default_model)
-        .ok_or_else(|| bad("model is required.", "model"))?;
-    if !is_valid_id(&model) {
-        return Err(bad("Invalid model resource id.", "model"));
-    }
+    let model = resolve_model(raw.model, default_model)?;
+
     let limits = &state.kernel.config.limits;
     let max_output_tokens = raw
         .max_output_tokens

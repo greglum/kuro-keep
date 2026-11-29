@@ -66,12 +66,24 @@ export interface RequestFilters {
 export interface AuditFilters {
   outcome: string;
   targetKind: string;
+  targetId: string;
   actor: string;
   action: string;
 }
 
 export const EMPTY_REQUEST_FILTERS: RequestFilters = { app: '', resource: '', outcome: '' };
-export const EMPTY_AUDIT_FILTERS: AuditFilters = { outcome: '', targetKind: '', actor: '', action: '' };
+export const EMPTY_AUDIT_FILTERS: AuditFilters = { outcome: '', targetKind: '', targetId: '', actor: '', action: '' };
+
+export type AuditTargetKind = (typeof AUDIT_TARGET_KINDS)[number];
+export type AuditTarget = Pick<AuditFilters, 'targetKind' | 'targetId'>;
+
+export function auditTargetPreset(parts: string[]): AuditTarget | null {
+  if (parts.length === 0) return { targetKind: '', targetId: '' };
+  const [targetKind, targetId] = parts;
+  if (parts.length !== 2 || !targetKind || !AUDIT_TARGET_KINDS.some((kind) => kind === targetKind)) return null;
+  if (!targetId?.trim() || /\p{Cc}/u.test(targetId)) return null;
+  return { targetKind, targetId: targetId.trim() };
+}
 
 function opt(v: string): string | undefined {
   const t = v.trim();
@@ -120,11 +132,13 @@ export function buildAuditQuery(
   cursor: string | undefined,
   limit: number,
 ): Record<string, string | number | undefined> {
+  const targetKind = opt(f.targetKind);
   return {
     limit,
     cursor,
     outcome: opt(f.outcome),
-    target_kind: opt(f.targetKind),
+    target_kind: targetKind,
+    target_id: targetKind ? opt(f.targetId) : undefined,
     actor: opt(f.actor),
     action: opt(f.action),
   };
@@ -138,10 +152,12 @@ export function buildAuditExportBody(
   const body: Record<string, string | number> = { days, limit };
   const outcome = opt(f.outcome);
   const targetKind = opt(f.targetKind);
+  const targetId = targetKind ? opt(f.targetId) : undefined;
   const actor = opt(f.actor);
   const action = opt(f.action);
   if (outcome) body.outcome = outcome;
   if (targetKind) body.target_kind = targetKind;
+  if (targetId) body.target_id = targetId;
   if (actor) body.actor = actor;
   if (action) body.action = action;
   return body;

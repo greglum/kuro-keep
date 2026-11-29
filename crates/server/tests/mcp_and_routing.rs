@@ -355,10 +355,30 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         )
         .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = h
-        .admin(Method::DELETE, "/api/v1/admin/routes/chat-prod", None)
-        .await;
-    assert_eq!(s, StatusCode::OK);
+    // The delete is audited once; repeating it is refused and adds no success event.
+    for expected in [StatusCode::OK, StatusCode::NOT_FOUND] {
+        let (s, v) = h
+            .admin(Method::DELETE, "/api/v1/admin/routes/chat-prod", None)
+            .await;
+        assert_eq!(s, expected, "delete route: {v}");
+        if expected == StatusCode::OK {
+            assert_eq!(v, json!({ "deleted": true, "id": "chat-prod" }));
+        } else {
+            assert_eq!(v["error"]["code"], "not_found");
+        }
+        let events: Value = sqlx::query_scalar(
+            "SELECT COALESCE(jsonb_agg(jsonb_build_array(a.target_kind, a.detail, a.request_id IS NOT NULL)), '[]')
+               FROM audit_events a
+               JOIN sessions s ON s.principal_id = a.actor_principal AND s.kind = 'management'
+              WHERE s.host = $1 AND a.action = 'route.delete' AND a.target_id = 'chat-prod'
+                AND a.outcome = 'success'",
+        )
+        .bind(&h.mgmt_host)
+        .fetch_one(&h.db)
+        .await
+        .expect("audit events");
+        assert_eq!(events, json!([["model_route", {}, true]]));
+    }
 
     // Clean up test reader role from the shared PostgreSQL cluster.
     let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(

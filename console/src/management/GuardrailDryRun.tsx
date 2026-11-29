@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useId, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import type { App, GuardrailEvalResult } from '../lib/types.ts';
@@ -25,8 +25,13 @@ export function GuardrailDryRun({ apps }: { apps: App[] }) {
   );
 
   const fields = useFieldFeedback(evalState);
+  const scopeHelpId = useId();
+  const effectsHelpId = useId();
   return (
     <Section title="Test guardrails (dry run)">
+      <p class="small" id={effectsHelpId}>
+        A dry run writes no hits and does not check lockouts.
+      </p>
       <form
         class="form"
         onSubmit={(e) => {
@@ -37,8 +42,12 @@ export function GuardrailDryRun({ apps }: { apps: App[] }) {
         <div class="form-grid">
           <label class="field">
             <span>App context</span>
-            <select {...fields.props('app_id')} value={evalApp} onChange={(e) => setEvalApp(e.currentTarget.value)}>
-              <option value="">Global only</option>
+            <select
+              {...fields.props('app_id', scopeHelpId)}
+              value={evalApp}
+              onChange={(e) => setEvalApp(e.currentTarget.value)}
+            >
+              <option value="">No app (all scopes)</option>
               {apps.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.id}
@@ -55,6 +64,10 @@ export function GuardrailDryRun({ apps }: { apps: App[] }) {
             </select>
           </label>
         </div>
+        <p class="small" id={scopeHelpId}>
+          No app tests all enabled policies for this stage across every app scope. Choosing an app tests only the
+          enabled global policies and that app's policies for this stage.
+        </p>
         <label class="field">
           <span>Sample text</span>
           <textarea
@@ -68,7 +81,7 @@ export function GuardrailDryRun({ apps }: { apps: App[] }) {
         </label>
         <ActionStatus state={evalState} inline={['app_id', 'text']} pending="Evaluating" />
         <div class="form-actions">
-          <SubmitButton busy={evalState.status === 'pending'} disabled={!evalText}>
+          <SubmitButton busy={evalState.status === 'pending'} disabled={!evalText} describedBy={effectsHelpId}>
             Run dry-run check
           </SubmitButton>
         </div>

@@ -26,7 +26,7 @@ use kernel::Kernel;
 pub use admin_apps::ensure_app;
 pub use api_key_auth::{ApiKeyAuthState, api_key_layer};
 pub use principals::bootstrap_operator;
-pub use session::{clear_session_cookie, create_session, session_cookie, session_layer};
+pub use session::session_layer;
 
 /// State for this crate's handlers.
 #[derive(Clone)]

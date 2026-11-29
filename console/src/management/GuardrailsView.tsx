@@ -8,6 +8,7 @@ import { Section } from '../components/Page.tsx';
 import { InlineConfirm, Time, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { AuditHistoryLink } from './AuditTable.tsx';
 import { summarizeRules } from './guardrailBody.ts';
 import { GuardrailPolicyForm } from './GuardrailPolicyForm.tsx';
 import { GuardrailDryRun } from './GuardrailDryRun.tsx';
@@ -44,14 +45,15 @@ export function GuardrailsView() {
     reloadPolicies,
   );
   const [deleteState, deletePolicy] = useAction(
-    (pid: string) => request(`/admin/guardrails/${encodeURIComponent(pid)}`, { method: 'DELETE' }),
+    (pid: string) => request<{ id: string }>(`/admin/guardrails/${encodeURIComponent(pid)}`, { method: 'DELETE' }),
     reloadAll,
   );
   const [clearState, clearLock] = useAction(
-    async (lockId: string, button: HTMLButtonElement) => {
-      const result = await request(`/admin/guardrails/locks/${encodeURIComponent(lockId)}`, { method: 'DELETE' });
+    async (lockId: string, button: Element | null) => {
+      const heading = button?.closest('section')?.querySelector<HTMLElement>('h2');
+      const result = await request<GuardrailLock>(`/admin/guardrails/locks/${encodeURIComponent(lockId)}`, { method: 'DELETE' });
       if (document.activeElement === button) {
-        button.closest('section')?.querySelector<HTMLElement>('h2')?.focus({ preventScroll: true });
+        heading?.focus({ preventScroll: true });
       }
       return result;
     },
@@ -61,8 +63,13 @@ export function GuardrailsView() {
   return (
     <>
       <Section title="Policies" panel={false}>
+        <p class="small">Disabling a policy leaves its existing lockouts in place.</p>
         <ActionStatus state={toggleState} pending="Updating policy" />
-        <ActionStatus state={deleteState} pending="Deleting policy" />
+        <ActionStatus
+          state={deleteState}
+          pending="Deleting policy"
+          success={(policy) => <p>Policy deleted. <AuditHistoryLink kind="guardrail_policy" id={policy.id} /></p>}
+        />
         <Show load={policiesLoad} label="Loading guardrail policies" retry={reloadPolicies}>
           {(page) =>
             page.items.length === 0 ? (
@@ -135,8 +142,9 @@ export function GuardrailsView() {
                           busy={deleteState.status === 'pending'}
                           onConfirm={() => void deletePolicy(p.id)}
                         >
-                          Removes policy {p.id} and its hit history.
+                          Removes policy {p.id}, its hit history, and its lockouts.
                         </InlineConfirm>
+                        <AuditHistoryLink kind="guardrail_policy" id={p.id} />
                       </span>
                     ),
                   },
@@ -152,7 +160,11 @@ export function GuardrailsView() {
       <GuardrailDryRun apps={apps} />
 
       <Section title="Active lockouts" panel={false}>
-        <ActionStatus state={clearState} pending="Clearing lock" />
+        <ActionStatus
+          state={clearState}
+          pending="Clearing lock"
+          success={(lock) => <p>Lock cleared. <AuditHistoryLink kind="guardrail_lock" id={lock.id} /></p>}
+        />
         <Show load={locksLoad} label="Loading lockouts" retry={reloadLocks}>
           {(page) =>
             page.items.length === 0 ? (
@@ -174,18 +186,30 @@ export function GuardrailsView() {
                     label: 'Actions',
                     actions: true,
                     hiddenLabel: true,
-                    cell: (l) => (
-                      <button
-                        type="button"
-                        class="button button-small"
-                        aria-disabled={clearState.status === 'pending' || undefined}
-                        onClick={(e) => {
-                          if (clearState.status !== 'pending') void clearLock(l.id, e.currentTarget);
-                        }}
-                      >
-                        Clear lock<span class="visually-hidden"> for {l.policy_id} on {l.app_id}</span>
-                      </button>
-                    ),
+                    cell: (l) => {
+                      const name = (
+                        <>
+                          Clear lock
+                          <span class="visually-hidden">
+                            {' '}
+                            for {l.policy_id} on {l.app_id}, caller {l.principal_subject ?? l.principal_id}
+                          </span>
+                        </>
+                      );
+                      return (
+                        <span class="actions">
+                          <InlineConfirm
+                            label={name}
+                            confirm={name}
+                            busy={clearState.status === 'pending'}
+                            onConfirm={() => void clearLock(l.id, document.activeElement)}
+                          >
+                            Clears only this lock. Other active locks for this caller on {l.app_id} still apply.
+                          </InlineConfirm>
+                          <AuditHistoryLink kind="guardrail_lock" id={l.id} />
+                        </span>
+                      );
+                    },
                   },
                 ]}
               />
