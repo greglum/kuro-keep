@@ -165,16 +165,19 @@ async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
         };
         removed.map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
     }
-    // A crash between moving a staged tree into artifacts/ and marking it validated leaves that
-    // directory behind, and it would block every later upload of the same release id. Claim every
-    // remaining `staged` row atomically first (`WHERE state = 'staged'`) so only rows actually
-    // transitioned to `rejected` here can have their directory deleted, never a row whose delayed
-    // `staged -> validated` update committed concurrently.
+    // Hold the conditional claim inside a transaction across directory deletion so a crash or I/O
+    // failure mid-cleanup rolls the row back to `staged` and retries on the next startup instead
+    // of leaving a `rejected` row with an orphan directory that permanently blocks the release id.
+    let mut tx = kernel
+        .db
+        .begin()
+        .await
+        .map_err(|e| format!("cannot start upload reconciliation transaction: {e}"))?;
     let rejected: Vec<(String, Option<String>)> = sqlx::query_as(
         "UPDATE releases SET state = 'rejected', reason = 'upload interrupted by a restart' \
          WHERE state = 'staged' RETURNING app_id, release_id",
     )
-    .fetch_all(&kernel.db)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| format!("cannot close interrupted uploads: {e}"))?;
     for (app, release) in rejected {
@@ -190,6 +193,9 @@ async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
             Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
         }
     }
+    tx.commit()
+        .await
+        .map_err(|e| format!("cannot commit upload reconciliation: {e}"))?;
     Ok(())
 }
 
