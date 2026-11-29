@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-28
+
+### Added
+
+- Capability-gated structured outputs (`response_format`: `text`, `json_object`, and bounded `json_schema`) and OpenAI native token usage details (`prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens`, preserving explicit zeros clamped to parent totals) on `POST /v1/chat/completions`, with priority-ordered input and decoded-JSON output guardrails across JSON and SSE and preserved legacy idempotency hashes when `response_format` is absent.
+- OpenAI `encoding_format: "base64"` (IEEE 754 little-endian `f32`) on `POST /v1/embeddings` with finite-float validation, plus app input guardrails across both `POST /v1/embeddings` and `POST /_mw/api/v1/models/{resource}/embed`.
+- OpenAI `GET /v1/models/{model}` single-model and route-alias retrieval sharing `(key scopes ∩ effective grants ∩ current revision capabilities)` discovery with `GET /v1/models` and returning a uniform `404` OpenAI error on unknown, invalid, out-of-scope, or ungranted IDs.
+- Interactive `resource` and `outcome` request filters, printable-token audit filters (preserving exact-match filtering for long stored `target_id` values with bounded audit export receipts), 7d/30d/90d export window selectors, and synchronized filtered CSV export parity in Console `Records` (`admin_ledger.rs`, `admin_export.rs`, `admin_audit.rs`, `recordFilters.ts`).
+- Console Prompt Revision History table, accessible two-revision bounded LCS diff viewer (collapsed context runs, field-by-field variable comparison, semantic `+`/`-` markers, 200-row initial bound, forced-colors support), and lossless `Load into editor` restore workflow preserving variable `required`, `default`, and `description` declarations (`promptDiff.ts`, `PromptRevisionHistory.tsx`, `CreatePromptForm.tsx`, `PromptRenderPreview.tsx`).
+- Capability-aware model routing failover and weighted fallback on `POST /v1/chat/completions` (`routing/runtime.rs::resolve_authorized_candidates`, `openai_gateway/chat.rs`), skipping targets that lack requested `tools` or `response_format` capabilities before reservation while preserving route-scoped idempotency conflict and replay checks.
+- Input guardrails and pre-guardrail authorization on `POST /_mw/api/v1/models/{resource}/decide` (`decide/mod.rs`), extending input guardrails across all direct inference endpoints (`POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /_mw/api/v1/models/{resource}/generate`, `POST /_mw/api/v1/models/{resource}/embed`, `POST /_mw/api/v1/models/{resource}/decide`, `POST /_mw/api/v1/threads/{id}/turns`, and MCP `model__*`; internal vector-search query embedding does not run direct model-endpoint input guardrails).
+
+### Changed
+
+- `POST /v1/embeddings` idempotency hashing now includes `dimensions` and `encoding_format` whenever `dimensions` is explicitly set or `encoding_format` is `"base64"`. Default `"float"` requests without explicit `dimensions` retain the legacy `(model, inputs)` hash, while clients retrying an in-flight request that specified `dimensions` with the same `Idempotency-Key` across a `0.3.0` to `0.4.0` upgrade may receive `409 idempotency_conflict`.
+
+### Fixed
+
+- Pre-guardrail grant authorization across `/v1/chat/completions`, `/v1/embeddings`, `/_mw/api/v1/models/{resource}/generate`, `/_mw/api/v1/models/{resource}/embed`, `/_mw/api/v1/models/{resource}/decide`, and MCP `model__*` (preventing unauthorized callers from probing policies or accumulating guardrail hits/lockouts), plus `generate.rs` output-policy loading after authorization and a pre-guardrail current-revision `model.decide` capability check in `decide/mod.rs` to reject stale grants whose revision lost `model.decide`.
+- Propagated `requests::admit` errors on duplicate replay branches in `openai_gateway/chat.rs`, `threads/turn.rs`, and `decide/mod.rs` so revoked grants cannot return HTTP 200 duplicate receipts, and deferred non-blocking (`audit`/`redact`) `decide` guardrail hit recording until reservation ownership is won so retries and concurrent first attempts do not double-count hits (blocking rules continue to record hits immediately on refusal).
+- Charged `max(original_len, redacted_len)` across all guardrail input and output byte-budget accounting (`runtime.rs`, `tool_json.rs`), validated non-negative and non-overflowing embedding token counts in `embed::own` and `model/bedrock.rs`, and preserved valid reported usage in `Terminal::unresolved` when rejecting non-finite embedding vectors.
+- App Workbench accessibility polish: wrapped `.tabs` cleanly at 320px, added unique `(message N)` labels on repeated branch buttons, used `Highlight` borders for pressed buttons in forced-colors mode to preserve `:focus-visible` outlines, added `aria-describedby` composer hints, and standardized required variable and `Command+Enter` copy.
+- Decoupled `decide/mod.rs` from `generate.rs` by importing `End` directly from `crate::ledger` and removed the unused re-export.
+
 ## [0.3.0] - 2026-11-28
 
 ### Added

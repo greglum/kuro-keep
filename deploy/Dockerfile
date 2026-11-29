@@ -45,7 +45,7 @@ RUN apt-get update \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin middleware \
  && install -d -o 10001 -g 10001 -m 0750 /var/lib/middleware /var/lib/middleware/artifacts /var/lib/middleware/staging
 ARG OCI_REVISION=dev
-ARG OCI_VERSION=0.3.0
+ARG OCI_VERSION=0.4.0
 ARG OCI_SCHEMA=dev
 LABEL org.opencontainers.image.title="KuroGate" \
       org.opencontainers.image.description="Safe Rust AI, data, and application gateway with integrated console" \

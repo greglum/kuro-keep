@@ -30,8 +30,9 @@ never browser cookies; `404` on preview origins; errors use OpenAI JSON format):
 | Route | Scope | Purpose |
 | --- | --- | --- |
 | `GET /v1/models` | `model.generate` or `model.embed` | List enabled model resources and `model.generate` routing aliases granted to the key's principal and app |
+| `GET /v1/models/{model}` | `model.generate` or `model.embed` | Retrieve one enabled model resource or `model.generate` routing alias visible under the key's scopes, effective grants, and current revision capabilities; returns a uniform OpenAI `404` on unknown, invalid, out-of-scope, or ungranted IDs |
 | `POST /v1/chat/completions` | `model.generate` | OpenAI chat completions (`stream: false` JSON or `stream: true` SSE with `stream_options.include_usage`), route alias resolution (`x-kurogate-route` / `x-kurogate-model`), automatic failover on retryable saturation or pre-delta upstream failure, guardrails, and prompt rendering |
-| `POST /v1/embeddings` | `model.embed` | OpenAI embeddings (`input` string or array), attributed to the API key |
+| `POST /v1/embeddings` | `model.embed` | OpenAI embeddings (`input` string or array, `encoding_format` `"float"` or `"base64"`, optional `dimensions`), input guardrails, attributed to the API key |
 | `POST /mcp` | key scopes + grants | Governed Streamable HTTP MCP server (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` for `sql__*`, `search__*`, and `model__*`, `prompts/list`, `prompts/get`, `resources/list`, and `resources/read`) |
 
 Preview origin: `GET /_preview/{token}` exchanges a one-time token (60 s, single use, bound to the
