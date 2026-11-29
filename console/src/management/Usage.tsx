@@ -12,7 +12,7 @@ import { Section } from '../components/Page.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { SubmitButton } from '../components/Controls.tsx';
-import { budgetBody } from './accountingBody.ts';
+import { budgetBody, MAX_COST_DOLLARS } from './accountingBody.ts';
 import { PrincipalBudgets } from './PrincipalBudgets.tsx';
 
 const tokensUsed = (r: UsageRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
@@ -301,6 +301,7 @@ function BudgetForm({ row, onDone, onCancel }: { row: UsageRow; onDone: () => vo
           name="token_limit"
           type="number"
           min={0}
+          max={Number.MAX_SAFE_INTEGER}
           step={1}
           required
           defaultValue={row.token_limit == null ? '' : String(row.token_limit)}
@@ -312,6 +313,7 @@ function BudgetForm({ row, onDone, onCancel }: { row: UsageRow; onDone: () => vo
           name="cost"
           type="number"
           min={0}
+          max={MAX_COST_DOLLARS}
           step={0.01}
           inputMode="decimal"
           defaultValue={row.cost_limit_micros == null ? '' : String(row.cost_limit_micros / 1_000_000)}

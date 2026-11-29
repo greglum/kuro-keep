@@ -37,3 +37,5 @@ One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, rea
 - [OBSERVABILITY.md](OBSERVABILITY.md) - W3C Trace Context propagation, structured JSON access/error logs, and OTLP GenAI export.
 - [RECOVERY.md](RECOVERY.md) - Image rollback, frontend rollback, backup recovery sets, isolated restores, and revocation reconciliation.
 - [ROADMAP.md](ROADMAP.md) - Ecosystem comparison (`agentgateway`, `Bifrost`, `LiteLLM`, `ContextForge`, `Open WebUI`, and peers) and phased roadmap through `v1.0.0`.
+- [MAINTENANCE-WAVE.md](MAINTENANCE-WAVE.md) - Reusable prompt for reviewing and landing pending work in bounded waves.
+- [Release qualification](qualification/handoff.md) - Local latency and rollback evidence.

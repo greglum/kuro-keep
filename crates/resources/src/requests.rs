@@ -4,8 +4,9 @@
 
 use kernel::{
     ApiError, ApiResult, Code,
+    api_key::ApiKeyAuth,
     authz::{GrantSnapshot, Operation, authorize},
-    context::RequestCtx,
+    context::{AppSession, RequestCtx},
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -32,6 +33,44 @@ pub struct Ask<'a> {
     pub api_key_id: Option<Uuid>,
     pub key_monthly_budget_micros: Option<i64>,
     pub key_tpm_limit: Option<i32>,
+}
+
+impl<'a> Ask<'a> {
+    pub(crate) fn for_app_session(
+        ctx: &'a RequestCtx,
+        app: &'a AppSession,
+        resource: &'a str,
+        op: Operation,
+    ) -> Self {
+        Self {
+            ctx,
+            app: &app.app_id,
+            principal: app.session.principal.id,
+            resource,
+            op,
+            api_key_id: None,
+            key_monthly_budget_micros: None,
+            key_tpm_limit: None,
+        }
+    }
+
+    pub(crate) fn for_api_key(
+        ctx: &'a RequestCtx,
+        key: &'a ApiKeyAuth,
+        resource: &'a str,
+        op: Operation,
+    ) -> Self {
+        Self {
+            ctx,
+            app: &key.app_id,
+            principal: key.principal.id,
+            resource,
+            op,
+            api_key_id: Some(key.id),
+            key_monthly_budget_micros: key.monthly_budget_micros,
+            key_tpm_limit: key.tpm_limit,
+        }
+    }
 }
 
 /// Authorize, check the revision's capabilities and record the request row, inside `conn`'s

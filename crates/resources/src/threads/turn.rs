@@ -144,16 +144,7 @@ pub async fn turn(
         trace: turn_trace,
         ..ctx.clone()
     };
-    let ask = Ask {
-        ctx: &turn_ctx,
-        app: &app.app_id,
-        principal: app.session.principal.id,
-        resource: &parsed.resource,
-        op: Operation::ModelGenerate,
-        api_key_id: None,
-        key_monthly_budget_micros: None,
-        key_tpm_limit: None,
-    };
+    let ask = Ask::for_app_session(&turn_ctx, &app, &parsed.resource, Operation::ModelGenerate);
 
     let key = match paid::key(&state, &headers) {
         Ok(k) => k,

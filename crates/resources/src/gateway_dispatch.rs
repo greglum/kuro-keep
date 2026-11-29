@@ -112,19 +112,6 @@ struct Target<'a> {
     idem_key: Option<&'a IdemKey>,
 }
 
-fn gateway_ask<'a>(ctx: &'a RequestCtx, key: &'a ApiKeyAuth, resource: &'a str) -> Ask<'a> {
-    Ask {
-        ctx,
-        app: &key.app_id,
-        principal: key.principal.id,
-        resource,
-        op: Operation::ModelGenerate,
-        api_key_id: Some(key.id),
-        key_monthly_budget_micros: key.monthly_budget_micros,
-        key_tpm_limit: key.tpm_limit,
-    }
-}
-
 async fn try_target(
     state: &State,
     ctx: &RequestCtx,
@@ -140,7 +127,7 @@ async fn try_target(
         failover_from,
         idem_key,
     } = target;
-    let ask = gateway_ask(ctx, key, target_model);
+    let ask = Ask::for_api_key(ctx, key, target_model, Operation::ModelGenerate);
     let spec = Spec {
         resource: target_model,
         op: Operation::ModelGenerate,
@@ -262,7 +249,7 @@ pub(crate) async fn execute(
         Err(e) => return DispatchResult::Refused(e),
     };
     if plan.targets.is_empty() {
-        let ask = gateway_ask(ctx, key, &input.model);
+        let ask = Ask::for_api_key(ctx, key, &input.model, Operation::ModelGenerate);
         return DispatchResult::Refused(
             requests::refused(
                 &state.kernel.db,
@@ -274,7 +261,7 @@ pub(crate) async fn execute(
         );
     }
 
-    let ask = gateway_ask(ctx, key, &plan.targets[0]);
+    let ask = Ask::for_api_key(ctx, key, &plan.targets[0], Operation::ModelGenerate);
     let refuse = |e: ApiError| requests::refused(&state.kernel.db, &state.metrics, &ask, e);
     let route_scope = plan.route_id.as_deref().map(|r| format!("route:{r}"));
     let (dup_scope, dup_rev) = match route_scope.as_deref() {

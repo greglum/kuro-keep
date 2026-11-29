@@ -16,6 +16,7 @@ use axum::{
     body::{Body, Bytes},
     http::StatusCode,
     response::{IntoResponse, Response},
+    serve::ListenerExt,
 };
 use tokio::sync::mpsc;
 
@@ -57,6 +58,12 @@ pub async fn serve(addr: SocketAddr, app: Router) -> Result<SocketAddr, String> 
         .await
         .map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    // Flush the fixture's small stream chunks without waiting for TCP acknowledgements.
+    let listener = listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            eprintln!("fixture: could not set TCP_NODELAY: {error}");
+        }
+    });
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });

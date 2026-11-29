@@ -129,16 +129,7 @@ pub async fn query(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ask = Ask {
-        ctx: &ctx,
-        app: &app.app_id,
-        principal: app.session.principal.id,
-        resource: &resource,
-        op: Operation::SearchQuery,
-        api_key_id: None,
-        key_monthly_budget_micros: None,
-        key_tpm_limit: None,
-    };
+    let ask = Ask::for_app_session(&ctx, &app, &resource, Operation::SearchQuery);
     let parsed = crate::body::parse::<QueryBody>(&body, "search").map(|b| Request {
         corpus: b.corpus,
         query: b.query,
@@ -205,16 +196,7 @@ pub async fn handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ask = Ask {
-        ctx: &ctx,
-        app: &app.app_id,
-        principal: app.session.principal.id,
-        resource: &resource,
-        op: Operation::VectorSearch,
-        api_key_id: None,
-        key_monthly_budget_micros: None,
-        key_tpm_limit: None,
-    };
+    let ask = Ask::for_app_session(&ctx, &app, &resource, Operation::VectorSearch);
     let parsed = crate::body::parse_plain::<SearchBody>(&body, "search").map(|b| Request {
         corpus: b.corpus,
         query: b.query,

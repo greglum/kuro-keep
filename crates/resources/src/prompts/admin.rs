@@ -15,7 +15,10 @@ use super::{
     runtime::{RenderBody, RenderedPrompt, load_and_render},
     template::{PromptVariable, resolve_variables},
 };
-use crate::{admin_resources::yes, state::State};
+use crate::{
+    admin_resources::{delete_audited, yes},
+    state::State,
+};
 
 const MAX_DESC_CHARS: usize = 500;
 const MAX_TAGS: usize = 20;
@@ -437,30 +440,9 @@ pub async fn remove(
     Operator(op): Operator,
     PathArgs(id): PathArgs<String>,
 ) -> ApiResult<Json<Value>> {
-    if !is_valid_id(&id) {
-        return Err(invalid_id());
-    }
-    let mut tx = state.kernel.db.begin().await?;
-    let done = sqlx::query("DELETE FROM prompts WHERE id = $1")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    if done.rows_affected() == 0 {
-        return Err(ApiError::new(Code::NotFound));
-    }
-    audit::record(
-        &mut *tx,
-        Event::success(
-            op.principal.id,
-            ctx.id,
-            "prompt.delete",
-            ("prompt", &id),
-            json!({}),
-        ),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(json!({ "deleted": true, "id": id })))
+    let sql = "DELETE FROM prompts WHERE id = $1";
+    let audit = ("prompt.delete", "prompt");
+    delete_audited(&state, &ctx, op.principal.id, id, sql, audit).await
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/prompts/{id}/render", tag = "prompts", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "Rendered prompt preview", body = serde_json::Value), (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody)))]

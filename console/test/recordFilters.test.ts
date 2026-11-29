@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  auditTargetPreset,
   buildAuditExportBody,
   buildAuditQuery,
   buildRequestsExportBody,
@@ -43,7 +44,13 @@ test('request filters keep table query and CSV export payloads in sync and omit 
 
 test('audit filters trim action, omit blanks, and generate distinct loader keys', () => {
   assert.equal(hasAuditFilters(EMPTY_AUDIT_FILTERS), false);
-  const f = { outcome: 'refused', targetKind: 'app', actor: '00000000-0000-4000-8000-000000000001', action: '  grant.create  ' };
+  const f = {
+    outcome: 'refused',
+    targetKind: 'app',
+    targetId: ' example-app ',
+    actor: '00000000-0000-4000-8000-000000000001',
+    action: '  grant.create  ',
+  };
   assert.equal(hasAuditFilters(f), true);
   const q = buildAuditQuery(f, undefined, 50);
   assert.deepEqual(q, {
@@ -51,6 +58,7 @@ test('audit filters trim action, omit blanks, and generate distinct loader keys'
     cursor: undefined,
     outcome: 'refused',
     target_kind: 'app',
+    target_id: 'example-app',
     actor: '00000000-0000-4000-8000-000000000001',
     action: 'grant.create',
   });
@@ -59,11 +67,27 @@ test('audit filters trim action, omit blanks, and generate distinct loader keys'
     limit: 5000,
     outcome: 'refused',
     target_kind: 'app',
+    target_id: 'example-app',
     actor: '00000000-0000-4000-8000-000000000001',
     action: 'grant.create',
   });
+  const idOnly = { ...EMPTY_AUDIT_FILTERS, targetId: 'example-app' };
+  assert.equal(hasAuditFilters(idOnly), false);
+  assert.equal(buildAuditQuery(idOnly, undefined, 50).target_id, undefined);
+  assert.deepEqual(buildAuditExportBody(idOnly, 30, 5000), { days: 30, limit: 5000 });
 
   const k1 = recordsLoaderKey('/admin/audit', buildAuditQuery({ ...EMPTY_AUDIT_FILTERS, action: 'a:b' }, undefined, 50));
   const k2 = recordsLoaderKey('/admin/audit', buildAuditQuery({ ...EMPTY_AUDIT_FILTERS, action: 'a' }, 'b', 50));
   assert.notEqual(k1, k2);
+});
+
+test('audit presets require both a supported target kind and an ID', () => {
+  assert.deepEqual(auditTargetPreset([]), { targetKind: '', targetId: '' });
+  assert.deepEqual(auditTargetPreset(['guardrail_policy', 'example']), {
+    targetKind: 'guardrail_policy',
+    targetId: 'example',
+  });
+  assert.equal(auditTargetPreset(['guardrail_policy']), null);
+  assert.equal(auditTargetPreset(['unknown', 'example']), null);
+  assert.equal(auditTargetPreset(['paid_operation', 'example', 'extra']), null);
 });

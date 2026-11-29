@@ -12,10 +12,9 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Connection, type Resource, type ResourceKind } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps, useFieldFeedback } from '../components/State.tsx';
+import { NewResourceIdentity, ResourceFormEnd } from './ResourceFormParts.tsx';
 import { supports } from './connectionPresets.ts';
 import { MANAGED, resourceConfig, storeTemplate } from './resourceConfig.ts';
-import { SubmitButton } from '../components/Controls.tsx';
 
 const NEEDS_DB: Record<ResourceKind, boolean> = { sql: true, vector: true, model: false };
 
@@ -119,7 +118,6 @@ export function ResourceForm({
     );
   };
 
-  const fields = useFieldFeedback(state);
   return (
     <form
       class="form"
@@ -129,27 +127,7 @@ export function ResourceForm({
         submit(e.currentTarget);
       }}
     >
-      {!existing && (
-        <div class="form-row">
-          <label class="field">
-            <span>Resource ID</span>
-            <input
-              name="id"
-              required
-              pattern="[a-z][a-z0-9\-]{1,39}"
-              autocomplete="off"
-              spellcheck={false}
-              {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`)}
-            />
-            <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} fix={fieldFix(state, 'id')} />
-          </label>
-          <label class="field">
-            <span>Name</span>
-            <input {...fields.props('display_name')} name="display_name" required autocomplete="off" />
-            {fields.error('display_name')}
-          </label>
-        </div>
-      )}
+      {!existing && <NewResourceIdentity formId={formId} state={state} />}
       {kind === 'vector' && (
         <fieldset class="field">
           <legend>Where the search runs</legend>
@@ -300,20 +278,7 @@ export function ResourceForm({
           {problem}
         </p>
       )}
-      <ActionStatus
-        state={state}
-        inline={existing ? ['display_name'] : ['id', 'display_name']}
-        pending="Saving"
-        success={(r) => <p>Saved revision {r.current_revision}.</p>}
-      />
-      <div class="form-actions">
-        <SubmitButton busy={state.status === 'pending'}>{existing ? 'Save revision' : 'Add resource'}</SubmitButton>
-        {onCancel && (
-          <button type="button" class="button" onClick={onCancel}>
-            Cancel
-          </button>
-        )}
-      </div>
+      <ResourceFormEnd state={state} revising={!!existing} createLabel="Add resource" onCancel={onCancel} />
     </form>
   );
 }

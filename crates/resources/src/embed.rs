@@ -194,16 +194,7 @@ pub async fn handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ask = Ask {
-        ctx: &ctx,
-        app: &app.app_id,
-        principal: app.session.principal.id,
-        resource: &resource,
-        op: Operation::ModelEmbed,
-        api_key_id: None,
-        key_monthly_budget_micros: None,
-        key_tpm_limit: None,
-    };
+    let ask = Ask::for_app_session(&ctx, &app, &resource, Operation::ModelEmbed);
     match embed(&state, &ask, &headers, &body).await {
         Ok(r) => r,
         Err(e) => requests::refused(&state.kernel.db, &state.metrics, &ask, e)

@@ -272,16 +272,7 @@ async fn call_sql_tool(
     if !key.allows(Operation::SqlQuery) {
         return Err(RpcErr::forbidden("This API key lacks the sql.query scope."));
     }
-    let ask = Ask {
-        ctx,
-        app: &key.app_id,
-        principal: key.principal.id,
-        resource,
-        op: Operation::SqlQuery,
-        api_key_id: Some(key.id),
-        key_monthly_budget_micros: key.monthly_budget_micros,
-        key_tpm_limit: key.tpm_limit,
-    };
+    let ask = Ask::for_api_key(ctx, key, resource, Operation::SqlQuery);
     let admitted = match requests::admit(&state.kernel.db, &state.metrics, &ask).await {
         Ok(a) => a,
         Err(e) => return api_err_to_tool_or_rpc(e),
@@ -365,16 +356,7 @@ async fn call_search_tool(
             .filter(|n| *n >= 1 && *n <= state.kernel.config.limits.vector_max_matches)
             .ok_or_else(|| RpcErr::invalid_params("k must be within configured bounds."))?,
     };
-    let ask = Ask {
-        ctx,
-        app: &key.app_id,
-        principal: key.principal.id,
-        resource,
-        op,
-        api_key_id: Some(key.id),
-        key_monthly_budget_micros: key.monthly_budget_micros,
-        key_tpm_limit: key.tpm_limit,
-    };
+    let ask = Ask::for_api_key(ctx, key, resource, op);
     match search::run_mcp_query(state, &ask, corpus, query, k, Vec::new()).await {
         Ok(structured) => {
             let text = serde_json::to_string_pretty(&structured).unwrap_or_else(|_| "{}".into());

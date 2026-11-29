@@ -30,7 +30,7 @@ pub(crate) fn host_cookie(config: &Config, name: &str, value: &str, max_age: u64
 }
 
 /// `Set-Cookie` value carrying a new session token, valid for the configured session TTL.
-pub fn session_cookie(config: &Config, token: &str) -> HeaderValue {
+pub(crate) fn session_cookie(config: &Config, token: &str) -> HeaderValue {
     host_cookie(
         config,
         config.cookie_name(SESSION_COOKIE),
@@ -40,7 +40,7 @@ pub fn session_cookie(config: &Config, token: &str) -> HeaderValue {
 }
 
 /// `Set-Cookie` value that removes the session cookie.
-pub fn clear_session_cookie(config: &Config) -> HeaderValue {
+pub(crate) fn clear_session_cookie(config: &Config) -> HeaderValue {
     host_cookie(config, config.cookie_name(SESSION_COOKIE), "", 0)
 }
 
@@ -51,20 +51,8 @@ pub(crate) fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Create a session row and return `(cookie_token, csrf_token)`. Only the token's SHA-256 is
-/// stored. `host` must be the origin host the cookie will be set on; `app_id` is required for
-/// app sessions and optional for preview sessions.
-pub async fn create_session(
-    kernel: &Kernel,
-    principal_id: Uuid,
-    kind: SessionKind,
-    app_id: Option<&str>,
-    host: &str,
-) -> Result<(String, String), ApiError> {
-    let mut conn = kernel.db.acquire().await?;
-    insert_session(&mut conn, principal_id, kind, app_id, host).await
-}
-
+/// Insert a session and return its cookie and CSRF tokens. Store only the cookie token's hash.
+/// Use the origin host for the cookie and supply an app ID for app sessions.
 pub(crate) async fn insert_session(
     conn: &mut sqlx::PgConnection,
     principal_id: Uuid,

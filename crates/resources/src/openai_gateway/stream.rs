@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     guardrails::{
         engine::PolicySpec,
-        output::{GuardedEvent, OutputGuardCtx, guard_stream},
+        output::{CollectedOutput, GuardedEvent, OutputGuardCtx, guard_stream},
     },
     model::{StreamMsg, TokenBreakdown},
     process_metrics::ProcessMetrics,
@@ -63,6 +63,22 @@ pub(crate) fn error_from_stream_code(code: &str) -> ApiError {
         "overloaded" => ApiError::new(Code::Overloaded),
         "unavailable" => ApiError::new(Code::Unavailable),
         _ => ApiError::new(Code::UpstreamFailed),
+    }
+}
+
+/// Error for a failed [`CollectedOutput`], shared by the non-streaming HTTP gateways.
+/// Callers render `Ok` themselves; passing it here fails closed as an internal error.
+pub(crate) fn collected_failure_error(output: CollectedOutput) -> ApiError {
+    let rejected = |msg: String| ApiError::with_message(Code::ValidationFailed, msg).field("guardrail");
+    match output {
+        CollectedOutput::Blocked(msg) => rejected(msg),
+        CollectedOutput::BufferLimitExceeded => {
+            rejected("Response exceeded guardrail buffer limit.".to_owned())
+        }
+        CollectedOutput::GuardrailError(e) => e,
+        CollectedOutput::StreamError(code) => error_from_stream_code(code),
+        CollectedOutput::UnexpectedEof => ApiError::new(Code::UpstreamFailed),
+        CollectedOutput::Ok { .. } => ApiError::new(Code::Internal),
     }
 }
 

@@ -11,6 +11,7 @@ import { Section } from '../components/Page.tsx';
 import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
+import { MAX_COST_DOLLARS, usdToMicros } from './accountingBody.ts';
 
 const tokensUsed = (r: PrincipalBudgetRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
 
@@ -66,7 +67,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
     Boolean(appId && principalId) &&
     Number.isSafeInteger(parsedTokens) &&
     parsedTokens >= 0 &&
-    (parsedUsd == null || (Number.isFinite(parsedUsd) && parsedUsd >= 0));
+    (parsedUsd == null || (parsedUsd >= 0 && parsedUsd <= MAX_COST_DOLLARS));
 
   return (
     <Section title="Per-user monthly allowances" panel={false}>
@@ -83,7 +84,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
               void saveCap({
                 principalId,
                 token_limit: parsedTokens,
-                cost_limit_micros: parsedUsd == null ? null : Math.round(parsedUsd * 1_000_000),
+                cost_limit_micros: parsedUsd == null ? null : usdToMicros(parsedUsd),
               });
             }}
             onChange={() => {
@@ -118,6 +119,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
                 <input
                   type="number"
                   min={0}
+                  max={Number.MAX_SAFE_INTEGER}
                   step={1}
                   required
                   value={tokenLimit}
@@ -129,6 +131,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
                 <input
                   type="number"
                   min={0}
+                  max={MAX_COST_DOLLARS}
                   step="0.01"
                   inputMode="decimal"
                   placeholder="No spend cap"

@@ -282,9 +282,14 @@ export interface PaidOperation {
   request_id: string;
   app_id: string;
   resource_id: string;
+  /** The revision recorded at admission. A blank reconcile cost is priced from it. */
+  resource_revision?: number | null;
   operation: string;
   state: string;
   principal_id?: string | null;
+  /** The budget period the hold counts against: a UTC date. */
+  period?: string | null;
+  finished_at?: string | null;
   est_tokens?: number | null;
   est_cost_micros?: number | null;
   reserved_at?: string | null;
@@ -301,6 +306,8 @@ export interface AuditEvent {
   target_id: string;
   outcome: 'success' | 'refused';
   request_id: string | null;
+  /** Free-form JSON metadata. Its keys depend on the action. */
+  detail?: unknown;
 }
 
 export interface Preview {
