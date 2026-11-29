@@ -91,7 +91,7 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     if let Some(debit) = tpm_debit {
         debit.commit();
     }
-    let ticket = match paid.ticket(db, ask.ctx.id).await {
+    let ticket = match paid.ticket(state, ask.ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return Ok(Err(*duplicate)),
     };

@@ -79,7 +79,7 @@ impl Gemini {
         let url = format!("{}?alt=sse", self.url(&req.model, "streamGenerateContent")?);
         let payload = body(&req)?;
         let builder = auth::post(&self.http, &url, self.auth.as_ref(), &payload)?;
-        let resp = auth::send(builder).await?;
+        let resp = auth::send(auth::with_trace(builder, req.trace.as_ref())).await?;
         Ok(sse::events_with(
             resp,
             sse::stream_cap(req.max_tokens),

@@ -171,7 +171,7 @@ async fn ac04_sql_params_are_bound_writes_refused_results_capped_and_timeout_can
             json!({ "config": sql_config(&reader, 120, 300) }),
         )
         .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["config"]["database_url"]["set"], true);
     assert!(
         !v.to_string().contains(super_secret_marker()),
@@ -441,7 +441,7 @@ async fn ac05_corpus_and_document_scope_filter_before_ranking_and_mismatch_fails
             json!({ "config": e.model_config(8) }),
         )
         .await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::CREATED);
     let (s, v) = e
         .call(
             "POST",

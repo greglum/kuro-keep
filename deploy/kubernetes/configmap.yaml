@@ -13,7 +13,7 @@ data:
     console_dir = "/app/console"
     console_base_path = "/"
     # Replace with the ingress controller's pod CIDR.
-    trusted_proxies = ["10.0.0.0/8"]
+    trusted_proxies = []
 
     [oidc]
     issuer = "https://issuer.example.test"
@@ -38,3 +38,19 @@ data:
     host = "preview.example.test"
     kind = "preview"
     public_url = "https://preview.example.test"
+
+    # Optional OpenTelemetry GenAI (gen_ai.*) OTLP/HTTP JSON trace and metric export.
+    # [telemetry]
+    # endpoint = "https://otel.example.com"
+    # service_name = "kurokeep"
+    # sample_ratio = 1.0
+    # respect_parent_sampling = false
+    # export_interval_secs = 10
+    # export_timeout_secs = 5
+    # max_queue_size = 2048
+    # max_batch_size = 256
+    # allow_private_endpoint = false
+    # [telemetry.headers]
+    # authorization = "env:OTEL_AUTH_TOKEN"
+    # [telemetry.resource_attributes]
+    # "deployment.environment.name" = "production"

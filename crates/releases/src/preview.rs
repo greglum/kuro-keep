@@ -147,16 +147,20 @@ async fn access_by_cookie(st: &Shared, headers: &HeaderMap) -> Result<Option<(St
 }
 
 async fn app_previewing(st: &Shared, release: &str) -> Result<Option<String>, ApiError> {
-    Ok(sqlx::query_scalar(concat!(
-        "SELECT pa.app_id",
+    let apps: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT DISTINCT pa.app_id",
         access_join!(),
         " AND pa.release_id = $1
           AND a.asset_visibility = 'public'
-        ORDER BY pa.created_at DESC LIMIT 1"
+        LIMIT 2"
     ))
     .bind(release)
-    .fetch_optional(&st.kernel.db)
-    .await?)
+    .fetch_all(&st.kernel.db)
+    .await?;
+    match apps.as_slice() {
+        [app] => Ok(Some(app.clone())),
+        _ => Ok(None),
+    }
 }
 
 async fn consume(st: &Shared, ctx: &RequestCtx, token: &str) -> Result<Response, ApiError> {

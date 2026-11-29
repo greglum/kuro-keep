@@ -1,6 +1,6 @@
-# Contributing to KuroGate
+# Contributing to Kurokeep
 
-KuroGate welcomes focused bug fixes, adapter hardening, gateway improvements, and console refinements that preserve its core safety and portability invariants.
+Kurokeep welcomes focused bug fixes, adapter hardening, gateway improvements, and console refinements that preserve its core safety and portability invariants.
 
 ## Development setup
 
@@ -39,4 +39,4 @@ bash deploy/host/tests/pull-update-probe.sh
 - Keep functions short and cohesive. Put source files under `crates/*/src/` according to behavior ownership (`docs/ARCHITECTURE.md`).
 - Document non-obvious invariants and update matching `docs/*.md` files in the same change.
 - Add or extend deterministic integration tests in `crates/*/tests/` using `crates/fixtures` rather than live paid APIs.
-- Keep new gateway features idiomatic to KuroGate: clean PostgreSQL schemas, typed kernel errors, fail-closed capability checks, and bounded resource usage.
+- Keep new gateway features idiomatic to Kurokeep: clean PostgreSQL schemas, typed kernel errors, fail-closed capability checks, and bounded resource usage.

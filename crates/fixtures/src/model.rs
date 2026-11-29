@@ -43,6 +43,7 @@ use super::serve;
 pub struct Recorder {
     by_hash: Mutex<HashMap<String, u64>>,
     bodies: Mutex<Vec<Value>>,
+    traceparents: Mutex<Vec<Option<String>>>,
     /// Set by `release_hung`; a hung embed request then answers.
     released: AtomicBool,
     release: tokio::sync::Notify,
@@ -57,6 +58,14 @@ impl Recorder {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("none")
             .to_owned();
+        let tp = headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        self.traceparents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(tp);
         let mut map = self.by_hash.lock().unwrap_or_else(|p| p.into_inner());
         *map.entry(hash).or_default() += 1;
     }
@@ -70,6 +79,13 @@ impl Recorder {
 
     pub fn prompts(&self) -> Vec<Value> {
         self.bodies.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn traceparents(&self) -> Vec<Option<String>> {
+        self.traceparents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn total(&self) -> u64 {

@@ -21,13 +21,13 @@ mod call;
 mod sigv4;
 pub mod vertex;
 
-pub(super) use call::Call;
-use call::{PREPARE_MAX, parse, prepare, read, url_with, with_service_source};
+pub(super) use call::{Call, Failure};
+use call::{PREPARE_MAX, charged, parse, prepare, read, url_with, validate_filter, with_service_source};
 
 use std::time::Duration;
 
 use axum::response::Response;
-use kernel::{ApiError, ApiResult, Code};
+use kernel::{ApiError, ApiResult, Code, authz::authorize};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::{
     Found,
     config::{self, StoreCorpus, Visibility},
+    execute::corpus_scope,
     filter::Checked,
     store::{self, Plan, StoreWire},
     view,
@@ -44,9 +45,7 @@ use crate::{
     accounting::{IdemKey, Reservation, Reserve, request_hash, reserve},
     config::VectorConfig,
     connection::Protocol,
-    ledger::{self, Terminal},
-    model::ProviderError,
-    paid,
+    ledger, paid,
     requests::{self, Ask, OpenRow},
     state::State,
 };
@@ -149,60 +148,18 @@ pub(super) struct Ready {
     pub restricted: Vec<String>,
     pub wire: StoreWire,
     pub corpus: Box<StoreCorpus>,
+    pub otel: crate::telemetry::record::SearchSpanCtx,
 }
 
-/// How a managed call ended short of hits, which decides what the ledger keeps.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Failure {
-    /// Nothing reached the service: the hold is released.
-    NotSent(&'static str),
-    /// The request may have arrived (a send error or a non-success status): `unresolved`.
-    Sent(&'static str),
-    /// The service answered, so the query is charged, but the answer failed (too large, not the
-    /// expected shape, or a hit outside the filter).
-    Answered(&'static str),
-}
-
-impl Failure {
-    fn from_provider(e: &ProviderError, cause: &'static str) -> Self {
-        if e.no_charge_proof {
-            Self::NotSent(cause)
-        } else {
-            Self::Sent(cause)
+impl Ready {
+    fn plan(&self) -> Plan<'_> {
+        Plan {
+            corpus: &self.corpus,
+            vector: &[],
+            k: self.k,
+            terms: &self.terms,
+            restricted: &self.restricted,
         }
-    }
-
-    fn terminal(&self, price: i64) -> Terminal {
-        match self {
-            Self::NotSent(_) => Terminal::NoCharge,
-            Self::Sent(_) => Terminal::Unresolved {
-                reason: "upstream_failed",
-                floor: crate::ledger::Floor {
-                    tokens: 0,
-                    cost: Some(price),
-                },
-            },
-            Self::Answered(_) => charged(price),
-        }
-    }
-
-    fn error(self) -> ApiError {
-        match self {
-            Self::NotSent(cause) => {
-                tracing::warn!(cause, "managed search not sent");
-                ApiError::new(Code::Unavailable)
-                    .fix("The search service could not be reached or the request could not be built; ask an operator.")
-            }
-            Self::Sent(cause) | Self::Answered(cause) => store::failed(cause),
-        }
-    }
-}
-
-fn charged(price: i64) -> Terminal {
-    Terminal::Settled {
-        input: 0,
-        output: 0,
-        cost: Some(price),
     }
 }
 
@@ -217,8 +174,10 @@ pub fn max_query_chars(protocol: Protocol) -> Option<usize> {
 pub(super) async fn run(
     state: &State,
     ask: &Ask<'_>,
+    connection: &str,
     r: Ready,
     row: &mut OpenRow,
+    telemetry_owned: &mut bool,
 ) -> ApiResult<Result<Found, Response>> {
     let db = &state.kernel.db;
     let protocol = r.wire.protocol;
@@ -229,7 +188,8 @@ pub(super) async fn run(
             .field("/query")
             .fix(format!("Send a query of 1-{max} characters.")));
     }
-    let mut tx = db.begin().await?;
+    validate_filter(protocol, &r.plan())?;
+    let mut tx = db.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     let reservation = Reserve {
         request_id: ask.ctx.id,
         app: ask.app,
@@ -248,9 +208,29 @@ pub(super) async fn run(
         failover_from: None,
     };
     let reserved = reserve(&mut tx, reservation, &state.kernel).await?;
+    // Reserve can wait for the budget lock. Read fresh grants and configuration after
+    // that wait, and roll back a reservation whose access or validated plan changed.
+    let snapshot = authorize(&mut tx, ask.principal, ask.app, ask.resource, ask.op).await?;
+    let changed =
+        || ApiError::new(Code::Conflict).fix("The search resource or its access changed. Retry the request.");
+    if snapshot.resource_revision != r.revision {
+        return Err(changed());
+    }
+    if corpus_scope(&mut tx, ask, &r.corpus.id).await? != r.restricted
+        || store::resolve(&mut tx, connection, state.kernel.config.dev_fixture_providers).await? != r.wire
+    {
+        return Err(changed());
+    }
     tx.commit().await?;
     if let Reservation::Duplicate { request_id, state: s } = reserved {
-        return Ok(Err(paid::duplicate(db, ask.ctx.id, request_id, &s).await));
+        return Ok(Err(paid::duplicate(
+            db,
+            &state.metrics,
+            ask.ctx.id,
+            request_id,
+            &s,
+        )
+        .await));
     }
     // The reservation is committed: from here an owner task ends it, as `embed::run` does.
     let gone = CancellationToken::new();
@@ -259,6 +239,7 @@ pub(super) async fn run(
     let st = state.clone();
     let id = ask.ctx.id;
     row.disarm();
+    *telemetry_owned = true;
     state.tracker.spawn(async move {
         let _ = otx.send(own(st, id, r, gone).await);
     });
@@ -274,11 +255,16 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
     let protocol = r.wire.protocol;
     let _queue = r.queue;
     if gone.is_cancelled() {
-        return Err(ApiError::new(
-            paid::release(db, id, Code::Unavailable, "client_disconnect").await,
-        ));
+        let code = paid::release(&state, id, Code::Unavailable, "client_disconnect").await;
+        r.otel
+            .record_managed(&state.telemetry, None, None, Some(code.as_str()));
+        return Err(ApiError::new(code));
     }
-    paid::intend(db, id).await.map_err(ApiError::new)?;
+    if let Err(code) = paid::intend(&state, id).await {
+        r.otel
+            .record_managed(&state.telemetry, None, None, Some(code.as_str()));
+        return Err(ApiError::new(code));
+    }
     let plan = Plan {
         corpus: &r.corpus,
         vector: &[],
@@ -318,18 +304,21 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
         Ok(_) => charged(r.price),
         Err(f) => f.terminal(r.price),
     };
-    if !ledger::finish(db, id, terminal).await.unwrap_or(false) {
-        tracing::error!(request_id = %id, "could not record the managed search's terminal state");
-    }
+    let tr = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
+    let settled = tr.as_ref().and_then(|t| t.settled.as_ref());
     let hits = match outcome {
         Ok(hits) => hits,
         Err(f) => {
             let e = f.error();
-            requests::finish(db, id, e.code.as_str()).await;
+            r.otel
+                .record_managed(&state.telemetry, None, settled, Some(e.code.as_str()));
+            requests::finish(db, &state.metrics, id, e.code.as_str()).await;
             return Err(e);
         }
     };
-    requests::finish(db, id, "ok").await;
+    r.otel
+        .record_managed(&state.telemetry, Some(hits.len()), settled, None);
+    requests::finish(db, &state.metrics, id, "ok").await;
     Ok(Found {
         request_id: id,
         corpus: r.corpus.id.clone(),
@@ -344,106 +333,4 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use crate::search::store::tests::corpus;
-
-    /// The store test corpus without the vector-store fields.
-    pub fn managed_corpus(collection: &str) -> StoreCorpus {
-        let mut c = corpus(collection);
-        c.vector_field = None;
-        c.embedding_resource = None;
-        c.embedding_model = None;
-        c.model_version = None;
-        c.dimension = None;
-        c
-    }
-
-    /// A call on a fresh wire to `base` (leaked: tests only).
-    pub(in crate::search) fn call<'a>(protocol: Protocol, base: &str, plan: &'a Plan<'a>) -> Call<'a> {
-        let wire = Box::leak(Box::new(StoreWire {
-            protocol,
-            base_url: base.to_owned(),
-            auth: crate::connection::Auth::default(),
-            reach: crate::egress::Reach {
-                allow_private: false,
-                private_only: false,
-            },
-            api_version: None,
-            region: Some("us-west-2".into()),
-        }));
-        Call {
-            wire,
-            plan,
-            query: "visitor hours",
-            timeout: Duration::from_secs(1),
-            secrets_dir: std::path::Path::new("/nonexistent"),
-            fixtures: false,
-        }
-    }
-
-    #[test]
-    fn managed_mappings_take_no_embedding_and_need_a_price() {
-        let mut c = corpus("handbook");
-        c.vector_field = None;
-        let cfg = |c: &StoreCorpus, price: Option<i64>| VectorConfig {
-            database_url: None,
-            writer_database_url: None,
-            schema: None,
-            connection: Some("search".into()),
-            micros_per_query: price,
-            corpora: vec![c.clone()],
-            max_matches: None,
-        };
-        assert!(
-            check_for(&cfg(&c, Some(2_000)), Protocol::AzureAiSearch).is_err(),
-            "embedding"
-        );
-        for f in [
-            &mut c.embedding_resource,
-            &mut c.embedding_model,
-            &mut c.model_version,
-        ] {
-            *f = None;
-        }
-        c.dimension = None;
-        check_for(&cfg(&c, Some(2_000)), Protocol::AzureAiSearch).expect("azure");
-        assert!(
-            check_for(&cfg(&c, None), Protocol::AzureAiSearch).is_err(),
-            "price"
-        );
-        assert!(check_for(&cfg(&c, Some(-1)), Protocol::AzureAiSearch).is_err());
-        assert!(
-            check_for(&cfg(&c, Some(0)), Protocol::VertexAiSearch).is_err(),
-            "fields.text"
-        );
-        c.fields.text = None;
-        check_for(&cfg(&c, Some(0)), Protocol::VertexAiSearch).expect("vertex");
-        assert!(
-            check_for(&cfg(&c, Some(0)), Protocol::BedrockKb).is_err(),
-            "kb id"
-        );
-        c.metadata[0].name = "structData.year".into();
-        check_for(&cfg(&c, Some(0)), Protocol::VertexAiSearch).expect("vertex takes structData.");
-        c.metadata[0].name = "other.year".into();
-        assert!(
-            check_for(&cfg(&c, Some(0)), Protocol::VertexAiSearch).is_err(),
-            "only structData."
-        );
-        c.metadata[0].name = "structData.year".into();
-        assert!(
-            check_for(&cfg(&c, Some(0)), Protocol::AzureAiSearch).is_err(),
-            "vertex only"
-        );
-        c.metadata[0].name = "year".into();
-        c.collection = "KB12345678".into();
-        check_for(&cfg(&c, Some(0)), Protocol::BedrockKb).expect("bedrock");
-    }
-
-    #[test]
-    fn failures_decide_what_the_ledger_keeps() {
-        assert_eq!(Failure::NotSent("x").terminal(5), Terminal::NoCharge);
-        assert_eq!(Failure::Answered("x").terminal(5), charged(5));
-        assert_eq!(Failure::Sent("x").terminal(5).state(), "unresolved");
-    }
-}
+pub(crate) mod tests;

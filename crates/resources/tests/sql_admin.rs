@@ -50,7 +50,7 @@ async fn schema_browse_and_dry_run_are_operator_tools_audited_without_values() {
         {
             break i.clone();
         }
-        cursor = format!("&cursor={}", v["cursor"].as_str().expect("resource listed"));
+        cursor = format!("&cursor={}", v["next_cursor"].as_str().expect("resource listed"));
     };
     assert_eq!(item["config"]["engine"], "postgres");
 
@@ -221,6 +221,17 @@ async fn database_urls_never_reuse_the_control_database_or_oidc_secret() {
             "{kind} {url}"
         );
     }
+    // Primary env:KUROKEEP_* and legacy env:KUROGATE_* / env:MW_* prefixes are accepted as database_url refs.
+    for url in [
+        "env:KUROKEEP_SQL_READER_TEST",
+        "env:KUROGATE_SQL_READER_TEST",
+        "env:MW_SQL_READER_TEST",
+    ] {
+        let cfg = config(url);
+        let body = json!({ "id": unique("res"), "kind": "sql", "display_name": "x", "config": cfg });
+        let (s, v) = e.call("POST", "/api/v1/admin/resources", &[], body).await;
+        assert_eq!(s, StatusCode::CREATED, "{url}: {v}");
+    }
     // Any other environment variable or host file is out of scope, refused before it is read.
     for url in ["env:HOME", "file:/etc/hosts"] {
         let mut cfg = config(&reader);
@@ -330,7 +341,7 @@ async fn database_urls_never_reuse_the_control_database_or_oidc_secret() {
         if let Some(i) = items.iter().find(|i| i["id"] == res.as_str()) {
             break i.clone();
         }
-        cursor = format!("&cursor={}", v["cursor"].as_str().expect("resource listed"));
+        cursor = format!("&cursor={}", v["next_cursor"].as_str().expect("resource listed"));
     };
     assert_eq!(
         item["config"]["database_url"],
@@ -338,8 +349,7 @@ async fn database_urls_never_reuse_the_control_database_or_oidc_secret() {
     );
 }
 
-const OUT_OF_SCOPE: &str =
-    "database_url must be env:MW_* or a file inside /run/secrets or connection_secrets_dir";
+const OUT_OF_SCOPE: &str = "database_url must be env:KUROKEEP_* (or legacy env:KUROGATE_* / env:MW_*) or a file inside /run/secrets or connection_secrets_dir";
 
 /// SQL Server resources need `experimental_sqlserver`: refused on save, on a proposed dry run,
 /// and when a pool is built for a stored revision.

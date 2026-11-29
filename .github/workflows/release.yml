@@ -15,6 +15,7 @@ jobs:
     name: Validate versions, metadata, and Helm chart
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
     outputs:
       owner_lc: ${{ steps.info.outputs.owner_lc }}
@@ -26,12 +27,26 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Require passing CI on the tagged commit
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          results=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push \
+            --branch main --commit "$sha" --limit 1 --json headSha,status,conclusion)
+          if ! jq -e --arg sha "$sha" 'any(.[]; .headSha == $sha and .status == "completed" and .conclusion == "success")' <<< "$results" >/dev/null; then
+            echo "The latest main CI run for $sha must pass before publishing." >&2
+            exit 1
+          fi
+
       - name: Validate release version alignment
         run: |
           cargo_ver=$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)
           console_ver=$(node -p "require('./console/package.json').version")
-          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
-          app_ver=$(awk -F'"' '/^appVersion:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
+          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurokeep/Chart.yaml)
+          app_ver=$(awk -F'"' '/^appVersion:/{print $2; exit}' deploy/helm/kurokeep/Chart.yaml)
           echo "versions: cargo=$cargo_ver console=$console_ver chart=$chart_ver app=$app_ver ref=${GITHUB_REF_NAME}"
           if ! [[ "$cargo_ver" == "$console_ver" && "$cargo_ver" == "$chart_ver" && "$cargo_ver" == "$app_ver" ]]; then
             echo "Version mismatch across Cargo.toml, console/package.json, and Chart.yaml" >&2
@@ -54,24 +69,23 @@ jobs:
       - name: Lint and render Helm chart
         id: chart
         run: |
-          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurogate/Chart.yaml)
+          chart_ver=$(awk '/^version:/{print $2; exit}' deploy/helm/kurokeep/Chart.yaml)
           ver=${chart_ver}
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ver=${GITHUB_REF_NAME#v}
           fi
-          helm lint deploy/helm/kurogate
-          helm template kurogate deploy/helm/kurogate >/dev/null
+          helm lint deploy/helm/kurokeep
+          helm template kurokeep deploy/helm/kurokeep >/dev/null
           echo "version=$ver" >> "$GITHUB_OUTPUT"
 
       - name: Compute image metadata inputs
         id: info
         run: |
-          repo_lc=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           owner_lc=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
           schema=$(find migrations -type f -name '*.sql' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16)
           {
             echo "owner_lc=$owner_lc"
-            echo "primary_image=ghcr.io/$repo_lc"
+            echo "primary_image=ghcr.io/$owner_lc/kurokeep"
             echo "schema=$schema"
           } >> "$GITHUB_OUTPUT"
 
@@ -102,6 +116,7 @@ jobs:
           platforms: linux/amd64
           labels: |
             ${{ steps.meta.outputs.labels }}
+            io.kurokeep.schema=${{ needs.validate.outputs.schema }}
             io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
@@ -139,6 +154,7 @@ jobs:
           platforms: linux/arm64
           labels: |
             ${{ steps.meta.outputs.labels }}
+            io.kurokeep.schema=${{ needs.validate.outputs.schema }}
             io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
@@ -186,6 +202,7 @@ jobs:
           platforms: linux/amd64
           labels: |
             ${{ steps.meta.outputs.labels }}
+            io.kurokeep.schema=${{ needs.validate.outputs.schema }}
             io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
@@ -235,6 +252,7 @@ jobs:
           platforms: linux/arm64
           labels: |
             ${{ steps.meta.outputs.labels }}
+            io.kurokeep.schema=${{ needs.validate.outputs.schema }}
             io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
@@ -266,46 +284,17 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
 
-      - name: Resolve publish image targets
-        id: quay
-        env:
-          PRIMARY_IMAGE: ${{ needs.validate.outputs.primary_image }}
-          QUAY_IMAGE: ${{ vars.QUAY_IMAGE }}
-          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
-          QUAY_TOKEN: ${{ secrets.QUAY_TOKEN }}
-        run: |
-          quay_enabled=false
-          if [[ -n $QUAY_IMAGE && -n $QUAY_USERNAME && -n $QUAY_TOKEN ]]; then
-            quay_enabled=true
-          fi
-          {
-            echo "enabled=$quay_enabled"
-            echo "images<<EOF"
-            echo "$PRIMARY_IMAGE"
-            if [[ $quay_enabled == true ]]; then
-              echo "$QUAY_IMAGE"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        if: ${{ steps.quay.outputs.enabled == 'true' }}
-        with:
-          registry: quay.io
-          username: ${{ secrets.QUAY_USERNAME }}
-          password: ${{ secrets.QUAY_TOKEN }}
-
       - name: Generate OCI tags
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ${{ steps.quay.outputs.images }}
+          images: ${{ needs.validate.outputs.primary_image }}
           flavor: |
             latest=auto
           tags: |
@@ -313,24 +302,20 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Create and push multi-arch OCI manifest index
+      - name: Prepare the multi-arch OCI index
         id: merge
         env:
           PRIMARY_IMAGE: ${{ needs.validate.outputs.primary_image }}
           DIGEST_AMD64: ${{ needs.build-amd64.outputs.digest }}
           DIGEST_ARM64: ${{ needs.build-arm64.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
           for d in "$DIGEST_AMD64" "$DIGEST_ARM64"; do
             [[ $d =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid platform digest: $d" >&2; exit 1; }
           done
-          mapfile -t tag_args < <(while IFS= read -r t; do
-            [[ -n $t ]] && printf -- '-t\n%s\n' "$t"
-          done <<< "$TAGS")
           docker buildx imagetools create \
             --metadata-file /tmp/merge-meta.json \
-            "${tag_args[@]}" \
+            -t "${PRIMARY_IMAGE}:candidate-${GITHUB_SHA}" \
             "${PRIMARY_IMAGE}@${DIGEST_AMD64}" \
             "${PRIMARY_IMAGE}@${DIGEST_ARM64}"
           digest=$(jq -er '.["containerimage.descriptor"].digest' /tmp/merge-meta.json)
@@ -363,6 +348,53 @@ jobs:
           VER: ${{ needs.validate.outputs.chart_version }}
         run: |
           set -euo pipefail
-          helm package deploy/helm/kurogate --version "$VER" --app-version "$VER"
+          helm package deploy/helm/kurokeep --version "$VER" --app-version "$VER"
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "kurogate-${VER}.tgz" "oci://ghcr.io/${OWNER}/charts"
+          helm push "kurokeep-${VER}.tgz" "oci://ghcr.io/${OWNER}/charts"
+
+      - name: Publish verified GHCR tags
+        env:
+          PRIMARY_IMAGE: ${{ needs.validate.outputs.primary_image }}
+          DIGEST: ${{ steps.merge.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          while IFS= read -r tag; do
+            [[ $tag != "$PRIMARY_IMAGE:"* ]] || tag_args+=(-t "$tag")
+          done <<< "$TAGS"
+          ((${#tag_args[@]} > 0))
+          docker buildx imagetools create "${tag_args[@]}" "${PRIMARY_IMAGE}@${DIGEST}"
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: ${{ env.QUAY_IMAGE != '' && env.QUAY_USERNAME != '' && env.QUAY_TOKEN != '' && !github.event.repository.private }}
+        env:
+          QUAY_IMAGE: ${{ vars.QUAY_IMAGE }}
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_TOKEN: ${{ secrets.QUAY_TOKEN }}
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Copy, sign, and tag the OCI index on Quay
+        if: ${{ env.QUAY_IMAGE != '' && env.QUAY_USERNAME != '' && env.QUAY_TOKEN != '' && !github.event.repository.private }}
+        env:
+          PRIMARY_IMAGE: ${{ needs.validate.outputs.primary_image }}
+          DIGEST: ${{ steps.merge.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          QUAY_IMAGE: ${{ vars.QUAY_IMAGE }}
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_TOKEN: ${{ secrets.QUAY_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ $QUAY_IMAGE =~ ^quay\.io/[a-z0-9._/-]+$ ]] || { echo "invalid Quay mirror repository" >&2; exit 1; }
+          skopeo copy --all --preserve-digests --authfile "${DOCKER_CONFIG:-$HOME/.docker}/config.json" \
+            "docker://${PRIMARY_IMAGE}@${DIGEST}" "docker://${QUAY_IMAGE}:candidate-${GITHUB_SHA}"
+          cosign sign --yes "${QUAY_IMAGE}@${DIGEST}"
+          tag_args=()
+          while IFS= read -r tag; do
+            [[ $tag != "$PRIMARY_IMAGE:"* ]] || tag_args+=(-t "${QUAY_IMAGE}:${tag##*:}")
+          done <<< "$TAGS"
+          ((${#tag_args[@]} > 0))
+          docker buildx imagetools create "${tag_args[@]}" "${QUAY_IMAGE}@${DIGEST}"

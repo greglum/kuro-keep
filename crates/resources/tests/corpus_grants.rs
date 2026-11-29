@@ -22,7 +22,7 @@ async fn walk(e: &Env, query: &[(&str, &str)], limit: &str) -> (Vec<Value>, usiz
         assert_eq!(s, StatusCode::OK, "{v}");
         items.extend(v["items"].as_array().unwrap().iter().cloned());
         pages += 1;
-        match v["cursor"].as_str() {
+        match v["next_cursor"].as_str() {
             Some(next) => cursor = Some(next.to_owned()),
             None => return (items, pages),
         }
@@ -76,8 +76,13 @@ async fn corpus_grants_page_in_order_once_each() {
     for g in &grants {
         let mut body = g.clone();
         body["resource"] = json!(res);
-        let (s, v) = e.call("POST", "/api/v1/admin/corpus-grants", &[], body).await;
-        assert_eq!(s, StatusCode::OK, "{v}");
+        let (s, v) = e
+            .call("POST", "/api/v1/admin/corpus-grants", &[], body.clone())
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        // Re-granting the same row is a 200 OK no-op.
+        let (s2, v2) = e.call("POST", "/api/v1/admin/corpus-grants", &[], body).await;
+        assert_eq!((s2, v2["changed"].as_u64()), (StatusCode::OK, Some(0)), "{v2}");
     }
 
     let (items, pages) = walk(&e, &[("resource", &res)], "2").await;

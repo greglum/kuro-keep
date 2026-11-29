@@ -178,7 +178,7 @@ async fn prepublic_idempotent_retries_dedup_hits_and_replay_under_lock() {
             }),
         )
         .await;
-    assert_eq!(rs, StatusCode::OK, "embed res: {rv}");
+    assert_eq!(rs, StatusCode::CREATED, "embed res: {rv}");
     sqlx::query(
         "INSERT INTO app_resource_grants (app_id, resource_id, operation) VALUES ($1,$2,'model.embed')",
     )

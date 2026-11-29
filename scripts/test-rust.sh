@@ -11,6 +11,9 @@ for var in $(compgen -e | grep -v '^CARGO_HOME$' | grep -E '^(CARGO_|MW_|RUSTUP_
   unset "$var"
 done
 
+# The runner owns test database selection. Health tests also honor these renamed aliases.
+unset KUROKEEP_TEST_DATABASE_URL KUROGATE_TEST_DATABASE_URL
+
 IMAGE=$(sed -n 's/^ *image: *\(pgvector\/pgvector:[^ ]*@sha256:[0-9a-f]\{64\}\) *$/\1/p' "$ROOT/deploy/compose.yaml" | head -n 1)
 [[ -n $IMAGE ]] || { echo "test-rust: missing digest-pinned pgvector image in deploy/compose.yaml" >&2; exit 1; }
 
@@ -25,7 +28,7 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull -q "$IMAGE" >/dev/n
 }
 
 cid=""
-tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/kurogate-test-rust.XXXXXX")
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/kurokeep-test-rust.XXXXXX")
 cleanup() {
   rm -rf "$tmpdir"
   [[ -z $cid ]] || docker rm -f -v "$cid" >/dev/null 2>&1 || true
@@ -33,7 +36,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
 
-name="kurogate-test-pg-$$"
+name="kurokeep-test-pg-$$"
 POSTGRES_PASSWORD=$(openssl rand -hex 16)
 export POSTGRES_PASSWORD
 

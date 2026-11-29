@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod mcp_support;
+#[path = "mcp_and_routing/protocol.rs"]
+mod protocol;
 
 use axum::http::{Method, StatusCode, header};
 use serde_json::{Value, json};
@@ -72,11 +74,11 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         String::from_utf8_lossy(&raw)
     );
     assert_eq!(
-        hdrs.get("x-kurogate-route").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-kurokeep-route").and_then(|v| v.to_str().ok()),
         Some("chat-prod")
     );
     assert_eq!(
-        hdrs.get("x-kurogate-model").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-kurokeep-model").and_then(|v| v.to_str().ok()),
         Some(h.good_model_id.as_str())
     );
     let chat_json: Value = serde_json::from_slice(&raw).expect("chat json");
@@ -130,7 +132,7 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         String::from_utf8_lossy(&raw1)
     );
     assert_eq!(
-        hdrs1.get("x-kurogate-model").and_then(|v| v.to_str().ok()),
+        hdrs1.get("x-kurokeep-model").and_then(|v| v.to_str().ok()),
         Some(h.good_model_id.as_str())
     );
     assert_eq!(
@@ -284,256 +286,16 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
-        hdrs.get("x-kurogate-route").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-kurokeep-route").and_then(|v| v.to_str().ok()),
         Some("chat-prod")
     );
     assert_eq!(
-        hdrs.get("x-kurogate-model").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-kurokeep-model").and_then(|v| v.to_str().ok()),
         Some(h.good_model_id.as_str())
     );
     assert!(String::from_utf8_lossy(&raw).contains("data: [DONE]"));
 
-    // 2. Governed Streamable HTTP MCP endpoint (/mcp) auth and protocol lifecycle.
-    let (s, _, b) = h
-        .bearer(
-            Method::POST,
-            &h.app_host,
-            "/mcp",
-            None,
-            Some(json!({"jsonrpc":"2.0","id":1,"method":"initialize"})),
-        )
-        .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let v: serde_json::Value = serde_json::from_slice(&b).expect("mcp jsonrpc error");
-    assert_eq!(v["jsonrpc"], "2.0");
-    assert_eq!(v["error"]["code"], -32001);
-    assert_eq!(v["error"]["data"]["code"], "invalid_api_key");
-    let (s, _, _) = h
-        .bearer(
-            Method::POST,
-            &h.preview_host,
-            "/mcp",
-            Some(&tok_full),
-            Some(json!({"jsonrpc":"2.0","id":1,"method":"initialize"})),
-        )
-        .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-
-    let (s, hdrs, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
-        )
-        .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(
-        hdrs.get("mcp-protocol-version").and_then(|x| x.to_str().ok()),
-        Some("2025-03-26")
-    );
-    assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(v["result"]["serverInfo"]["name"], "kurogate");
-
-    let (s, _, _) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-        )
-        .await;
-    assert_eq!(s, StatusCode::ACCEPTED);
-
-    let (s, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
-        )
-        .await;
-    assert_eq!((s, &v["result"]), (StatusCode::OK, &json!({})));
-
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({ "jsonrpc": "2.0", "id": 3, "method": "unknown/op" }),
-        )
-        .await;
-    assert_eq!(v["error"]["code"], -32601);
-
-    // Scoped tools/list: generate-only key sees model tool and not SQL tool; SQL call is forbidden.
-    let sql_tool = format!("sql__{}__lookup_item", h.sql_res_id);
-    let model_tool = format!("model__{}", h.good_model_id);
-
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_gen,
-            json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }),
-        )
-        .await;
-    let gen_names: Vec<&str> = v["result"]["tools"]
-        .as_array()
-        .expect("tools")
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert!(gen_names.contains(&model_tool.as_str()));
-    assert!(!gen_names.contains(&sql_tool.as_str()));
-
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_gen,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": { "name": sql_tool, "arguments": { "region": "north" } }
-            }),
-        )
-        .await;
-    assert_eq!(v["error"]["code"], -32002);
-
-    // Full-scope key sees SQL + model tools and runs a governed SQL query + model generation.
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list" }),
-        )
-        .await;
-    let full_names: Vec<&str> = v["result"]["tools"]
-        .as_array()
-        .expect("tools")
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert!(full_names.contains(&sql_tool.as_str()));
-    assert!(full_names.contains(&model_tool.as_str()));
-
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 7,
-                "method": "tools/call",
-                "params": { "name": sql_tool, "arguments": { "region": "north" } }
-            }),
-        )
-        .await;
-    assert_eq!(v["result"]["isError"], false, "sql tool: {v}");
-    assert_eq!(
-        v["result"]["structuredContent"]["rows"],
-        json!([[1, "north", 42]])
-    );
-
-    let sql_req_key: Option<Uuid> = sqlx::query_scalar(
-        "SELECT api_key_id FROM resource_requests WHERE resource_id = $1 AND operation = 'sql.query' AND outcome = 'ok' LIMIT 1",
-    )
-    .bind(&h.sql_res_id)
-    .fetch_one(&h.db)
-    .await
-    .expect("sql request row");
-    assert_eq!(
-        sql_req_key.map(|u| u.to_string()).as_deref(),
-        Some(key_full_id.as_str())
-    );
-
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 8,
-                "method": "tools/call",
-                "params": { "name": model_tool, "arguments": { "prompt": "Hello via MCP" } }
-            }),
-        )
-        .await;
-    assert_eq!(v["result"]["isError"], false, "model tool: {v}");
-    assert!(
-        !v["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .is_empty()
-    );
-
-    // Prompts & sanitized metadata resources over MCP.
-    let (ps, pv) = h
-        .admin(
-            Method::POST,
-            "/api/v1/admin/prompts",
-            Some(json!({
-                "id": "mcp-greet",
-                "display_name": "MCP Greet",
-                "app_id": h.app_id,
-                "system_template": "Be concise.",
-                "user_template": "Hi {{name}}"
-            })),
-        )
-        .await;
-    assert_eq!(ps, StatusCode::CREATED, "prompt: {pv}");
-
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({ "jsonrpc": "2.0", "id": 9, "method": "prompts/list" }),
-        )
-        .await;
-    assert!(
-        v["result"]["prompts"]
-            .as_array()
-            .expect("prompts")
-            .iter()
-            .any(|p| p["name"] == "mcp-greet")
-    );
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "prompts/get",
-                "params": { "name": "mcp-greet", "arguments": { "name": "Ada" } }
-            }),
-        )
-        .await;
-    assert_eq!(v["result"]["messages"][1]["content"]["text"], "Hi Ada");
-
-    let sql_uri = format!("kurogate://sql/{}", h.sql_res_id);
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({ "jsonrpc": "2.0", "id": 11, "method": "resources/list" }),
-        )
-        .await;
-    assert!(
-        v["result"]["resources"]
-            .as_array()
-            .expect("resources")
-            .iter()
-            .any(|r| r["uri"] == sql_uri)
-    );
-    let (_, _, v) = h
-        .mcp(
-            &h.app_host,
-            &tok_full,
-            json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": { "uri": sql_uri } }),
-        )
-        .await;
-    let read_text = v["result"]["contents"][0]["text"].as_str().expect("text");
-    assert!(read_text.contains("lookup_item"));
-    assert!(
-        !read_text.contains("SELECT id, region"),
-        "must never leak SQL body"
-    );
+    protocol::assert_mcp_protocol(&h, &key_full_id, tok_full, tok_gen).await;
 
     // 3. Usage breakdown + Prometheus metrics endpoints.
     let (s, bd) = h
@@ -563,12 +325,23 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
     assert!(ct.starts_with("text/plain; version=0.0.4"), "content-type: {ct}");
     let metrics = String::from_utf8_lossy(&raw);
     for needle in [
-        "kurogate_requests_total",
-        "kurogate_tokens_total",
-        "kurogate_cost_micros_total",
-        "kurogate_active_api_keys 2",
-        "kurogate_enabled_routes 1",
-        "kurogate_enabled_prompts 1",
+        "# TYPE kurokeep_requests_total counter",
+        "# TYPE kurokeep_tokens_total counter",
+        "# TYPE kurokeep_cost_micros_total counter",
+        "# TYPE kurokeep_guardrail_events_total counter",
+        "# TYPE kurokeep_retained_requests gauge",
+        "# TYPE kurokeep_retained_tokens gauge",
+        "# TYPE kurokeep_retained_cost_micros gauge",
+        "# TYPE kurokeep_retained_guardrail_events gauge",
+        "kurokeep_requests_total{",
+        "kurokeep_tokens_total{",
+        "kurokeep_cost_micros_total{",
+        "kurokeep_retained_requests{",
+        "kurokeep_retained_tokens{",
+        "kurokeep_retained_cost_micros{",
+        "kurokeep_active_api_keys 2",
+        "kurokeep_enabled_routes 1",
+        "kurokeep_enabled_prompts 1",
     ] {
         assert!(metrics.contains(needle), "missing {needle} in:\n{metrics}");
     }
@@ -594,4 +367,57 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
     )))
     .execute(&h.db)
     .await;
+}
+
+#[tokio::test]
+async fn route_and_resource_creation_share_one_id_namespace() {
+    let h = mcp_support::setup().await;
+    let routes = "/api/v1/admin/routes";
+    let resources = "/api/v1/admin/resources";
+    let route = |id: &str| {
+        Some(json!({
+            "id": id,
+            "display_name": id,
+            "app_id": h.app_id,
+            "strategy": "failover",
+            "targets": [{ "resource_id": h.good_model_id }],
+            "enabled": false
+        }))
+    };
+    let model = |id: &str| {
+        Some(json!({
+            "id": id,
+            "kind": "model",
+            "display_name": id,
+            "config": {
+                "provider": "http_fixture",
+                "endpoint": "http://127.0.0.1:9",
+                "generate": { "model": "fixture-gen" }
+            }
+        }))
+    };
+    let assert_conflict = |(status, body): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "conflict");
+        assert_eq!(body["error"]["field"], "/id");
+    };
+
+    assert_conflict(h.admin(Method::POST, routes, route(&h.sql_res_id)).await);
+
+    let existing_route = format!("alias-{}", h.good_model_id);
+    let (status, body) = h.admin(Method::POST, routes, route(&existing_route)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_conflict(h.admin(Method::POST, resources, model(&existing_route)).await);
+
+    let shared = format!("race-{}", h.good_model_id);
+    let (new_route, new_resource) = tokio::join!(
+        h.admin(Method::POST, routes, route(&shared)),
+        h.admin(Method::POST, resources, model(&shared)),
+    );
+    if new_route.0 == StatusCode::CREATED {
+        assert_conflict(new_resource);
+    } else {
+        assert_eq!(new_resource.0, StatusCode::CREATED, "{}", new_resource.1);
+        assert_conflict(new_route);
+    }
 }

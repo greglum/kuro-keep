@@ -1,5 +1,5 @@
-# KuroGate image. Build context: the repository root, so
-#   docker build --platform linux/arm64 -f deploy/Dockerfile -t kurogate:dev .
+# Kurokeep image. Build context: the repository root, so
+#   docker build --platform linux/arm64 -f deploy/Dockerfile -t kurokeep:dev .
 # works anywhere. Targets: `runtime` (default, last stage) and `fixtures` (local only).
 #
 # Every base image is pinned by tag and index digest (looked up 2026-10-29 from Docker Hub).
@@ -14,14 +14,14 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY console/ ./
 RUN npm run build
 
-# --- Rust workspace: the `kurogate` server binary and the `fixtures` binary ---
+# --- Rust workspace: the `kurokeep` server binary and the `fixtures` binary ---
 FROM rust:1.99.1-slim-bookworm@sha256:24707e70a4f1e23d9a7b25202ec43126d28a52294b96aad5c670df1fd1f1d400 AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY crates ./crates
 COPY migrations ./migrations
 RUN cargo build --release --locked -p server -p fixtures \
- && install -D -m 0755 target/release/kurogate /out/kurogate \
+ && install -D -m 0755 target/release/kurokeep /out/kurokeep \
  && install -D -m 0755 target/release/fixtures /out/fixtures
 
 # --- Fixtures: local OIDC issuer and deterministic model provider. Never deployed. ---
@@ -45,18 +45,18 @@ RUN apt-get update \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin middleware \
  && install -d -o 10001 -g 10001 -m 0750 /var/lib/middleware /var/lib/middleware/artifacts /var/lib/middleware/staging
 ARG OCI_REVISION=dev
-ARG OCI_VERSION=0.4.0
+ARG OCI_VERSION=0.5.0
 ARG OCI_SCHEMA=dev
-LABEL org.opencontainers.image.title="KuroGate" \
+LABEL org.opencontainers.image.title="Kurokeep" \
       org.opencontainers.image.description="Safe Rust AI, data, and application gateway with integrated console" \
-      org.opencontainers.image.source="https://github.com/greglum/kurogate" \
+      org.opencontainers.image.source="https://github.com/greglum/kurokeep" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
       org.opencontainers.image.revision="${OCI_REVISION}" \
       org.opencontainers.image.version="${OCI_VERSION}" \
-      io.kurogate.schema="${OCI_SCHEMA}"
+      io.kurokeep.schema="${OCI_SCHEMA}"
 ENV PATH=/app/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    KUROGATE_CONFIG=/etc/middleware/middleware.toml
-COPY --from=builder /out/kurogate /app/bin/kurogate
+    KUROKEEP_CONFIG=/etc/middleware/middleware.toml
+COPY --from=builder /out/kurokeep /app/bin/kurokeep
 COPY --from=console /console/dist /app/console
 # Deployment files travel with the image, so a host runs compose, proxy, database init and
 # backup files at the same digest as the binary (deploy/host/apply-release.sh extracts them).
@@ -72,5 +72,5 @@ COPY deploy/middleware.example.toml /app/share/middleware.example.toml
 WORKDIR /var/lib/middleware
 USER 10001:10001
 EXPOSE 8080
-ENTRYPOINT ["/app/bin/kurogate"]
+ENTRYPOINT ["/app/bin/kurokeep"]
 CMD ["serve"]

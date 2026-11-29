@@ -61,4 +61,4 @@ export function patchBody(c: Connection, spec: PresetSpec, f: FormData, kind: Au
 }
 
 const SECRET_PROBLEM =
-  'The key needs a reference, not the key itself: env:MW_CONN_<NAME>, or file: and a path inside the server’s connections directory.';
+  'The key needs a reference, not the key itself: env:KUROKEEP_CONN_<NAME> (legacy env:KUROGATE_CONN_<NAME> and env:MW_CONN_<NAME> also work), or file: and a path inside the server’s connections directory.';

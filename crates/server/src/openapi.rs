@@ -34,7 +34,7 @@ fn info(title: &str) -> openapi::Info {
         .title(title)
         .version(env!("CARGO_PKG_VERSION"))
         .description(Some(
-            "Generated from KuroGate's route annotations. Errors share one body: \
+            "Generated from Kurokeep's route annotations. Errors share one body: \
              {error: {code, message, request_id, field?, fix?}}.",
         ))
         .build()
@@ -44,7 +44,7 @@ fn info(title: &str) -> openapi::Info {
 pub fn app() -> openapi::OpenApi {
     let mut doc = resources::openapi::app();
     doc.merge(AppSelf::openapi());
-    doc.info = info("KuroGate app API");
+    doc.info = info("Kurokeep app API");
     doc
 }
 
@@ -54,7 +54,7 @@ pub fn operator() -> openapi::OpenApi {
     doc.merge(releases::openapi::operator());
     doc.merge(resources::openapi::operator());
     doc.merge(OperatorSelf::openapi());
-    doc.info = info("KuroGate operator API");
+    doc.info = info("Kurokeep operator API");
     doc
 }
 

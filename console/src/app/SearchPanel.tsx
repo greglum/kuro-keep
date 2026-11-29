@@ -1,7 +1,7 @@
 import { useState } from 'preact/hooks';
 import { useAction } from '../lib/hooks.ts';
 import type { AppResource, SearchTrace, VectorMatch } from '../lib/types.ts';
-import { ActionStatus, Empty } from '../components/State.tsx';
+import { ActionStatus, Empty, useFieldFeedback } from '../components/State.tsx';
 import { positiveInt, runSearch, type SearchTarget } from './calls.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 
@@ -40,15 +40,18 @@ export function CorpusSelect({
   choices,
   value,
   onChange,
+  fields,
 }: {
   choices: CorpusChoice[];
   value: CorpusChoice;
   onChange: (c: CorpusChoice) => void;
+  fields?: ReturnType<typeof useFieldFeedback>;
 }) {
   return (
     <label class="field">
       <span>Corpus</span>
       <select
+        {...fields?.props('corpus')}
         value={key(value)}
         onChange={(e) => {
           const next = choices.find((c) => key(c) === e.currentTarget.value);
@@ -61,6 +64,7 @@ export function CorpusSelect({
           </option>
         ))}
       </select>
+      {fields?.error('corpus')}
     </label>
   );
 }
@@ -101,6 +105,7 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
     : (choices[0] ?? null);
   const [problem, setProblem] = useState('');
   const [state, run] = useAction((c: CorpusChoice, query: string, k: number) => runSearch(c, query, k));
+  const fields = useFieldFeedback(state);
   if (!activeChoice)
     return (
       <Empty>
@@ -131,6 +136,7 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
           <label class="field">
             <span>Query</span>
             <input
+              {...fields.props('query')}
               name="q"
               type="search"
               required
@@ -141,14 +147,16 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
                 if (problem) setProblem('');
               }}
             />
+            {fields.error('query')}
           </label>
           <SubmitButton busy={state.status === 'pending'}>{state.status === 'pending' ? 'Searching…' : 'Search'}</SubmitButton>
         </div>
         <div class="form-row">
-          <CorpusSelect choices={choices} value={activeChoice} onChange={setChoice} />
+          <CorpusSelect choices={choices} value={activeChoice} onChange={setChoice} fields={fields} />
           <label class="field field-narrow">
             <span>Matches</span>
-            <input name="k" type="number" min={1} max={20} step={1} defaultValue="5" />
+            <input {...fields.props('k')} name="k" type="number" min={1} max={20} step={1} defaultValue="5" />
+            {fields.error('k')}
           </label>
         </div>
         {problem && (
@@ -158,7 +166,7 @@ export function SearchPanel({ resources }: { resources: AppResource[] }) {
         )}
       </form>
       <ActionStatus
-        state={state}
+        state={state} inline={['query', 'k', 'corpus']}
         pending="Searching"
         announce={(r) => `${r.matches.length} ${r.matches.length === 1 ? 'match' : 'matches'}`}
         success={(r) => (

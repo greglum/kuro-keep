@@ -4,9 +4,10 @@ use kernel::{ApiError, ApiResult};
 use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::patterns::{
-    card_re, compile_custom, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re,
-};
+use super::patterns::compile_custom;
+
+mod evaluate;
+pub use evaluate::{evaluate_text, evaluate_text_bounded};
 
 /// Maximum bytes allowed for buffered guardrail evaluation and redaction expansion.
 pub const MAX_EVAL_BYTES: usize = 2 * 1024 * 1024;
@@ -117,7 +118,7 @@ impl PiiKind {
         Self::SecretKey,
     ];
 
-    fn rule_kind(self) -> &'static str {
+    pub(super) fn rule_kind(self) -> &'static str {
         match self {
             Self::Ssn => "pii:ssn",
             Self::CreditCard => "pii:credit_card",
@@ -203,7 +204,7 @@ impl PolicySpec {
         }
     }
 
-    fn compiled_regex(&self, idx: usize) -> Option<&Regex> {
+    pub(super) fn compiled_regex(&self, idx: usize) -> Option<&Regex> {
         self.compiled_regexes.get(idx).and_then(|re| re.as_ref())
     }
 }
@@ -307,214 +308,6 @@ pub fn validate_hit_limit(limit: &HitLimit) -> ApiResult<()> {
     Ok(())
 }
 
-fn push_chunk(out: &mut String, chunk: &str, max_bytes: usize) -> Result<(), ()> {
-    if out.len().saturating_add(chunk.len()) > max_bytes {
-        return Err(());
-    }
-    out.push_str(chunk);
-    Ok(())
-}
-
-fn apply_regex(
-    re: &Regex,
-    text: &mut String,
-    redact: bool,
-    repl: &str,
-    max_bytes: usize,
-) -> Result<usize, ()> {
-    if !redact {
-        return Ok(re.find_iter(text).count());
-    }
-    let mut out = String::new();
-    let mut cursor = 0usize;
-    let mut count = 0usize;
-    for m in re.find_iter(text) {
-        count += 1;
-        push_chunk(&mut out, &text[cursor..m.start()], max_bytes)?;
-        push_chunk(&mut out, repl, max_bytes)?;
-        cursor = m.end();
-    }
-    if count > 0 {
-        push_chunk(&mut out, &text[cursor..], max_bytes)?;
-        *text = out;
-    }
-    Ok(count)
-}
-
-fn apply_credit_card(text: &mut String, redact: bool, max_bytes: usize) -> Result<usize, ()> {
-    let bytes = text.as_bytes();
-    let mut spans = Vec::new();
-    for m in card_re().find_iter(text) {
-        let prev_digit = m.start() > 0 && bytes[m.start() - 1].is_ascii_digit();
-        let next_digit = m.end() < bytes.len() && bytes[m.end()].is_ascii_digit();
-        if prev_digit || next_digit {
-            continue;
-        }
-        let digits: Vec<u8> = m
-            .as_str()
-            .bytes()
-            .filter(u8::is_ascii_digit)
-            .map(|b| b - b'0')
-            .collect();
-        if luhn_valid(&digits) {
-            spans.push((m.start(), m.end()));
-        }
-    }
-    if !spans.is_empty() && redact {
-        let mut out = String::new();
-        let mut cursor = 0;
-        for (start, end) in &spans {
-            push_chunk(&mut out, &text[cursor..*start], max_bytes)?;
-            push_chunk(&mut out, PiiKind::CreditCard.tag(), max_bytes)?;
-            cursor = *end;
-        }
-        push_chunk(&mut out, &text[cursor..], max_bytes)?;
-        *text = out;
-    }
-    Ok(spans.len())
-}
-
-pub fn evaluate_text(policies: &[PolicySpec], stage: EvalStage, input: &str) -> EvalOutcome {
-    evaluate_text_bounded(policies, stage, input, MAX_EVAL_BYTES)
-}
-
-pub fn evaluate_text_bounded(
-    policies: &[PolicySpec],
-    stage: EvalStage,
-    input: &str,
-    max_bytes: usize,
-) -> EvalOutcome {
-    if input.len() > max_bytes {
-        return EvalOutcome {
-            text: String::new(),
-            blocked: true,
-            block_message: Some("Content exceeded guardrail size limit.".to_owned()),
-            redacted: false,
-            hits: Vec::new(),
-        };
-    }
-    let mut text = input.to_owned();
-    let mut hits = Vec::new();
-    let mut redacted = false;
-    let overflow = |redacted: bool, hits: Vec<RuleHit>| EvalOutcome {
-        text: String::new(),
-        blocked: true,
-        block_message: Some("Content exceeded guardrail expansion limit.".to_owned()),
-        redacted,
-        hits,
-    };
-
-    for policy in policies {
-        if !policy.enabled || !policy.stage.matches(stage) {
-            continue;
-        }
-        let redact = policy.action == GuardrailAction::Redact;
-        let mut policy_matched = false;
-
-        for (rule_idx, rule) in policy.rules.iter().enumerate() {
-            match rule {
-                GuardrailRule::Pii { kinds } => {
-                    for &kind in kinds {
-                        let res = match kind {
-                            PiiKind::Ssn => apply_regex(ssn_re(), &mut text, redact, kind.tag(), max_bytes),
-                            PiiKind::CreditCard => apply_credit_card(&mut text, redact, max_bytes),
-                            PiiKind::Email => {
-                                apply_regex(email_re(), &mut text, redact, kind.tag(), max_bytes)
-                            }
-                            PiiKind::Phone => {
-                                apply_regex(phone_re(), &mut text, redact, kind.tag(), max_bytes)
-                            }
-                            PiiKind::SecretKey => {
-                                apply_regex(secret_re(), &mut text, redact, kind.tag(), max_bytes)
-                            }
-                        };
-                        let Ok(count) = res else {
-                            return overflow(redacted, hits);
-                        };
-                        if count > 0 {
-                            policy_matched = true;
-                            if redact {
-                                redacted = true;
-                            }
-                            hits.push(RuleHit {
-                                policy_id: policy.id.clone(),
-                                rule_kind: kind.rule_kind().to_owned(),
-                                action: policy.action,
-                                match_count: count,
-                            });
-                        }
-                    }
-                }
-                GuardrailRule::Regex {
-                    name,
-                    pattern: _,
-                    replacement,
-                } => {
-                    if let Some(re) = policy.compiled_regex(rule_idx) {
-                        let repl = replacement.as_deref().unwrap_or("[REDACTED]");
-                        let Ok(count) = apply_regex(re, &mut text, redact, repl, max_bytes) else {
-                            return overflow(redacted, hits);
-                        };
-                        if count > 0 {
-                            policy_matched = true;
-                            if redact {
-                                redacted = true;
-                            }
-                            hits.push(RuleHit {
-                                policy_id: policy.id.clone(),
-                                rule_kind: format!("regex:{}", name.trim()),
-                                action: policy.action,
-                                match_count: count,
-                            });
-                        }
-                    }
-                }
-                GuardrailRule::PromptInjection => {
-                    let Ok(count) = apply_regex(
-                        injection_re(),
-                        &mut text,
-                        redact,
-                        "[REDACTED:INJECTION]",
-                        max_bytes,
-                    ) else {
-                        return overflow(redacted, hits);
-                    };
-                    if count > 0 {
-                        policy_matched = true;
-                        if redact {
-                            redacted = true;
-                        }
-                        hits.push(RuleHit {
-                            policy_id: policy.id.clone(),
-                            rule_kind: "prompt_injection".to_owned(),
-                            action: policy.action,
-                            match_count: count,
-                        });
-                    }
-                }
-            }
-        }
-
-        if policy_matched && policy.action == GuardrailAction::Block {
-            return EvalOutcome {
-                text,
-                blocked: true,
-                block_message: Some(format!("Blocked by guardrail policy '{}'.", policy.display_name)),
-                redacted,
-                hits,
-            };
-        }
-    }
-
-    EvalOutcome {
-        text,
-        blocked: false,
-        block_message: None,
-        redacted,
-        hits,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,7 +339,7 @@ mod tests {
                 ],
             }],
         );
-        let sample = "SSN 123-45-6789 card 4532 0151 1283 0366 invalid 4532 0151 1283 0367 mail ops@example.test tel 415-555-0199 key kgk_AbCd1234.secret0123456789abcdef";
+        let sample = "SSN 123-45-6789 card 4532 0151 1283 0366 invalid 4532 0151 1283 0367 mail ops@example.test tel 415-555-0199 key kkp_AbCd1234.secret0123456789abcdef legacy kgk_EfGh5678.secret0123456789abcdef";
         let out = evaluate_text(&[p], EvalStage::Input, sample);
         assert!(!out.blocked);
         assert!(out.redacted);
@@ -558,6 +351,8 @@ mod tests {
         );
         assert!(out.text.contains("[REDACTED:EMAIL]"));
         assert!(out.text.contains("[REDACTED:PHONE]"));
+        assert!(!out.text.contains("kkp_AbCd1234"));
+        assert!(!out.text.contains("kgk_EfGh5678"));
         assert!(out.text.contains("[REDACTED:SECRET_KEY]"));
         assert_eq!(out.hits.len(), 5);
     }

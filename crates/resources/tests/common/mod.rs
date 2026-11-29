@@ -346,7 +346,7 @@ impl Env {
     pub async fn create_resource(&self, id: &str, kind: &str, config: Value) {
         let body = json!({ "id": id, "kind": kind, "display_name": id, "config": config });
         let (s, v) = self.call("POST", "/api/v1/admin/resources", &[], body).await;
-        assert_eq!(s, StatusCode::OK, "create {id}: {v}");
+        assert_eq!(s, StatusCode::CREATED, "create {id}: {v}");
     }
 
     /// App and user grants for one operation.

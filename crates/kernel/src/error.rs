@@ -165,8 +165,8 @@ impl ApiError {
     /// Log the cause by request id and trace context and return a generic internal error.
     pub fn internal(cause: impl std::fmt::Display) -> Self {
         let request_id = current_request_id().map(|id| id.to_string());
-        let trace_id = crate::trace::current_trace_id_hex();
-        let span_id = crate::trace::current_span_id_hex();
+        let trace_id = crate::trace_context::current_trace_id_hex();
+        let span_id = crate::trace_context::current_span_id_hex();
         tracing::error!(
             error = %cause,
             request_id = request_id.as_deref(),
@@ -213,8 +213,8 @@ impl From<sqlx::Error> for ApiError {
             sqlx::Error::RowNotFound => Self::new(Code::NotFound),
             sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
                 let request_id = current_request_id().map(|id| id.to_string());
-                let trace_id = crate::trace::current_trace_id_hex();
-                let span_id = crate::trace::current_span_id_hex();
+                let trace_id = crate::trace_context::current_trace_id_hex();
+                let span_id = crate::trace_context::current_span_id_hex();
                 tracing::warn!(
                     error = %e,
                     request_id = request_id.as_deref(),

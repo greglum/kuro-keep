@@ -1,0 +1,154 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/greglum/kurokeep
+  tag: ""
+  # Prefer immutable digest pinning in production (sha256:...).
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: false
+  name: ""
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+terminationGracePeriodSeconds: 80
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: console.example.test
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# Kubernetes Secrets containing runtime credentials (never stored in ConfigMaps).
+# Expected keys: control_db_url, sql_reader_url, oidc_client_secret.
+existingSecret: kurokeep-secrets
+
+# Resource database/model env vars referenced via config (`env:KUROKEEP_<NAME>`).
+extraEnv: []
+
+extraVolumes: []
+extraVolumeMounts: []
+
+config:
+  listen: "0.0.0.0:8080"
+  consoleBasePath: "/"
+  connectionSecretsDir: ""
+  # Defaults to the configured management origin.
+  probeHost: ""
+  trustedProxies: []
+  oidc:
+    issuer: "https://issuer.example.test"
+    clientId: "REPLACE-with-client-id"
+    groupsClaim: ""
+  bootstrapOperators: []
+  limits:
+    publicEgressBudgetBytes: 37580963840
+    requestBodyBytes: 1048576
+    modelMaxInputChars: 32000
+    modelMaxOutputTokens: 1024
+    modelMaxItems: 64
+    modelMonthlyCostMicros: null
+  telemetry:
+    endpoint: ""
+    serviceName: "kurokeep"
+    sampleRatio: 1.0
+    respectParentSampling: false
+    exportIntervalSecs: 10
+    exportTimeoutSecs: 5
+    maxQueueSize: 2048
+    maxBatchSize: 256
+    allowPrivateEndpoint: false
+    headers: {}
+    resourceAttributes: {}
+  extraToml: ""
+  origins:
+    - host: "console.example.test"
+      kind: "management"
+      publicUrl: "https://console.example.test"
+    - host: "site.example.test"
+      kind: "app"
+      app: "demo-app"
+      publicUrl: "https://site.example.test"
+      login: true
+    - host: "preview.example.test"
+      kind: "preview"
+      publicUrl: "https://preview.example.test"
+
+persistence:
+  enabled: true
+  existingClaim: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+  storageClassName: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+networkPolicy:
+  enabled: true
+  ingressFrom: []
+  egress443Except: []
+  extraEgress: []
+
+postgres:
+  enabled: true
+  # Headless Service and StatefulSet.spec.serviceName. Keep "postgres" for in-place upgrades of
+  # existing releases (Kubernetes rejects changing spec.serviceName); override at initial install
+  # when deploying multiple releases into the same namespace.
+  serviceName: "postgres"
+  image:
+    repository: pgvector/pgvector
+    tag: "0.8.7-pg17"
+    digest: "sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d"
+    pullPolicy: IfNotPresent
+  existingSecret: postgres-secrets
+  storageSize: 10Gi
+  storageClassName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 768Mi

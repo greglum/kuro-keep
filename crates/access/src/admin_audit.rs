@@ -66,19 +66,19 @@ pub(crate) async fn list(
     if let Some(action) = q.action.as_deref()
         && !valid_filter_token(action, 128)
     {
-        return Err(ApiError::validation("action must be 1-128 printable characters.").field("action"));
+        return Err(ApiError::validation("action must be 1-128 printable characters."));
     }
     if let Some(kind) = q.target_kind.as_deref()
         && !valid_filter_token(kind, 64)
     {
-        return Err(
-            ApiError::validation("target_kind must be 1-64 printable characters.").field("target_kind"),
-        );
+        return Err(ApiError::validation(
+            "target_kind must be 1-64 printable characters.",
+        ));
     }
     if let Some(outcome) = q.outcome.as_deref()
         && !matches!(outcome, "success" | "refused")
     {
-        return Err(ApiError::validation("outcome must be success or refused.").field("outcome"));
+        return Err(ApiError::validation("outcome must be success or refused."));
     }
     let limit = page_limit(q.limit);
     let sql = format!(
@@ -321,5 +321,5 @@ pub(crate) async fn export(
     )
     .await?;
 
-    Ok(csv_response("kurogate-audit.csv", csv.finish(), truncated))
+    Ok(csv_response("kurokeep-audit.csv", csv.finish(), truncated))
 }

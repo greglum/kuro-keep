@@ -6,9 +6,9 @@
 import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
-import { ActionStatus, Empty } from '../components/State.tsx';
+import { ActionStatus, Empty, useFieldFeedback } from '../components/State.tsx';
 import { DataTable, type Column } from '../components/Table.tsx';
-import { SqlParamFields, type ParamField } from '../app/SqlPanel.tsx';
+import { SqlParamFields, sqlParamField, type ParamField } from '../app/SqlPanel.tsx';
 import { readParams } from '../app/calls.ts';
 import { ENGINES, type Engine } from './sqlConfig.ts';
 import { SubmitButton } from '../components/Controls.tsx';
@@ -74,6 +74,7 @@ export function SqlDryRun({
   const [state, run, reset] = useAction((body: Record<string, unknown>) =>
     request<DryRunResult>(`/admin/resources/${encodeURIComponent(resourceId)}/dry-run`, { method: 'POST', body }),
   );
+  const fields = useFieldFeedback(state);
   if (!op)
     return (
       <Empty>
@@ -116,7 +117,7 @@ export function SqlDryRun({
         </select>
         {op.description && <small>{op.description}</small>}
       </label>
-      <SqlParamFields params={op.params} prefix="dry-" idBase={`${idBase}-p`} keyBase={op.key} />
+      <SqlParamFields params={op.params} prefix="dry-" idBase={`${idBase}-p`} keyBase={op.key} fields={fields} />
       {problem && (
         <p class="field-error" role="alert">
           {problem}
@@ -128,7 +129,7 @@ export function SqlDryRun({
         </SubmitButton>
       </div>
       <ActionStatus
-        state={state}
+        state={state} inline={op.params.map((p) => sqlParamField(p.name))}
         pending="Running"
         announce={(r) =>
           `${r.rows.length} ${r.rows.length === 1 ? 'row' : 'rows'} in ${r.elapsed_ms} ms${r.truncated ? ', truncated' : ''}`

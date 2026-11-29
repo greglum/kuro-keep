@@ -7,17 +7,17 @@ use kernel::{
     Config,
     config::ConfigError,
     context::{RequestCtx, bounded_method, classify_surface},
-    trace::TraceContext,
+    trace_context::TraceContext,
 };
 
-/// Resolve the log filter directive (`KUROGATE_LOG` > `MW_LOG` > `RUST_LOG` > `"info"`).
+/// Resolve the log filter directive (`KUROKEEP_LOG` > `KUROGATE_LOG` > `MW_LOG` > `RUST_LOG` > `"info"`).
 pub fn resolve_log_directive() -> String {
     resolve_log_directive_with(|k| std::env::var(k))
 }
 
 /// Injectable-lookup variant of [`resolve_log_directive`] for unit tests.
 pub fn resolve_log_directive_with(lookup: impl FnMut(&str) -> Result<String, std::env::VarError>) -> String {
-    kernel::env::env_var_with("KUROGATE_LOG", "MW_LOG", Some("RUST_LOG"), lookup)
+    kernel::env::env_var_chain_with(&["KUROKEEP_LOG", "KUROGATE_LOG", "MW_LOG", "RUST_LOG"], lookup)
         .unwrap_or_else(|| "info".to_owned())
 }
 
@@ -33,7 +33,7 @@ pub fn init_tracing() {
         .try_init();
 }
 
-/// Validate config against the active runtime environment (`KUROGATE_ENV` > `MW_ENV` > `MIDDLEWARE_ENV`).
+/// Validate config against the active runtime environment (`KUROKEEP_ENV` > `KUROGATE_ENV` > `MW_ENV` > `MIDDLEWARE_ENV`).
 pub fn validate_runtime_env(config: &Config) -> Result<(), ConfigError> {
     config.validate_runtime_env(kernel::env::runtime_env().as_deref())
 }
@@ -46,7 +46,6 @@ pub async fn access_log(req: Request, next: Next) -> Response {
     let is_healthz = req.method() == Method::GET && req.uri().path() == "/healthz";
     let method = bounded_method(req.method());
     let ctx = req.extensions().get::<RequestCtx>().cloned();
-    let trace = req.extensions().get::<TraceContext>().cloned();
     let origin_kind = ctx.as_ref().map(|c| c.origin.kind);
     let app_id = ctx.as_ref().and_then(|c| c.app_id().map(str::to_owned));
     let surface = origin_kind.map(|k| classify_surface(req.uri().path(), k));
@@ -55,8 +54,9 @@ pub async fn access_log(req: Request, next: Next) -> Response {
     let status = response.status().as_u16();
     let latency_ms = started.elapsed().as_millis() as u64;
     let request_id = ctx.as_ref().map(|c| c.id.to_string());
-    let trace_id = trace.as_ref().map(TraceContext::trace_id_hex);
-    let span_id = trace.as_ref().map(TraceContext::span_id_hex);
+    let trace = ctx.as_ref().map(|c| &c.trace);
+    let trace_id = trace.map(TraceContext::trace_id_hex);
+    let span_id = trace.map(TraceContext::span_id_hex);
 
     if is_healthz {
         tracing::debug!(
@@ -103,7 +103,7 @@ mod tests {
         http::{HeaderMap, StatusCode, header},
         routing::get,
     };
-    use kernel::{ApiError, Kernel, trace::TraceContext};
+    use kernel::{ApiError, Kernel};
     use serde_json::{Value, json};
     use tower::ServiceExt;
     use tracing::instrument::WithSubscriber as _;
@@ -183,15 +183,18 @@ mod tests {
             .route("/healthz", get(|| async { "ok" }))
             .route(
                 "/ok",
-                get(|trace: TraceContext| async move {
-                    axum::Json(json!({
-                        "trace_id": trace.trace_id_hex(),
-                        "span_id": trace.span_id_hex(),
-                        "parent_span_id": trace.parent_span_id_hex(),
-                        "sampled": trace.sampled,
-                        "tracestate": trace.tracestate,
-                    }))
-                }),
+                get(
+                    |axum::Extension(ctx): axum::Extension<super::RequestCtx>| async move {
+                        let trace = &ctx.trace;
+                        axum::Json(json!({
+                            "trace_id": trace.trace_id_hex(),
+                            "span_id": trace.span_id_hex(),
+                            "parent_span_id": trace.parent_span_id_hex(),
+                            "sampled": trace.sampled,
+                            "tracestate": trace.tracestate,
+                        }))
+                    },
+                ),
             )
             .route("/boom", get(|| async { ApiError::internal("synthetic failure") }));
         crate::wrap_origin_layers(
@@ -231,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn log_directive_precedence_prefers_kurogate_then_mw_then_rust() {
+    fn log_directive_precedence_prefers_kurokeep_then_kurogate_then_mw_then_rust() {
         let lookup = |entries: &[(&str, &str)]| {
             let table: HashMap<String, String> = entries
                 .iter()
@@ -241,6 +244,16 @@ mod tests {
         };
         assert_eq!(
             resolve_log_directive_with(lookup(&[
+                ("KUROKEEP_LOG", "trace"),
+                ("KUROGATE_LOG", "debug"),
+                ("MW_LOG", "warn"),
+                ("RUST_LOG", "error")
+            ])),
+            "trace"
+        );
+        assert_eq!(
+            resolve_log_directive_with(lookup(&[
+                ("KUROKEEP_LOG", " "),
                 ("KUROGATE_LOG", "debug"),
                 ("MW_LOG", "warn"),
                 ("RUST_LOG", "error")

@@ -1,35 +1,35 @@
 #!/usr/bin/env bash
 # Seed synthetic demo data for the SQL, vector and model resources. Local development only;
-# every value is invented. Needs psql and a built `kurogate` binary.
+# every value is invented. Needs psql and a built `kurokeep` binary.
 #
 #   seed.sh [migrate|sql|corpus]   one step, or all three in order when none is named
 #
 # deploy/compose.local.yaml runs the steps as three one-shot services, because no single image has
-# both: `seed-migrate` and `seed` (corpus) in the kurogate image, `seed-sql` in the postgres one.
+# both: `seed-migrate` and `seed` (corpus) in the kurokeep image, `seed-sql` in the postgres one.
 #
 #   MW_SEED_RESOURCE_URL  superuser URL of the resource database (gets schemas facts and vec)
-#   MW_SEED_CONTROL_URL   URL of the control database (migrated here with `kurogate migrate`)
+#   MW_SEED_CONTROL_URL   URL of the control database (migrated here with `kurokeep migrate`)
 #   MW_READER_PASSWORD    password to set for the mw_sql_reader and mw_vector_reader roles
-#   KUROGATE_CONFIG       kurogate config file (or MIDDLEWARE_CONFIG), for migrate and corpus load
-# Optional: MW_FIXTURE_ENDPOINT (http://127.0.0.1:9091), KUROGATE_BIN / MIDDLEWARE_BIN (kurogate),
+#   KUROKEEP_CONFIG       kurokeep config file (or KUROGATE_CONFIG / MIDDLEWARE_CONFIG), for migrate and corpus load
+# Optional: MW_FIXTURE_ENDPOINT (http://127.0.0.1:9091), KUROKEEP_BIN / KUROGATE_BIN / MIDDLEWARE_BIN (kurokeep),
 # MW_SEED_DEMO_APP (1: also run 04_workbench_demo.sql, a workbench app with operator grants),
 # MW_OPERATOR_ISSUER (http://127.0.0.1:19090), MW_OPERATOR_SUBJECT (operator-1).
 #
-# The server then needs MW_FACTS_READER_URL and MW_VECTOR_READER_URL set to reader-role URLs
-# (the resource configs reference them as env:MW_FACTS_READER_URL and env:MW_VECTOR_READER_URL).
+# The server then needs KUROKEEP_FACTS_READER_URL and KUROKEEP_VECTOR_READER_URL set to reader-role URLs
+# (the resource configs reference them as env:KUROKEEP_FACTS_READER_URL and env:KUROKEEP_VECTOR_READER_URL).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 : "${MW_SEED_RESOURCE_URL:?set MW_SEED_RESOURCE_URL}"
 step=${1:-all}
-bin=${KUROGATE_BIN:-${MIDDLEWARE_BIN:-kurogate}}
+bin=${KUROKEEP_BIN:-${KUROGATE_BIN:-${MIDDLEWARE_BIN:-kurokeep}}}
 fixture=${MW_FIXTURE_ENDPOINT:-http://127.0.0.1:9091}
-config=${KUROGATE_CONFIG:-${MIDDLEWARE_CONFIG:-}}
+config=${KUROKEEP_CONFIG:-${KUROGATE_CONFIG:-${MIDDLEWARE_CONFIG:-}}}
 
 # The control schema must exist before 03 inserts resources; migrate is idempotent and safe to
 # run beside a starting server (both take the migration lock).
 if [[ $step == all || $step == migrate ]]; then
-  : "${config:?set KUROGATE_CONFIG or MIDDLEWARE_CONFIG}"
+  : "${config:?set KUROKEEP_CONFIG, KUROGATE_CONFIG, or MIDDLEWARE_CONFIG}"
   "$bin" migrate --config "$config"
 fi
 
@@ -43,8 +43,8 @@ SQL
 
   psql "$MW_SEED_CONTROL_URL" -v ON_ERROR_STOP=1 -q \
     -v fixture_endpoint="$fixture" \
-    -v facts_ref="env:MW_FACTS_READER_URL" \
-    -v vector_ref="env:MW_VECTOR_READER_URL" \
+    -v facts_ref="env:KUROKEEP_FACTS_READER_URL" \
+    -v vector_ref="env:KUROKEEP_VECTOR_READER_URL" \
     -f "$here/03_resources.sql"
   if [[ ${MW_SEED_DEMO_APP:-1} == 1 ]]; then
     psql "$MW_SEED_CONTROL_URL" -v ON_ERROR_STOP=1 -q \
@@ -64,7 +64,7 @@ for _ in $(seq 1 60); do
 done
 # The loader writes with the superuser reference; the running server only ever reads through
 # mw_vector_reader.
-: "${config:?set KUROGATE_CONFIG or MIDDLEWARE_CONFIG}"
+: "${config:?set KUROKEEP_CONFIG, KUROGATE_CONFIG, or MIDDLEWARE_CONFIG}"
 "$bin" load-corpus --config "$config" \
   docs-vector "$here/corpus/handbook.jsonl" env:MW_SEED_RESOURCE_URL
 echo "seeded facts-sql, docs-vector (corpus handbook) and fixture-model"

@@ -127,11 +127,11 @@ async fn usage_breakdown_percentiles_prometheus_metrics_and_csv_exports() {
     let (ms, _mh, metrics_text) = admin_raw(&h, Method::GET, "/api/v1/admin/metrics", false, None).await;
     assert_eq!(ms, StatusCode::OK);
     assert!(
-        metrics_text.contains("# TYPE kurogate_request_duration_ms_sum gauge")
-            && metrics_text.contains("# TYPE kurogate_request_duration_ms_count gauge")
-            && metrics_text.contains("kurogate_request_duration_ms_sum{")
-            && metrics_text.contains("kurogate_request_duration_ms_count{")
-            && metrics_text.contains("kurogate_stored_threads 0"),
+        metrics_text.contains("# TYPE kurokeep_request_duration_ms_sum gauge")
+            && metrics_text.contains("# TYPE kurokeep_request_duration_ms_count gauge")
+            && metrics_text.contains("kurokeep_request_duration_ms_sum{")
+            && metrics_text.contains("kurokeep_request_duration_ms_count{")
+            && metrics_text.contains("kurokeep_stored_threads 0"),
         "{metrics_text}"
     );
 
@@ -180,7 +180,7 @@ async fn usage_breakdown_percentiles_prometheus_metrics_and_csv_exports() {
         Some("nosniff")
     );
     assert_eq!(
-        rh.get("x-kurogate-truncated").and_then(|v| v.to_str().ok()),
+        rh.get("x-kurokeep-truncated").and_then(|v| v.to_str().ok()),
         Some("true")
     );
     let rlines: Vec<&str> = rcsv.lines().collect();
@@ -199,7 +199,7 @@ async fn usage_breakdown_percentiles_prometheus_metrics_and_csv_exports() {
     .await;
     assert_eq!(rs2, StatusCode::OK);
     assert_eq!(
-        rh2.get("x-kurogate-truncated").and_then(|v| v.to_str().ok()),
+        rh2.get("x-kurokeep-truncated").and_then(|v| v.to_str().ok()),
         Some("false")
     );
     assert_eq!(rcsv2.lines().count(), 3, "{rcsv2}");
@@ -236,7 +236,7 @@ async fn usage_breakdown_percentiles_prometheus_metrics_and_csv_exports() {
     .await;
     assert_eq!(as1, StatusCode::OK, "{acsv}");
     assert_eq!(
-        ah1.get("x-kurogate-truncated").and_then(|v| v.to_str().ok()),
+        ah1.get("x-kurokeep-truncated").and_then(|v| v.to_str().ok()),
         Some("false")
     );
     assert!(

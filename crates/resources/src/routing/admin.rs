@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use super::{RouteStrategy, RouteTarget, validate_targets};
+use super::{RouteStrategy, RouteTarget, begin_shared_id_creation, validate_targets};
 use crate::{admin_resources::yes, state::State};
 
 #[derive(Deserialize)]
@@ -104,7 +104,24 @@ pub async fn create(
     }
 
     let targets_json = serde_json::to_value(&b.targets).map_err(ApiError::internal)?;
-    let mut tx = state.kernel.db.begin().await?;
+    let mut tx = begin_shared_id_creation(&state.kernel.db, &b.id).await?;
+    let resource_exists =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM resources WHERE id = $1)")
+            .bind(&b.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if resource_exists {
+        tx.rollback().await?;
+        return Err(crate::admin_resources::refused(
+            &state.kernel.db,
+            op.principal.id,
+            "route.create",
+            ("model_route", &b.id),
+            &ctx,
+            id_taken("A resource", &b.id),
+        )
+        .await);
+    }
     let row: Option<Value> = sqlx::query_scalar(
         "INSERT INTO model_routes (id, display_name, app_id, strategy, targets, enabled, created_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7)

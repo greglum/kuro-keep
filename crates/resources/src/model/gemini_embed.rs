@@ -43,7 +43,7 @@ pub async fn embed(g: &Gemini, req: EmbedRequest) -> Result<EmbedResult, Provide
         .collect();
     let url = g.url(&req.model, "batchEmbedContents")?;
     let builder = auth::post(&g.http, &url, g.auth.as_ref(), &json!({ "requests": requests }))?;
-    let resp = auth::send(builder).await?;
+    let resp = auth::send(auth::with_trace(builder, req.trace.as_ref())).await?;
     let v = read_json(resp, embed_cap(req.inputs.len(), req.dimensions)).await?;
     let vectors = v["embeddings"]
         .as_array()
@@ -74,7 +74,7 @@ async fn vertex(g: &Gemini, req: EmbedRequest) -> Result<EmbedResult, ProviderEr
         });
         let sent = async {
             let builder = auth::post(&g.http, &url, g.auth.as_ref(), &body)?;
-            let resp = auth::send(builder).await?;
+            let resp = auth::send(auth::with_trace(builder, req.trace.as_ref())).await?;
             read_json(resp, embed_cap(1, req.dimensions)).await
         }
         .await;

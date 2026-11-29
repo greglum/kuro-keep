@@ -7,6 +7,24 @@ use std::collections::HashSet;
 
 use kernel::{ApiError, ApiResult, id::is_valid_id};
 use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Postgres, Transaction};
+
+/// Route and resource IDs share a namespace. Acquire the same per-ID lock in both
+/// create paths. Their later existence reads need a fresh snapshot after the lock
+/// wait, even when the database defaults to a stronger isolation level.
+pub(crate) async fn begin_shared_id_creation(
+    db: &PgPool,
+    id: &str,
+) -> ApiResult<Transaction<'static, Postgres>> {
+    let mut tx = db.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+    sqlx::query(
+        "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('route-resource-id:' || $1, 0))",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx)
+}
 
 const MAX_TARGETS_PER_ROUTE: usize = 10;
 const MAX_TARGET_WEIGHT: i32 = 1_000;

@@ -1,7 +1,7 @@
 # Managed search connections
 
 Azure AI Search, Amazon Bedrock Knowledge Bases, and Vertex AI Search integrate with
-`search.query`. The service receives the query text and ranks its own index. KuroGate
+`search.query`. The service receives the query text and ranks its own index. Kurokeep
 checks app, user, corpus, and document grants, builds filters, and checks returned visibility.
 It does not call a separate embedding resource. These adapters retrieve text, not generated answers.
 
@@ -52,12 +52,17 @@ reviewed upper bound for every charge one request can trigger, query-time vector
 never a token price. Use zero only when the service has no per-query charge. Capacity, storage and
 indexing costs stay with the operator. The console starts with `null`, which cannot be saved.
 
-A managed query requires an `Idempotency-Key`. The ledger reserves the whole bound, settles it for
-a successful or billable malformed response, releases it on a proven pre-dispatch failure, and
-otherwise keeps an unresolved hold; it never invents token usage. An owner task dispatches and
-settles the query, so a client that leaves cannot leave the hold open. An operator who reconciles
-a hold to `settled` without a cost settles it at `micros_per_query` (or the reservation's
-estimate), never at no cost.
+A managed query requires an `Idempotency-Key`. Before opening a database transaction or creating
+any paid reservation, Kurokeep checks the query length limit (20,000 characters for Bedrock,
+`422 validation_failed` at `/query`) and runs protocol-specific filter encoding validation
+(`crates/resources/src/search/managed/mod.rs`, `call.rs`). An invalid filter (for example, an
+Azure `in` list using every delimiter or a Vertex value containing control characters) fails
+immediately with `422 validation_failed` and `field: "/filter"` before any reservation is created.
+Once validated, the ledger reserves the whole bound, settles it for a successful or billable
+malformed response, releases it on a proven pre-dispatch failure, and otherwise keeps an unresolved
+hold; it never invents token usage. An owner task dispatches and settles the query, so a client that
+leaves cannot leave the hold open. An operator who reconciles a hold to `settled` without a cost
+settles it at `micros_per_query` (or the reservation's estimate), never at no cost.
 
 Credentials, secret reads and SigV4 signing run before the send under their own deadline (10
 seconds, or `sql_timeout_ms` if shorter). A failure or timeout there sends nothing, so the hold is
@@ -81,16 +86,18 @@ caps `k` at the lowest of 100, `limits.vector_max_matches` (20 by default) and t
 - Azure (`search/managed/azure.rs`): an OData `filter` string. String literals are `'…'` with each
   `'` doubled, the only escape OData has. String `in` uses `search.in(field, 'a|b', '|')`; the
   value list has no escape for its delimiter, so the adapter picks the first of `| , ; ~ ^ `` ` ``
-  that no value contains, and refuses the search before sending (nothing charged) if every one
-  appears. Numbers and booleans are written from their JSON form. Table tests cover quotes,
-  injection-shaped values, backslashes and non-ASCII text.
+  that no value contains, and pre-reservation validation refuses the search with
+  `422 validation_failed` at `/filter` (nothing reserved or charged) if every one appears. Numbers
+  and booleans are written from their JSON form. Table tests cover quotes, injection-shaped values,
+  backslashes and non-ASCII text.
 - Bedrock (`bedrock.rs`): JSON `RetrievalFilter` leaves (`equals`, `in`, `greaterThan`,
   `greaterThanOrEquals`, `lessThan`, `lessThanOrEquals`) in `andAll`, visibility with grants an
   `orAll`. Both lists need two or more members, so one condition goes bare. Values are JSON data;
   there is no escaper.
 - Vertex (`vertex.rs`): a filter expression. Text is `field: ANY("a", "b")`, numbers `field = n`
   and the comparisons, booleans `field = "true"`, joined with `AND`. Literals escape `\` and `"`
-  (the reference's rule); control characters are refused before sending, since the reference
+  (the reference's rule); control characters fail pre-reservation validation with
+  `422 validation_failed` at `/filter` before any reservation is created, since the reference
   does not say how to write them.
 
 Sources for these rules (fetched 2026-10-30):

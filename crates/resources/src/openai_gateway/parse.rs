@@ -42,8 +42,8 @@ struct ChatCompletionBody {
     parallel_tool_calls: Option<bool>,
     #[serde(default)]
     response_format: Option<OpenAiResponseFormat>,
-    #[serde(default)]
-    kurogate: Option<KuroGateExt>,
+    #[serde(default, alias = "kurogate")]
+    kurokeep: Option<KurokeepExt>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +65,58 @@ struct OpenAiJsonSchema {
     strict: Option<bool>,
 }
 
+/// Parse and validate a `json_schema` structured-output specification across gateway surfaces.
+pub(crate) fn parse_json_schema_format(
+    name: &str,
+    description: Option<String>,
+    schema: Value,
+    strict: Option<bool>,
+    err_field: &'static str,
+) -> ApiResult<(ResponseFormat, usize)> {
+    if !crate::model::tools::is_valid_tool_name(name) {
+        return Err(ApiError::validation(
+            "response_format.json_schema.name must be 1 to 64 ASCII letters, digits, '_' or '-'.",
+        )
+        .field(err_field));
+    }
+    if let Some(desc) = &description
+        && (desc.chars().count() > MAX_RESPONSE_SCHEMA_DESC_CHARS || desc.chars().any(char::is_control))
+    {
+        return Err(ApiError::validation(format!(
+            "response_format.json_schema.description must be at most {MAX_RESPONSE_SCHEMA_DESC_CHARS} non-control characters."
+        ))
+        .field(err_field));
+    }
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(ApiError::validation(
+            "response_format.json_schema.schema must declare a top-level object type.",
+        )
+        .field(err_field));
+    }
+    if let Err(msg) = crate::decide::schema::check(&schema) {
+        return Err(ApiError::validation(msg).field(err_field));
+    }
+    let strict = strict.unwrap_or(false);
+    if strict && !crate::decide::provider_schema::strict_eligible(&schema) {
+        return Err(ApiError::validation(
+            "Strict json_schema requires additionalProperties: false and every declared property in required on all objects, and items on all arrays.",
+        )
+        .field(err_field));
+    }
+    let chars = name.chars().count()
+        + description.as_ref().map_or(0, |d| d.chars().count())
+        + schema.to_string().chars().count();
+    Ok((
+        ResponseFormat::JsonSchema(ResponseSchema {
+            name: name.to_owned(),
+            description,
+            schema,
+            strict,
+        }),
+        chars,
+    ))
+}
+
 fn parse_response_format(raw: Option<OpenAiResponseFormat>) -> ApiResult<(Option<ResponseFormat>, usize)> {
     let Some(raw) = raw else {
         return Ok((None, 0));
@@ -73,55 +125,20 @@ fn parse_response_format(raw: Option<OpenAiResponseFormat>) -> ApiResult<(Option
         OpenAiResponseFormat::Text {} => Ok((None, 0)),
         OpenAiResponseFormat::JsonObject {} => Ok((Some(ResponseFormat::JsonObject), 0)),
         OpenAiResponseFormat::JsonSchema { json_schema } => {
-            if !crate::model::tools::is_valid_tool_name(&json_schema.name) {
-                return Err(ApiError::validation(
-                    "response_format.json_schema.name must be 1 to 64 ASCII letters, digits, '_' or '-'.",
-                )
-                .field("response_format"));
-            }
-            if let Some(desc) = &json_schema.description
-                && (desc.chars().count() > MAX_RESPONSE_SCHEMA_DESC_CHARS
-                    || desc.chars().any(char::is_control))
-            {
-                return Err(ApiError::validation(format!(
-                    "response_format.json_schema.description must be at most {MAX_RESPONSE_SCHEMA_DESC_CHARS} non-control characters."
-                ))
-                .field("response_format"));
-            }
-            if json_schema.schema.get("type").and_then(Value::as_str) != Some("object") {
-                return Err(ApiError::validation(
-                    "response_format.json_schema.schema must declare a top-level object type.",
-                )
-                .field("response_format"));
-            }
-            if let Err(msg) = crate::decide::schema::check(&json_schema.schema) {
-                return Err(ApiError::validation(msg).field("response_format"));
-            }
-            let strict = json_schema.strict.unwrap_or(false);
-            if strict && !crate::decide::provider_schema::strict_eligible(&json_schema.schema) {
-                return Err(ApiError::validation(
-                    "Strict json_schema requires additionalProperties: false and every declared property in required on all objects, and items on all arrays.",
-                )
-                .field("response_format"));
-            }
-            let chars = json_schema.name.chars().count()
-                + json_schema.description.as_ref().map_or(0, |d| d.chars().count())
-                + json_schema.schema.to_string().chars().count();
-            Ok((
-                Some(ResponseFormat::JsonSchema(ResponseSchema {
-                    name: json_schema.name,
-                    description: json_schema.description,
-                    schema: json_schema.schema,
-                    strict,
-                })),
-                chars,
-            ))
+            let (rf, chars) = parse_json_schema_format(
+                &json_schema.name,
+                json_schema.description,
+                json_schema.schema,
+                json_schema.strict,
+                "response_format",
+            )?;
+            Ok((Some(rf), chars))
         }
     }
 }
 
 #[derive(Deserialize)]
-struct KuroGateExt {
+pub(crate) struct KurokeepExt {
     prompt_id: String,
     #[serde(default)]
     prompt_version: Option<i32>,
@@ -206,9 +223,7 @@ impl ParsedChat {
     }
 
     pub(super) fn has_tool_history(&self) -> bool {
-        self.messages
-            .iter()
-            .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
+        Message::has_tool_history(&self.messages)
     }
 
     pub(super) fn estimated_input_tokens(&self) -> i64 {
@@ -220,58 +235,27 @@ impl ParsedChat {
             self.response_format.as_ref(),
         )
     }
-
-    pub(super) fn total_chars(&self, max_chars: usize) -> ApiResult<usize> {
-        let tool_chars =
-            crate::model::tools::validate_tools(&self.tools, self.tool_choice.as_ref(), max_chars)?;
-        let format_chars = match &self.response_format {
-            Some(ResponseFormat::JsonSchema(rs)) => {
-                rs.name.chars().count()
-                    + rs.description.as_ref().map_or(0, |d| d.chars().count())
-                    + rs.schema.to_string().chars().count()
-            }
-            _ => 0,
-        };
-        Ok(messages_total_chars(&self.messages, self.system.as_deref()) + tool_chars + format_chars)
-    }
 }
 
-fn messages_total_chars(messages: &[Message], system: Option<&str>) -> usize {
-    messages
-        .iter()
-        .map(|m| {
-            m.content.chars().count()
-                + m.tool_call_id.as_ref().map_or(0, |s| s.chars().count())
-                + m.tool_name.as_ref().map_or(0, |s| s.chars().count())
-                + m.tool_calls
-                    .iter()
-                    .map(|tc| {
-                        tc.id.chars().count()
-                            + tc.name.chars().count()
-                            + tc.arguments.chars().count()
-                            + tc.thought_signature.as_ref().map_or(0, |s| s.chars().count())
-                    })
-                    .sum::<usize>()
-        })
-        .sum::<usize>()
-        + system.as_ref().map_or(0, |s| s.chars().count())
-}
-
-/// Parse optional `x-kurogate-prompt: <id>[@<version>]` gateway header.
+/// Parse optional `x-kurokeep-prompt: <id>[@<version>]` gateway header (falling back to legacy
+/// `x-kurogate-prompt`).
 fn parse_prompt_header(headers: &HeaderMap) -> ApiResult<Option<(String, Option<i32>)>> {
-    let Some(raw) = headers.get("x-kurogate-prompt") else {
+    let Some(raw) = headers
+        .get("x-kurokeep-prompt")
+        .or_else(|| headers.get("x-kurogate-prompt"))
+    else {
         return Ok(None);
     };
     let s = raw
         .to_str()
-        .map_err(|_| ApiError::validation("x-kurogate-prompt must be ASCII.").field("x-kurogate-prompt"))?
+        .map_err(|_| ApiError::validation("x-kurokeep-prompt must be ASCII.").field("x-kurokeep-prompt"))?
         .trim();
     if s.is_empty() {
         return Ok(None);
     }
     if let Some((id, ver)) = s.split_once('@') {
         let parsed_ver: i32 = ver.parse().map_err(|_| {
-            ApiError::validation("Invalid version in x-kurogate-prompt.").field("x-kurogate-prompt")
+            ApiError::validation("Invalid version in x-kurokeep-prompt.").field("x-kurokeep-prompt")
         })?;
         Ok(Some((id.to_owned(), Some(parsed_ver))))
     } else {
@@ -279,11 +263,11 @@ fn parse_prompt_header(headers: &HeaderMap) -> ApiResult<Option<(String, Option<
     }
 }
 
-async fn resolve_prompt(
+pub(crate) async fn resolve_prompt(
     state: &State,
     app_id: &str,
     headers: &HeaderMap,
-    ext: Option<KuroGateExt>,
+    ext: Option<KurokeepExt>,
 ) -> ApiResult<Option<RenderedPrompt>> {
     let target = match ext {
         Some(k) => Some((k.prompt_id, k.prompt_version, k.variables)),
@@ -304,12 +288,13 @@ pub(super) async fn parse_and_prepare(
     headers: &HeaderMap,
     body: &[u8],
 ) -> ApiResult<ParsedChat> {
-    let raw: ChatCompletionBody = serde_json::from_slice(body)
+    let raw_str = crate::model::tools::check_raw_json_body(body, crate::model::tools::MAX_RAW_JSON_DEPTH)?;
+    let raw: ChatCompletionBody = serde_json::from_str(raw_str)
         .map_err(|_| ApiError::validation("Invalid JSON body for chat completions."))?;
     if raw.n.is_some_and(|n| n != 1) {
         return Err(ApiError::validation("Only n=1 is supported.").field("n"));
     }
-    let rendered = resolve_prompt(state, app_id, headers, raw.kurogate).await?;
+    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep).await?;
     let (prompt_sys, prompt_usr, default_model, default_max) = match rendered {
         Some(p) => (p.system, p.user, p.default_model, p.default_max_tokens),
         None => (None, None, None, None),
@@ -429,15 +414,18 @@ pub(super) async fn parse_and_prepare(
         }
     }
     pairing.finish()?;
-    if messages.is_empty() || messages.len() > kernel::config::MODEL_MAX_ITEMS {
+    if messages.is_empty() || messages.len() > limits.model_max_items {
         return Err(ApiError::validation(format!(
             "Send 1 to {} non-system messages.",
-            kernel::config::MODEL_MAX_ITEMS
+            limits.model_max_items
         ))
         .field("messages"));
     }
     let system = (!sys_parts.is_empty()).then(|| sys_parts.join("\n\n"));
-    let msg_chars = messages_total_chars(&messages, system.as_deref()) + tool_chars + format_chars;
+    let msg_chars: usize = messages.iter().map(Message::char_count).sum::<usize>()
+        + system.as_ref().map_or(0, |s| s.chars().count())
+        + tool_chars
+        + format_chars;
     if msg_chars > limits.model_max_input_chars {
         return Err(ApiError::validation(format!(
             "Keep message and schema text within {} characters total.",

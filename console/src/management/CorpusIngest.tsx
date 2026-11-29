@@ -6,7 +6,7 @@ import { useRef, useState } from 'preact/hooks';
 import { ApiError, idempotencyKey, request, requestAll } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { App, Corpus, CorpusDocument, Resource } from '../lib/types.ts';
-import { ActionStatus, Announce, Show } from '../components/State.tsx';
+import { ActionStatus, Announce, Show, useFieldFeedback } from '../components/State.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import {
@@ -44,11 +44,11 @@ export function CorpusIngest({
     `docs-${resourceId}-${activeCorpus}`,
     (signal) =>
       activeCorpus
-        ? request<{ items: CorpusDocument[]; cursor: string | null }>(
+        ? request<{ items: CorpusDocument[]; next_cursor: string | null }>(
             `/admin/resources/${encodeURIComponent(resourceId)}/documents`,
             { query: { corpus: activeCorpus, limit: 50 }, signal },
           )
-        : Promise.resolve({ data: { items: [], cursor: null }, requestId: '' }),
+        : Promise.resolve({ data: { items: [], next_cursor: null }, requestId: '' }),
   );
 
   const [delState, runDelete] = useAction(
@@ -237,6 +237,7 @@ function IngestForm({
     onDone,
   );
 
+  const fields = useFieldFeedback(state);
   const onFile = async (e: Event) => {
     const file = (e.currentTarget as HTMLInputElement).files?.[0];
     if (!file) return;
@@ -296,7 +297,7 @@ function IngestForm({
           <div class="form-row">
             <label class="field">
               <span>Bill embedding spend to app</span>
-              <select name="app_id" required>
+              <select {...fields.props('app_id')} name="app_id" required>
                 <option value="">Choose an app</option>
                 {apps.map((a) => (
                   <option key={a.id} value={a.id}>
@@ -304,13 +305,15 @@ function IngestForm({
                   </option>
                 ))}
               </select>
+              {fields.error('app_id')}
             </label>
             <label class="field">
               <span>Visibility</span>
-              <select name="visibility" defaultValue="corpus">
+              <select {...fields.props('visibility')} name="visibility" defaultValue="corpus">
                 <option value="corpus">Corpus (everyone with corpus grant)</option>
                 <option value="restricted">Restricted (document grant required)</option>
               </select>
+              {fields.error('visibility')}
             </label>
           </div>
 
@@ -330,27 +333,30 @@ function IngestForm({
           {mode === 'existing' ? (
             <label class="field">
               <span>Corpus</span>
-              <select value={corpusId} onChange={(e) => setCorpusId(e.currentTarget.value)} required>
+              <select {...fields.props('corpus')} value={corpusId} onChange={(e) => setCorpusId(e.currentTarget.value)} required>
                 {corpora.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.title ? `${c.title} (${c.id})` : c.id}
                   </option>
                 ))}
               </select>
+              {fields.error('corpus')}
             </label>
           ) : (
             <div class="form-row">
               <label class="field">
                 <span>New corpus ID</span>
-                <input name="new_corpus" required pattern="[A-Za-z0-9_\-]{1,64}" autocomplete="off" spellcheck={false} />
+                <input {...fields.props('corpus')} name="new_corpus" required pattern="[A-Za-z0-9_\-]{1,64}" autocomplete="off" spellcheck={false} />
+                {fields.error('corpus')}
               </label>
               <label class="field">
                 <span>Corpus title</span>
-                <input name="corpus_title" required autocomplete="off" />
+                <input {...fields.props('corpus_title')} name="corpus_title" required autocomplete="off" />
+                {fields.error('corpus_title')}
               </label>
               <label class="field">
                 <span>Embedding model</span>
-                <select name="embedding_resource" required>
+                <select {...fields.props('embedding_resource')} name="embedding_resource" required>
                   <option value="">Choose an embedding model</option>
                   {embedModels.map((m) => (
                     <option key={m.id} value={m.id}>
@@ -358,6 +364,7 @@ function IngestForm({
                     </option>
                   ))}
                 </select>
+                {fields.error('embedding_resource')}
               </label>
             </div>
           )}
@@ -365,15 +372,18 @@ function IngestForm({
           <div class="form-row">
             <label class="field">
               <span>Document ID</span>
-              <input name="document_id" required autocomplete="off" spellcheck={false} placeholder="handbook-overview" />
+              <input {...fields.props('document_id')} name="document_id" required autocomplete="off" spellcheck={false} placeholder="handbook-overview" />
+              {fields.error('document_id')}
             </label>
             <label class="field">
               <span>Document title</span>
-              <input name="title" required autocomplete="off" />
+              <input {...fields.props('title')} name="title" required autocomplete="off" />
+              {fields.error('title')}
             </label>
             <label class="field">
               <span>Source reference</span>
-              <input name="source_ref" required autocomplete="off" spellcheck={false} placeholder="docs/overview.md" />
+              <input {...fields.props('source_ref')} name="source_ref" required autocomplete="off" spellcheck={false} placeholder="docs/overview.md" />
+              {fields.error('source_ref')}
             </label>
           </div>
 
@@ -386,22 +396,26 @@ function IngestForm({
           <label class="field">
             <span>Document text</span>
             <textarea
+              {...fields.props('content')}
               name="content"
               rows={8}
               required
               value={content}
               onInput={(e) => setContent((e.currentTarget as HTMLTextAreaElement).value)}
             />
+            {fields.error('content')}
           </label>
 
           <div class="form-row">
             <label class="field">
               <span>Chunk size (characters, optional)</span>
-              <input name="chunk_chars" type="number" min={100} max={8000} placeholder="1200" />
+              <input {...fields.props('chunk_chars')} name="chunk_chars" type="number" min={100} max={8000} placeholder="1200" />
+              {fields.error('chunk_chars')}
             </label>
             <label class="field">
               <span>Overlap (characters, optional)</span>
-              <input name="overlap_chars" type="number" min={0} max={7999} placeholder="150" />
+              <input {...fields.props('overlap_chars')} name="overlap_chars" type="number" min={0} max={7999} placeholder="150" />
+              {fields.error('overlap_chars')}
             </label>
           </div>
 
@@ -410,7 +424,10 @@ function IngestForm({
               {problem}
             </p>
           )}
-          <ActionStatus state={state} pending="Embedding and saving" />
+          <ActionStatus state={state} inline={[
+              'app_id', 'visibility', 'corpus', 'document_id', 'title', 'source_ref', 'content', 'chunk_chars', 'overlap_chars',
+              ...(mode === 'new' ? ['corpus_title', 'embedding_resource'] : []),
+            ]} pending="Embedding and saving" />
           <div class="form-actions">
             <SubmitButton busy={state.status === 'pending'}>Ingest document</SubmitButton>
             <button type="button" class="button" onClick={onCancel}>

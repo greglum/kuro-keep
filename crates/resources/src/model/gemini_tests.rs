@@ -111,6 +111,7 @@ fn maps_function_declarations_parallel_order_and_thought_signatures() {
             name: "get_weather".into(),
         }),
         parallel_tool_calls: None,
+        trace: None,
     };
     let b = body(&req).expect("valid body");
     assert_eq!(b["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
@@ -189,6 +190,7 @@ fn request_body_sets_object_root_schema_for_json_object_format() {
         tools: Vec::new(),
         tool_choice: None,
         parallel_tool_calls: None,
+        trace: None,
     };
     let payload = body(&req).expect("body");
     assert_eq!(

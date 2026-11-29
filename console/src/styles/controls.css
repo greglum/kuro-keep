@@ -32,6 +32,7 @@
 }
 .disclosure > summary::before {
   content: '+';
+  content: '+' / '';
   display: inline-grid;
   place-items: center;
   width: 1.5rem;
@@ -42,6 +43,7 @@
 }
 .disclosure[open] > summary::before {
   content: '−';
+  content: '−' / '';
 }
 .disclosure > summary:focus-visible {
   outline-offset: -2px;

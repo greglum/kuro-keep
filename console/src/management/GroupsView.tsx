@@ -11,7 +11,7 @@ import type { Group, GroupMember, Operation } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ActionStatus, Empty, Show } from '../components/State.tsx';
+import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { operationsOf } from './grantPlan.ts';
 import type { Options } from './GrantForm.tsx';
 
@@ -98,6 +98,7 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
     onGrantChange,
   );
 
+  const fields = useFieldFeedback(createState);
   const cleanId = groupId.trim();
   const cleanName = displayName.trim();
   const createValid =
@@ -131,6 +132,7 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
             <label class="field">
               <span>Group ID</span>
               <input
+                {...fields.props('id')}
                 type="text"
                 placeholder="analytics-team"
                 pattern="[a-z][a-z0-9\-]{1,39}"
@@ -138,10 +140,12 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
                 onInput={(e) => setGroupId(e.currentTarget.value)}
                 required
               />
+              {fields.error('id')}
             </label>
             <label class="field">
               <span>Display name</span>
               <input
+                {...fields.props('display_name')}
                 type="text"
                 maxLength={200}
                 placeholder="Analytics team"
@@ -149,6 +153,7 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
                 onInput={(e) => setDisplayName(e.currentTarget.value)}
                 required
               />
+              {fields.error('display_name')}
             </label>
           </div>
           {!createValid && (cleanId !== '' || cleanName !== '') && (
@@ -159,7 +164,7 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
               Create group
             </SubmitButton>
           </div>
-          <ActionStatus state={createState} pending="Creating group" success={() => <p>Created group.</p>} />
+          <ActionStatus state={createState} inline={['id', 'display_name']} pending="Creating group" success={() => <p>Created group.</p>} />
         </form>
       </Section>
 

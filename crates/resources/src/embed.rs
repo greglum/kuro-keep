@@ -78,34 +78,57 @@ async fn own(
 ) -> ApiResult<Embedded> {
     let db = &state.kernel.db;
     let id = t.request_id;
+    let span_trace = t.trace.child();
+    let start_ns = crate::telemetry::Telemetry::now_unix_nano();
+    let started = std::time::Instant::now();
     let spec = t
         .model
         .embed
         .clone()
         .ok_or_else(|| ApiError::new(Code::UnsupportedCapability))?;
-    let _slot = paid::dispatch(&state, &t, gone.cancelled())
-        .await
-        .map_err(ApiError::new)?;
+    let _slot = match paid::dispatch(&state, &t, gone.cancelled()).await {
+        Ok(s) => s,
+        Err(code) => {
+            state.telemetry.record_ticket_outcome(
+                &t,
+                &span_trace,
+                "embeddings",
+                &spec.model,
+                None,
+                start_ns,
+                started.elapsed().as_secs_f64(),
+                None,
+                crate::telemetry::record::BillingCommit::ReleasedNoCharge,
+                None,
+                Some(code.as_str()),
+            );
+            return Err(ApiError::new(code));
+        }
+    };
     let bound = (text_bound(inputs.iter().map(String::as_str)), 0);
+    let model_name = spec.model.clone();
     let req = EmbedRequest {
         model: spec.model,
         inputs,
         dimensions: spec.dimensions,
         request_hash: t.request_hash.clone(),
         purpose,
+        trace: state.telemetry.outbound_trace(&span_trace),
     };
     let raw = tokio::select! {
         r = t.provider.embed(req) => r.map_err(|e| (e.no_charge_proof, "provider_error")),
         _ = sleep_until(t.deadline) => Err((false, "deadline")),
         _ = state.shutdown.cancelled() => Err((false, "shutdown")),
     };
-    let (result, terminal) = match raw {
+    let (result, provider_usage, terminal) = match raw {
         Ok(r) if r.input_tokens < 0 => (
             Err(()),
+            None,
             Terminal::unresolved("invalid_usage", None, bound, t.model.pricing),
         ),
         Ok(r) if !r.vectors.iter().all(|v| v.iter().all(|f| f.is_finite())) => (
             Err(()),
+            Some((r.input_tokens, 0)),
             Terminal::unresolved(
                 "invalid_response",
                 Some((r.input_tokens, 0)),
@@ -114,31 +137,49 @@ async fn own(
             ),
         ),
         Ok(r) => {
+            let inp = r.input_tokens;
             let terminal = Terminal::Settled {
-                input: r.input_tokens,
+                input: inp,
                 output: 0,
-                cost: t.model.pricing.map(|p| cost_micros(&p, r.input_tokens, 0)),
+                cost: t.model.pricing.map(|p| cost_micros(&p, inp, 0)),
             };
-            (Ok(r), terminal)
+            (Ok(r), Some((inp, 0)), terminal)
         }
-        Err((true, _)) => (Err(()), Terminal::NoCharge),
+        Err((true, _)) => (Err(()), None, Terminal::NoCharge),
         Err((false, reason)) => (
             Err(()),
+            None,
             Terminal::unresolved(reason, None, bound, t.model.pricing),
         ),
     };
-    if ledger::finish(db, id, terminal).await.is_err() {
-        tracing::error!(request_id = %id, "could not record terminal state");
-    }
+    let tr = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
+    let err_code = result.is_err().then_some(Code::UpstreamFailed.as_str());
+    state.telemetry.record_ticket_outcome(
+        &t,
+        &span_trace,
+        "embeddings",
+        &model_name,
+        None,
+        start_ns,
+        started.elapsed().as_secs_f64(),
+        None,
+        crate::telemetry::record::BillingCommit::FromLedger {
+            proposed: &terminal,
+            transition: tr.as_ref(),
+            provider_usage,
+        },
+        None,
+        err_code,
+    );
     match result {
         Ok(result) => {
             if finish_row {
-                requests::finish(db, id, "ok").await;
+                requests::finish(db, &state.metrics, id, "ok").await;
             }
             Ok(Embedded { result, terminal })
         }
         Err(_) => {
-            requests::finish(db, id, Code::UpstreamFailed.as_str()).await;
+            requests::finish(db, &state.metrics, id, Code::UpstreamFailed.as_str()).await;
             Err(ApiError::new(Code::UpstreamFailed))
         }
     }
@@ -165,7 +206,9 @@ pub async fn handler(
     };
     match embed(&state, &ask, &headers, &body).await {
         Ok(r) => r,
-        Err(e) => requests::refused(&state.kernel.db, &ask, e).await.into_response(),
+        Err(e) => requests::refused(&state.kernel.db, &state.metrics, &ask, e)
+            .await
+            .into_response(),
     }
 }
 
@@ -174,15 +217,14 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
     let chars: usize = parsed.inputs.iter().map(|s| s.chars().count()).sum();
     let limits = &state.kernel.config.limits;
     if parsed.inputs.is_empty()
-        || parsed.inputs.len() > kernel::config::MODEL_MAX_ITEMS
+        || parsed.inputs.len() > limits.model_max_items
         || chars > limits.model_max_input_chars
     {
         return Err(ApiError::validation("too many inputs or too much input")
             .field("/inputs")
             .fix(format!(
                 "Send 1 to {} inputs within {} characters in all.",
-                kernel::config::MODEL_MAX_ITEMS,
-                limits.model_max_input_chars
+                limits.model_max_items, limits.model_max_input_chars
             )));
     }
     let raw_input_hash = input_hash(&parsed)?;
@@ -208,14 +250,20 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         ask.resource,
         snap.resource_revision,
     );
-    if let Some(dup) =
-        crate::guardrails::prepared::check_duplicate_admitted(&state.kernel.db, ask, &key, &expected_hash)
-            .await?
+    if let Some(dup) = crate::guardrails::prepared::check_duplicate_admitted(
+        &state.kernel.db,
+        &state.metrics,
+        ask,
+        &key,
+        &expected_hash,
+    )
+    .await?
     {
         return Ok(dup);
     }
     let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts(
         &state.kernel.db,
+        &state.metrics,
         ask,
         Some((&key, &expected_hash)),
         &mut parsed.inputs,
@@ -231,8 +279,7 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
             .field("/inputs")
             .fix(format!(
                 "Send 1 to {} inputs within {} characters in all.",
-                kernel::config::MODEL_MAX_ITEMS,
-                limits.model_max_input_chars
+                limits.model_max_items, limits.model_max_input_chars
             )));
     }
     let spec = Spec {
@@ -248,7 +295,7 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
     let dims = parsed.dimensions;
     let (paid, _) =
         paid::admit_with_key(state, ask, &key, spec, |m, _| capabilities::check_embed(m, dims)).await?;
-    let ticket = match paid.ticket(&state.kernel.db, ask.ctx.id).await {
+    let ticket = match paid.ticket(state, ask.ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return Ok(*duplicate),
     };

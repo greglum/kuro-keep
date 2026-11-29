@@ -1,7 +1,7 @@
 //! Operator resource registry: create, enable/disable, versioned revisions, corpora listing.
 //! Every mutation is audited. Revising or disabling retires cached clients and pools.
 
-use axum::{Json, extract::State as AxState};
+use axum::{Json, extract::State as AxState, http::StatusCode};
 use kernel::{
     ApiError, ApiResult, Body, Code, Params, PathArgs,
     audit::{self, Event},
@@ -102,7 +102,7 @@ pub async fn list(
         item["config"] = redact(&state.kernel, &item["config"]).await;
         items.push(item);
     }
-    Ok(Json(json!({ "items": items, "cursor": next })))
+    Ok(Json(json!({ "items": items, "next_cursor": next })))
 }
 
 #[derive(Deserialize)]
@@ -120,13 +120,13 @@ pub(crate) fn yes() -> bool {
     true
 }
 
-#[utoipa::path(post, path = "/api/v1/admin/resources", tag = "resources", request_body = serde_json::Value, responses((status = 200, description = "The resource, config redacted", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+#[utoipa::path(post, path = "/api/v1/admin/resources", tag = "resources", request_body = serde_json::Value, responses((status = 201, description = "The resource, config redacted", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn create(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
     Operator(op): Operator,
     Body(b): Body<CreateBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let actor = op.principal.id;
     let db = &state.kernel.db;
     let result = async {
@@ -135,7 +135,16 @@ pub async fn create(
         }
         let cfg = ResourceConfig::parse(&b.kind, b.config.clone())?;
         kernel::id::check_display_name(&b.display_name)?;
-        let mut tx = db.begin().await?;
+        let mut tx = crate::routing::begin_shared_id_creation(db, &b.id).await?;
+        let route_exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM model_routes WHERE id = $1)",
+        )
+        .bind(&b.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if route_exists {
+            return Err(kernel::id::id_taken("A model route", &b.id));
+        }
         check_connection(&state, &mut tx, &cfg).await?;
         let inserted = sqlx::query(
             "INSERT INTO resources (id, kind, display_name, enabled, current_revision) VALUES ($1, $2, $3, $4, 1)
@@ -167,7 +176,7 @@ pub async fn create(
     }
     .await;
     match result {
-        Ok(v) => Ok(Json(v)),
+        Ok(v) => Ok((StatusCode::CREATED, Json(v))),
         Err(e) => Err(refused(db, actor, "resource.create", ("resource", &b.id), &ctx, e).await),
     }
 }
@@ -232,14 +241,14 @@ pub struct RevisionBody {
     expected_revision: Option<i32>,
 }
 
-#[utoipa::path(post, path = "/api/v1/admin/resources/{id}/revisions", tag = "resources", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The new revision", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+#[utoipa::path(post, path = "/api/v1/admin/resources/{id}/revisions", tag = "resources", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 201, description = "The new revision", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn revise(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
     Operator(op): Operator,
     PathArgs(id): PathArgs<String>,
     Body(b): Body<RevisionBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let actor = op.principal.id;
     let db = &state.kernel.db;
     let result = async {
@@ -280,7 +289,7 @@ pub async fn revise(
     match result {
         Ok(v) => {
             state.retire(&id);
-            Ok(Json(v))
+            Ok((StatusCode::CREATED, Json(v)))
         }
         Err(e) => Err(refused(db, actor, "resource.revise", ("resource", &id), &ctx, e).await),
     }

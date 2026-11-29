@@ -45,6 +45,7 @@ fn is_liveness_probe(req: &Request) -> bool {
         && req.uri().query().is_none()
         && !req.headers().contains_key(header::COOKIE)
         && !req.headers().contains_key(header::AUTHORIZATION)
+        && !req.headers().contains_key("x-api-key")
 }
 
 pub async fn limit(State(slots): State<Slots>, req: Request, next: Next) -> Response {
@@ -257,6 +258,15 @@ mod tests {
                 Method::GET,
                 "/healthz",
                 vec![(header::AUTHORIZATION, "Bearer kgk_12345678.secret")],
+            ),
+            (
+                "GET /healthz with x-api-key",
+                Method::GET,
+                "/healthz",
+                vec![(
+                    header::HeaderName::from_static("x-api-key"),
+                    "kkp_12345678.secret",
+                )],
             ),
         ] {
             let is_head = method == Method::HEAD;

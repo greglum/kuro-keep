@@ -25,7 +25,7 @@ impl Outcome {
 pub enum Actor {
     /// A signed-in principal, in one HTTP request.
     Principal { id: Uuid, request: Uuid },
-    /// The `kurogate` CLI inside the container. Recorded with `actor_principal` NULL and
+    /// The `kurokeep` CLI inside the container. Recorded with `actor_principal` NULL and
     /// `"source": "cli"` in the detail.
     Cli,
 }

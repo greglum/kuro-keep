@@ -38,7 +38,7 @@ async fn fifos_and_symlinked_files_inside_the_directory_are_refused() {
     let body = json!({ "id": unique("sf-"), "display_name": "file", "protocol": "openai_compatible",
                        "base_url": "https://llm.example.com/v1", "auth": { "kind": "bearer", "secret": secret } });
     let (s, v) = e.create_connection(body).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["auth"]["secret"]["set"], true);
     for p in [&fifo, &link, &target] {
         let _ = std::fs::remove_file(p);
@@ -60,13 +60,13 @@ async fn a_subdirectory_swapped_for_a_symlink_is_refused() {
 
     // Nested files are fine when every component is a real directory.
     let (s, v) = e.create_connection(file_conn(&real.join("key"))).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["auth"]["secret"]["set"], true);
     // A missing subdirectory is "not set yet", not an error.
     let (s, v) = e
         .create_connection(file_conn(&e.dir.join(unique("absent-")).join("key")))
         .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["auth"]["secret"]["set"], false);
 
     // The same path after the directory is swapped for a symlink to an identical one.
@@ -85,7 +85,7 @@ async fn a_subdirectory_swapped_for_a_symlink_is_refused() {
     let (s, v) = e.create_connection(conn).await;
     assert_eq!(
         (s, v["auth"]["secret"]["set"].as_bool()),
-        (StatusCode::OK, Some(true)),
+        (StatusCode::CREATED, Some(true)),
         "{v}"
     );
     std::fs::remove_dir_all(&swapped).unwrap();
@@ -114,7 +114,10 @@ async fn a_subdirectory_swapped_for_a_symlink_is_refused() {
         if let Some(row) = items.iter().find(|c| c["id"] == id.as_str()) {
             break row.clone();
         }
-        cursor = v["cursor"].as_str().expect("the connection is listed").to_owned();
+        cursor = v["next_cursor"]
+            .as_str()
+            .expect("the connection is listed")
+            .to_owned();
     };
     assert_eq!(row["auth"]["secret"]["set"], false, "{row}");
     let _ = std::fs::remove_file(&swapped);

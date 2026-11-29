@@ -10,7 +10,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 OLD_DIGEST=sha256:$(printf 'a%.0s' {1..64})
 NEW_DIGEST=sha256:$(printf 'b%.0s' {1..64})
-REPO="ghcr.io/greglum/kurogate"
+REPO="ghcr.io/greglum/kurokeep"
 TAG_REF="$REPO:v0"
 VERIFY_HOST="console.example.test"
 failures=0
@@ -121,7 +121,7 @@ finish "case 3: rejected digest"
 
 echo "case 4: failed cosign check blocks promotion"
 case_ok=1; setup_root 4
-run_case 4 KUROGATE_VERIFY_COSIGN=1 KUROGATE_COSIGN_KEY=/tmp/test.pub PROBE_FAIL_COSIGN=1
+run_case 4 KUROKEEP_VERIFY_COSIGN=1 KUROKEEP_COSIGN_KEY=/tmp/test.pub PROBE_FAIL_COSIGN=1
 check "exits non-zero" test "$RC" -ne 0
 check "ran cosign verify" grep -q '^cosign verify ' "$CALLS"
 check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0

@@ -115,7 +115,7 @@ pub async fn handle(
                     "resources": { "subscribe": false, "listChanged": false },
                 },
                 "serverInfo": {
-                    "name": "kurogate",
+                    "name": "kurokeep",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
             }),
@@ -265,7 +265,7 @@ async fn list_resources(state: &State, key: &ApiKeyAuth) -> ApiResult<Vec<Value>
             continue;
         }
         out.push(json!({
-            "uri": format!("kurogate://{}/{}", row.kind, row.id),
+            "uri": format!("kurokeep://{}/{}", row.kind, row.id),
             "name": row.display_name,
             "description": format!("Governed {} resource ({})", row.kind, row.operations.join(", ")),
             "mimeType": "application/json",
@@ -279,7 +279,7 @@ async fn list_resources(state: &State, key: &ApiKeyAuth) -> ApiResult<Vec<Value>
                 if let Some(cid) = corpus.get("id").and_then(|v| v.as_str()) {
                     let cname = corpus.get("name").and_then(|v| v.as_str()).unwrap_or(cid);
                     out.push(json!({
-                        "uri": format!("kurogate://corpus/{}/{}", row.id, cid),
+                        "uri": format!("kurokeep://corpus/{}/{}", row.id, cid),
                         "name": cname,
                         "description": format!("Governed search corpus on {}", row.display_name),
                         "mimeType": "application/json",
@@ -296,8 +296,11 @@ async fn read_resource(state: &State, key: &ApiKeyAuth, params: &Value) -> Resul
         .get("uri")
         .and_then(|v| v.as_str())
         .ok_or_else(|| RpcErr::invalid_params("params.uri is required."))?;
-    let Some(path) = uri.strip_prefix("kurogate://") else {
-        return Err(RpcErr::invalid_params("URI must use kurogate:// scheme."));
+    let Some(path) = uri
+        .strip_prefix("kurokeep://")
+        .or_else(|| uri.strip_prefix("kurogate://"))
+    else {
+        return Err(RpcErr::invalid_params("URI must use kurokeep:// scheme."));
     };
     let parts: Vec<&str> = path.split('/').collect();
 
@@ -363,6 +366,6 @@ async fn read_resource(state: &State, key: &ApiKeyAuth, params: &Value) -> Resul
                 "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
             }))
         }
-        _ => Err(RpcErr::invalid_params("Unsupported kurogate:// resource URI.")),
+        _ => Err(RpcErr::invalid_params("Unsupported kurokeep:// resource URI.")),
     }
 }

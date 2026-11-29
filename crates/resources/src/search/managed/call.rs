@@ -3,17 +3,88 @@
 
 use std::time::Duration;
 
+use kernel::{ApiError, ApiResult, Code};
 use serde_json::Value;
 
-use super::{Failure, azure, bedrock, vertex};
+use super::{azure, bedrock, vertex};
 use crate::{
     connection::Protocol,
-    model::{auth, read_capped},
+    ledger::{self, Terminal},
+    model::{ProviderError, auth, read_capped},
     search::{
         Hit,
         store::{self, Plan, StoreWire},
     },
 };
+
+/// Validate protocol-specific filter encoding before opening a reservation transaction.
+pub(super) fn validate_filter(protocol: Protocol, plan: &Plan<'_>) -> ApiResult<()> {
+    let res = match protocol {
+        Protocol::AzureAiSearch => azure::filter(plan).map(|_| ()),
+        Protocol::VertexAiSearch => vertex::filter(plan).map(|_| ()),
+        _ => Ok(()),
+    };
+    res.map_err(|msg| {
+        ApiError::validation(msg)
+            .field("/filter")
+            .fix("Adjust the search filter values for this managed search provider.")
+    })
+}
+
+/// How a managed call ended short of hits, which decides what the ledger keeps.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::search) enum Failure {
+    /// Nothing reached the service: the hold is released.
+    NotSent(&'static str),
+    /// The request may have arrived (a send error or a non-success status): `unresolved`.
+    Sent(&'static str),
+    /// The service answered, so the query is charged, but the answer failed (too large, not the
+    /// expected shape, or a hit outside the filter).
+    Answered(&'static str),
+}
+
+impl Failure {
+    pub(super) fn from_provider(e: &ProviderError, cause: &'static str) -> Self {
+        if e.no_charge_proof {
+            Self::NotSent(cause)
+        } else {
+            Self::Sent(cause)
+        }
+    }
+
+    pub(super) fn terminal(&self, price: i64) -> Terminal {
+        match self {
+            Self::NotSent(_) => Terminal::NoCharge,
+            Self::Sent(_) => Terminal::Unresolved {
+                reason: "upstream_failed",
+                floor: ledger::Floor {
+                    tokens: 0,
+                    cost: Some(price),
+                },
+            },
+            Self::Answered(_) => charged(price),
+        }
+    }
+
+    pub(super) fn error(self) -> ApiError {
+        match self {
+            Self::NotSent(cause) => {
+                tracing::warn!(cause, "managed search not sent");
+                ApiError::new(Code::Unavailable)
+                    .fix("The search service could not be reached or the request could not be built; ask an operator.")
+            }
+            Self::Sent(cause) | Self::Answered(cause) => store::failed(cause),
+        }
+    }
+}
+
+pub(super) fn charged(price: i64) -> Terminal {
+    Terminal::Settled {
+        input: 0,
+        output: 0,
+        cost: Some(price),
+    }
+}
 
 /// One managed call as an adapter sees it.
 pub(in crate::search) struct Call<'a> {
@@ -90,4 +161,16 @@ pub(super) fn with_service_source(mut h: Hit, title: Option<&Value>, source: Opt
     h.title = h.title.or_else(|| text(title));
     h.source = h.source.or_else(|| text(source));
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_decide_what_the_ledger_keeps() {
+        assert_eq!(Failure::NotSent("x").terminal(5), Terminal::NoCharge);
+        assert_eq!(Failure::Answered("x").terminal(5), charged(5));
+        assert_eq!(Failure::Sent("x").terminal(5).state(), "unresolved");
+    }
 }

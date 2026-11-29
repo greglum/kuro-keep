@@ -1,10 +1,10 @@
-//! Test harness: a fresh migrated database per test process, a kernel with small limits, a
+//! Test harness: a fresh migrated database per fixture, a kernel with small limits, a
 //! test-only session layer (header `x-test-session: <kind>:<principal>:<app>`), archives built
 //! with the real packer, and raw tar entries for malicious uploads.
 
 #![allow(dead_code, clippy::unwrap_used)]
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::{
     Router,
@@ -23,30 +23,6 @@ use kernel::{
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
-
-fn database_url() -> String {
-    std::env::var("MW_TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_releases".into())
-}
-
-static READY: OnceLock<()> = OnceLock::new();
-
-/// Drop and recreate the test database once per process, then apply every migration.
-fn prepare_database() {
-    READY.get_or_init(|| {
-        std::thread::spawn(|| {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let url = database_url();
-                kernel::test_db::create_database(&url, true).await;
-                let pool = sqlx::PgPool::connect(&url).await.unwrap();
-                kernel::MIGRATOR.run(&pool).await.unwrap();
-            });
-        })
-        .join()
-        .unwrap();
-    });
-}
 
 pub const CONSOLE: &str = "console.test";
 pub const PREVIEW: &str = "preview.test";
@@ -74,8 +50,17 @@ pub async fn env(apps: &[(&str, &str)]) -> Env {
 
 /// As `env`, with `tune` applied to the test limits.
 pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> Env {
-    prepare_database();
+    // A fixture's startup recovery scans all staged uploads in its control database.
+    let base = std::env::var("MW_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_releases".into());
+    let mut database = url::Url::parse(&base).expect("test database URL");
+    database.set_path(&format!("/mw_release_{}", Uuid::new_v4().simple()));
+    kernel::test_db::create_database(database.as_str(), false).await;
+    let db = sqlx::PgPool::connect(database.as_str()).await.unwrap();
+    kernel::MIGRATOR.run(&db).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let database_secret = dir.path().join("control-url");
+    std::fs::write(&database_secret, database.as_str()).unwrap();
     let mut origins = vec![
         origin(CONSOLE, OriginKind::Management, None),
         origin(PREVIEW, OriginKind::Preview, None),
@@ -93,7 +78,7 @@ pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> 
     tune(&mut limits);
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        database_url: "env:MW_TEST_DATABASE_URL".to_owned().try_into().unwrap(),
+        database_url: format!("file:{}", database_secret.display()).try_into().unwrap(),
         artifacts_dir: dir.path().join("artifacts"),
         staging_dir: dir.path().join("staging"),
         console_dir: dir.path().join("console"),
@@ -114,8 +99,8 @@ pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> 
         experimental_sqlserver: false,
         limits,
         bootstrap_operators: vec![],
+        telemetry: kernel::config::TelemetryConfig::default(),
     };
-    let db = sqlx::PgPool::connect(&database_url()).await.unwrap();
     let operator = Uuid::new_v4();
     sqlx::query("INSERT INTO principals (id, issuer, subject, is_operator) VALUES ($1, 'test', $2, true)")
         .bind(operator)

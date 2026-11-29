@@ -9,7 +9,7 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Resource } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps } from '../components/State.tsx';
+import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps, useFieldFeedback } from '../components/State.tsx';
 import type { ParamField } from '../app/SqlPanel.tsx';
 import { ENGINES, ENGINE_IDS, draftOf, sqlSettings, type Engine, type SqlDraft } from './sqlConfig.ts';
 import { SqlOperationsEditor } from './SqlOperationsEditor.tsx';
@@ -61,6 +61,7 @@ export function SqlResourceForm({
   /** The config to save or try, with the connection reference, or why it cannot be sent. */
   const build = () => sqlSettings(draft, dbRef, current?.ref);
 
+  const fields = useFieldFeedback(state);
   return (
     <>
       <form
@@ -95,7 +96,8 @@ export function SqlResourceForm({
             </label>
             <label class="field">
               <span>Name</span>
-              <input name="display_name" required autocomplete="off" />
+              <input {...fields.props('display_name')} name="display_name" required autocomplete="off" />
+              {fields.error('display_name')}
             </label>
           </div>
         )}
@@ -130,13 +132,14 @@ export function SqlResourceForm({
             type="text"
             autocomplete="off"
             spellcheck={false}
-            placeholder={`env:MW_NAME or ${info.connectionExample}`}
+            placeholder={`env:KUROKEEP_NAME or ${info.connectionExample}`}
             required={!existing}
             value={dbRef}
             onInput={(e) => setDbRef(e.currentTarget.value)}
           />
           <small>
-            A reference the server resolves, never the secret itself. {info.connection}
+            A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (legacy{' '}
+            <code>env:KUROGATE_*</code> / <code>env:MW_*</code> also work) or a <code>file:</code> path. {info.connection}
             {current && (
               <>
                 {' '}
@@ -203,7 +206,7 @@ export function SqlResourceForm({
         )}
         <ActionStatus
           state={state}
-          inline={existing ? [] : ['id']}
+          inline={existing ? ['display_name'] : ['id', 'display_name']}
           pending="Saving"
           success={(r) => <p>Saved revision {r.current_revision}.</p>}
         />

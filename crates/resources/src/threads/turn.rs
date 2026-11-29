@@ -138,8 +138,14 @@ pub async fn turn(
             .into_response();
     }
 
+    let turn_trace = ctx.trace.child();
+    let turn_start_unix_nano = crate::telemetry::Telemetry::now_unix_nano();
+    let turn_ctx = RequestCtx {
+        trace: turn_trace,
+        ..ctx.clone()
+    };
     let ask = Ask {
-        ctx: &ctx,
+        ctx: &turn_ctx,
         app: &app.app_id,
         principal: app.session.principal.id,
         resource: &parsed.resource,
@@ -151,7 +157,11 @@ pub async fn turn(
 
     let key = match paid::key(&state, &headers) {
         Ok(k) => k,
-        Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
+        Err(e) => {
+            return requests::refused(&state.kernel.db, &state.metrics, &ask, e)
+                .await
+                .into_response();
+        }
     };
 
     // Hash only the caller's thread ID and submitted body so retries of an omitted parent_id
@@ -162,7 +172,7 @@ pub async fn turn(
     })) {
         Ok(v) => sha256_hex(v),
         Err(e) => {
-            return requests::refused(&state.kernel.db, &ask, ApiError::internal(e))
+            return requests::refused(&state.kernel.db, &state.metrics, &ask, ApiError::internal(e))
                 .await
                 .into_response();
         }
@@ -191,18 +201,26 @@ pub async fn turn(
     .await
     {
         Ok(Some((orig_id, billing_state))) => {
-            if let Err(e) = requests::admit(&state.kernel.db, &ask).await {
+            if let Err(e) = requests::admit(&state.kernel.db, &state.metrics, &ask).await {
                 return e.into_response();
             }
-            return paid::duplicate(&state.kernel.db, ctx.id, orig_id, &billing_state).await;
+            return paid::duplicate(&state.kernel.db, &state.metrics, ctx.id, orig_id, &billing_state).await;
         }
         Ok(None) => {}
-        Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
+        Err(e) => {
+            return requests::refused(&state.kernel.db, &state.metrics, &ask, e)
+                .await
+                .into_response();
+        }
     }
 
     let output_policies = match load_policies(&state.kernel.db, Some(&app.app_id), EvalStage::Output).await {
         Ok(p) => p,
-        Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
+        Err(e) => {
+            return requests::refused(&state.kernel.db, &state.metrics, &ask, e)
+                .await
+                .into_response();
+        }
     };
 
     let mut branch = match load_branch(
@@ -235,12 +253,12 @@ pub async fn turn(
     branch
         .messages
         .push(Message::text(Role::User, parsed.content.clone()));
-    if branch.messages.len() > kernel::config::MODEL_MAX_ITEMS {
+    if branch.messages.len() > limits.model_max_items {
         let e = ApiError::validation("too many messages in conversation branch")
             .field("/parent_id")
             .fix(format!(
                 "Keep a conversation branch within {} messages, or start a new thread.",
-                kernel::config::MODEL_MAX_ITEMS
+                limits.model_max_items
             ));
         return refuse_or_duplicate(
             &state,
@@ -272,30 +290,35 @@ pub async fn turn(
         .await;
     }
 
-    if let Err(e) = crate::guardrails::runtime::evaluate_input(
+    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_parts(
         &state.kernel.db,
-        ctx.id,
-        &app.app_id,
-        app.session.principal.id,
-        None,
+        &state.metrics,
+        &ask,
+        Some((&key, &expected_hash)),
         &mut branch.system_prompt,
+        &mut [],
         &mut branch.messages,
         &mut [],
+        None,
     )
     .await
     {
-        return refuse_or_duplicate(
-            &state,
-            ctx.id,
-            &ask,
-            &app.app_id,
-            app.session.principal.id,
-            &key,
-            &expected_hash,
-            e,
-        )
-        .await;
-    }
+        Ok(Ok(p)) => p,
+        Ok(Err(dup)) => return dup,
+        Err(e) => {
+            return refuse_or_duplicate(
+                &state,
+                ctx.id,
+                &ask,
+                &app.app_id,
+                app.session.principal.id,
+                &key,
+                &expected_hash,
+                e,
+            )
+            .await;
+        }
+    };
     // Re-check input character limits after guardrail redaction in case replacements expanded text.
     if let Err(e) = check_branch_chars(
         &branch.system_prompt,
@@ -335,16 +358,20 @@ pub async fn turn(
         max_tokens: parsed.max_tokens,
         idempotency_scope: Some(&scope),
         failover_from: None,
-        pending_hits: None,
+        pending_hits: Some(&pending_hits),
     };
     let (options, max_tokens) = (parsed.provider_options.as_ref(), parsed.max_tokens);
     let check =
         |m: &crate::config::ModelConfig, shape| capabilities::check_generate(m, shape, options, max_tokens);
     let (paid, admitted) = match paid::admit_with_key(&state, &ask, &key, spec, check).await {
         Ok(v) => v,
-        Err(e) => return requests::refused(&state.kernel.db, &ask, e).await.into_response(),
+        Err(e) => {
+            return requests::refused(&state.kernel.db, &state.metrics, &ask, e)
+                .await
+                .into_response();
+        }
     };
-    let ticket = match paid.ticket(&state.kernel.db, ctx.id).await {
+    let ticket = match paid.ticket(&state, ctx.id).await {
         Ok(t) => t,
         Err(duplicate) => return *duplicate,
     };
@@ -370,6 +397,7 @@ pub async fn turn(
             explicit_parent: branch.explicit_parent,
             redacted_user_content,
             policies: output_policies,
+            turn_start_unix_nano,
         },
         ready_tx,
     ));
@@ -401,15 +429,15 @@ async fn refuse_or_duplicate(
 ) -> Response {
     match recheck_duplicate(state, app_id, principal_id, key, expected_hash).await {
         Ok(Some((orig_id, billing_state))) => {
-            if let Err(e) = requests::admit(&state.kernel.db, ask).await {
+            if let Err(e) = requests::admit(&state.kernel.db, &state.metrics, ask).await {
                 return e.into_response();
             }
-            paid::duplicate(&state.kernel.db, ctx_id, orig_id, &billing_state).await
+            paid::duplicate(&state.kernel.db, &state.metrics, ctx_id, orig_id, &billing_state).await
         }
-        Err(conflict) => requests::refused(&state.kernel.db, ask, conflict)
+        Err(conflict) => requests::refused(&state.kernel.db, &state.metrics, ask, conflict)
             .await
             .into_response(),
-        Ok(None) => requests::refused(&state.kernel.db, ask, fallback)
+        Ok(None) => requests::refused(&state.kernel.db, &state.metrics, ask, fallback)
             .await
             .into_response(),
     }

@@ -32,7 +32,7 @@
   --foreground: #1d1d1f;
   --muted-foreground: #636368;
   --border: #d2d2d7;
-  --input: #86868b;
+  --input: #808086;
   --primary: #22685e;
   --primary-hover: #19524b;
   --primary-foreground: #ffffff;
@@ -125,5 +125,14 @@
   .tone-stage {
     --muted-foreground: #c7c7cc;
     --border: #78787d;
+  }
+}
+
+@media (forced-colors: active) {
+  .tone-stage {
+    --stage: Canvas;
+    --muted: Canvas;
+    --foreground: CanvasText;
+    --muted-foreground: CanvasText;
   }
 }

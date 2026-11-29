@@ -178,13 +178,13 @@ pub(super) fn parse_assistant_tool_calls(raw: Vec<OpenAiToolCall>) -> ApiResult<
 /// - Each tool result's optional `name` must match the original call if supplied, and is
 ///   normalized to the original call's function name for downstream adapters and accounting.
 #[derive(Default)]
-pub(super) struct ToolPairingValidator {
+pub(crate) struct ToolPairingValidator {
     seen_ids: HashSet<String>,
     pending: HashMap<String, String>,
 }
 
 impl ToolPairingValidator {
-    pub(super) fn on_non_tool_turn(&self) -> ApiResult<()> {
+    pub(crate) fn on_non_tool_turn(&self) -> ApiResult<()> {
         if !self.pending.is_empty() {
             return Err(ApiError::validation(
                 "Assistant tool_calls must be immediately followed by matching tool results before another message.",
@@ -194,7 +194,7 @@ impl ToolPairingValidator {
         Ok(())
     }
 
-    pub(super) fn on_assistant(&mut self, tool_calls: &[ToolCall]) -> ApiResult<()> {
+    pub(crate) fn on_assistant(&mut self, tool_calls: &[ToolCall]) -> ApiResult<()> {
         self.on_non_tool_turn()?;
         for tc in tool_calls {
             if !self.seen_ids.insert(tc.id.clone()) {
@@ -207,7 +207,7 @@ impl ToolPairingValidator {
         Ok(())
     }
 
-    pub(super) fn on_tool(&mut self, call_id: &str, supplied_name: Option<&str>) -> ApiResult<String> {
+    pub(crate) fn on_tool(&mut self, call_id: &str, supplied_name: Option<&str>) -> ApiResult<String> {
         if !is_valid_tool_call_id(call_id) {
             return Err(ApiError::validation("Invalid tool_call_id on tool message.").field("messages"));
         }
@@ -228,7 +228,7 @@ impl ToolPairingValidator {
         Ok(expected_name)
     }
 
-    pub(super) fn finish(self) -> ApiResult<()> {
+    pub(crate) fn finish(self) -> ApiResult<()> {
         if !self.pending.is_empty() {
             return Err(
                 ApiError::validation("Missing tool result for one or more assistant tool_calls.")

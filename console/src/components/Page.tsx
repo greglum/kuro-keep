@@ -19,7 +19,7 @@ export function Page({
 }) {
   const ref = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
-    document.title = `${title} · KuroGate`;
+    document.title = `${title} · Kurokeep`;
     ref.current?.focus({ preventScroll: true });
   }, [title]);
   return (

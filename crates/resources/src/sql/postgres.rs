@@ -39,6 +39,9 @@ impl Drop for Guard {
         if let Some(conn) = self.conn.as_mut() {
             conn.close_on_drop();
         }
+        if self.pid == 0 {
+            return;
+        }
         let (opts, pid) = (self.pool.connect_options(), self.pid);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(tokio::time::timeout(CANCEL_TIMEOUT, async move {
@@ -85,21 +88,17 @@ pub async fn run(
         pool: pool.clone(),
         pid: 0,
         conn: Some(conn),
-        clean: true,
+        clean: false,
     };
     let c = g
         .conn
         .as_mut()
         .ok_or_else(|| ApiError::internal("connection missing"))?;
-    g.pid = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut **c)
+    let ident = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()").fetch_one(&mut **c);
+    g.pid = timeout_at(deadline, ident)
         .await
+        .map_err(|_| timed_out())?
         .map_err(db_error)?;
-    sqlx::raw_sql("BEGIN READ ONLY")
-        .execute(&mut **c)
-        .await
-        .map_err(db_error)?;
-    g.clean = false;
     // Both values are validated (integer, lowercase identifier), so formatting is safe here.
     // `standard_conforming_strings` is pinned to the quoting the statement lexer assumes: a
     // backslash escapes only inside `E'...'`.
@@ -107,9 +106,13 @@ pub async fn run(
         "SET LOCAL statement_timeout = {}; SET LOCAL search_path = {}; SET LOCAL standard_conforming_strings = on",
         l.timeout_ms, schema
     );
-    sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
-        .execute(&mut **c)
+    let setup_run = async {
+        sqlx::raw_sql("BEGIN READ ONLY").execute(&mut **c).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(setup)).execute(&mut **c).await
+    };
+    timeout_at(deadline, setup_run)
         .await
+        .map_err(|_| timed_out())?
         .map_err(db_error)?;
 
     let mut q = sqlx::query(sqlx::AssertSqlSafe(op.sql.clone()));
@@ -140,9 +143,9 @@ pub async fn run(
         }
     }
     if !out.truncated {
-        sqlx::raw_sql("ROLLBACK")
-            .execute(&mut **c)
+        timeout_at(deadline, sqlx::raw_sql("ROLLBACK").execute(&mut **c))
             .await
+            .map_err(|_| timed_out())?
             .map_err(db_error)?;
         // A query can take a session advisory lock through a function that runs SQL text
         // (`query_to_xml('select pg_advisory_lock(1)', ...)`, `ts_stat`), and the lock outlives
@@ -150,10 +153,8 @@ pub async fn run(
         // to the pool. `RESET ALL` keeps the connect-time parameters and sqlx's prepared
         // statements (`DISCARD ALL` would drop them). If either fails, the connection is closed.
         // Schema-qualified, so a function the login's search path finds first cannot stand in.
-        if let Err(e) = sqlx::raw_sql("SELECT pg_catalog.pg_advisory_unlock_all(); RESET ALL")
-            .execute(&mut **c)
-            .await
-        {
+        let reset = sqlx::raw_sql("SELECT pg_catalog.pg_advisory_unlock_all(); RESET ALL").execute(&mut **c);
+        if let Err(e) = timeout_at(deadline, reset).await.map_err(|_| timed_out())? {
             tracing::warn!(kind = %crate::state::db_kind(&e), "sql resource session reset failed; closing the connection");
             c.close_on_drop();
         }

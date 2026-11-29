@@ -14,9 +14,10 @@ pub mod id;
 pub mod openapi;
 pub mod ratelimit;
 pub mod secret;
+pub mod telemetry_config;
 #[cfg(feature = "test-support")]
 pub mod test_db;
-pub mod trace;
+pub mod trace_context;
 
 use std::sync::Arc;
 

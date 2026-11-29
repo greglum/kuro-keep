@@ -151,6 +151,7 @@ pub async fn load_corpus(
                 dimensions: embed.dimensions,
                 request_hash: format!("loader:{}", spec.corpus),
                 purpose: EmbedPurpose::Document,
+                trace: None,
             };
             let out = provider
                 .embed(req)

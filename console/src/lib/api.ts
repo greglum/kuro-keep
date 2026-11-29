@@ -88,7 +88,7 @@ export function signIn(): void {
   location.assign(signInHref());
 }
 
-export function signOutPath(): string {
+function signOutPath(): string {
   return runtime().mode === 'app' ? '/_mw/auth/logout' : '/auth/logout';
 }
 
@@ -202,6 +202,12 @@ export function isAbortError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
 }
 
+function bareStatusMessage(status: number): string {
+  if (status === 408) return 'The request timed out before the server answered.';
+  if (status === 413) return 'The request body is larger than the server allows.';
+  return `The server answered ${status} without details.`;
+}
+
 /** Turn a non-2xx response into an ApiError, reading the envelope when there is one. */
 export async function errorFrom(res: Response): Promise<ApiError> {
   const headerId = res.headers.get('x-mw-request-id') ?? '';
@@ -223,7 +229,7 @@ export async function errorFrom(res: Response): Promise<ApiError> {
     if (isAbortError(err)) throw err;
     // Fall through to the status-only error.
   }
-  return new ApiError(res.status, '', `The server answered ${res.status} without details.`, headerId);
+  return new ApiError(res.status, '', bareStatusMessage(res.status), headerId);
 }
 
 export interface RequestOptions {
@@ -316,7 +322,8 @@ export async function downloadCsv(
   const disp = res.headers.get('content-disposition') ?? '';
   const match = /filename="([a-zA-Z0-9._-]+)"/.exec(disp);
   const filename = match?.[1] ?? fallbackFilename;
-  const truncated = res.headers.get('x-kurogate-truncated') === 'true';
+  const truncated =
+    (res.headers.get('x-kurokeep-truncated') ?? res.headers.get('x-kurogate-truncated')) === 'true';
   const requestId = res.headers.get('x-mw-request-id') ?? '';
   const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -336,7 +343,7 @@ export async function downloadCsv(
 /** Paged list shape every list route answers with. */
 export interface Page<T> {
   items: T[];
-  /** Access and releases name the next page `next_cursor`; resources and the ledger name it `cursor`. */
+  /** Every list route answers with `next_cursor`; `cursor` remains optional as a fallback. */
   next_cursor?: string | null;
   cursor?: string | null;
 }

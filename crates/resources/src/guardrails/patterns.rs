@@ -50,7 +50,7 @@ pub(super) fn secret_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         builtin_regex(
-            r"(?:kgk_[A-Za-z0-9_-]{8}\.[A-Za-z0-9_-]{16,128}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,})",
+            r"(?:(?:kkp|kgk)_[A-Za-z0-9_-]{8}\.[A-Za-z0-9_-]{16,128}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,})",
             false,
         )
     })

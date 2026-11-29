@@ -31,7 +31,8 @@ capped by rows, bytes and time. Errors never echo values: a database error is lo
   experimental: refused on save and on a proposed dry run (`422`) and whenever a pool is built
   (`503`) unless the server config sets `experimental_sqlserver = true`, which production never
   does, since the adapter has never run against a live server ("Running the engine tests").
-- `database_url`: a secret reference, never the value: `env:MW_*`, or a file inside `/run/secrets`
+- `database_url`: a secret reference, never the value: `env:KUROKEEP_*` (legacy `env:KUROGATE_*` and
+  `env:MW_*` are retained as compatibility aliases), or a file inside `/run/secrets`
   (compose secrets) or `connection_secrets_dir`, read as a regular file of at most 16 KiB with no
   symlink below that directory. It may not be the control database URL or the OIDC client secret,
   by reference or by resolved value (another spelling of the same credential still passes; the

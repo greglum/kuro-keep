@@ -20,7 +20,7 @@ test('connection create body needs a secret reference', () => {
   const openai = presetById('openai');
   const ok = createBody(
     openai,
-    form({ id: 'c', display_name: ' C ', secret: 'env:MW_CONN_X', base_url: 'https://x/v1' }),
+    form({ id: 'c', display_name: ' C ', secret: 'env:KUROKEEP_CONN_X', base_url: 'https://x/v1' }),
     'bearer',
   );
   assert.deepEqual(ok, {
@@ -29,9 +29,24 @@ test('connection create body needs a secret reference', () => {
     protocol: openai.protocol,
     ...(openai.preset ? { preset: openai.preset } : {}),
     base_url: 'https://x/v1',
-    auth: { kind: 'bearer', secret: 'env:MW_CONN_X' },
+    auth: { kind: 'bearer', secret: 'env:KUROKEEP_CONN_X' },
     allow_private_network: false,
   });
+  // Legacy KUROGATE_CONN_* and MW_CONN_* references remain supported for compatibility.
+  for (const secret of ['env:KUROGATE_CONN_X', 'env:MW_CONN_X']) {
+    assert.deepEqual(
+      createBody(openai, form({ id: 'c', display_name: 'C', secret, base_url: 'https://x/v1' }), 'bearer'),
+      {
+        id: 'c',
+        display_name: 'C',
+        protocol: openai.protocol,
+        ...(openai.preset ? { preset: openai.preset } : {}),
+        base_url: 'https://x/v1',
+        auth: { kind: 'bearer', secret },
+        allow_private_network: false,
+      },
+    );
+  }
   assert.match(String(createBody(openai, form({ secret: 'sk-live-123' }), 'bearer')), /needs a reference, not the key itself/);
   assert.equal(typeof createBody(openai, form({}), 'none'), 'object');
   const bedrock = createBody(presetById('bedrock'), form({ id: 'b', display_name: 'B', region: 'us-west-2' }), 'none');
@@ -80,18 +95,24 @@ test('resource settings must be an object with a database or store reference', (
   assert.equal(problemOf(resourceConfig({ ...input, configText: '[]' })), 'Settings must be a JSON object.');
   assert.equal(problemOf(resourceConfig(input)), 'The database connection needs a reference.');
   assert.match(problemOf(resourceConfig({ ...input, databaseUrl: 'postgres://u:p@h/db' })), /must be a reference/);
+  assert.deepEqual(resourceConfig({ ...input, databaseUrl: ' env:KUROKEEP_DB ' }), {
+    config: { database_url: 'env:KUROKEEP_DB' },
+  });
+  assert.deepEqual(resourceConfig({ ...input, databaseUrl: ' env:KUROGATE_DB ' }), {
+    config: { database_url: 'env:KUROGATE_DB' },
+  });
   assert.deepEqual(resourceConfig({ ...input, databaseUrl: ' env:MW_DB ' }), { config: { database_url: 'env:MW_DB' } });
   assert.match(problemOf(resourceConfig({ ...input, databaseUrl: 'env:DATABASE_URL' })), /must be a reference/);
   assert.deepEqual(resourceConfig({ ...input, currentRef: 'file:/run/secrets/db' }), {
     config: { database_url: 'file:/run/secrets/db' },
   });
   assert.match(
-    problemOf(resourceConfig({ ...input, currentRef: 'env:MW_DB', writerDatabaseUrl: 'postgres://u:p@h/db' })),
+    problemOf(resourceConfig({ ...input, currentRef: 'env:KUROKEEP_DB', writerDatabaseUrl: 'postgres://u:p@h/db' })),
     /writer database connection must be a reference/,
   );
   assert.deepEqual(
-    resourceConfig({ ...input, currentRef: 'env:MW_DB', writerDatabaseUrl: ' env:MW_WRITER ' }),
-    { config: { database_url: 'env:MW_DB', writer_database_url: 'env:MW_WRITER' } },
+    resourceConfig({ ...input, currentRef: 'env:KUROKEEP_DB', writerDatabaseUrl: ' env:KUROKEEP_WRITER ' }),
+    { config: { database_url: 'env:KUROKEEP_DB', writer_database_url: 'env:KUROKEEP_WRITER' } },
   );
   assert.deepEqual(
     resourceConfig({ ...input, currentRef: 'env:MW_DB', currentWriterRef: 'env:MW_WRITER' }),

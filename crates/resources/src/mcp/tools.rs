@@ -208,28 +208,57 @@ pub(crate) async fn call_tool(
     name: &str,
     args: Map<String, Value>,
 ) -> Result<Value, RpcErr> {
-    if let Some(rest) = name.strip_prefix("sql__") {
+    let start_ns = crate::telemetry::Telemetry::now_unix_nano();
+    let tool_trace = ctx.trace.child();
+    let inner_ctx = RequestCtx {
+        trace: tool_trace.clone(),
+        ..ctx.clone()
+    };
+    let (resource_id, res) = if let Some(rest) = name.strip_prefix("sql__") {
         let Some((resource, op)) = rest.split_once("__") else {
             return Err(RpcErr::invalid_params("Invalid SQL tool name."));
         };
-        if !is_valid_id(resource) || op.is_empty() {
+        if !is_valid_id(resource) || !crate::config::is_ident(op) {
             return Err(RpcErr::invalid_params("Invalid SQL tool target."));
         }
-        return call_sql_tool(state, ctx, key, resource, op, args).await;
-    }
-    if let Some(resource) = name.strip_prefix("search__") {
+        (
+            resource,
+            call_sql_tool(state, &inner_ctx, key, resource, op, args).await,
+        )
+    } else if let Some(resource) = name.strip_prefix("search__") {
         if !is_valid_id(resource) {
             return Err(RpcErr::invalid_params("Invalid search resource id."));
         }
-        return call_search_tool(state, ctx, key, resource, args).await;
-    }
-    if let Some(resource) = name.strip_prefix("model__") {
+        (
+            resource,
+            call_search_tool(state, &inner_ctx, key, resource, args).await,
+        )
+    } else if let Some(resource) = name.strip_prefix("model__") {
         if !is_valid_id(resource) {
             return Err(RpcErr::invalid_params("Invalid model resource id."));
         }
-        return super::model_tool::call_model_tool(state, ctx, key, resource, args).await;
-    }
-    Err(RpcErr::invalid_params(format!("Unknown MCP tool: {name}")))
+        (
+            resource,
+            super::model_tool::call_model_tool(state, &inner_ctx, key, resource, args).await,
+        )
+    } else {
+        return Err(RpcErr::invalid_params("Unknown MCP tool."));
+    };
+    let err_code = match &res {
+        Ok(v) if v.get("isError").and_then(Value::as_bool) == Some(true) => Some("tool_error"),
+        Ok(_) => None,
+        Err(_) => Some("rpc_error"),
+    };
+    state.telemetry.record_tool(
+        &tool_trace,
+        &key.app_id,
+        resource_id,
+        name,
+        ctx.id,
+        start_ns,
+        err_code,
+    );
+    res
 }
 
 async fn call_sql_tool(
@@ -253,12 +282,12 @@ async fn call_sql_tool(
         key_monthly_budget_micros: key.monthly_budget_micros,
         key_tpm_limit: key.tpm_limit,
     };
-    let admitted = match requests::admit(&state.kernel.db, &ask).await {
+    let admitted = match requests::admit(&state.kernel.db, &state.metrics, &ask).await {
         Ok(a) => a,
         Err(e) => return api_err_to_tool_or_rpc(e),
     };
     let row = OpenRow::new(state, ctx.id);
-    let result = run_sql(state, &admitted, operation, &args).await;
+    let result = run_sql(state, ctx, &admitted, operation, &args).await;
     row.finish(result.as_ref().map_or_else(|e| e.code.as_str(), |_| "ok"))
         .await;
     match result {
