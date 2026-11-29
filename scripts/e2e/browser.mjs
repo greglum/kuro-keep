@@ -165,8 +165,22 @@ async function describeDocument(frame) {
   });
 }
 
+function isPreviewOrigin(urlStr, basePreview) {
+  try {
+    const u = new URL(urlStr);
+    const b = new URL(basePreview);
+    if (u.protocol !== b.protocol || u.port !== b.port) return false;
+    if (u.hostname === b.hostname) return true;
+    const suffix = `.${b.hostname}`;
+    return u.hostname.endsWith(suffix)
+      && /^pv-[0-9a-f]{32}$/.test(u.hostname.slice(0, -suffix.length));
+  } catch {
+    return false;
+  }
+}
+
 function summarize(log, frameHost) {
-  const own = log.requests.filter((r) => r.url.startsWith(frameHost));
+  const own = log.requests.filter((r) => isPreviewOrigin(r.url, frameHost));
   const byStatus = {};
   for (const r of own) {
     const kind = new URL(r.url).pathname.startsWith("/_r/")
@@ -180,7 +194,7 @@ function summarize(log, frameHost) {
   return {
     previewRequests: own.length,
     byStatus,
-    failed: log.failed.filter((f) => f.url.startsWith(frameHost)).slice(0, 15),
+    failed: log.failed.filter((f) => isPreviewOrigin(f.url, frameHost)).slice(0, 15),
     examplesNot200: own
       .filter((r) => r.status !== 200 && r.status !== 302)
       .slice(0, 10)
@@ -212,7 +226,7 @@ async function preview(t) {
         .frames()
         .find(
           (f) =>
-            f.url().startsWith(t.preview) && !f.url().includes("/_preview/"),
+            isPreviewOrigin(f.url(), t.preview) && !f.url().includes("/_preview/"),
         );
       if (!frame) await sleep(200);
     }

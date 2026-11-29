@@ -12,6 +12,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from checks_access import generate
 from checks_releases import DEMO_SITE_RELEASE, op
@@ -79,20 +80,25 @@ def ac14(st: State) -> dict[str, Any]:
     ev["refused"] = refused
     expect(all(v["status"] in (401, 403) for v in refused.values()), f"a refusal was not 401/403: {refused}")
 
-    # One-time token: requires navigation Fetch Metadata; the first open succeeds, a replay fails.
+    # One-time token: requires navigation Fetch Metadata and its minted subdomain host.
     created = o.post("/admin/previews", {"app": DEMO_APP, "release": DEMO_SITE_RELEASE})
     expect(created.status == 201, f"create preview {created.brief()}")
     url = created.json["url"]
+    u = urlsplit(url)
+    origin = f"{u.scheme}://{u.netloc}"
+    expect(re.match(r"^pv-[0-9a-f]{32}\.preview\.localhost$", u.hostname or ""), f"bad host: {url}")
     nav = {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
     probe = request(url)
+    wrong_host = request(f"{PREVIEW}{u.path}", headers=nav)
     first = request(url, headers=nav)
     second = request(url, headers=nav)
     cookie = first.headers.get("set-cookie", "")
     name, _, rest = cookie.partition("=")
     pc = {name: rest.split(";", 1)[0]}
-    with_cookie = request(f"{PREVIEW}/", headers=nav, cookies=pc)
+    with_cookie = request(f"{origin}/", headers=nav, cookies=pc)
     ev["token"] = {
         "headerless_probe": probe.brief(),
+        "wrong_host_probe": wrong_host.brief(),
         "first_use": first.status,
         "second_use": second.brief(),
         "cookie_attributes": sorted(a.strip().split("=")[0] for a in cookie.split(";")[1:]),
@@ -103,15 +109,18 @@ def ac14(st: State) -> dict[str, Any]:
             "csp": with_cookie.headers.get("content-security-policy"),
         },
         "platform_paths_with_preview_cookie": {
-            "/_mw/api/v1/app": request(f"{PREVIEW}/_mw/api/v1/app", cookies=pc).brief(),
-            "/api/v1/me": request(f"{PREVIEW}/api/v1/me", cookies=pc).brief(),
-            "POST /": request(f"{PREVIEW}/", "POST", b"x", cookies=pc).brief(),
+            "/_mw/api/v1/app": request(f"{origin}/_mw/api/v1/app", cookies=pc).brief(),
+            "/api/v1/me": request(f"{origin}/api/v1/me", cookies=pc).brief(),
+            "POST /": request(f"{origin}/", "POST", b"x", cookies=pc).brief(),
         },
-        "cookieless pinned asset while a preview is open": request(f"{PREVIEW}{asset}").status,
+        "cookieless pinned asset (minted vs bare)": (
+            request(f"{origin}{asset}").status,
+            request(f"{PREVIEW}{asset}").status,
+        ),
     }
     expect(
-        probe.status == 403 and first.status == 302 and second.status == 403,
-        f"token probe/reuse: probe {probe.status}, first {first.status}, second {second.status}",
+        probe.status == 403 and wrong_host.status == 403 and first.status == 302 and second.status == 403,
+        f"token probe/reuse: probe {probe.status}, wrong {wrong_host.status}, first {first.status}, second {second.status}",
     )
     expect(
         with_cookie.status == 200 and with_cookie.headers.get("x-mw-release") == f"{DEMO_APP}@{DEMO_SITE_RELEASE}",
@@ -122,6 +131,10 @@ def ac14(st: State) -> dict[str, Any]:
         "a platform path answered",
     )
 
+    expect(
+        ev["token"]["cookieless pinned asset (minted vs bare)"] == (200, 403),
+        f"pinned asset status mismatch: {ev['token']['cookieless pinned asset (minted vs bare)']}",
+    )
     direct = o.post("/admin/previews", {"app": DEMO_APP, "release": DEMO_SITE_RELEASE}).json["url"]
     b = browser(
         {

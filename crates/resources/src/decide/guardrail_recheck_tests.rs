@@ -184,6 +184,7 @@ async fn lock_error_rechecks_duplicate_key_and_enforces_grant_on_replay() {
             public_url: "http://app.test".into(),
             login: None,
         }),
+        preview_label: None,
         client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     };
 

@@ -1,6 +1,6 @@
 //! Preview-origin security hardening against real PostgreSQL (MW_TEST_DATABASE_URL):
-//! mode-bound cookies, Fetch Metadata isolation, sibling same-site and cross-site subresource
-//! blocks, non-navigation token probe protection, and cookieless CORS module imports.
+//! per-preview ephemeral subdomains, host-bound tokens and cookies, Fetch Metadata isolation,
+//! ambiguous cookie rejection, and cookieless CORS module imports.
 
 mod preview_security_support;
 mod support;
@@ -31,16 +31,20 @@ async fn framed_lifecycle() {
     }
 
     let c = cookie_pair(&sc);
-    let doc = get(&e, "/", "cross-site", "navigate", "iframe", Some(&c)).await;
+    let doc = get(&e, &p.host, "/", "cross-site", "navigate", "iframe", Some(&c)).await;
     assert_ok(&doc, b"<html>framed</html>", "cross-origin");
     assert_eq!(doc.header("x-mw-release"), format!("{app}@{rel}"));
+    assert_denied(
+        &get(&e, PREVIEW, "/", "cross-site", "navigate", "iframe", Some(&c)).await,
+        "bare preview host rejected",
+    );
 
     let pinned_js = format!("/_r/{rel}/app.js");
     for (path, mode, dest, want) in [
         (pinned_js.as_str(), "cors", "script", b"framed-js".as_ref()),
         ("/media/clip.bin", "no-cors", "image", b"clip-bytes".as_ref()),
     ] {
-        let r = get(&e, path, "same-origin", mode, dest, Some(&c)).await;
+        let r = get(&e, &p.host, path, "same-origin", mode, dest, Some(&c)).await;
         assert_ok(&r, want, "same-origin");
         assert!(!r.headers.contains_key("access-control-allow-origin"));
     }
@@ -72,15 +76,19 @@ async fn top_level_lifecycle() {
     assert!(!sc.contains("Partitioned"), "{sc}");
 
     let c = cookie_pair(&sc);
-    let doc = get(&e, "/", "same-origin", "navigate", "document", Some(&c)).await;
+    let doc = get(&e, &p.host, "/", "same-origin", "navigate", "document", Some(&c)).await;
     assert_ok(&doc, b"<html>top</html>", "same-origin");
+    assert_denied(
+        &get(&e, PREVIEW, "/", "same-origin", "navigate", "document", Some(&c)).await,
+        "bare preview host top denied",
+    );
 
     let pinned_js = format!("/_r/{rel}/app.js");
     for (path, mode, dest, want) in [
         (pinned_js.as_str(), "cors", "script", b"top-js".as_ref()),
         ("/media/clip.bin", "no-cors", "image", b"top-clip".as_ref()),
     ] {
-        let r = get(&e, path, "same-origin", mode, dest, Some(&c)).await;
+        let r = get(&e, &p.host, path, "same-origin", mode, dest, Some(&c)).await;
         assert_ok(&r, want, "same-origin");
         assert!(!r.headers.contains_key("access-control-allow-origin"));
     }
@@ -97,42 +105,25 @@ async fn sibling_same_site_and_cross_site_cookie_subresources_blocked() {
         ("media/clip.bin", b"secret-media"),
     ];
 
-    let pub_top_c = open_c(
-        &e,
-        &stage_preview(&e, &pub_app, &r_pub, files).await,
-        "none",
-        "document",
-    )
-    .await;
-    let pub_frm_c = open_c(
-        &e,
-        &create_preview(&e, &pub_app, &r_pub).await,
-        "cross-site",
-        "iframe",
-    )
-    .await;
-    let prot_top_c = open_c(
-        &e,
-        &stage_preview(&e, &prot_app, &r_prot, files).await,
-        "none",
-        "document",
-    )
-    .await;
-    let prot_frm_c = open_c(
-        &e,
-        &create_preview(&e, &prot_app, &r_prot).await,
-        "cross-site",
-        "iframe",
-    )
-    .await;
+    let m_pub_top = stage_preview(&e, &pub_app, &r_pub, files).await;
+    let m_pub_frm = create_preview(&e, &pub_app, &r_pub).await;
+    let m_prot_top = stage_preview(&e, &prot_app, &r_prot, files).await;
+    let m_prot_frm = create_preview(&e, &prot_app, &r_prot).await;
 
-    for (rel, cookies) in [
+    let pub_top_c = open_c(&e, &m_pub_top, "none", "document").await;
+    let pub_frm_c = open_c(&e, &m_pub_frm, "cross-site", "iframe").await;
+    let prot_top_c = open_c(&e, &m_prot_top, "none", "document").await;
+    let prot_frm_c = open_c(&e, &m_prot_frm, "cross-site", "iframe").await;
+
+    for (rel, host, cookies) in [
         (
             r_pub.as_str(),
+            m_pub_frm.host.as_str(),
             [Some(pub_top_c.as_str()), Some(pub_frm_c.as_str()), None],
         ),
         (
             r_prot.as_str(),
+            m_prot_frm.host.as_str(),
             [Some(prot_top_c.as_str()), Some(prot_frm_c.as_str()), None],
         ),
     ] {
@@ -148,14 +139,14 @@ async fn sibling_same_site_and_cross_site_cookie_subresources_blocked() {
                 ("cross-site", "/", "no-cors", "image"),
             ] {
                 assert_denied(
-                    &get(&e, path, site, mode, dest, cookie).await,
+                    &get(&e, host, path, site, mode, dest, cookie).await,
                     &format!("{site} {rel} {path}"),
                 );
             }
             if cookie.is_some() {
                 for (path, dest) in [(pinned.as_str(), "script"), ("/", "script")] {
                     assert_denied(
-                        &get(&e, path, "cross-site", "cors", dest, cookie).await,
+                        &get(&e, host, path, "cross-site", "cors", dest, cookie).await,
                         &format!("cookie cors {rel} {path}"),
                     );
                 }
@@ -169,62 +160,85 @@ async fn sibling_same_site_and_cross_site_cookie_subresources_blocked() {
 }
 
 #[tokio::test]
-async fn cross_mode_cookie_isolation() {
+async fn cross_mode_and_cross_host_cookie_isolation() {
     let (prot, pub_app) = (unique("cmprot"), unique("cmpub"));
     let (r_prot, r_pub) = (unique("rcmp"), unique("rcmu"));
     let e = setup(&[(&prot, "protected"), (&pub_app, "public")]).await;
     let files: &[(&str, &[u8])] = &[("index.html", b"<html>iso</html>"), ("app.js", b"iso-js")];
 
-    let top_c = open_c(
-        &e,
-        &stage_preview(&e, &prot, &r_prot, files).await,
-        "none",
-        "document",
-    )
-    .await;
-    let frame_c = open_c(
-        &e,
-        &create_preview(&e, &prot, &r_prot).await,
-        "cross-site",
-        "iframe",
-    )
-    .await;
-    let pub_frame_c = open_c(
-        &e,
-        &stage_preview(&e, &pub_app, &r_pub, files).await,
-        "cross-site",
-        "iframe",
-    )
-    .await;
+    let m_top = stage_preview(&e, &prot, &r_prot, files).await;
+    let m_frm = create_preview(&e, &prot, &r_prot).await;
+    let m_pub = stage_preview(&e, &pub_app, &r_pub, files).await;
+
+    let top_c = open_c(&e, &m_top, "none", "document").await;
+    let frame_c = open_c(&e, &m_frm, "cross-site", "iframe").await;
+    let pub_frame_c = open_c(&e, &m_pub, "cross-site", "iframe").await;
 
     let p_prot = format!("/_r/{r_prot}/app.js");
     let p_pub = format!("/_r/{r_pub}/app.js");
-    for (path, site, mode, dest, cookie) in [
-        ("/", "cross-site", "navigate", "iframe", top_c.as_str()),
-        (p_prot.as_str(), "cross-site", "no-cors", "script", top_c.as_str()),
+    for (host, path, site, mode, dest, cookie) in [
         (
+            m_top.host.as_str(),
+            "/",
+            "cross-site",
+            "navigate",
+            "iframe",
+            top_c.as_str(),
+        ),
+        (
+            m_top.host.as_str(),
+            p_prot.as_str(),
+            "cross-site",
+            "no-cors",
+            "script",
+            top_c.as_str(),
+        ),
+        (
+            m_pub.host.as_str(),
             p_pub.as_str(),
             "cross-site",
             "cors",
             "script",
             pub_frame_c.as_str(),
         ),
-        ("/", "same-origin", "navigate", "document", frame_c.as_str()),
-        ("/", "same-site", "navigate", "document", frame_c.as_str()),
+        (
+            m_frm.host.as_str(),
+            "/",
+            "same-origin",
+            "navigate",
+            "document",
+            frame_c.as_str(),
+        ),
+        (
+            m_top.host.as_str(),
+            "/",
+            "cross-site",
+            "navigate",
+            "iframe",
+            frame_c.as_str(),
+        ),
+        (
+            PREVIEW,
+            "/",
+            "same-origin",
+            "navigate",
+            "document",
+            top_c.as_str(),
+        ),
     ] {
-        assert_denied(&get(&e, path, site, mode, dest, Some(cookie)).await, path);
+        assert_denied(&get(&e, host, path, site, mode, dest, Some(cookie)).await, path);
     }
 
     let mut h_prot = HeaderMap::new();
     h_prot.insert("cookie", HeaderValue::from_str(&frame_c).expect("cookie"));
     assert_denied(
-        &send_hdrs(&e, "GET", PREVIEW, &p_prot, h_prot).await,
+        &send_hdrs(&e, "GET", &m_frm.host, &p_prot, h_prot).await,
         "absent protected pinned",
     );
     let mut h_doc = HeaderMap::new();
     h_doc.insert("cookie", HeaderValue::from_str(&frame_c).expect("cookie"));
     assert_denied(
-        &send_hdrs(&e, "GET", PREVIEW, "/", h_doc).await,
+        &send_hdrs(&e, "GET", &m_frm.host, "/", h_doc).await,
         "absent frame doc",
     );
 
@@ -234,20 +248,38 @@ async fn cross_mode_cookie_isolation() {
     let fake_top = format!("__Host-mw_preview={frame_val}");
 
     assert_denied(
-        &get(&e, "/", "cross-site", "navigate", "iframe", Some(&fake_frame)).await,
+        &get(
+            &e,
+            &m_top.host,
+            "/",
+            "cross-site",
+            "navigate",
+            "iframe",
+            Some(&fake_frame),
+        )
+        .await,
         "swap frame",
     );
     assert_denied(
-        &get(&e, "/", "same-origin", "navigate", "document", Some(&fake_top)).await,
+        &get(
+            &e,
+            &m_frm.host,
+            "/",
+            "same-origin",
+            "navigate",
+            "document",
+            Some(&fake_top),
+        )
+        .await,
         "swap top",
     );
 }
 
 #[tokio::test]
-async fn simultaneous_console_iframe_and_new_tab_preview() {
+async fn simultaneous_console_iframe_and_new_tab_preview_stay_release_isolated() {
     let (app, rel_a, rel_b) = (unique("sim"), unique("ra"), unique("rb"));
     let e = setup(&[(&app, "protected")]).await;
-    let p_a = stage_preview(
+    let m_a = stage_preview(
         &e,
         &app,
         &rel_a,
@@ -258,7 +290,7 @@ async fn simultaneous_console_iframe_and_new_tab_preview() {
         ],
     )
     .await;
-    let p_b = stage_preview(
+    let m_b = stage_preview(
         &e,
         &app,
         &rel_b,
@@ -270,58 +302,155 @@ async fn simultaneous_console_iframe_and_new_tab_preview() {
     )
     .await;
 
-    let both = format!(
-        "{}; {}",
-        open_c(&e, &p_a, "none", "document").await,
-        open_c(&e, &p_b, "cross-site", "iframe").await
-    );
+    let c_a = open_c(&e, &m_a, "none", "document").await;
+    let c_b = open_c(&e, &m_b, "cross-site", "iframe").await;
 
-    let doc_a = get(&e, "/", "same-origin", "navigate", "document", Some(&both)).await;
-    assert_ok(&doc_a, b"<html>a</html>", "same-origin");
-    assert_eq!(doc_a.header("x-mw-release"), format!("{app}@{rel_a}"));
-
-    let doc_b = get(&e, "/", "cross-site", "navigate", "iframe", Some(&both)).await;
-    assert_ok(&doc_b, b"<html>b</html>", "cross-origin");
-    assert_eq!(doc_b.header("x-mw-release"), format!("{app}@{rel_b}"));
-
-    for (path, want, rel) in [
-        (format!("/_r/{rel_a}/app.js"), b"js-a".as_ref(), &rel_a),
-        (format!("/_r/{rel_b}/app.js"), b"js-b".as_ref(), &rel_b),
+    for (host, rel, good_c, other_rel, bad_c, nav_site, nav_dest, html, media, js, corp) in [
+        (
+            m_a.host.as_str(),
+            rel_a.as_str(),
+            c_a.as_str(),
+            rel_b.as_str(),
+            c_b.as_str(),
+            "same-origin",
+            "document",
+            b"<html>a</html>".as_ref(),
+            b"media-a".as_ref(),
+            b"js-a".as_ref(),
+            "same-origin",
+        ),
+        (
+            m_b.host.as_str(),
+            rel_b.as_str(),
+            c_b.as_str(),
+            rel_a.as_str(),
+            c_a.as_str(),
+            "cross-site",
+            "iframe",
+            b"<html>b</html>".as_ref(),
+            b"media-b".as_ref(),
+            b"js-b".as_ref(),
+            "cross-origin",
+        ),
     ] {
-        let js = get(&e, &path, "same-origin", "cors", "script", Some(&both)).await;
-        assert_ok(&js, want, "same-origin");
-        assert_eq!(js.header("x-mw-release"), format!("{app}@{rel}"));
+        assert_ok(
+            &get(&e, host, "/", nav_site, "navigate", nav_dest, Some(good_c)).await,
+            html,
+            corp,
+        );
+        assert_ok(
+            &get(
+                &e,
+                host,
+                "/media/clip.bin",
+                "same-origin",
+                "no-cors",
+                "image",
+                Some(good_c),
+            )
+            .await,
+            media,
+            "same-origin",
+        );
+        assert_ok(
+            &get(
+                &e,
+                host,
+                &format!("/_r/{rel}/app.js"),
+                "same-origin",
+                "cors",
+                "script",
+                Some(good_c),
+            )
+            .await,
+            js,
+            "same-origin",
+        );
+        assert_denied(
+            &get(
+                &e,
+                host,
+                &format!("/_r/{other_rel}/app.js"),
+                "same-origin",
+                "cors",
+                "script",
+                Some(good_c),
+            )
+            .await,
+            "cross-release blocked",
+        );
+        assert_denied(
+            &get(
+                &e,
+                host,
+                "/media/clip.bin",
+                "same-origin",
+                "no-cors",
+                "image",
+                Some(bad_c),
+            )
+            .await,
+            "cross-host cookie blocked",
+        );
     }
 
-    let media_latest = get(
-        &e,
-        "/media/clip.bin",
-        "same-origin",
-        "no-cors",
-        "image",
-        Some(&both),
-    )
-    .await;
-    assert_ok(&media_latest, b"media-b", "same-origin");
-    assert_eq!(media_latest.header("x-mw-release"), format!("{app}@{rel_b}"));
+    let dual = format!("{c_a}; {c_b}");
+    let dup = format!("{c_b}; {c_b}");
+    for (label, cookie) in [("dual", dual.as_str()), ("duplicate", dup.as_str())] {
+        assert_denied(
+            &get(
+                &e,
+                &m_b.host,
+                "/media/clip.bin",
+                "same-origin",
+                "no-cors",
+                "image",
+                Some(cookie),
+            )
+            .await,
+            label,
+        );
+        assert_denied(
+            &get(
+                &e,
+                &m_b.host,
+                &format!("/_r/{rel_b}/app.js"),
+                "same-origin",
+                "cors",
+                "script",
+                Some(cookie),
+            )
+            .await,
+            label,
+        );
+    }
 }
 
 #[tokio::test]
-async fn non_navigation_token_probe_preserves_token_for_operator() {
+async fn non_navigation_and_wrong_host_token_probes_preserve_token_for_operator() {
     let (app, rel) = (unique("probe"), unique("rp"));
     let e = setup(&[(&app, "public")]).await;
     let p = stage_preview(&e, &app, &rel, &[("index.html", b"<html>ok</html>")]).await;
+    let other = create_preview(&e, &app, &rel).await;
 
-    let absent = send_hdrs(&e, "GET", PREVIEW, &p, HeaderMap::new()).await;
+    let absent = send_hdrs(&e, "GET", &p.host, &p.path, HeaderMap::new()).await;
     assert_denied(&absent, "absent-probe");
     assert!(absent.headers.get("set-cookie").is_none());
     assert!(!token_used(&e, &p).await);
 
     assert_denied(
-        &get(&e, &p, "cross-site", "no-cors", "image", None).await,
+        &get(&e, &p.host, &p.path, "cross-site", "no-cors", "image", None).await,
         "probe",
     );
     assert!(!token_used(&e, &p).await);
+
+    for bad_host in [PREVIEW, other.host.as_str()] {
+        assert_denied(
+            &get(&e, bad_host, &p.path, "cross-site", "navigate", "iframe", None).await,
+            bad_host,
+        );
+        assert!(!token_used(&e, &p).await);
+    }
 
     let (consume, sc) = open(&e, &p, "cross-site", "iframe").await;
     assert_eq!(consume.status, StatusCode::FOUND);
@@ -334,9 +463,9 @@ async fn malformed_partial_duplicate_and_non_ascii_fetch_metadata_rejected() {
     let (app, rel) = (unique("badmeta"), unique("rbm"));
     let e = setup(&[(&app, "public")]).await;
     let files: &[(&str, &[u8])] = &[("index.html", b"<html>ok</html>"), ("app.js", b"ok-js")];
-    let active_p = stage_preview(&e, &app, &rel, files).await;
-    let unused_p = create_preview(&e, &app, &rel).await;
-    let frame_c = open_c(&e, &active_p, "cross-site", "iframe").await;
+    let active_m = stage_preview(&e, &app, &rel, files).await;
+    let unused_m = create_preview(&e, &app, &rel).await;
+    let frame_c = open_c(&e, &active_m, "cross-site", "iframe").await;
 
     let (site, mode, dest) = ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest");
     let mut cases: Vec<(&str, HeaderMap)> = vec![
@@ -398,38 +527,42 @@ async fn malformed_partial_duplicate_and_non_ascii_fetch_metadata_rejected() {
 
     let pinned_js = format!("/_r/{rel}/app.js");
     for (label, base) in cases {
-        for path in [unused_p.as_str(), "/", pinned_js.as_str()] {
+        for (host, path) in [
+            (unused_m.host.as_str(), unused_m.path.as_str()),
+            (active_m.host.as_str(), "/"),
+            (active_m.host.as_str(), pinned_js.as_str()),
+        ] {
             let mut h = base.clone();
             if path == "/" {
                 h.insert("cookie", HeaderValue::from_str(&frame_c).expect("cookie"));
             }
             assert_denied(
-                &send_hdrs(&e, "GET", PREVIEW, path, h).await,
+                &send_hdrs(&e, "GET", host, path, h).await,
                 &format!("{label} {path}"),
             );
         }
     }
 
-    assert!(!token_used(&e, &unused_p).await);
+    assert!(!token_used(&e, &unused_m).await);
     e.handle.flush().await;
     assert_eq!(egress_bytes(&e, &app).await, None);
 }
 
 #[tokio::test]
-async fn cookieless_cors_module_import() {
+async fn cookieless_cors_module_import_bound_to_preview_host() {
     let (pub_app, prot_app) = (unique("corspub"), unique("corsprot"));
     let (r_pub, r_prot) = (unique("rcorsp"), unique("rcorsx"));
     let e = setup(&[(&pub_app, "public"), (&prot_app, "protected")]).await;
     let pub_js = b"export const v = 1;";
     let prot_js = b"export const v = 2;";
-    let pub_p = stage_preview(
+    let pub_m = stage_preview(
         &e,
         &pub_app,
         &r_pub,
         &[("index.html", b"<html>pub</html>"), ("app.js", pub_js)],
     )
     .await;
-    let prot_p = stage_preview(
+    let prot_m = stage_preview(
         &e,
         &prot_app,
         &r_prot,
@@ -437,11 +570,12 @@ async fn cookieless_cors_module_import() {
     )
     .await;
 
-    open(&e, &pub_p, "cross-site", "iframe").await;
-    open(&e, &prot_p, "cross-site", "iframe").await;
+    open(&e, &pub_m, "cross-site", "iframe").await;
+    open(&e, &prot_m, "cross-site", "iframe").await;
 
     let ok = get(
         &e,
+        &pub_m.host,
         &format!("/_r/{r_pub}/app.js"),
         "cross-site",
         "cors",
@@ -452,9 +586,26 @@ async fn cookieless_cors_module_import() {
     assert_ok(&ok, pub_js, "cross-origin");
     assert_eq!(ok.header("access-control-allow-origin"), "*");
 
+    for host in [PREVIEW, prot_m.host.as_str()] {
+        assert_denied(
+            &get(
+                &e,
+                host,
+                &format!("/_r/{r_pub}/app.js"),
+                "cross-site",
+                "cors",
+                "script",
+                None,
+            )
+            .await,
+            host,
+        );
+    }
+
     assert_denied(
         &get(
             &e,
+            &prot_m.host,
             &format!("/_r/{r_prot}/app.js"),
             "cross-site",
             "cors",

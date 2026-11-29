@@ -10,6 +10,12 @@ use crate::support::{CONSOLE, Env, PREVIEW, Reply, env, release};
 
 static SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[derive(Clone)]
+pub struct Minted {
+    pub host: String,
+    pub path: String,
+}
+
 pub async fn setup(apps: &[(&str, &str)]) -> Env {
     let _guard = SETUP_LOCK.lock().await;
     env(apps).await
@@ -58,11 +64,19 @@ pub fn fetch(site: &str, mode: &str, dest: &str, cookie: Option<&str>) -> Header
     h
 }
 
-pub async fn get(e: &Env, path: &str, site: &str, mode: &str, dest: &str, cookie: Option<&str>) -> Reply {
-    send_hdrs(e, "GET", PREVIEW, path, fetch(site, mode, dest, cookie)).await
+pub async fn get(
+    e: &Env,
+    host: &str,
+    path: &str,
+    site: &str,
+    mode: &str,
+    dest: &str,
+    cookie: Option<&str>,
+) -> Reply {
+    send_hdrs(e, "GET", host, path, fetch(site, mode, dest, cookie)).await
 }
 
-pub async fn create_preview(e: &Env, app: &str, rel: &str) -> String {
+pub async fn create_preview(e: &Env, app: &str, rel: &str) -> Minted {
     let session = format!("management:{}:", e.operator);
     let body = serde_json::json!({ "app": app, "release": rel })
         .to_string()
@@ -77,15 +91,21 @@ pub async fn create_preview(e: &Env, app: &str, rel: &str) -> String {
         )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    r.json()["url"]
-        .as_str()
-        .expect("preview url")
-        .strip_prefix(&format!("https://{PREVIEW}"))
-        .expect("preview path")
-        .to_owned()
+    let body_json = r.json();
+    let url = body_json["url"].as_str().expect("preview url");
+    let rest = url.strip_prefix("https://").expect("https preview url");
+    let (host, tail) = rest.split_once('/').expect("preview url slash");
+    let label = host
+        .strip_suffix(&format!(".{PREVIEW}"))
+        .expect("preview subdomain");
+    assert!(kernel::config::is_preview_label(label), "bad label: {label}");
+    Minted {
+        host: host.to_owned(),
+        path: format!("/{tail}"),
+    }
 }
 
-pub async fn stage_preview(e: &Env, app: &str, rel: &str, files: &[(&str, &[u8])]) -> String {
+pub async fn stage_preview(e: &Env, app: &str, rel: &str, files: &[(&str, &[u8])]) -> Minted {
     assert_eq!(
         e.upload(app, release(app, rel, files)).await.status,
         StatusCode::CREATED
@@ -108,15 +128,15 @@ pub fn cookie_pair(sc: &str) -> String {
     sc.split(';').next().expect("cookie pair").to_owned()
 }
 
-pub async fn open(e: &Env, path: &str, site: &str, dest: &str) -> (Reply, String) {
-    let r = get(e, path, site, "navigate", dest, None).await;
+pub async fn open(e: &Env, m: &Minted, site: &str, dest: &str) -> (Reply, String) {
+    let r = get(e, &m.host, &m.path, site, "navigate", dest, None).await;
     assert_eq!(r.status, StatusCode::FOUND, "{:?}", r.body);
     let sc = single_set_cookie(&r);
     (r, sc)
 }
 
-pub async fn open_c(e: &Env, path: &str, site: &str, dest: &str) -> String {
-    cookie_pair(&open(e, path, site, dest).await.1)
+pub async fn open_c(e: &Env, m: &Minted, site: &str, dest: &str) -> String {
+    cookie_pair(&open(e, m, site, dest).await.1)
 }
 
 pub async fn egress_bytes(e: &Env, app: &str) -> Option<i64> {
@@ -127,8 +147,8 @@ pub async fn egress_bytes(e: &Env, app: &str) -> Option<i64> {
         .expect("query public_egress")
 }
 
-pub async fn token_used(e: &Env, preview_path: &str) -> bool {
-    let token = preview_path.strip_prefix("/_preview/").expect("token path");
+pub async fn token_used(e: &Env, m: &Minted) -> bool {
+    let token = m.path.strip_prefix("/_preview/").expect("token path");
     sqlx::query_scalar::<_, bool>("SELECT used_at IS NOT NULL FROM preview_tokens WHERE token_hash = $1")
         .bind(sha256_hex(token))
         .fetch_one(&e.kernel.db)

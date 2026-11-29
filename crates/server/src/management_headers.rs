@@ -22,19 +22,28 @@ pub struct Policy {
 
 const HSTS_VALUE: &str = "max-age=63072000; includeSubDomains";
 
-/// The header set for this deployment. The console frames only the preview origin, connects
-/// only to its own origin, and is never framed itself. A value that is not a valid header (a
-/// preview `public_url` with control characters, say) stops startup instead of silently
-/// dropping the CSP.
+fn preview_frame_src(public_url: &str) -> String {
+    let trimmed = public_url.trim_end_matches('/');
+    match trimmed.split_once("://") {
+        Some((scheme, authority))
+            if !scheme.is_empty() && !authority.is_empty() && !authority.contains('/') =>
+        {
+            format!("{scheme}://*.{authority}")
+        }
+        _ => trimmed.to_owned(),
+    }
+}
+
+/// The header set for this deployment. The console frames only the preview origin (and its
+/// ephemeral per-preview subdomains), connects only to its own origin, and is never framed itself.
+/// A value that is not a valid header (a preview `public_url` with control characters, say) stops
+/// startup instead of silently dropping the CSP.
 pub fn policy(config: &Config) -> Result<Policy, String> {
     let frame_src = config
         .origins
         .iter()
         .find(|o| o.kind == OriginKind::Preview)
-        .map_or_else(
-            || "'none'".to_owned(),
-            |o| o.public_url.trim_end_matches('/').to_owned(),
-        );
+        .map_or_else(|| "'none'".to_owned(), |o| preview_frame_src(&o.public_url));
     let csp = format!(
         "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
          font-src 'self' data:; connect-src 'self'; frame-src {frame_src}; frame-ancestors 'none'; \
@@ -265,5 +274,61 @@ mod tests {
                 Some("same-origin")
             );
         }
+    }
+
+    #[test]
+    fn management_policy_sets_wildcard_preview_frame_src() {
+        let dir = std::env::temp_dir().join("kg-mgmt-hdrs");
+        let mk = |origins: serde_json::Value| -> Policy {
+            let cfg: kernel::Config = serde_json::from_value(json!({
+                "listen": "127.0.0.1:0",
+                "database_url": "env:MW_TEST_UNUSED",
+                "artifacts_dir": dir.join("a"),
+                "staging_dir": dir.join("s"),
+                "console_dir": &dir,
+                "connection_secrets_dir": &dir,
+                "dev_insecure_cookies": origins.to_string().contains("http://"),
+                "oidc": { "issuer": if origins.to_string().contains("http://") { "http://issuer.localhost" } else { "https://issuer.example.test" }, "client_id": "test" },
+                "origins": origins
+            }))
+            .expect("cfg");
+            cfg.validate().expect("valid");
+            policy(&cfg).expect("policy")
+        };
+
+        let https_p = mk(json!([
+            { "host": "console.example.test", "kind": "management", "public_url": "https://console.example.test" },
+            { "host": "preview.example.test", "kind": "preview", "public_url": "https://preview.example.test" }
+        ]));
+        let mut h = HeaderMap::new();
+        secure(Some(OriginKind::Management), &https_p, &mut h);
+        assert!(
+            get(&h, "content-security-policy")
+                .expect("csp")
+                .contains("frame-src https://*.preview.example.test;")
+        );
+
+        let local_p = mk(json!([
+            { "host": "console.localhost", "kind": "management", "public_url": "http://console.localhost:8080" },
+            { "host": "preview.localhost", "kind": "preview", "public_url": "http://preview.localhost:8080" }
+        ]));
+        let mut h2 = HeaderMap::new();
+        secure(Some(OriginKind::Management), &local_p, &mut h2);
+        assert!(
+            get(&h2, "content-security-policy")
+                .expect("csp")
+                .contains("frame-src http://*.preview.localhost:8080;")
+        );
+
+        let none_p = mk(json!([
+            { "host": "console.example.test", "kind": "management", "public_url": "https://console.example.test" }
+        ]));
+        let mut h3 = HeaderMap::new();
+        secure(Some(OriginKind::Management), &none_p, &mut h3);
+        assert!(
+            get(&h3, "content-security-policy")
+                .expect("csp")
+                .contains("frame-src 'none';")
+        );
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use axum::http::HeaderValue;
+use serde_json::json;
 
 #[test]
 fn preview_policy_and_pinned_cors() {
@@ -26,6 +27,74 @@ fn preview_policy_and_pinned_cors() {
 }
 
 #[test]
+fn label_derivation_origin_url_and_single_cookie_parsing() {
+    let h1 = sha256_hex("tok1");
+    let h2 = sha256_hex("tok2");
+    let l1 = preview_label_for_token_hash(&h1);
+    let l2 = preview_label_for_token_hash(&h2);
+    assert!(kernel::config::is_preview_label(&l1), "{l1}");
+    assert_ne!(l1, l2);
+    assert_eq!(
+        preview_origin_url("https://preview.example.test/", &l1).as_deref(),
+        Some(format!("https://{l1}.preview.example.test").as_str())
+    );
+    assert_eq!(
+        preview_origin_url("http://preview.localhost:8080/", &l1).as_deref(),
+        Some(format!("http://{l1}.preview.localhost:8080").as_str())
+    );
+    assert!(preview_origin_url("https://preview.example.test/sub", &l1).is_none());
+
+    assert_ne!(
+        PreviewMode::TopLevel.hash(&l1, "t"),
+        PreviewMode::Framed.hash(&l1, "t")
+    );
+    assert_ne!(
+        PreviewMode::Framed.hash(&l1, "t"),
+        PreviewMode::Framed.hash(&l2, "t")
+    );
+    assert!(PreviewMode::Framed.hash(&l1, "t").starts_with(&format!("{l1}:")));
+
+    let cfg: Config = serde_json::from_value(json!({
+        "listen": "127.0.0.1:0",
+        "database_url": "env:UNUSED",
+        "artifacts_dir": "/tmp/a",
+        "staging_dir": "/tmp/s",
+        "console_dir": "/tmp/c",
+        "connection_secrets_dir": "/tmp/cs",
+        "dev_insecure_cookies": false,
+        "oidc": { "issuer": "https://issuer.example.test", "client_id": "c" },
+        "origins": [
+            { "host": "console.example.test", "kind": "management", "public_url": "https://console.example.test" }
+        ]
+    }))
+    .expect("sample config");
+
+    let mut single = HeaderMap::new();
+    single.insert(
+        "cookie",
+        HeaderValue::from_static("other=1; __Host-mw_preview_frame=abc"),
+    );
+    assert_eq!(
+        parse_preview_cookie(&single, &cfg),
+        Ok(Some((PreviewMode::Framed, "abc")))
+    );
+
+    let mut dual = HeaderMap::new();
+    dual.insert(
+        "cookie",
+        HeaderValue::from_static("__Host-mw_preview=a; __Host-mw_preview_frame=b"),
+    );
+    assert_eq!(parse_preview_cookie(&dual, &cfg), Err(()));
+
+    let mut dup = HeaderMap::new();
+    dup.insert(
+        "cookie",
+        HeaderValue::from_static("__Host-mw_preview_frame=a; __Host-mw_preview_frame=b"),
+    );
+    assert_eq!(parse_preview_cookie(&dup, &cfg), Err(()));
+}
+
+#[test]
 fn fetch_meta_and_policies_enforce_mode_isolation() {
     let m = FetchMeta::Present;
     assert_eq!(parse_fetch_meta(&HeaderMap::new()), Ok(FetchMeta::Absent));
@@ -48,7 +117,6 @@ fn fetch_meta_and_policies_enforce_mode_isolation() {
         Some((PreviewMode::Framed, false, true))
     );
     assert!(consume_policy(m("same-origin", "navigate", "iframe")).is_none());
-    assert_ne!(PreviewMode::TopLevel.hash("t"), PreviewMode::Framed.hash("t"));
     assert!(serve_policy(m("same-site", "no-cors", "script"), false).is_none());
     assert!(serve_policy(m("cross-site", "no-cors", "image"), false).is_none());
     assert!(serve_policy(m("cross-site", "no-cors", "image"), true).is_none());

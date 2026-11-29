@@ -7,33 +7,72 @@ import { spawn } from 'node:child_process';
 
 const [certPath, keyPath, chromePath, baseTmp] = process.argv.slice(2);
 let cfg = null;
+let activeChrome = null;
 
-function consoleHtml(url) {
-  return `<!doctype html><script>window.__pvMsg = null; window.addEventListener('message', (e) => { window.__pvMsg = e.data; });</script><iframe sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer" src=${JSON.stringify(url)}></iframe>`;
-}
+const watchdog = setTimeout(() => {
+  if (activeChrome) activeChrome.kill('SIGKILL');
+  process.stderr.write('driver overall timeout exceeded\n');
+  process.exit(124);
+}, 55_000);
+watchdog.unref();
+
+const CONSOLE_HTML = '<!doctype html><body><script src="/_frame.js"></script></body>';
+const CONSOLE_JS = `
+window.__readyByRel = {};
+window.__framesByRel = {};
+window.__checkBySeq = {};
+let nextSeq = 1;
+window.addEventListener('message', (ev) => {
+  const d = ev.data;
+  if (!d || typeof d !== 'object') return;
+  if (d.kind === 'ready') {
+    const f = Array.from(document.querySelectorAll('iframe')).find((el) => el.contentWindow === ev.source);
+    if (f) window.__framesByRel[d.release] = f;
+    window.__readyByRel[d.release] = d;
+  } else if (d.kind === 'check') {
+    window.__checkBySeq[d.seq] = d;
+  }
+});
+window.__openFrame = (url) => {
+  const f = document.createElement('iframe');
+  f.sandbox = 'allow-scripts allow-same-origin';
+  f.referrerPolicy = 'no-referrer';
+  f.src = url;
+  document.body.appendChild(f);
+};
+window.__checkFrame = (rel) => {
+  const seq = nextSeq++;
+  window.__framesByRel[rel].contentWindow.postMessage({ cmd: 'check', seq }, '*');
+  return seq;
+};
+`;
 
 function siteHtml() {
   const closeScript = '<' + '/script>';
   return `<!doctype html><body><script>
-window.__runProbes = async (o, protRel, pubRel) => {
+window.__runProbes = async (o, protRel, pubOrigin, pubRel, siblingUrl) => {
   const res = {};
-  const loadEl = (tag, attrs, parent = document.body) => new Promise((resolve) => {
+  const loadEl = (tag, attrs) => new Promise((resolve) => {
     const el = document.createElement(tag);
+    const t = setTimeout(() => resolve(false), 5000);
     Object.assign(el, attrs);
-    el.onload = () => resolve(true);
-    el.onerror = () => resolve(false);
-    parent.appendChild(el);
+    el.onload = () => { clearTimeout(t); resolve(true); };
+    el.onerror = () => { clearTimeout(t); resolve(false); };
+    document.body.appendChild(el);
   });
   res.directImg = await loadEl('img', { src: o + '/media/secret.svg' });
   res.directScript = await loadEl('script', { src: o + '/_r/' + protRel + '/app.js' });
   res.credCors = await loadEl('script', { crossOrigin: 'use-credentials', src: o + '/_r/' + protRel + '/app.js?c=1' });
   try { await import(o + '/_r/' + protRel + '/app.js?m=1'); res.anonProtImport = true; } catch { res.anonProtImport = false; }
-  try { await import(o + '/_r/' + pubRel + '/app.js?m=2'); res.anonPubImport = true; } catch { res.anonPubImport = false; }
-  res.srcdoc = await new Promise((resolve) => {
+  try { await import(pubOrigin + '/_r/' + pubRel + '/app.js?m=2'); res.anonPubImport = true; } catch { res.anonPubImport = false; }
+  try { await import(o + '/_r/' + pubRel + '/app.js?m=3'); res.anonPubWrongHostImport = true; } catch { res.anonPubWrongHostImport = false; }
+  res.srcdoc = await new Promise((resolve, reject) => {
     const f = document.createElement('iframe');
     f.sandbox = 'allow-scripts';
-    window.__sd = null;
-    window.addEventListener('message', (ev) => { if (ev.data?.sd) { window.__sd = ev.data.sd; resolve(ev.data.sd); } });
+    const t = setTimeout(() => reject(new Error('srcdoc probe timeout')), 5000);
+    window.addEventListener('message', (ev) => {
+      if (ev.data?.sd) { clearTimeout(t); resolve(ev.data.sd); }
+    }, { once: true });
     f.srcdoc = '<script>let imgOk=null,jsOk=null;const chk=()=>{if(imgOk!==null&&jsOk!==null)parent.postMessage({sd:{imgOk,jsOk}},"*")};' +
       '<' + '/script><img src="' + o + '/media/secret.svg?sd=1" onload="imgOk=true;chk()" onerror="imgOk=false;chk()">' +
       '<script src="' + o + '/_r/' + protRel + '/app.js?sd=1" onload="jsOk=true;chk()" onerror="jsOk=false;chk()">' + '<' + '/script>';
@@ -44,19 +83,23 @@ window.__runProbes = async (o, protRel, pubRel) => {
     f.sandbox = 'allow-scripts allow-same-origin';
     let gotMsg = false;
     const onMsg = (ev) => { if (ev.data?.release) gotMsg = true; };
+    const t = setTimeout(() => { window.removeEventListener('message', onMsg); resolve({ gotMsg, timedOut: true }); }, 5000);
     window.addEventListener('message', onMsg);
-    f.src = o + '/';
+    f.onload = () => { clearTimeout(t); window.removeEventListener('message', onMsg); resolve({ gotMsg, timedOut: false }); };
+    f.onerror = () => { clearTimeout(t); window.removeEventListener('message', onMsg); resolve({ gotMsg, timedOut: false }); };
+    f.src = siblingUrl;
     document.body.appendChild(f);
-    setTimeout(() => {
-      window.removeEventListener('message', onMsg);
-      let docAccess = true;
-      try { void f.contentWindow.document.body.innerHTML; } catch { docAccess = false; }
-      resolve({ gotMsg, docAccess });
-    }, 500);
   });
   return res;
 };
 ${closeScript}</body>`;
+}
+
+function portForHost(host) {
+  if (!cfg?.ports) return null;
+  if (cfg.ports[host]) return cfg.ports[host];
+  const dot = host.indexOf('.');
+  return dot > 0 ? cfg.ports[host.slice(dot + 1)] || null : null;
 }
 
 function proxy(req, res, port) {
@@ -76,16 +119,20 @@ const server = https.createServer({ key: fs.readFileSync(keyPath), cert: fs.read
   const host = (req.headers.host || '').split(':')[0];
   const u = new URL(req.url, 'https://' + host);
   if (host === 'console.example.test' && u.pathname === '/_frame') {
-    res.writeHead(200, { 'content-type': 'text/html' });
-    res.end(consoleHtml(u.searchParams.get('url') || ''));
+    const ph = u.searchParams.get('ph') || 'preview.example.test';
+    const csp = `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src https://*.${ph}:${cfg.tlsPort}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`;
+    res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': csp });
+    res.end(CONSOLE_HTML);
+  } else if (host === 'console.example.test' && u.pathname === '/_frame.js') {
+    res.writeHead(200, { 'content-type': 'application/javascript' });
+    res.end(CONSOLE_JS);
   } else if (host === 'site.example.test' && u.pathname === '/_probe') {
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end(siteHtml());
-  } else if (cfg && cfg.ports[host]) {
-    proxy(req, res, cfg.ports[host]);
   } else {
-    res.writeHead(404);
-    res.end('no route');
+    const port = portForHost(host);
+    if (port) proxy(req, res, port);
+    else { res.writeHead(404); res.end('no route'); }
   }
 });
 
@@ -105,10 +152,11 @@ async function runCdp(fn) {
     '--host-resolver-rules=MAP *.example.test 127.0.0.1, MAP *.preview-host.test 127.0.0.1',
     'about:blank',
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  activeChrome = chrome;
   try {
     const wsUrl = await new Promise((resolve, reject) => {
       let err = '';
-      const t = setTimeout(() => reject(new Error('chrome timeout: ' + err)), 15000);
+      const t = setTimeout(() => reject(new Error('chrome timeout: ' + err)), 15_000);
       chrome.stderr.on('data', (d) => {
         err += d.toString();
         const m = err.match(/DevTools listening on (ws:\/\/\S+)/);
@@ -120,17 +168,28 @@ async function runCdp(fn) {
     await new Promise((r) => ws.addEventListener('open', r));
     let id = 1;
     const pending = new Map();
+    const listeners = [];
+    const rejectAll = (msg) => {
+      for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(new Error(msg)); }
+      pending.clear();
+    };
+    ws.addEventListener('close', () => rejectAll('cdp ws closed'));
+    ws.addEventListener('error', () => rejectAll('cdp ws error'));
     ws.addEventListener('message', (ev) => {
       const m = JSON.parse(ev.data);
       if (m.id && pending.has(m.id)) {
-        const { resolve, reject } = pending.get(m.id);
+        const { resolve, reject, timer } = pending.get(m.id);
         pending.delete(m.id);
+        clearTimeout(timer);
         if (m.error) reject(new Error(m.error.message)); else resolve(m.result);
+      } else if (m.method) {
+        for (const l of listeners) l(m.sessionId || null, m.method, m.params);
       }
     });
     const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
       const cur = id++;
-      pending.set(cur, { resolve, reject });
+      const timer = setTimeout(() => { pending.delete(cur); reject(new Error('cdp timeout: ' + method)); }, 10_000);
+      pending.set(cur, { resolve, reject, timer });
       ws.send(JSON.stringify(sessionId ? { id: cur, method, params, sessionId } : { id: cur, method, params }));
     });
     const evalJs = async (sessionId, expr) => {
@@ -140,13 +199,11 @@ async function runCdp(fn) {
     };
     const waitFor = async (sessionId, expr) => {
       let lastErr = null;
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 100; i++) {
         try {
           const v = await evalJs(sessionId, expr);
           if (v) return v;
-        } catch (e) {
-          lastErr = e;
-        }
+        } catch (e) { lastErr = e; }
         await new Promise((r) => setTimeout(r, 50));
       }
       throw new Error('timeout waiting for ' + expr + (lastErr ? ': ' + lastErr.message : ''));
@@ -154,9 +211,10 @@ async function runCdp(fn) {
     const { targetInfos } = await send('Target.getTargets');
     const page1 = targetInfos.find((t) => t.type === 'page').targetId;
     const { sessionId: s1 } = await send('Target.attachToTarget', { targetId: page1, flatten: true });
-    await fn({ send, evalJs, waitFor, s1 });
+    await fn({ send, evalJs, waitFor, s1, onEvent: (fn_) => listeners.push(fn_) });
     ws.close();
   } finally {
+    activeChrome = null;
     chrome.kill('SIGKILL');
     fs.rmSync(userDir, { recursive: true, force: true });
   }
@@ -166,35 +224,78 @@ function assert(cond, msg) { if (!cond) throw new Error(msg); }
 
 try {
   for (const t of cfg.topos) {
-    await runCdp(async ({ send, evalJs, waitFor, s1 }) => {
-      const conBase = `https://console.example.test:${cfg.tlsPort}/_frame?url=`;
-      await send('Page.navigate', { url: conBase + encodeURIComponent(t.pubFramedUrl) }, s1);
-      const pubMsg = await waitFor(s1, 'window.__pvMsg');
-      assert(pubMsg.release === t.pubRel && pubMsg.imgW === 16 && pubMsg.cookieLen === 0 && pubMsg.stored === t.pubRel, 'pub frame: ' + JSON.stringify(pubMsg));
-      assert(pubMsg.topNav.startsWith('blocked:'), 'pub topNav: ' + JSON.stringify(pubMsg));
+    await runCdp(async ({ send, evalJs, waitFor, s1, onEvent }) => {
+      const conUrl = `https://console.example.test:${cfg.tlsPort}/_frame?ph=${encodeURIComponent(t.previewBaseHost)}`;
+      await send('Page.navigate', { url: conUrl }, s1);
+      await waitFor(s1, 'typeof window.__openFrame === "function"');
+      await evalJs(s1, `window.__openFrame(${JSON.stringify(t.frameAUrl)}); window.__openFrame(${JSON.stringify(t.frameBUrl)}); window.__openFrame(${JSON.stringify(t.pubFrameUrl)});`);
 
-      await evalJs(s1, 'window.__pvMsg = null');
-      await send('Page.navigate', { url: conBase + encodeURIComponent(t.protFramedUrl) }, s1);
-      const protMsg = await waitFor(s1, 'window.__pvMsg');
-      assert(protMsg.release === t.protRel && protMsg.imgW === 16 && protMsg.cookieLen === 0, 'prot frame: ' + JSON.stringify(protMsg));
-      assert(protMsg.prevStorage === null, 'storage not cleared across framed opens: ' + JSON.stringify(protMsg));
-
-      const { targetId: p2 } = await send('Target.createTarget', { url: t.protTopUrl });
+      const { targetId: p2 } = await send('Target.createTarget', { url: t.tabAUrl });
       const { sessionId: s2 } = await send('Target.attachToTarget', { targetId: p2, flatten: true });
-      const topMsg = await waitFor(s2, 'window.__topReady');
-      assert(topMsg.release === t.protRel && topMsg.imgW === 16 && topMsg.cookieLen === 0, 'top open: ' + JSON.stringify(topMsg));
+      const { targetId: p3 } = await send('Target.createTarget', { url: t.tabBUrl });
+      const { sessionId: s3 } = await send('Target.attachToTarget', { targetId: p3, flatten: true });
 
-      await send('Page.navigate', { url: `https://site.example.test:${cfg.tlsPort}/_probe` }, s1);
-      await waitFor(s1, 'typeof window.__runProbes === "function"');
-      const probes = await evalJs(s1, `window.__runProbes(${JSON.stringify(t.previewOrigin)}, ${JSON.stringify(t.protRel)}, ${JSON.stringify(t.pubRel)})`);
-      assert(probes.directImg === false, t.name + ' directImg leaked: ' + JSON.stringify(probes));
-      assert(probes.directScript === false, t.name + ' directScript leaked: ' + JSON.stringify(probes));
-      assert(probes.credCors === false, t.name + ' credCors leaked: ' + JSON.stringify(probes));
-      assert(probes.anonProtImport === false, t.name + ' anonProtImport leaked: ' + JSON.stringify(probes));
-      assert(probes.anonPubImport === t.expectPublicCrossSiteCors, t.name + ' anonPubImport mismatch: ' + JSON.stringify(probes));
-      assert(probes.srcdoc.imgOk === false && probes.srcdoc.jsOk === false, t.name + ' srcdoc leaked: ' + JSON.stringify(probes));
-      assert(probes.directFrame.gotMsg === false && probes.directFrame.docAccess === false, t.name + ' directFrame leaked: ' + JSON.stringify(probes));
-      await send('Target.closeTarget', { targetId: p2 });
+      const rFA = await waitFor(s1, `window.__readyByRel[${JSON.stringify(t.protRelA)}]`);
+      const rFB = await waitFor(s1, `window.__readyByRel[${JSON.stringify(t.protRelB)}]`);
+      const rPub = await waitFor(s1, `window.__readyByRel[${JSON.stringify(t.pubRel)}]`);
+      const rTA = await waitFor(s2, 'window.__pvReady');
+      const rTB = await waitFor(s3, 'window.__pvReady');
+      assert(rFA.imgW === 16 && rFA.topNav.startsWith('blocked:'), 'rFA: ' + JSON.stringify(rFA));
+      assert(rFB.imgW === 24 && rFB.topNav.startsWith('blocked:'), 'rFB: ' + JSON.stringify(rFB));
+      assert(rPub.imgW === 12, 'rPub: ' + JSON.stringify(rPub));
+      assert(rTA.imgW === 16 && rTB.imgW === 24, 'tabs init');
+
+      const seqA = await evalJs(s1, `window.__checkFrame(${JSON.stringify(t.protRelA)})`);
+      const seqB = await evalJs(s1, `window.__checkFrame(${JSON.stringify(t.protRelB)})`);
+      const chkFA = await waitFor(s1, `window.__checkBySeq[${seqA}]`);
+      const chkFB = await waitFor(s1, `window.__checkBySeq[${seqB}]`);
+      const chkTA = await evalJs(s2, 'window.__checkIsolated()');
+      const chkTB = await evalJs(s3, 'window.__checkIsolated()');
+      for (const [label, ch, rel, w] of [
+        ['frameA', chkFA, t.protRelA, 16],
+        ['frameB', chkFB, t.protRelB, 24],
+        ['tabA', chkTA, t.protRelA, 16],
+        ['tabB', chkTB, t.protRelB, 24],
+      ]) {
+        assert(ch.lazyImgW === w && ch.ls === rel && ch.idb === rel && ch.cache === rel && ch.cookieLen === 0, `${t.name} ${label}: ${JSON.stringify(ch)}`);
+      }
+
+      const { targetId: p4 } = await send('Target.createTarget', { url: 'about:blank' });
+      const { sessionId: s4 } = await send('Target.attachToTarget', { targetId: p4, flatten: true });
+      const evs = { issues: [], resps: new Map(), failed: [], navs: [] };
+      onEvent((sid, method, params) => {
+        if (sid !== s4) return;
+        if (method === 'Audits.issueAdded') evs.issues.push(params.issue);
+        else if (method === 'Network.responseReceived') evs.resps.set(params.requestId, { url: params.response.url, type: params.type, status: params.response.status });
+        else if (method === 'Network.loadingFailed') evs.failed.push(params);
+        else if (method === 'Page.frameNavigated') evs.navs.push(params.frame);
+      });
+      await send('Page.enable', {}, s4);
+      await send('Network.enable', {}, s4);
+      await send('Audits.enable', {}, s4);
+      await send('Page.navigate', { url: `https://site.example.test:${cfg.tlsPort}/_probe` }, s4);
+      await waitFor(s4, 'typeof window.__runProbes === "function"');
+      const mainFrameId = (await send('Page.getFrameTree', {}, s4)).frameTree.frame.id;
+      evs.issues.length = 0; evs.resps.clear(); evs.failed.length = 0; evs.navs.length = 0;
+
+      const probes = await evalJs(s4, `window.__runProbes(${JSON.stringify(t.frameAOrigin)}, ${JSON.stringify(t.protRelA)}, ${JSON.stringify(t.pubOrigin)}, ${JSON.stringify(t.pubRel)}, ${JSON.stringify(t.siblingFrameUrl)})`);
+      assert(probes.directImg === false && probes.directScript === false && probes.credCors === false, t.name + ' direct probes: ' + JSON.stringify(probes));
+      assert(probes.anonProtImport === false && probes.anonPubWrongHostImport === false, t.name + ' prot/wrong-host import: ' + JSON.stringify(probes));
+      assert(probes.anonPubImport === t.expectPublicCrossSiteCors, t.name + ' pub import mismatch: ' + JSON.stringify(probes));
+      assert(probes.srcdoc.imgOk === false && probes.srcdoc.jsOk === false, t.name + ' srcdoc: ' + JSON.stringify(probes));
+      assert(probes.directFrame.gotMsg === false && !probes.directFrame.timedOut, t.name + ' directFrame: ' + JSON.stringify(probes));
+
+      const siblingFinalUrl = new URL(t.siblingFrameUrl).origin + '/';
+      let cspOk = false, netOk = false, errFrameOk = false;
+      for (let i = 0; i < 40 && !(cspOk && netOk && errFrameOk); i++) {
+        cspOk = evs.issues.some((is) => is.code === 'ContentSecurityPolicyIssue' && is.details?.contentSecurityPolicyIssueDetails?.violatedDirective === 'frame-ancestors' && is.details.contentSecurityPolicyIssueDetails.isReportOnly === false && is.details.contentSecurityPolicyIssueDetails.blockedURL === siblingFinalUrl);
+        netOk = evs.failed.some((f) => { const r = evs.resps.get(f.requestId); return r?.type === 'Document' && r?.url === siblingFinalUrl && f.errorText === 'net::ERR_BLOCKED_BY_RESPONSE'; });
+        errFrameOk = evs.navs.some((fr) => fr.parentId === mainFrameId && fr.url === 'chrome-error://chromewebdata/' && fr.unreachableUrl === siblingFinalUrl);
+        if (!(cspOk && netOk && errFrameOk)) await new Promise((r) => setTimeout(r, 50));
+      }
+      assert(cspOk && netOk && errFrameOk, `${t.name} CDP frame-ancestors check failed csp=${cspOk} net=${netOk} err=${errFrameOk} evs=${JSON.stringify({ issues: evs.issues, failed: evs.failed, navs: evs.navs })}`);
+
+      for (const tid of [p2, p3, p4]) await send('Target.closeTarget', { targetId: tid });
     });
   }
   process.stdout.write('PASS\n');

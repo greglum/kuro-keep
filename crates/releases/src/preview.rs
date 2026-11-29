@@ -1,11 +1,11 @@
-//! Operator-only, read-only preview of one validated release on the preview origin.
+//! Operator-only, read-only preview of one validated release on an ephemeral preview subdomain.
 //!
-//! Framed previews use `__Host-mw_preview_frame` (`SameSite=None; Partitioned`, DB prefix
-//! `"frame:"`) inside `sandbox="allow-scripts allow-same-origin"`; top-level previews use
-//! `__Host-mw_preview` (`SameSite=Lax`, DB prefix `"top:"`). Fetch Metadata restricts
-//! cookie-authenticated subresources to `same-origin` (`CORP: same-origin`), blocking `same-site`
-//! and `cross-site` sibling access while cookieless `cross-site` CORS on public `/_r/` assets
-//! meters public egress.
+//! Each `POST /api/v1/admin/previews` mints a distinct origin `pv-<32hex>.<preview_host>` derived
+//! 1-to-1 from the token hash. Framed previews use `__Host-mw_preview_frame` (`SameSite=None;
+//! Partitioned`, prefix `"frame:"`) inside `sandbox="allow-scripts allow-same-origin"`; top-level
+//! previews use `__Host-mw_preview` (`SameSite=Lax`, prefix `"top:"`). Fetch Metadata restricts
+//! cookie-authenticated subresources to `same-origin` (`CORP: same-origin`), while cookieless
+//! `cross-site` CORS on public `/_r/` assets meters public egress.
 
 use axum::{
     Json,
@@ -47,6 +47,19 @@ fn random_token() -> String {
     hex::encode(rand::random::<[u8; 32]>())
 }
 
+fn preview_label_for_token_hash(token_hash: &str) -> String {
+    format!("pv-{}", &sha256_hex(format!("preview-label:{token_hash}"))[..32])
+}
+
+fn preview_origin_url(public_url: &str, label: &str) -> Option<String> {
+    let trimmed = public_url.trim_end_matches('/');
+    let (scheme, authority) = trimmed.split_once("://")?;
+    if scheme.is_empty() || authority.is_empty() || authority.contains('/') {
+        return None;
+    }
+    Some(format!("{scheme}://{label}.{authority}"))
+}
+
 #[utoipa::path(post, path = "/api/v1/admin/previews", tag = "releases", request_body = serde_json::Value, responses((status = 201, description = "A one-time preview URL", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn create(
     State(st): State<Arc<Shared>>,
@@ -78,12 +91,17 @@ pub async fn create(
         return Err(ctx.err(Code::NotFound));
     }
     let token = random_token();
+    let token_hash = sha256_hex(&token);
+    let label = preview_label_for_token_hash(&token_hash);
+    let Some(origin_url) = preview_origin_url(&origin.public_url, &label) else {
+        return Err(ApiError::internal("invalid preview public_url"));
+    };
     let mut tx = st.kernel.db.begin().await?;
     sqlx::query(
         "INSERT INTO preview_tokens (token_hash, principal_id, app_id, release_id, expires_at)
          VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
     )
-    .bind(sha256_hex(&token))
+    .bind(&token_hash)
     .bind(session.principal.id)
     .bind(&body.app)
     .bind(&body.release)
@@ -102,7 +120,7 @@ pub async fn create(
     )
     .await?;
     tx.commit().await?;
-    let url = format!("{}/_preview/{token}", origin.public_url.trim_end_matches('/'));
+    let url = format!("{origin_url}/_preview/{token}");
     Ok((
         StatusCode::CREATED,
         Json(json!({ "url": url, "expires_in": TOKEN_SECS })),
@@ -127,19 +145,49 @@ impl PreviewMode {
         })
     }
 
-    fn hash(self, access: &str) -> String {
+    fn hash(self, label: &str, access: &str) -> String {
         let p = if self == Self::TopLevel { "top:" } else { "frame:" };
-        sha256_hex(format!("{p}{access}"))
+        format!("{label}:{}", sha256_hex(format!("{p}{label}:{access}")))
     }
 
     fn set_cookie(self, c: &Config, access: &str) -> String {
         let n = self.cookie_name(c);
         let (attrs, sec) = match self {
             Self::TopLevel => ("SameSite=Lax", if c.secure_cookies() { "; Secure" } else { "" }),
-            Self::Framed => ("SameSite=None; Partitioned", "; Secure"),
+            Self::Framed if c.secure_cookies() => ("SameSite=None; Partitioned", "; Secure"),
+            Self::Framed => ("SameSite=Lax", ""),
         };
         format!("{n}={access}; Path=/; Max-Age={ACCESS_SECS}; HttpOnly{sec}; {attrs}")
     }
+}
+
+fn parse_preview_cookie<'a>(
+    headers: &'a HeaderMap,
+    c: &Config,
+) -> Result<Option<(PreviewMode, &'a str)>, ()> {
+    let top_name = PreviewMode::TopLevel.cookie_name(c);
+    let frame_name = PreviewMode::Framed.cookie_name(c);
+    let mut found = None;
+    for raw in headers.get_all(axum::http::header::COOKIE) {
+        let s = raw.to_str().map_err(|_| ())?;
+        for pair in s.split(';') {
+            let Some((k, v)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            let mode = if k == top_name {
+                PreviewMode::TopLevel
+            } else if k == frame_name {
+                PreviewMode::Framed
+            } else {
+                continue;
+            };
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some((mode, v));
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,44 +325,47 @@ macro_rules! access_join {
     };
 }
 
-async fn access_by_cookies(
+async fn access_by_cookie(
     st: &Shared,
+    ctx: &RequestCtx,
     headers: &HeaderMap,
     modes: &[PreviewMode],
-    release: Option<&str>,
 ) -> Result<Option<(String, String)>, ApiError> {
-    let hashes: Vec<String> = modes
-        .iter()
-        .filter_map(|m| {
-            let v = kernel::context::cookie(headers, m.cookie_name(&st.kernel.config))?;
-            (v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).then(|| m.hash(v))
-        })
-        .collect();
-    if hashes.is_empty() {
+    let parsed = parse_preview_cookie(headers, &st.kernel.config).map_err(|()| ctx.err(Code::Forbidden))?;
+    let Some((mode, val)) = parsed else {
+        return Ok(None);
+    };
+    let Some(label) = ctx.preview_label.as_deref() else {
+        return Ok(None);
+    };
+    if !modes.contains(&mode) || val.len() != 64 || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(None);
     }
+    let hash = mode.hash(label, val);
     Ok(sqlx::query_as(concat!(
         "SELECT pa.app_id, pa.release_id",
         access_join!(),
-        " AND pa.access_hash = ANY($1)
-          AND ($2::text IS NULL OR pa.release_id = $2)
-        ORDER BY pa.created_at DESC LIMIT 1"
+        " AND pa.access_hash = $1"
     ))
-    .bind(&hashes)
-    .bind(release)
+    .bind(hash)
     .fetch_optional(&st.kernel.db)
     .await?)
 }
 
-async fn app_previewing(st: &Shared, release: &str) -> Result<Option<String>, ApiError> {
+async fn app_previewing(st: &Shared, ctx: &RequestCtx, release: &str) -> Result<Option<String>, ApiError> {
+    let Some(label) = ctx.preview_label.as_deref() else {
+        return Ok(None);
+    };
     Ok(sqlx::query_scalar(concat!(
         "SELECT pa.app_id",
         access_join!(),
         " AND pa.release_id = $1
+          AND split_part(pa.access_hash, ':', 1) = $2
           AND a.asset_visibility = 'public'
         ORDER BY pa.created_at DESC LIMIT 1"
     ))
     .bind(release)
+    .bind(label)
     .fetch_optional(&st.kernel.db)
     .await?)
 }
@@ -331,6 +382,11 @@ async fn consume(
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ctx.err(Code::Forbidden));
     }
+    let token_hash = sha256_hex(token);
+    let expected_label = preview_label_for_token_hash(&token_hash);
+    if ctx.preview_label.as_deref() != Some(expected_label.as_str()) {
+        return Err(ctx.err(Code::Forbidden));
+    }
     let mut tx = st.kernel.db.begin().await?;
     let row: Option<(uuid::Uuid, String, String)> = sqlx::query_as(
         "UPDATE preview_tokens t SET used_at = now()
@@ -339,7 +395,7 @@ async fn consume(
             AND p.id = t.principal_id AND p.is_operator AND a.id = t.app_id AND a.enabled
           RETURNING t.principal_id, t.app_id, t.release_id",
     )
-    .bind(sha256_hex(token))
+    .bind(&token_hash)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((principal, app, release)) = row else {
@@ -350,7 +406,7 @@ async fn consume(
         "INSERT INTO preview_access (access_hash, principal_id, app_id, release_id, created_at, expires_at)
          VALUES ($1, $2, $3, $4, clock_timestamp(), now() + make_interval(secs => $5))",
     )
-    .bind(mode.hash(&access))
+    .bind(mode.hash(&expected_label, &access))
     .bind(principal)
     .bind(&app)
     .bind(&release)
@@ -422,11 +478,11 @@ async fn inner(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Result<(Response
         return Err(ctx.err(Code::Forbidden));
     };
     let pin = pinned(&path);
-    let access = access_by_cookies(st, &parts.headers, policy.cookie_modes(), pin.map(|(r, _)| r)).await?;
+    let access = access_by_cookie(st, ctx, &parts.headers, policy.cookie_modes()).await?;
     if let Some((release, key)) = pin {
         let (app, metered) = match access {
             Some((app, r)) if r == release => (Some(app), false),
-            _ if policy.allow_metered() => (app_previewing(st, release).await?, true),
+            _ if policy.allow_metered() => (app_previewing(st, ctx, release).await?, true),
             _ => (None, false),
         };
         let Some(app) = app else {

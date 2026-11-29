@@ -27,6 +27,7 @@ use crate::{
 pub struct RequestCtx {
     pub id: Uuid,
     pub origin: Arc<OriginConfig>,
+    pub preview_label: Option<String>,
     pub client_ip: Option<IpAddr>,
 }
 
@@ -126,7 +127,8 @@ pub fn classify_surface(path: &str, kind: OriginKind) -> &'static str {
 pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next: Next) -> Response {
     let id = Uuid::now_v7();
     let host = host_of(req.headers());
-    let Some(origin) = host.as_deref().and_then(|h| kernel.config.origin(h)) else {
+    let Some((origin, preview_label)) = host.as_deref().and_then(|h| kernel.config.resolve_origin_host(h))
+    else {
         return ApiError::new(Code::UnknownOrigin)
             .request(id)
             .fix("Use a host name this deployment serves; an operator configures origins.")
@@ -166,6 +168,7 @@ pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next
     let ctx = RequestCtx {
         id,
         origin: Arc::new(origin.clone()),
+        preview_label: preview_label.map(str::to_owned),
         client_ip,
     };
     req.extensions_mut().insert(ctx);
