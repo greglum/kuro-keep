@@ -1,7 +1,7 @@
 /**
  * Prompt template placeholder detection and payload builders.
  */
-import type { PromptVariable } from '../lib/types.ts';
+import type { PromptRevision, PromptVariable } from '../lib/types.ts';
 import { hasControlChar, ID_RULE_TEXT, parseBoundedInt, VALID_ID } from '../lib/validate.ts';
 
 const VALID_VAR = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -55,6 +55,10 @@ export interface RevisionDraft {
   default_model: string;
   default_max_tokens: string;
   defaults?: Record<string, string>;
+  /** Declarations carried from the loaded revision so defaults and descriptions survive publish. */
+  base_variables?: readonly PromptVariable[];
+  /** Placeholders present in the loaded revision's templates, so removed placeholders drop cleanly. */
+  base_placeholders?: readonly string[];
 }
 
 export interface PromptDraft extends RevisionDraft {
@@ -78,6 +82,13 @@ export function extractAllPlaceholders(
   return { ok: true, names };
 }
 
+function cloneVariable(v: PromptVariable): PromptVariable {
+  const entry: PromptVariable = { name: v.name, required: v.required };
+  if (v.default !== undefined && v.default !== null) entry.default = v.default;
+  if (v.description !== undefined && v.description !== null) entry.description = v.description;
+  return entry;
+}
+
 export function buildRevisionBody(
   draft: RevisionDraft,
 ): { ok: true; body: Record<string, unknown>; placeholders: string[] } | { ok: false; error: string } {
@@ -88,11 +99,30 @@ export function buildRevisionBody(
   if (!merged.ok) return merged;
   const placeholders = merged.names;
 
+  const placeholderSet = new Set(placeholders);
+  const basePlaceholders = new Set(draft.base_placeholders ?? []);
+  const baseByName = new Map((draft.base_variables ?? []).map((v) => [v.name, v]));
   const defaults = draft.defaults ?? {};
-  const variables: PromptVariable[] = placeholders.map((name) => {
-    const def = defaults[name] ?? '';
-    return def !== '' ? { name, required: false, default: def } : { name, required: true };
-  });
+
+  const variables: PromptVariable[] = [];
+  const emitted = new Set<string>();
+  for (const v of draft.base_variables ?? []) {
+    // Keep declarations still referenced by templates, plus pre-existing non-placeholder declarations.
+    if (placeholderSet.has(v.name) || !basePlaceholders.has(v.name)) {
+      variables.push(cloneVariable(v));
+      emitted.add(v.name);
+    }
+  }
+  for (const name of placeholders) {
+    if (emitted.has(name)) continue;
+    const existing = baseByName.get(name);
+    if (existing) {
+      variables.push(cloneVariable(existing));
+    } else {
+      const def = defaults[name] ?? '';
+      variables.push(def !== '' ? { name, required: false, default: def } : { name, required: true });
+    }
+  }
 
   const body: Record<string, unknown> = {
     system_template: draft.system_template,
@@ -143,4 +173,50 @@ export function buildPromptBody(
   };
   if (draft.app_id) body['app_id'] = draft.app_id;
   return { ok: true, body };
+}
+
+export interface RenderTarget {
+  version: number | null;
+  revision: PromptRevision | null;
+  invalid: boolean;
+}
+
+/**
+ * Resolve the target revision once for both preview inputs and POST /render submission.
+ * Leading-zero positive integers like "01" resolve to version 1 consistently.
+ */
+export function resolveRenderTarget(revisions: readonly PromptRevision[], versionInput: string): RenderTarget {
+  const trimmed = versionInput.trim();
+  if (!trimmed) {
+    const latest = revisions[0] ?? null;
+    return { version: latest ? latest.version : null, revision: latest, invalid: false };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return { version: null, revision: null, invalid: true };
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    return { version: null, revision: null, invalid: true };
+  }
+  const revision = revisions.find((r) => r.version === n) ?? null;
+  return { version: n, revision, invalid: false };
+}
+
+/**
+ * Build the POST /admin/prompts/{id}/render payload using only variables declared on the resolved
+ * revision, omitting blank entries so server-side defaults apply cleanly.
+ */
+export function buildRenderBody(
+  target: RenderTarget,
+  values: Readonly<Record<string, string>>,
+): { version: number | null; variables: Record<string, string> } {
+  const entries: Array<[string, string]> = [];
+  for (const v of target.revision?.variables ?? []) {
+    if (!Object.hasOwn(values, v.name)) continue;
+    const raw = values[v.name];
+    if (raw !== undefined && raw !== '') {
+      entries.push([v.name, raw]);
+    }
+  }
+  return { version: target.version, variables: Object.fromEntries(entries) };
 }

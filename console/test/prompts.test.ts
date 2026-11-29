@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildPromptBody, buildRevisionBody, extractPlaceholders } from '../src/management/promptBody.ts';
+import {
+  buildPromptBody,
+  buildRenderBody,
+  buildRevisionBody,
+  extractAllPlaceholders,
+  extractPlaceholders,
+  resolveRenderTarget,
+} from '../src/management/promptBody.ts';
+import type { PromptRevision } from '../src/lib/types.ts';
 
 test('extractPlaceholders deduplicates variables and catches malformed braces', () => {
   const ok = extractPlaceholders('Help {{ user }} with {{ topic }} about {{ user }}');
@@ -54,4 +62,108 @@ test('buildPromptBody and buildRevisionBody infer variables and validate model',
     }).ok,
     false,
   );
+});
+
+test('load-and-publish round trip preserves required, default, and description declarations', () => {
+  const loaded: PromptRevision = {
+    version: 1,
+    system_template: 'Write in a {{ tone }} style for {{ audience }}.',
+    user_template: 'Summarize {{ topic }}.',
+    default_model: 'nova-micro',
+    default_max_tokens: 400,
+    created_at: '2026-11-28T00:00:00Z',
+    variables: [
+      { name: 'tone', required: true, default: 'formal', description: 'Voice register' },
+      { name: 'audience', required: false, default: '', description: 'Optional reader group' },
+      { name: 'topic', required: true, description: 'Subject to summarize' },
+      { name: 'unused_meta', required: false, default: 'keep-me' },
+    ],
+  };
+  const basePlaceholders = extractAllPlaceholders(loaded.system_template, loaded.user_template);
+  assert.equal(basePlaceholders.ok, true);
+
+  const untouched = buildRevisionBody({
+    system_template: loaded.system_template,
+    user_template: loaded.user_template,
+    default_model: loaded.default_model ?? '',
+    default_max_tokens: String(loaded.default_max_tokens ?? ''),
+    base_variables: loaded.variables,
+    base_placeholders: basePlaceholders.ok ? basePlaceholders.names : [],
+  });
+  assert.equal(untouched.ok, true);
+  if (untouched.ok) {
+    assert.deepEqual(untouched.body['variables'], loaded.variables);
+  }
+
+  // Removing a placeholder drops that variable while preserving the rest and adding new placeholders.
+  const edited = buildRevisionBody({
+    system_template: 'Write in a {{ tone }} style.',
+    user_template: 'Summarize {{ topic }} in {{ lang }}.',
+    default_model: loaded.default_model ?? '',
+    default_max_tokens: String(loaded.default_max_tokens ?? ''),
+    base_variables: loaded.variables,
+    base_placeholders: basePlaceholders.ok ? basePlaceholders.names : [],
+  });
+  assert.equal(edited.ok, true);
+  if (edited.ok) {
+    assert.deepEqual(edited.body['variables'], [
+      { name: 'tone', required: true, default: 'formal', description: 'Voice register' },
+      { name: 'topic', required: true, description: 'Subject to summarize' },
+      { name: 'unused_meta', required: false, default: 'keep-me' },
+      { name: 'lang', required: true },
+    ]);
+  }
+});
+
+test('resolveRenderTarget and buildRenderBody handle leading zeros and filter to declared variables', () => {
+  const v2: PromptRevision = {
+    version: 2,
+    system_template: 'v2 {{ audience }}',
+    user_template: 'u2 {{ topic }}',
+    variables: [
+      { name: 'audience', required: false, default: 'ops' },
+      { name: 'topic', required: true },
+    ],
+    created_at: '2026-11-28T01:00:00Z',
+  };
+  const v1: PromptRevision = {
+    version: 1,
+    system_template: 'v1 {{ tone }}',
+    user_template: '',
+    variables: [{ name: 'tone', required: true, default: 'formal' }],
+    created_at: '2026-11-28T00:00:00Z',
+  };
+
+  const t01 = resolveRenderTarget([v2, v1], ' 01 ');
+  assert.equal(t01.invalid, false);
+  assert.equal(t01.version, 1);
+  assert.equal(t01.revision?.version, 1);
+
+  const body = buildRenderBody(t01, { tone: 'casual', topic: 'stale-v2-val', audience: '' });
+  assert.deepEqual(body, { version: 1, variables: { tone: 'casual' } });
+
+  const blankTone = buildRenderBody(t01, { tone: '', topic: 'ignored' });
+  assert.deepEqual(blankTone, { version: 1, variables: {} });
+
+  // Blank version pins the concrete displayed revision version instead of null.
+  const latest = resolveRenderTarget([v2, v1], '');
+  assert.equal(latest.invalid, false);
+  assert.equal(latest.version, 2);
+  assert.equal(latest.revision?.version, 2);
+
+  // Valid variable name __proto__ is serialized as an own property.
+  const protoRev: PromptRevision = {
+    version: 3,
+    system_template: 'Use {{ __proto__ }}',
+    user_template: '',
+    variables: [{ name: '__proto__', required: true }],
+    created_at: '2026-11-28T02:00:00Z',
+  };
+  const protoTarget = resolveRenderTarget([protoRev], '');
+  const protoValues = Object.fromEntries([['__proto__', 'chosen']]);
+  const protoBody = buildRenderBody(protoTarget, protoValues);
+  assert.equal(JSON.stringify(protoBody), '{"version":3,"variables":{"__proto__":"chosen"}}');
+
+  assert.equal(resolveRenderTarget([v2, v1], '0').invalid, true);
+  assert.equal(resolveRenderTarget([v2, v1], 'abc').invalid, true);
 });

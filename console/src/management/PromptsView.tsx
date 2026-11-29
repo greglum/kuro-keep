@@ -6,39 +6,75 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
 import { useAction, useLoad, type ActionState } from '../lib/hooks.ts';
 import { asApiError } from '../lib/loadState.ts';
-import type { App, PromptDetail, PromptRenderResult, PromptSummary } from '../lib/types.ts';
+import type {
+  App,
+  PromptDetail,
+  PromptRenderResult,
+  PromptRevision,
+  PromptSummary,
+  PromptVariable,
+} from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
-import { InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
+import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show } from '../components/State.tsx';
-import { buildPromptBody, buildRevisionBody, extractAllPlaceholders } from './promptBody.ts';
+import {
+  buildRenderBody,
+  buildRevisionBody,
+  extractAllPlaceholders,
+  resolveRenderTarget,
+  type RenderTarget,
+} from './promptBody.ts';
+import { CreatePromptForm } from './CreatePromptForm.tsx';
+import { PromptRevisionHistory } from './PromptRevisionHistory.tsx';
 
-function detectAllVars(system: string, user: string): string[] {
-  const res = extractAllPlaceholders(system, user);
+interface RestoreNotice {
+  version: number;
+  nextVersion: number;
+  count: number;
+  seq: number;
+}
+
+function formatRestoreNotice(n: RestoreNotice): string {
+  if (n.count <= 1) {
+    return `Loaded v${n.version} into the editor. Review and publish to create v${n.nextVersion}.`;
+  }
+  return `Reloaded v${n.version} into the editor (${n.count}). Review and publish to create v${n.nextVersion}.`;
+}
+
+function placeholdersOf(rev: PromptRevision): string[] {
+  const res = extractAllPlaceholders(rev.system_template, rev.user_template);
   return res.ok ? res.names : [];
 }
 
 export function PromptsView({ nav }: { nav: JSX.Element }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedIdRef = useRef<string | null>(null);
+  const draftGenRef = useRef(0);
+  const hydrateDraftForRef = useRef<{ promptId: string; gen: number } | null>(null);
+  const publishSeqRef = useRef(0);
+  const [reviseState, setReviseState] = useState<ActionState<PromptDetail>>({ status: 'idle' });
+
   const renderSeqRef = useRef(0);
   const renderAbortRef = useRef<AbortController | null>(null);
   const [renderState, setRenderState] = useState<ActionState<PromptRenderResult>>({ status: 'idle' });
   useEffect(() => () => renderAbortRef.current?.abort(), []);
-  const [id, setId] = useState('');
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [appId, setAppId] = useState('');
-  const [tags, setTags] = useState('');
-  const [sysTpl, setSysTpl] = useState('');
-  const [usrTpl, setUsrTpl] = useState('');
-  const [defaultModel, setDefaultModel] = useState('');
-  const [defaultMaxTokens, setDefaultMaxTokens] = useState('');
 
   const [revSys, setRevSys] = useState('');
   const [revUsr, setRevUsr] = useState('');
   const [revModel, setRevModel] = useState('');
   const [revMaxTokens, setRevMaxTokens] = useState('');
+  const [revBaseVars, setRevBaseVars] = useState<PromptVariable[]>([]);
+  const [revBasePlaceholders, setRevBasePlaceholders] = useState<string[]>([]);
+  const [restoreNotice, setRestoreNotice] = useState<RestoreNotice | null>(null);
+  const revSysRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const restoreSeq = restoreNotice?.seq ?? 0;
+  useEffect(() => {
+    if (restoreSeq > 0) {
+      revSysRef.current?.focus();
+    }
+  }, [restoreSeq]);
 
   const [renderVars, setRenderVars] = useState<Record<string, string>>({});
   const [renderVer, setRenderVer] = useState('');
@@ -55,13 +91,17 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
     (signal) =>
       selectedId
         ? request<PromptDetail>(`/admin/prompts/${encodeURIComponent(selectedId)}`, { signal }).then((r) => {
-            if (selectedIdRef.current === selectedId) {
+            const h = hydrateDraftForRef.current;
+            if (h && h.promptId === selectedId && selectedIdRef.current === selectedId && draftGenRef.current === h.gen) {
+              hydrateDraftForRef.current = null;
               const latest = r.data.revisions[0];
               if (latest) {
                 setRevSys(latest.system_template);
                 setRevUsr(latest.user_template);
                 setRevModel(latest.default_model ?? '');
                 setRevMaxTokens(latest.default_max_tokens != null ? String(latest.default_max_tokens) : '');
+                setRevBaseVars(latest.variables);
+                setRevBasePlaceholders(placeholdersOf(latest));
               }
             }
             return r;
@@ -69,27 +109,22 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
         : Promise.resolve({ data: null, requestId: '' }),
   );
 
-  const builtCreate = buildPromptBody({
-    id,
-    display_name: name,
-    description,
-    app_id: appId,
-    tags,
-    system_template: sysTpl,
-    user_template: usrTpl,
-    default_model: defaultModel,
-    default_max_tokens: defaultMaxTokens,
-  });
-
   const builtRev = buildRevisionBody({
     system_template: revSys,
     user_template: revUsr,
     default_model: revModel,
     default_max_tokens: revMaxTokens,
+    base_variables: revBaseVars,
+    base_placeholders: revBasePlaceholders,
   });
 
-  const runRender = async (pid: string) => {
-    if (renderAbortRef.current) return;
+  const markDraftEdited = () => {
+    draftGenRef.current += 1;
+    hydrateDraftForRef.current = null;
+  };
+
+  const runRender = async (pid: string, target: RenderTarget) => {
+    if (renderAbortRef.current || target.invalid) return;
     const ctrl = new AbortController();
     renderAbortRef.current = ctrl;
     const seq = ++renderSeqRef.current;
@@ -98,10 +133,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
       const r = await request<PromptRenderResult>(`/admin/prompts/${encodeURIComponent(pid)}/render`, {
         method: 'POST',
         signal: ctrl.signal,
-        body: {
-          version: renderVer.trim() ? Number(renderVer.trim()) : null,
-          variables: renderVars,
-        },
+        body: buildRenderBody(target, renderVars),
       });
       if (ctrl.signal.aborted || selectedIdRef.current !== pid || renderSeqRef.current !== seq) return;
       setRendered(r.data);
@@ -119,35 +151,61 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
     renderAbortRef.current = null;
     selectedIdRef.current = nextId;
     renderSeqRef.current += 1;
+    draftGenRef.current += 1;
+    publishSeqRef.current += 1;
+    hydrateDraftForRef.current = nextId ? { promptId: nextId, gen: draftGenRef.current } : null;
     setSelectedId(nextId);
+    setRevBaseVars([]);
+    setRevBasePlaceholders([]);
     setRendered(null);
     setRenderVer('');
     setRenderVars({});
     setRenderState({ status: 'idle' });
+    setReviseState({ status: 'idle' });
+    setRestoreNotice(null);
   };
 
-  const [createState, createPrompt, resetCreate] = useAction(
-    (body: Record<string, unknown>) =>
-      request<PromptDetail>('/admin/prompts', { method: 'POST', body }).then((r) => {
-        setId('');
-        setName('');
-        setDescription('');
-        setTags('');
-        setSysTpl('');
-        setUsrTpl('');
-        selectPrompt(r.data.id);
-        return r;
-      }),
-    reloadList,
-  );
-  const [reviseState, publishRev] = useAction(
-    ({ pid, body }: { pid: string; body: Record<string, unknown> }) =>
-      request<PromptDetail>(`/admin/prompts/${encodeURIComponent(pid)}`, { method: 'PUT', body }),
-    (saved) => {
+  const publishRev = async (pid: string, body: Record<string, unknown>) => {
+    if (reviseState.status === 'pending') return;
+    const submitGen = draftGenRef.current;
+    const seq = ++publishSeqRef.current;
+    setReviseState({ status: 'pending' });
+    try {
+      const r = await request<PromptDetail>(`/admin/prompts/${encodeURIComponent(pid)}`, { method: 'PUT', body });
       reloadList();
-      if (saved.id === selectedIdRef.current) reloadDetail();
-    },
-  );
+      if (selectedIdRef.current !== pid) return;
+      if (publishSeqRef.current === seq) {
+        if (draftGenRef.current === submitGen) {
+          hydrateDraftForRef.current = { promptId: pid, gen: submitGen };
+          setRestoreNotice(null);
+        }
+        setReviseState({ status: 'ok', data: r.data, requestId: r.requestId });
+      }
+      reloadDetail();
+    } catch (err) {
+      if (selectedIdRef.current !== pid || publishSeqRef.current !== seq) return;
+      setReviseState({ status: 'error', error: asApiError(err) });
+    }
+  };
+
+  const loadRevisionIntoEditor = (rev: PromptRevision, nextVersion: number) => {
+    draftGenRef.current += 1;
+    publishSeqRef.current += 1;
+    hydrateDraftForRef.current = null;
+    setRevSys(rev.system_template);
+    setRevUsr(rev.user_template);
+    setRevModel(rev.default_model ?? '');
+    setRevMaxTokens(rev.default_max_tokens != null ? String(rev.default_max_tokens) : '');
+    setRevBaseVars(rev.variables);
+    setRevBasePlaceholders(placeholdersOf(rev));
+    setReviseState({ status: 'idle' });
+    setRestoreNotice((prev) => ({
+      version: rev.version,
+      nextVersion,
+      count: prev && prev.version === rev.version ? prev.count + 1 : 1,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  };
   const [toggleState, togglePrompt] = useAction(
     ({ pid, enabled }: { pid: string; enabled: boolean }) =>
       request(`/admin/prompts/${encodeURIComponent(pid)}`, { method: 'PATCH', body: { enabled } }),
@@ -161,8 +219,6 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
       }),
     reloadList,
   );
-
-  const detectedCreateVars = detectAllVars(sysTpl, usrTpl);
 
   return (
     <Page
@@ -263,38 +319,66 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
               if (!detail || detail.id !== selectedId) {
                 return <p class="state">Loading prompt revisions...</p>;
               }
-              const activeVars = detail.revisions[0]?.variables ?? [];
+              const renderTarget = resolveRenderTarget(detail.revisions, renderVer);
+              const activeVars = renderTarget.revision?.variables ?? [];
               return (
                 <>
                   <form
                     class="form"
                     onSubmit={(e) => {
                       e.preventDefault();
-                      if (builtRev.ok) void publishRev({ pid: selectedId, body: builtRev.body });
+                      if (builtRev.ok) void publishRev(selectedId, builtRev.body);
                     }}
                   >
                     <p class="small">
                       Current version: <strong>v{detail.current_version}</strong>. Publishing creates immutable{' '}
                       <strong>v{detail.current_version + 1}</strong>.
                     </p>
+                    <p class={restoreNotice ? 'small' : 'visually-hidden'} role="status" aria-live="polite" aria-atomic="true">
+                      {restoreNotice ? formatRestoreNotice(restoreNotice) : ''}
+                    </p>
                     <label class="field">
                       <span>System template</span>
-                      <textarea rows={3} value={revSys} onInput={(e) => setRevSys(e.currentTarget.value)} />
+                      <textarea
+                        ref={revSysRef}
+                        rows={3}
+                        value={revSys}
+                        onInput={(e) => {
+                          markDraftEdited();
+                          setRevSys(e.currentTarget.value);
+                        }}
+                      />
                     </label>
                     <label class="field">
                       <span>User template</span>
-                      <textarea rows={3} value={revUsr} onInput={(e) => setRevUsr(e.currentTarget.value)} />
+                      <textarea
+                        rows={3}
+                        value={revUsr}
+                        onInput={(e) => {
+                          markDraftEdited();
+                          setRevUsr(e.currentTarget.value);
+                        }}
+                      />
                     </label>
                     <div class="form-grid">
                       <label class="field">
                         <span>Default model</span>
-                        <input value={revModel} onInput={(e) => setRevModel(e.currentTarget.value)} />
+                        <input
+                          value={revModel}
+                          onInput={(e) => {
+                            markDraftEdited();
+                            setRevModel(e.currentTarget.value);
+                          }}
+                        />
                       </label>
                       <label class="field">
                         <span>Default max tokens</span>
                         <input
                           value={revMaxTokens}
-                          onInput={(e) => setRevMaxTokens(e.currentTarget.value)}
+                          onInput={(e) => {
+                            markDraftEdited();
+                            setRevMaxTokens(e.currentTarget.value);
+                          }}
                           inputMode="numeric"
                         />
                       </label>
@@ -312,7 +396,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                     class="form card-form"
                     onSubmit={(e) => {
                       e.preventDefault();
-                      void runRender(selectedId);
+                      void runRender(selectedId, renderTarget);
                     }}
                   >
                     <h3>Render preview</h3>
@@ -328,18 +412,29 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                       {activeVars.map((v) => (
                         <label key={v.name} class="field">
                           <span>
-                            {v.name} {v.required ? '(required)' : `(default: ${v.default ?? ''})`}
+                            {v.name}{' '}
+                            {v.default !== undefined && v.default !== null
+                              ? `(default: ${v.default})`
+                              : v.required
+                                ? '(required)'
+                                : '(optional)'}
                           </span>
                           <input
-                            value={renderVars[v.name] ?? ''}
-                            onInput={(e) => setRenderVars((prev) => ({ ...prev, [v.name]: e.currentTarget.value }))}
+                            value={Object.hasOwn(renderVars, v.name) ? (renderVars[v.name] ?? '') : ''}
+                            onInput={(e) => {
+                              const nextVal = e.currentTarget.value;
+                              setRenderVars((prev) =>
+                                Object.fromEntries([...Object.entries(prev), [v.name, nextVal]]),
+                              );
+                            }}
                           />
                         </label>
                       ))}
                     </div>
+                    {renderTarget.invalid && <p class="small">Version must be a positive integer.</p>}
                     <ActionStatus state={renderState} pending="Rendering" />
                     <div class="form-actions">
-                      <SubmitButton busy={renderState.status === 'pending'}>
+                      <SubmitButton busy={renderState.status === 'pending'} disabled={renderTarget.invalid}>
                         Render prompt
                       </SubmitButton>
                     </div>
@@ -370,16 +465,12 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                     </div>
                   )}
 
-                  {detail.revisions.length > 0 && (
-                    <p class="small">
-                      History:{' '}
-                      {detail.revisions.map((r) => (
-                        <span key={r.version}>
-                          <code>v{r.version}</code> (<Time value={r.created_at} />){' '}
-                        </span>
-                      ))}
-                    </p>
-                  )}
+                  <PromptRevisionHistory
+                    promptId={detail.id}
+                    currentVersion={detail.current_version}
+                    revisions={detail.revisions}
+                    onLoadRevision={(rev) => loadRevisionIntoEditor(rev, detail.current_version + 1)}
+                  />
                 </>
               );
             }}
@@ -387,89 +478,13 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
         </Section>
       )}
 
-      <details class="disclosure">
-        <summary>Create prompt</summary>
-        <form
-          class="form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (builtCreate.ok) void createPrompt(builtCreate.body);
-          }}
-          onChange={() => {
-            if (createState.status !== 'pending') resetCreate();
-          }}
-        >
-          <div class="form-grid">
-            <label class="field">
-              <span>Prompt ID</span>
-              <input value={id} onInput={(e) => setId(e.currentTarget.value)} placeholder="support-triage" required />
-            </label>
-            <label class="field">
-              <span>Display name</span>
-              <input value={name} onInput={(e) => setName(e.currentTarget.value)} placeholder="Support Triage" required />
-            </label>
-            <label class="field">
-              <span>App scope</span>
-              <select value={appId} onChange={(e) => setAppId(e.currentTarget.value)}>
-                <option value="">All apps (global)</option>
-                {apps.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.display_name} ({a.id})
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label class="field">
-              <span>Tags (comma-separated)</span>
-              <input value={tags} onInput={(e) => setTags(e.currentTarget.value)} placeholder="support, prod" />
-            </label>
-            <label class="field">
-              <span>Default model (optional)</span>
-              <input value={defaultModel} onInput={(e) => setDefaultModel(e.currentTarget.value)} />
-            </label>
-            <label class="field">
-              <span>Default max tokens (optional)</span>
-              <input
-                value={defaultMaxTokens}
-                onInput={(e) => setDefaultMaxTokens(e.currentTarget.value)}
-                inputMode="numeric"
-              />
-            </label>
-          </div>
-          <label class="field">
-            <span>Description</span>
-            <input value={description} onInput={(e) => setDescription(e.currentTarget.value)} />
-          </label>
-          <label class="field">
-            <span>System template</span>
-            <textarea
-              rows={3}
-              value={sysTpl}
-              onInput={(e) => setSysTpl(e.currentTarget.value)}
-              placeholder="You are a concise assistant for {{ product }}."
-            />
-          </label>
-          <label class="field">
-            <span>User template</span>
-            <textarea
-              rows={3}
-              value={usrTpl}
-              onInput={(e) => setUsrTpl(e.currentTarget.value)}
-              placeholder="Answer question: {{ question }}"
-            />
-          </label>
-          {detectedCreateVars.length > 0 && (
-            <p class="small">Detected variables: {detectedCreateVars.join(', ')}</p>
-          )}
-          {!builtCreate.ok && (id.trim() !== '' || name.trim() !== '') && <p class="small">{builtCreate.error}</p>}
-          <ActionStatus state={createState} pending="Creating prompt" />
-          <div class="form-actions">
-            <SubmitButton busy={createState.status === 'pending'} disabled={!builtCreate.ok}>
-              Create prompt
-            </SubmitButton>
-          </div>
-        </form>
-      </details>
+      <CreatePromptForm
+        apps={apps}
+        onCreated={(createdId) => {
+          reloadList();
+          selectPrompt(createdId);
+        }}
+      />
     </Page>
   );
 }
