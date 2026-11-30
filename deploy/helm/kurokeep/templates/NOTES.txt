@@ -1,7 +1,7 @@
 Kurokeep has been deployed.
 
 Before traffic arrives:
-1. Ensure secrets `{{ .Values.existingSecret }}` (`control_db_url`, `sql_reader_url`, `oidc_client_secret`)
+1. Ensure secrets `{{ .Values.existingSecret }}` (`control_db_url`, `oidc_client_secret`)
    {{- if .Values.postgres.enabled }} and `{{ .Values.postgres.existingSecret }}` (`postgres_password`, `control_db_url`, `sql_reader_url` pointing at host `{{ .Values.postgres.serviceName | default "postgres" }}:5432`){{ end }} exist.
 2. Replace `config.oidc.clientId` (`REPLACE-with-client-id`), `config.oidc.issuer`, and `config.origins` with your real hostnames.
 3. For production upgrades, pin `image.digest` to a verified SHA-256 image digest.
