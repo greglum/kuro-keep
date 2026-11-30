@@ -44,6 +44,7 @@ EOF
 cat > "$STUBS/cosign" <<'EOF'
 #!/usr/bin/env bash
 echo "cosign $*" >> "$PROBE_CALLS"
+printf 'cosign-arg:%s\n' "$@" >> "$PROBE_CALLS"
 [[ -z ${PROBE_FAIL_COSIGN:-} ]] || exit 1
 EOF
 
@@ -67,7 +68,13 @@ run_case() {
   CALLS=$WORK/calls-$id
   : > "$CALLS"
   set +e
-  OUT=$(env PATH="$STUBS:$PATH" MW_ROOT="$ROOT" MW_APPLY_RELEASE="$WORK/stub-apply.sh" \
+  OUT=$(env \
+    -u KUROKEEP_VERIFY_COSIGN -u KUROGATE_VERIFY_COSIGN \
+    -u KUROKEEP_COSIGN_KEY -u KUROGATE_COSIGN_KEY \
+    -u KUROKEEP_COSIGN_IDENTITY_REGEXP -u KUROGATE_COSIGN_IDENTITY_REGEXP -u COSIGN_IDENTITY_REGEXP \
+    -u KUROKEEP_COSIGN_OIDC_ISSUER -u KUROGATE_COSIGN_OIDC_ISSUER -u COSIGN_OIDC_ISSUER \
+    -u KUROKEEP_DRY_RUN -u KUROGATE_DRY_RUN \
+    PATH="$STUBS:$PATH" MW_ROOT="$ROOT" MW_APPLY_RELEASE="$WORK/stub-apply.sh" \
     PROBE_CALLS="$CALLS" PROBE_REPO="$REPO" PROBE_RESOLVED_DIGEST="$NEW_DIGEST" \
     "$@" bash "$SCRIPT" 2>&1)
   RC=$?
@@ -136,8 +143,47 @@ check "no docker calls" test ! -s "$CALLS"
 check "mentions .env.failed" grep -q ".env.failed" <<<"$OUT"
 finish "case 5: .env.failed guard"
 
+echo "case 6: site.env VERIFY_COSIGN=1 + COSIGN_KEY invokes cosign and fails closed"
+case_ok=1; setup_root 6
+printf 'VERIFY_COSIGN=1\nCOSIGN_KEY="/tmp/site.pub"\n' >> "$ROOT/site.env"
+run_case 6 PROBE_FAIL_COSIGN=1
+check "exits non-zero" test "$RC" -ne 0
+check "ran cosign verify with unquoted site.env key" grep -qxF "cosign-arg:/tmp/site.pub" "$CALLS"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 6: site.env cosign fail-closed"
+
+echo "case 7: quoted OIDC settings and CR in site.env pass unquoted args to cosign"
+case_ok=1; setup_root 7
+printf 'KUROKEEP_VERIFY_COSIGN=1\r\nCOSIGN_IDENTITY_REGEXP='\''^https://example\\.test/.+'\''\r\nCOSIGN_OIDC_ISSUER="https://issuer.example.test"\n' >> "$ROOT/site.env"
+run_case 7
+check "exits 0" test "$RC" -eq 0
+check "passes unquoted regexp without literal quotes" grep -qxF 'cosign-arg:^https://example\.test/.+' "$CALLS"
+check "passes unquoted issuer without literal quotes" grep -qxF 'cosign-arg:https://issuer.example.test' "$CALLS"
+check "promotes after cosign succeeds" grep -qx "apply-release promote $REPO@$NEW_DIGEST $VERIFY_HOST" "$CALLS"
+finish "case 7: site.env quoted OIDC args"
+
+echo "case 8: process env KUROKEEP_VERIFY_COSIGN=0 overrides site.env"
+case_ok=1; setup_root 8
+printf 'VERIFY_COSIGN=1\n' >> "$ROOT/site.env"
+run_case 8 KUROKEEP_VERIFY_COSIGN=0
+check "exits 0" test "$RC" -eq 0
+check "skips cosign verify" test "$(grep -c '^cosign ' "$CALLS" || true)" -eq 0
+check "calls apply-release promote" grep -qx "apply-release promote $REPO@$NEW_DIGEST $VERIFY_HOST" "$CALLS"
+finish "case 8: env overrides site.env verify_cosign"
+
+echo "case 9: process env OIDC pattern overrides site.env and site.env DRY_RUN=1 skips promote"
+case_ok=1; setup_root 9
+printf 'VERIFY_COSIGN=1\nCOSIGN_IDENTITY_REGEXP='\''^https://site\.test/.+'\''\nCOSIGN_OIDC_ISSUER="https://issuer.site.test"\nDRY_RUN=1\n' >> "$ROOT/site.env"
+run_case 9 COSIGN_IDENTITY_REGEXP='^https://env\.test/.+'
+check "exits 0" test "$RC" -eq 0
+check "uses env identity regexp" grep -qxF 'cosign-arg:^https://env\.test/.+' "$CALLS"
+check "does not use site.env identity regexp" bash -c '! grep -qxF '\''cosign-arg:^https://site\.test/.+'\'' "$1"' _ "$CALLS"
+check "uses site.env issuer fallback" grep -qxF 'cosign-arg:https://issuer.site.test' "$CALLS"
+check "dry-run skips apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 9: env OIDC override and site.env dry-run"
+
 if [[ $failures -eq 0 ]]; then
-  echo "pull-update probe: all 5 cases PASS"
+  echo "pull-update probe: all 9 cases PASS"
 else
   echo "pull-update probe: $failures case(s) FAIL"
   exit 1
