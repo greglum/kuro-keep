@@ -68,7 +68,8 @@ Focus: First-class support for 2025-2026 agentic wire protocols so modern SDKs a
 - [x] **Native Anthropic Messages API (`POST /v1/messages`)** (completed on `wave-21/pre-public-rust-and-console-hardening`):
   - Accepts `x-api-key` or `Authorization: Bearer` (failing closed on conflicting auth headers) and returns Anthropic `{"type":"error","error":{"type","message"}}` envelopes so Anthropic SDKs and Claude Code (with `[limits]` tuned for coding-agent payloads) work with `kkp_...` keys.
   - Bidirectional translation across OpenAI-compatible, Anthropic, Gemini, and Bedrock adapters preserving `tools`/`tool_choice` and `tool_use`/`tool_result` mapping, capability-gated `thinking` config forwarding, cache/reasoning usage breakdowns, guardrails, routing failover, and JSON or typed Anthropic SSE blocks (streamed thinking blocks and non-text image/PDF blocks deferred to Phase 3 Multimodal).
-- [ ] **Upstream MCP Server Federation and Proxy (`MCP 2025-11-25`)** (next in Phase 2):
+- [ ] **Upstream MCP Server Federation and Proxy (`MCP 2025-11-25`)** (in progress):
+  - [x] Slice 1: operator-only, audited registration of upstream endpoints (`/api/v1/admin/mcp-upstreams`) with SSRF checks and scoped secret references. Registrations are inert and cannot be enabled; discovery, grants, and the proxy below are pending.
   - Register external Streamable HTTP (and managed stdio) MCP servers as governed Kurokeep resources with SSRF egress checks, OAuth 2.1 Protected Resource Metadata discovery (`RFC 9728` / `RFC 8707`), per-tool RBAC grants, strict JSON schema validation, and argument/output guardrails.
   - Support MCP `2025-11-25` asynchronous Tasks for long-running queries/ingest jobs and structured Elicitation hooks.
 
