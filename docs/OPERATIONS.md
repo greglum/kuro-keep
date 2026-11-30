@@ -76,6 +76,30 @@ authority** (Let's Encrypt by default); without them no certificate is issued.
 4. Promote the first image with `--config` and `--site-env`. PostgreSQL runs
    `deploy/postgres/initdb/10-roles.sh` once, on the empty data directory.
 
+### Optional preview HTTPS
+
+Keep the base preview host in the middleware's `kind = "preview"` origin, and remove it from
+`MIDDLEWARE_HOSTS` in `site.env`. For a base host of `preview.example.test`, point the wildcard DNS
+record `*.preview.example.test` at the proxy. Obtain a trusted wildcard certificate for that name
+using DNS-01. Keep its full certificate chain and private key as `fullchain.pem` and `privkey.pem`
+in `/srv/middleware/caddy/preview`, with the key readable only by root. Compose mounts this
+directory read-only into Caddy. In the same directory, create `site.caddy` and replace the example host:
+
+```caddyfile
+*.preview.example.test {
+    tls /etc/caddy/preview/fullchain.pem /etc/caddy/preview/privkey.pem
+    import access_log
+    request_body {
+        max_size {$APP_MAX_BODY}
+    }
+    import to_middleware
+}
+```
+
+The certificate is operator-managed. After renewing it, replace the PEM files and restart Caddy
+to load them. Confirm a newly minted preview opens over HTTPS. Without a `.caddy` file in this
+directory, Caddy serves the configured app and console hosts as usual.
+
 ## What a promotion guarantees
 
 `apply-release.sh` holds `state/promote.lock` for the whole run (a second promotion or a backup

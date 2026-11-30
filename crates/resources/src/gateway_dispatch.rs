@@ -348,6 +348,7 @@ pub(crate) async fn execute(
             RequestCtx {
                 id: Uuid::now_v7(),
                 origin: ctx.origin.clone(),
+                preview_label: ctx.preview_label.clone(),
                 client_ip: ctx.client_ip,
                 trace: ctx.trace.clone(),
             }

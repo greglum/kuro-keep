@@ -126,18 +126,21 @@ pub fn release_tag(response: &mut Response, app: &str, release: &str) {
 /// The preview origin's fixed policy: nothing can connect out, submit forms, open popups or
 /// navigate the top window, and only the management origin may frame it.
 ///
-/// Framed (the console's `sandbox="allow-scripts"` iframe) the document keeps an opaque origin.
-/// A top-level visit (`top_level`, from `Sec-Fetch-Dest: document`) adds `allow-same-origin`:
-/// a top-level opaque document sends no cookie on its own subresource requests, so its stable
-/// paths (`/images/...`) could never load. The preview cookie stays `HttpOnly`, `connect-src
-/// 'none'` still blocks every script request, and service-worker scripts are refused
+/// Both framed and top-level previews carry `sandbox allow-scripts allow-same-origin` on the
+/// separate preview origin so subresources arrive as `Sec-Fetch-Site: same-origin` alongside the
+/// partitioned `HttpOnly` preview cookie. Cross-origin framing is restricted by `frame-ancestors`,
+/// `connect-src 'none'` blocks script requests, and service-worker scripts are refused
 /// ([`crate::preview`]), so the origin gains no API and no persistent control.
-pub fn preview_policy(response: &mut Response, management_url: &str, top_level: bool) {
-    let sandbox = if top_level {
-        "sandbox allow-scripts allow-same-origin"
-    } else {
-        "sandbox allow-scripts"
-    };
+///
+/// `cross-origin-resource-policy` is `"cross-origin"` only when `!top_level &&
+/// cross_origin_resource`; all other preview responses get `"same-origin"`.
+pub fn preview_policy_with_corp(
+    response: &mut Response,
+    management_url: &str,
+    top_level: bool,
+    cross_origin_resource: bool,
+) {
+    let sandbox = "sandbox allow-scripts allow-same-origin";
     let csp = format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
          img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'none'; \
@@ -149,13 +152,51 @@ pub fn preview_policy(response: &mut Response, management_url: &str, top_level: 
     set(response, "cache-control", "no-store");
     set(response, "x-robots-tag", "noindex");
     set(response, "x-content-type-options", "nosniff");
-    // The sandboxed document has an opaque origin, which `same-site` would block.
-    set(response, "cross-origin-resource-policy", "cross-origin");
+    let corp = if !top_level && cross_origin_resource {
+        "cross-origin"
+    } else {
+        "same-origin"
+    };
+    set(response, "cross-origin-resource-policy", corp);
+}
+
+/// Wildcard `frame-src` host expression derived from a bare preview `public_url`.
+fn preview_frame_src(public_url: &str) -> String {
+    let trimmed = public_url.trim_end_matches('/');
+    match trimmed.split_once("://") {
+        Some((scheme, authority))
+            if !scheme.is_empty() && !authority.is_empty() && !authority.contains('/') =>
+        {
+            format!("{scheme}://*.{authority}")
+        }
+        _ => trimmed.to_owned(),
+    }
+}
+
+/// Content-Security-Policy for the management origin: frames only the preview wildcard origin,
+/// connects only to self, and cannot be framed.
+pub fn management_csp(config: &kernel::Config) -> String {
+    let frame_src = config
+        .origins
+        .iter()
+        .find(|o| o.kind == kernel::config::OriginKind::Preview)
+        .map_or_else(|| "'none'".to_owned(), |o| preview_frame_src(&o.public_url));
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+         font-src 'self' data:; connect-src 'self'; frame-src {frame_src}; frame-ancestors 'none'; \
+         base-uri 'none'; form-action 'self'; object-src 'none'"
+    )
+}
+
+/// Apply [`preview_policy_with_corp`] with cross-origin CORP enabled only when not top-level.
+pub fn preview_policy(response: &mut Response, management_url: &str, top_level: bool) {
+    preview_policy_with_corp(response, management_url, top_level, !top_level);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{http::StatusCode, response::IntoResponse};
     use serde_json::json;
 
     #[test]
@@ -177,5 +218,37 @@ mod tests {
         assert_eq!(h["cache-control"], "no-cache");
         assert_eq!(h["x-frame-options"], "DENY");
         assert!(check_policy(policy.as_object().expect("object")).is_err());
+    }
+
+    #[test]
+    fn preview_policy_with_corp_enforces_sandbox_and_corp_matrix() {
+        for (top_level, cross_origin, want_corp) in [
+            (false, true, "cross-origin"),
+            (false, false, "same-origin"),
+            (true, true, "same-origin"),
+            (true, false, "same-origin"),
+        ] {
+            let mut resp = StatusCode::OK.into_response();
+            preview_policy_with_corp(&mut resp, "https://console.example.com", top_level, cross_origin);
+            let h = resp.headers();
+            assert_eq!(h["cross-origin-resource-policy"], want_corp);
+            assert_eq!(h["referrer-policy"], "no-referrer");
+            assert_eq!(h["cache-control"], "no-store");
+            assert_eq!(h["x-robots-tag"], "noindex");
+            assert_eq!(h["x-content-type-options"], "nosniff");
+            let csp = h["content-security-policy"].to_str().expect("csp");
+            assert!(
+                csp.ends_with("; sandbox allow-scripts allow-same-origin"),
+                "{csp}"
+            );
+        }
+
+        let mut framed = StatusCode::OK.into_response();
+        preview_policy(&mut framed, "https://console.example.com", false);
+        assert_eq!(framed.headers()["cross-origin-resource-policy"], "cross-origin");
+
+        let mut top = StatusCode::OK.into_response();
+        preview_policy(&mut top, "https://console.example.com", true);
+        assert_eq!(top.headers()["cross-origin-resource-policy"], "same-origin");
     }
 }

@@ -153,6 +153,37 @@ impl Config {
         if self.dev_fixture_providers && !self.origins.iter().all(|o| is_local_host(&o.host)) {
             return invalid("dev_fixture_providers is only allowed when every origin is local".into());
         }
+        let preview_count = self
+            .origins
+            .iter()
+            .filter(|o| o.kind == OriginKind::Preview)
+            .count();
+        if preview_count > 1 {
+            return invalid("at most one preview origin is allowed".into());
+        }
+        if let Some(preview) = self.origins.iter().find(|o| o.kind == OriginKind::Preview) {
+            if preview.host.parse::<std::net::IpAddr>().is_ok() {
+                return invalid(format!(
+                    "preview origin {} must be a hostname, not an IP address",
+                    preview.host
+                ));
+            }
+            if preview.host.len() + 36 > 253 {
+                return invalid(format!(
+                    "preview origin {} leaves too little room for preview subdomains",
+                    preview.host
+                ));
+            }
+            let suffix = format!(".{}", preview.host);
+            for o in &self.origins {
+                if o.kind != OriginKind::Preview && o.host.ends_with(&suffix) {
+                    return invalid(format!(
+                        "origin {} overlaps preview subdomain namespace *.{}",
+                        o.host, preview.host
+                    ));
+                }
+            }
+        }
         if !self.console_base_path.starts_with('/') || !self.console_base_path.ends_with('/') {
             return invalid("console_base_path must start and end with '/'".into());
         }

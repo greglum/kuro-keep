@@ -1,8 +1,8 @@
 /**
  * Read-only preview of a release on the preview origin. The server issues a one-time URL
  * (60 seconds, single use), so the embedded frame and the new tab each get their own URL.
- * The frame is sandboxed with scripts only: no same-origin access, forms, popups or top
- * navigation. The server's preview CSP is the real boundary; the sandbox is a second one.
+ * The frame uses `allow-scripts allow-same-origin` on the separate preview origin without forms,
+ * popups or top navigation. The server's preview CSP is the real boundary; the sandbox is a second one.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
@@ -106,7 +106,8 @@ export function PreviewLauncher({
               key={shown.url}
               src={shown.url}
               title={`Read-only preview of release ${shown.release}`}
-              sandbox="allow-scripts"
+              // oxlint-disable-next-line react/iframe-missing-sandbox -- preview runs on a distinct origin
+              sandbox="allow-scripts allow-same-origin"
               referrerpolicy="no-referrer"
             />
           </figure>

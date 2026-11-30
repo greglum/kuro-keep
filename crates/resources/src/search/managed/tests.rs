@@ -131,6 +131,7 @@ async fn invalid_managed_filters_fail_with_422_before_db_transaction() {
     let ctx = RequestCtx {
         id,
         origin: Arc::new(origin),
+        preview_label: None,
         client_ip: None,
         trace: kernel::trace_context::TraceContext::synthetic(),
     };

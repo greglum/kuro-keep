@@ -76,13 +76,13 @@ Serving on an app origin, in order:
 4. `stable_paths`: exact files or prefixes resolved against the active release.
 5. A path with a dot that matched nothing is `404`; an extensionless path gets `spa_fallback`.
 
-Management-origin responses (console files, `/api/v1`, `/auth`) carry a fixed policy set by the server: CSP `default-src 'self'` with `connect-src 'self'`, `frame-src` limited to the preview origin and `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, a restrictive `Permissions-Policy`, and HSTS when cookies are `Secure`. Documents carry `x-mw-release: <app>@<release>` and `x-mw-request-id`. Release-scoped files are
+Management-origin responses (console files, `/api/v1`, `/auth`) carry a fixed policy set by the server: CSP `default-src 'self'` with `connect-src 'self'`, `frame-src` limited to the configured preview subdomains and `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, a restrictive `Permissions-Policy`, and HSTS when cookies are `Secure`. Documents carry `x-mw-release: <app>@<release>` and `x-mw-request-id`. Release-scoped files are
 immutable and cacheable; documents are `no-cache`. Security headers (CSP, frame policy, HSTS, etc.)
 are app configuration set by the operator, not manifest content. Every app-origin response,
 `/_mw/*` and refusals included, gets a baseline where the operator's policy sets none:
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and CSP
 `frame-ancestors 'none'` (left out when the operator sets a CSP or `X-Frame-Options`). Nothing
-frames an app origin; the console frames only the preview origin. Apps with `asset_visibility =
+frames an app origin; the console frames only the configured preview subdomains. Apps with `asset_visibility =
 "protected"` require an app session with user-app access for every file, including `/_r/`; their
 `Cache-Control` is always `private` (a manifest `public` is replaced; `max-age` and `immutable`
 stay), so no shared cache keeps them. Their files also refuse (`403`) any request whose browser
@@ -93,7 +93,8 @@ scripts with the viewer's session. Links from other sites still open the app; a 
 cache by site, a sibling app could still get a cached copy without any request reaching that check,
 so every other protected file is also sent with `Cross-Origin-Resource-Policy: same-origin`, which
 browsers enforce on cached copies too. It replaces any `cross-origin-resource-policy` in the app's
-`header_policy` for those files. Public apps and previews are unchanged.
+`header_policy` for those files. See the [preview HTTP routes](HTTP-ROUTES-APP.md) for
+the preview policy.
 
 Public egress guard: every static byte served for a public app, signed in or not, and every
 cookieless release-pinned preview file of a public app, is counted per app per UTC calendar month
@@ -101,4 +102,5 @@ and persisted; past `public_egress_budget_bytes` that app answers `503 egress_bu
 so a flood cannot exceed the transfer budget. The budget applies to each app separately, so size
 it against the host quota divided by the number of public apps.
 A cookieless preview asset is served only when exactly one public app has an active
-preview for that release ID. A preview with a valid matching cookie uses its own app.
+preview for that release ID on the minted host. A valid matching preview cookie selects
+its own app.

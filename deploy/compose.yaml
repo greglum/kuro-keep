@@ -42,6 +42,7 @@ services:
       CONSOLE_MAX_BODY: ${CONSOLE_MAX_BODY:-1100MB}
     volumes:
       - ./current/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/preview:/etc/caddy/preview:ro
       - ./caddy/data:/data
       - ./caddy/config:/config
     tmpfs:

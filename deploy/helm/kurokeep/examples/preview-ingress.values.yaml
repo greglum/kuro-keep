@@ -1,0 +1,33 @@
+# Canonical preview ingress for the Kurokeep chart. `make helm-lint` renders this file and checks it.
+#
+# It matches the chart's default `config.origins`, where `preview.example.test` has kind `preview`.
+# Minted previews open on one-label subdomains of that host, so the route and the certificate must
+# both cover the wildcard. An exact `preview.example.test` entry does not.
+#
+# Replace the example hosts, Secret names and class. Helm replaces lists instead of merging them,
+# so keep every host you already serve in `hosts` and `tls`.
+ingress:
+  enabled: true
+  className: ""
+  hosts:
+    - host: console.example.test
+      paths:
+        - path: /
+          pathType: Prefix
+    - host: site.example.test
+      paths:
+        - path: /
+          pathType: Prefix
+    - host: "*.preview.example.test"
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - hosts:
+        - console.example.test
+        - site.example.test
+      secretName: kurokeep-tls
+    # A trusted wildcard certificate, usually issued with a DNS-01 challenge.
+    - hosts:
+        - "*.preview.example.test"
+      secretName: kurokeep-preview-wildcard-tls

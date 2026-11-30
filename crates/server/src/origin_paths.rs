@@ -110,6 +110,7 @@ mod tests {
                 public_url: "http://app.localhost".into(),
                 login: None,
             }),
+            preview_label: None,
             client_ip: Some("127.0.0.1".parse::<IpAddr>().expect("ip")),
             trace: TraceContext::from_headers(&HeaderMap::new(), 0.0, false),
         }

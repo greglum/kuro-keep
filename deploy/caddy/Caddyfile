@@ -4,7 +4,7 @@
 #
 # Environment (from the host's .env through compose.yaml):
 #   ACME_EMAIL         ACME account contact
-#   MIDDLEWARE_HOSTS   comma-separated hosts the middleware serves, e.g. "site.example.test, console.example.test"
+#   MIDDLEWARE_HOSTS   comma-separated app hosts, e.g. "site.example.test, workbench.example.test"
 #   CONSOLE_HOST       the management host (larger upload limit for release tarballs)
 #   REDIRECT_HOSTS     hosts that 301 to REDIRECT_TARGET, e.g. "www.site.example.test";
 #                      defaults to an unused plain-HTTP localhost name so no certificate is requested
@@ -13,15 +13,14 @@
 #
 # The certificate authority must be allowed by the domain's CAA records (see docs/OPERATIONS.md).
 
-# One field filter for every logger (defined before the global options, which import it): JSON lines without query strings, cookies, credentials,
-# CSRF tokens, referrer queries or client-supplied forwarding headers (they can carry full,
-# spoofed or third-party addresses). The connecting address is kept, truncated to IPv4 /24 or
-# IPv6 /48.
+# One field filter for every logger. Logs omit query strings, preview exchange tokens, cookies,
+# credentials, CSRF tokens and client-supplied forwarding headers. The connecting address is kept,
+# truncated to IPv4 /24 or IPv6 /48.
 (log_fields) {
 	format filter {
 		wrap json
 		fields {
-			request>uri regexp "\?.*$" ""
+			request>uri regexp "(/_preview/)[^?#]*|[?].*$" "${1}"
 			request>headers>Cookie delete
 			request>headers>Authorization delete
 			request>headers>X-Csrf-Token delete
@@ -30,7 +29,7 @@
 			request>headers>X-Forwarded-Host delete
 			request>headers>X-Real-Ip delete
 			request>headers>Forwarded delete
-			request>headers>Referer regexp "\?.*$" ""
+			request>headers>Referer regexp "(/_preview/)[^?#]*|[?].*$" "${1}"
 			request>remote_ip ip_mask 24 48
 			request>client_ip ip_mask 24 48
 			resp_headers>Set-Cookie delete
@@ -106,3 +105,6 @@
 	import access_log
 	redir https://{$REDIRECT_TARGET}{uri} permanent
 }
+
+# Optional operator-owned wildcard preview site and certificate (see docs/OPERATIONS.md).
+import preview/*.caddy

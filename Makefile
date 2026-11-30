@@ -8,6 +8,7 @@ NVM_NODE_BIN := $(HOME)/.nvm/versions/node/v$(NODE_VERSION)/bin
 VOLTA_BIN := $(HOME)/.volta/bin
 MISE_NODE_BIN := $(HOME)/.local/share/mise/installs/node/$(NODE_VERSION)/bin
 ARGS ?=
+PREVIEW_VALUES := deploy/helm/kurokeep/examples/preview-ingress.values.yaml
 
 .PHONY: check test test-rust console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint compose-config audit deny docker-build quickstart demo
 
@@ -63,6 +64,30 @@ helm-lint:
 	@if output=$$(helm template kurokeep deploy/helm/kurokeep --set replicaCount=2 2>&1); then \
 		echo "chart unexpectedly allowed multiple replicas" >&2; exit 1; \
 	fi; grep -F "Kurokeep requires replicaCount=1" <<< "$$output"
+	@if ! config=$$(helm template kurokeep deploy/helm/kurokeep --show-only templates/configmap.yaml -f "$(PREVIEW_VALUES)" 2>&1); then \
+		echo "$$config" >&2; echo "preview ingress: $(PREVIEW_VALUES) did not render" >&2; exit 1; \
+	fi; \
+	preview_host=$$(awk -F'"' '/^    host = "/ {host = $$2} /^    kind = "preview"$$/ {print host}' <<< "$$config"); \
+	if [[ ! "$$preview_host" =~ ^[a-z0-9.-]+$$ ]]; then \
+		echo "preview ingress: expected one preview origin in the rendered config" >&2; exit 1; \
+	fi; \
+	if ! output=$$(helm template kurokeep deploy/helm/kurokeep --show-only templates/ingress.yaml -f "$(PREVIEW_VALUES)" 2>&1); then \
+		echo "$$output" >&2; echo "preview ingress: $(PREVIEW_VALUES) did not render" >&2; exit 1; \
+	fi; \
+	plain=$$(tr -d "\"'" <<< "$$output"); \
+	wildcard="*.$$preview_host"; \
+	route=$$'\n    - host: '"$$wildcard"$$'\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n'; \
+	tls=$$'\n    - hosts:\n      - '"$$wildcard"$$'\n'; \
+	secret="$$tls"$$'      secretName: kurokeep-preview-wildcard-tls\n'; \
+	missing=""; \
+	if [[ "$$plain" != *"$$route"* ]]; then missing="an ingress.hosts rule for $$wildcard with path / (Prefix)"; \
+	elif [[ "$$plain" != *"$$tls"* ]]; then missing="an ingress.tls entry for $$wildcard"; \
+	elif [[ "$$plain" != *"$$secret"* ]]; then missing="secretName kurokeep-preview-wildcard-tls on the wildcard ingress.tls entry"; fi; \
+	if [[ -n "$$missing" ]]; then \
+		echo "$$output" >&2; \
+		echo "preview ingress: $(PREVIEW_VALUES) is missing $$missing" >&2; \
+		echo "Minted previews open on subdomains. See Preview ingress in deploy/helm/kurokeep/README.md." >&2; exit 1; \
+	fi; echo "preview ingress: wildcard route, TLS host and Secret match $$preview_host"
 
 compose-config:
 	ACME_EMAIL=ops@example.test \

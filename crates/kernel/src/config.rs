@@ -142,6 +142,20 @@ impl Config {
         self.origins.iter().find(|o| o.host == host)
     }
 
+    pub fn resolve_origin_host<'a>(&'a self, host: &'a str) -> Option<(&'a OriginConfig, Option<&'a str>)> {
+        if let Some(exact) = self.origin(host) {
+            return Some((exact, None));
+        }
+        let (label, parent) = host.split_once('.')?;
+        if !is_preview_label(label) {
+            return None;
+        }
+        self.origins
+            .iter()
+            .find(|o| o.kind == OriginKind::Preview && o.host == parent)
+            .map(|o| (o, Some(label)))
+    }
+
     pub fn management_origin(&self) -> &OriginConfig {
         self.origins
             .iter()
@@ -201,6 +215,12 @@ fn is_bare_origin(public_url: &str, host: &str) -> bool {
         && url.origin().ascii_serialization() == trimmed
 }
 
+pub fn is_preview_label(label: &str) -> bool {
+    label.len() == 35
+        && label.starts_with("pv-")
+        && label[3..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn is_local_host(host: &str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host.ends_with(".localhost")
 }
@@ -250,3 +270,7 @@ mod tests {
         assert!(cfg.validate_runtime_env(Some("production")).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "config_preview_tests.rs"]
+mod preview_tests;

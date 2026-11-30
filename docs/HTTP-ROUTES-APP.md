@@ -52,15 +52,21 @@ app binding, principal three-way grants, and limits:
 | `POST /v1/messages` | `model.generate` | Native Anthropic Messages API (`x-api-key` or `Authorization: Bearer`, `anthropic-version: 2023-06-01`, `system`, text and `tool_use`/`tool_result` `messages`, `tools`, `tool_choice`, capability-gated `thinking`, synchronous JSON or Anthropic SSE streaming). Reuses capability checks, guardrails, routing failover, and idempotent microdollar accounting (`Idempotency-Key` replays return `200 {"duplicate": true, ...}`); streamed thinking blocks and non-text image/PDF blocks are deferred to Phase 3 |
 | `POST /mcp` | key scopes + grants | Governed Streamable HTTP MCP server (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` for `sql__*`, `search__*`, and `model__*`, `prompts/list`, `prompts/get`, `resources/list`, and `resources/read`) |
 
-Preview origin: `GET /_preview/{token}` exchanges a one-time token (60 s, single use, bound to the
-operator principal, app and release) for a preview session, then serves only that release's files.
-It has no API routes and refuses service-worker scripts. Responses carry a restrictive CSP
-(`connect-src 'none'`, `form-action 'none'`, `sandbox` without forms or popups and without
-`allow-top-navigation`, so a framed preview cannot navigate the console; a top-level document can
-still navigate itself, `frame-ancestors` set to the management origin). Framed in the console the
-document is an opaque origin (`sandbox allow-scripts`); a top-level visit (`Sec-Fetch-Dest:
-document`) adds `allow-same-origin`, because a top-level opaque document sends no cookie on its
-own subresource requests. Top-level previews of different releases therefore share the preview
-origin's storage, so the token exchange's `302` sends `Clear-Site-Data: "storage", "cache"` and
-each preview starts empty. The preview cookie is `HttpOnly`, so scripts still cannot read it or
-call anything.
+Each `POST /api/v1/admin/previews` mints a one-time URL on a distinct subdomain of the configured
+preview host, such as `https://pv-<32 lowercase hex digits>.preview.example.test`. The token lasts
+60 seconds and is bound to the operator principal, app, release, and minted host. A browser
+navigation to `GET /_preview/{token}` on that host exchanges the token for a 30-minute preview
+session and redirects to `/`. The redirect sends `Clear-Site-Data: "storage", "cache"`.
+
+A top-level navigation gets a host-only `HttpOnly` cookie with `SameSite=Lax`. An iframe navigation
+gets a separate host-only `HttpOnly` cookie with `SameSite=None; Secure; Partitioned`. The server
+rejects requests carrying more than one preview cookie. Session access stays bound to the minted
+host, navigation mode, and release. Cookie-authenticated subresource requests must come from the
+same origin. Cookieless requests may read eligible release-pinned `/_r/` assets on a public app's
+active preview host, with public egress metering.
+
+Both modes use `sandbox allow-scripts allow-same-origin`. Each mint has its own browser origin and
+storage, even for repeated previews of the same release. The preview has no API routes and refuses
+service-worker scripts. Its content security policy blocks script connections, form submissions,
+and popups. The management origin is the only allowed frame ancestor, and a framed preview cannot
+navigate the management window.

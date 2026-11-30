@@ -1,19 +1,11 @@
-//! Operator-only, read-only preview of one validated release on the preview origin.
+//! Operator-only, read-only preview of one validated release on an ephemeral preview subdomain.
 //!
-//! Design: the console frames `<preview>/_preview/<token>` in an iframe with
-//! `sandbox="allow-scripts"`. The token (60 s, single use) opens a preview access record for
-//! 30 minutes and sets an `HttpOnly; Secure; SameSite=None; Partitioned` cookie, because the
-//! framed document has an opaque origin and its no-cors requests (images, media, classic
-//! scripts, navigations) are cross-site for cookie purposes. CORS-mode requests from an opaque
-//! origin (the site's `import()` of its entry from `start-app.js`, its `crossorigin` module
-//! preloads, fonts) carry no cookies at all, so
-//! release-pinned `/_r/<release>/` files on this origin are also served while any unexpired
-//! preview access exists for that release of a public app, with
-//! `access-control-allow-origin: *`, and those cookieless bytes count toward the app's public
-//! egress budget. Protected apps' files always need the cookie, as does every other path. The
-//! origin has no API: anything else is 403. A disabled app ends its previews. A top-level visit
-//! of the one-time URL gets `allow-same-origin` in its CSP sandbox so its own subresource
-//! requests carry the cookie (see `headers::preview_policy`); service-worker scripts are refused.
+//! Each `POST /api/v1/admin/previews` mints a distinct origin `pv-<32hex>.<preview_host>` derived
+//! 1-to-1 from the token hash. Framed previews use `__Host-mw_preview_frame` (`SameSite=None;
+//! Partitioned`, prefix `"frame:"`) inside `sandbox="allow-scripts allow-same-origin"`; top-level
+//! previews use `__Host-mw_preview` (`SameSite=Lax`, prefix `"top:"`). Fetch Metadata restricts
+//! cookie-authenticated subresources to `same-origin` (`CORP: same-origin`), while cookieless
+//! `cross-site` CORS on public `/_r/` assets meters public egress.
 
 use axum::{
     Json,
@@ -22,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use kernel::{
-    ApiError, ApiResult, Body, Code,
+    ApiError, ApiResult, Body, Code, Config,
     audit::{self, Event},
     config::OriginKind,
     context::{Operator, RequestCtx},
@@ -53,6 +45,19 @@ pub struct CreatePreview {
 
 fn random_token() -> String {
     hex::encode(rand::random::<[u8; 32]>())
+}
+
+fn preview_label_for_token_hash(token_hash: &str) -> String {
+    format!("pv-{}", &sha256_hex(format!("preview-label:{token_hash}"))[..32])
+}
+
+fn preview_origin_url(public_url: &str, label: &str) -> Option<String> {
+    let trimmed = public_url.trim_end_matches('/');
+    let (scheme, authority) = trimmed.split_once("://")?;
+    if scheme.is_empty() || authority.is_empty() || authority.contains('/') {
+        return None;
+    }
+    Some(format!("{scheme}://{label}.{authority}"))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/previews", tag = "releases", request_body = serde_json::Value, responses((status = 201, description = "A one-time preview URL", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
@@ -86,12 +91,17 @@ pub async fn create(
         return Err(ctx.err(Code::NotFound));
     }
     let token = random_token();
+    let token_hash = sha256_hex(&token);
+    let label = preview_label_for_token_hash(&token_hash);
+    let Some(origin_url) = preview_origin_url(&origin.public_url, &label) else {
+        return Err(ApiError::internal("invalid preview public_url"));
+    };
     let mut tx = st.kernel.db.begin().await?;
     sqlx::query(
         "INSERT INTO preview_tokens (token_hash, principal_id, app_id, release_id, expires_at)
          VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
     )
-    .bind(sha256_hex(&token))
+    .bind(&token_hash)
     .bind(session.principal.id)
     .bind(&body.app)
     .bind(&body.release)
@@ -110,7 +120,7 @@ pub async fn create(
     )
     .await?;
     tx.commit().await?;
-    let url = format!("{}/_preview/{token}", origin.public_url.trim_end_matches('/'));
+    let url = format!("{origin_url}/_preview/{token}");
     Ok((
         StatusCode::CREATED,
         Json(json!({ "url": url, "expires_in": TOKEN_SECS })),
@@ -119,6 +129,189 @@ pub async fn create(
 }
 
 const PREVIEW_COOKIE: &str = "__Host-mw_preview";
+const PREVIEW_FRAME_COOKIE: &str = "__Host-mw_preview_frame";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewMode {
+    TopLevel,
+    Framed,
+}
+
+impl PreviewMode {
+    fn cookie_name(self, c: &Config) -> &'static str {
+        c.cookie_name(match self {
+            Self::TopLevel => PREVIEW_COOKIE,
+            Self::Framed => PREVIEW_FRAME_COOKIE,
+        })
+    }
+
+    fn hash(self, label: &str, access: &str) -> String {
+        let p = if self == Self::TopLevel { "top:" } else { "frame:" };
+        format!("{label}:{}", sha256_hex(format!("{p}{label}:{access}")))
+    }
+
+    fn set_cookie(self, c: &Config, access: &str) -> String {
+        let n = self.cookie_name(c);
+        let (attrs, sec) = match self {
+            Self::TopLevel => ("SameSite=Lax", if c.secure_cookies() { "; Secure" } else { "" }),
+            Self::Framed => ("SameSite=None; Partitioned", "; Secure"),
+        };
+        format!("{n}={access}; Path=/; Max-Age={ACCESS_SECS}; HttpOnly{sec}; {attrs}")
+    }
+}
+
+fn parse_preview_cookie<'a>(
+    headers: &'a HeaderMap,
+    c: &Config,
+) -> Result<Option<(PreviewMode, &'a str)>, ()> {
+    let top_name = PreviewMode::TopLevel.cookie_name(c);
+    let frame_name = PreviewMode::Framed.cookie_name(c);
+    let mut found = None;
+    for raw in headers.get_all(axum::http::header::COOKIE) {
+        let s = raw.to_str().map_err(|_| ())?;
+        for pair in s.split(';') {
+            let Some((k, v)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            let mode = if k == top_name {
+                PreviewMode::TopLevel
+            } else if k == frame_name {
+                PreviewMode::Framed
+            } else {
+                continue;
+            };
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some((mode, v));
+        }
+    }
+    Ok(found)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchMeta<'a> {
+    Absent,
+    Present(&'a str, &'a str, &'a str),
+}
+
+fn fetch_hdr<'a>(h: &'a HeaderMap, name: &'static str) -> Result<Option<&'a str>, ()> {
+    let mut vals = h.get_all(name).iter();
+    let Some(first) = vals.next() else { return Ok(None) };
+    if vals.next().is_some() {
+        return Err(());
+    }
+    first
+        .to_str()
+        .ok()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+        .map(Some)
+        .ok_or(())
+}
+
+fn parse_fetch_meta(headers: &HeaderMap) -> Result<FetchMeta<'_>, ()> {
+    match (
+        fetch_hdr(headers, "sec-fetch-site")?,
+        fetch_hdr(headers, "sec-fetch-mode")?,
+        fetch_hdr(headers, "sec-fetch-dest")?,
+    ) {
+        (None, None, None) => Ok(FetchMeta::Absent),
+        (Some(s), Some(m), Some(d)) => Ok(FetchMeta::Present(s, m, d)),
+        _ => Err(()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PolicyKind {
+    Absent,
+    TopNav,
+    FramedNav,
+    SameOriginSub,
+    CrossSiteCors,
+}
+
+impl PolicyKind {
+    fn cookie_modes(self) -> &'static [PreviewMode] {
+        const BOTH: &[PreviewMode] = &[PreviewMode::Framed, PreviewMode::TopLevel];
+        match self {
+            Self::TopNav => &[PreviewMode::TopLevel],
+            Self::FramedNav => &[PreviewMode::Framed],
+            Self::SameOriginSub => BOTH,
+            Self::Absent | Self::CrossSiteCors => &[],
+        }
+    }
+
+    fn allow_metered(self) -> bool {
+        matches!(self, Self::Absent | Self::CrossSiteCors)
+    }
+
+    fn flags(self, status: StatusCode, metered: bool) -> (bool, bool) {
+        let ok = status.is_success() || status == StatusCode::NOT_MODIFIED;
+        match self {
+            Self::Absent | Self::CrossSiteCors => (false, metered && ok),
+            Self::TopNav => (true, false),
+            Self::FramedNav => (false, ok || status.is_redirection()),
+            Self::SameOriginSub => (false, false),
+        }
+    }
+}
+
+fn nav_mode(site: &str, dest: &str) -> Option<PreviewMode> {
+    match (dest, site) {
+        ("document", "none" | "same-origin" | "same-site" | "cross-site") => Some(PreviewMode::TopLevel),
+        ("iframe", "same-site" | "cross-site") => Some(PreviewMode::Framed),
+        _ => None,
+    }
+}
+
+const SUBRESOURCE_DESTS: &[&str] = &[
+    "audio",
+    "audioworklet",
+    "empty",
+    "font",
+    "image",
+    "json",
+    "manifest",
+    "paintworklet",
+    "script",
+    "style",
+    "track",
+    "video",
+    "xslt",
+];
+
+fn consume_policy(meta: FetchMeta<'_>) -> Option<(PreviewMode, bool, bool)> {
+    match meta {
+        FetchMeta::Absent => None,
+        FetchMeta::Present(site, "navigate", dest) => {
+            let m = nav_mode(site, dest)?;
+            Some((m, m == PreviewMode::TopLevel, m == PreviewMode::Framed))
+        }
+        FetchMeta::Present(..) => None,
+    }
+}
+
+fn serve_policy(meta: FetchMeta<'_>, has_cookie: bool) -> Option<PolicyKind> {
+    match meta {
+        FetchMeta::Absent if !has_cookie => Some(PolicyKind::Absent),
+        FetchMeta::Absent => None,
+        FetchMeta::Present(site, "navigate", dest) => match nav_mode(site, dest)? {
+            PreviewMode::TopLevel => Some(PolicyKind::TopNav),
+            PreviewMode::Framed => Some(PolicyKind::FramedNav),
+        },
+        FetchMeta::Present("same-origin", mode, dest)
+            if matches!(mode, "no-cors" | "cors" | "same-origin") && SUBRESOURCE_DESTS.contains(&dest) =>
+        {
+            Some(PolicyKind::SameOriginSub)
+        }
+        FetchMeta::Present("cross-site", "cors", dest)
+            if !has_cookie && SUBRESOURCE_DESTS.contains(&dest) =>
+        {
+            Some(PolicyKind::CrossSiteCors)
+        }
+        FetchMeta::Present(..) => None,
+    }
+}
 
 /// Preview access stays valid only while its operator is still an operator and the release is
 /// still validated (retiring a release ends its previews).
@@ -132,39 +325,70 @@ macro_rules! access_join {
     };
 }
 
-async fn access_by_cookie(st: &Shared, headers: &HeaderMap) -> Result<Option<(String, String)>, ApiError> {
-    let Some(value) = kernel::context::cookie(headers, st.kernel.config.cookie_name(PREVIEW_COOKIE)) else {
+async fn access_by_cookie(
+    st: &Shared,
+    ctx: &RequestCtx,
+    headers: &HeaderMap,
+    modes: &[PreviewMode],
+) -> Result<Option<(String, String)>, ApiError> {
+    let parsed = parse_preview_cookie(headers, &st.kernel.config).map_err(|()| ctx.err(Code::Forbidden))?;
+    let Some((mode, val)) = parsed else {
         return Ok(None);
     };
+    let Some(label) = ctx.preview_label.as_deref() else {
+        return Ok(None);
+    };
+    if !modes.contains(&mode) || val.len() != 64 || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let hash = mode.hash(label, val);
     Ok(sqlx::query_as(concat!(
         "SELECT pa.app_id, pa.release_id",
         access_join!(),
         " AND pa.access_hash = $1"
     ))
-    .bind(sha256_hex(value))
+    .bind(hash)
     .fetch_optional(&st.kernel.db)
     .await?)
 }
 
-async fn app_previewing(st: &Shared, release: &str) -> Result<Option<String>, ApiError> {
+async fn app_previewing(st: &Shared, ctx: &RequestCtx, release: &str) -> Result<Option<String>, ApiError> {
+    let Some(label) = ctx.preview_label.as_deref() else {
+        return Ok(None);
+    };
     let apps: Vec<String> = sqlx::query_scalar(concat!(
         "SELECT DISTINCT pa.app_id",
         access_join!(),
         " AND pa.release_id = $1
+          AND split_part(pa.access_hash, ':', 1) = $2
           AND a.asset_visibility = 'public'
         LIMIT 2"
     ))
     .bind(release)
+    .bind(label)
     .fetch_all(&st.kernel.db)
     .await?;
-    match apps.as_slice() {
-        [app] => Ok(Some(app.clone())),
-        _ => Ok(None),
-    }
+    Ok(match apps.as_slice() {
+        [app] => Some(app.clone()),
+        _ => None,
+    })
 }
 
-async fn consume(st: &Shared, ctx: &RequestCtx, token: &str) -> Result<Response, ApiError> {
+async fn consume(
+    st: &Shared,
+    ctx: &RequestCtx,
+    token: &str,
+    meta: FetchMeta<'_>,
+) -> Result<(Response, (bool, bool)), ApiError> {
+    let Some((mode, top_level, corp)) = consume_policy(meta) else {
+        return Err(ctx.err(Code::Forbidden));
+    };
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ctx.err(Code::Forbidden));
+    }
+    let token_hash = sha256_hex(token);
+    let expected_label = preview_label_for_token_hash(&token_hash);
+    if ctx.preview_label.as_deref() != Some(expected_label.as_str()) {
         return Err(ctx.err(Code::Forbidden));
     }
     let mut tx = st.kernel.db.begin().await?;
@@ -175,7 +399,7 @@ async fn consume(st: &Shared, ctx: &RequestCtx, token: &str) -> Result<Response,
             AND p.id = t.principal_id AND p.is_operator AND a.id = t.app_id AND a.enabled
           RETURNING t.principal_id, t.app_id, t.release_id",
     )
-    .bind(sha256_hex(token))
+    .bind(&token_hash)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((principal, app, release)) = row else {
@@ -183,10 +407,10 @@ async fn consume(st: &Shared, ctx: &RequestCtx, token: &str) -> Result<Response,
     };
     let access = random_token();
     sqlx::query(
-        "INSERT INTO preview_access (access_hash, principal_id, app_id, release_id, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+        "INSERT INTO preview_access (access_hash, principal_id, app_id, release_id, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, clock_timestamp(), now() + make_interval(secs => $5))",
     )
-    .bind(sha256_hex(&access))
+    .bind(mode.hash(&expected_label, &access))
     .bind(principal)
     .bind(&app)
     .bind(&release)
@@ -206,20 +430,14 @@ async fn consume(st: &Shared, ctx: &RequestCtx, token: &str) -> Result<Response,
     .await?;
     tx.commit().await?;
     let mut r = redirect("/", 302);
-    let cookie = format!(
-        "{}={access}; Path=/; Max-Age={ACCESS_SECS}; HttpOnly; Secure; SameSite=None; Partitioned",
-        st.kernel.config.cookie_name(PREVIEW_COOKIE)
-    );
-    headers::set(&mut r, "set-cookie", &cookie);
-    // Top-level previews share the preview origin's storage (`allow-same-origin`), so a release
-    // previewed earlier could leave data behind for this one. Start every preview empty. Cookies
-    // are not cleared: the preview cookie is set on this same response.
+    headers::set(&mut r, "set-cookie", &mode.set_cookie(&st.kernel.config, &access));
+    // Clear browser storage and cache on the minted origin while keeping the new preview cookie.
     headers::set(&mut r, "clear-site-data", "\"storage\", \"cache\"");
-    Ok(r)
+    Ok((r, (top_level, corp)))
 }
 
-fn apply_preview_policy(response: &mut Response, management_url: &str, top_level: bool) {
-    headers::preview_policy(response, management_url.trim_end_matches('/'), top_level);
+fn apply_preview_policy(response: &mut Response, management_url: &str, top_level: bool, corp: bool) {
+    headers::preview_policy_with_corp(response, management_url.trim_end_matches('/'), top_level, corp);
 }
 
 fn apply_pinned_cors(response: &mut Response, metered: bool) {
@@ -229,47 +447,46 @@ fn apply_pinned_cors(response: &mut Response, metered: bool) {
 }
 
 pub async fn serve(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Response {
-    let mut response = match inner(st, ctx, parts).await {
-        Ok(r) => r,
-        Err(e) => e.into_response(),
+    let (mut response, (top_level, corp)) = match inner(st, ctx, parts).await {
+        Ok(ok) => ok,
+        Err(e) => (e.into_response(), (false, false)),
     };
-    let top_level = parts
-        .headers
-        .get("sec-fetch-dest")
-        .is_some_and(|v| v.as_bytes() == b"document");
     apply_preview_policy(
         &mut response,
         &st.kernel.config.management_origin().public_url,
         top_level,
+        corp,
     );
     response
 }
 
-async fn inner(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Result<Response, ApiError> {
+async fn inner(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Result<(Response, (bool, bool)), ApiError> {
+    let meta = parse_fetch_meta(&parts.headers).map_err(|()| ctx.err(Code::Forbidden))?;
+    if parts.headers.contains_key("service-worker") {
+        return Err(ctx.err(Code::Forbidden));
+    }
     let raw = parts.uri.path();
     if let Some(token) = raw.strip_prefix("/_preview/") {
         if parts.method != Method::GET {
             return Err(ctx.err(Code::Forbidden));
         }
-        return consume(st, ctx, token).await;
+        return consume(st, ctx, token, meta).await;
     }
     if parts.method != Method::GET && parts.method != Method::HEAD {
         return Err(ctx.err(Code::Forbidden));
     }
-    // A service worker would outlive the preview and could answer for other releases on this
-    // origin; browsers mark its script request with `Service-Worker: script`.
-    if parts.headers.contains_key("service-worker") {
-        return Err(ctx.err(Code::Forbidden));
-    }
-    let access = access_by_cookie(st, &parts.headers).await?;
+    let has_cookie = parts.headers.contains_key(axum::http::header::COOKIE);
+    let policy = serve_policy(meta, has_cookie).ok_or_else(|| ctx.err(Code::Forbidden))?;
     let Some(path) = files::decode_path(raw) else {
         return Err(ctx.err(Code::Forbidden));
     };
-    if let Some((release, key)) = pinned(&path) {
+    let pin = pinned(&path);
+    let access = access_by_cookie(st, ctx, &parts.headers, policy.cookie_modes()).await?;
+    if let Some((release, key)) = pin {
         let (app, metered) = match access {
             Some((app, r)) if r == release => (Some(app), false),
-            // Cookieless requests are charged to the app's public egress budget.
-            _ => (app_previewing(st, release).await?, true),
+            _ if policy.allow_metered() => (app_previewing(st, ctx, release).await?, true),
+            _ => (None, false),
         };
         let Some(app) = app else {
             return Err(ctx.err(Code::Forbidden));
@@ -279,7 +496,8 @@ async fn inner(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Result<Response,
         };
         let mut r = file(st, ctx, parts, &m, key, Some(metered)).await?;
         apply_pinned_cors(&mut r, metered);
-        return Ok(r);
+        let flags = policy.flags(r.status(), metered);
+        return Ok((r, flags));
     }
     let Some((app, release)) = access else {
         return Err(ctx.err(Code::Forbidden));
@@ -290,11 +508,13 @@ async fn inner(st: &Shared, ctx: &RequestCtx, parts: &Parts) -> Result<Response,
     let Some(m) = st.manifests.get(&st.kernel, &app, &release).await? else {
         return Err(ctx.err(Code::Forbidden));
     };
-    match routing::resolve(&m, &path, parts.uri.query()) {
-        Route::Redirect { location, status } => Ok(redirect(&location, status)),
-        Route::File(key) => file(st, ctx, parts, &m, &key, None).await,
-        Route::Missing => Ok(plain(StatusCode::NOT_FOUND, "Not found.")),
-    }
+    let r = match routing::resolve(&m, &path, parts.uri.query()) {
+        Route::Redirect { location, status } => redirect(&location, status),
+        Route::File(key) => file(st, ctx, parts, &m, &key, None).await?,
+        Route::Missing => plain(StatusCode::NOT_FOUND, "Not found."),
+    };
+    let flags = policy.flags(r.status(), false);
+    Ok((r, flags))
 }
 
 async fn file(
@@ -326,60 +546,5 @@ async fn file(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preview_policy_trims_trailing_slash_from_frame_ancestors() {
-        let mut framed = StatusCode::OK.into_response();
-        apply_preview_policy(&mut framed, "https://console.example.com/", false);
-        let csp = framed
-            .headers()
-            .get("content-security-policy")
-            .and_then(|v| v.to_str().ok())
-            .expect("csp header");
-        assert!(
-            csp.contains("frame-ancestors https://console.example.com;"),
-            "{csp}"
-        );
-        assert!(!csp.contains("https://console.example.com/;"), "{csp}");
-        assert!(csp.ends_with("; sandbox allow-scripts"), "{csp}");
-
-        let mut top = StatusCode::OK.into_response();
-        apply_preview_policy(&mut top, "https://console.example.com///", true);
-        let top_csp = top
-            .headers()
-            .get("content-security-policy")
-            .and_then(|v| v.to_str().ok())
-            .expect("csp header");
-        assert!(
-            top_csp.contains("frame-ancestors https://console.example.com;"),
-            "{top_csp}"
-        );
-        assert!(
-            top_csp.ends_with("; sandbox allow-scripts allow-same-origin"),
-            "{top_csp}"
-        );
-    }
-
-    #[test]
-    fn pinned_cors_applies_only_to_cookieless_metered_responses() {
-        let mut cookieless = StatusCode::OK.into_response();
-        apply_pinned_cors(&mut cookieless, true);
-        assert_eq!(
-            cookieless
-                .headers()
-                .get("access-control-allow-origin")
-                .and_then(|v| v.to_str().ok()),
-            Some("*")
-        );
-
-        let mut cookie_authed = StatusCode::OK.into_response();
-        apply_pinned_cors(&mut cookie_authed, false);
-        assert!(
-            !cookie_authed
-                .headers()
-                .contains_key("access-control-allow-origin")
-        );
-    }
-}
+#[path = "preview_tests.rs"]
+mod tests;
