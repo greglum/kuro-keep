@@ -314,7 +314,7 @@ function BudgetForm({ row, onDone, onCancel }: { row: UsageRow; onDone: () => vo
           type="number"
           min={0}
           max={MAX_COST_DOLLARS}
-          step={0.000001}
+          step="any"
           inputMode="decimal"
           defaultValue={row.cost_limit_micros == null ? '' : exactDollars(row.cost_limit_micros, '')}
           aria-describedby="cost-help"
