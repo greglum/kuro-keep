@@ -251,6 +251,8 @@ export interface UsageRow {
   open_tokens: number;
   unresolved_tokens: number;
   unresolved_count: number;
+  /** Cost held by reserved, dispatched and unresolved rows of any period, as admission counts it. */
+  held_cost_micros: number;
 }
 
 export interface Budget {

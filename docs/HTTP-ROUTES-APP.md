@@ -17,7 +17,7 @@ App origin, prefix `/_mw/api/v1` (app session bound to this app; mutations need 
 | `GET /prompts` | Enabled prompts scoped globally or to this app, with variables and default model/tokens |
 | `POST /prompts/{id}/render` `{version?, variables?}` | Render a stored prompt revision for this app into `{prompt_id, version, system, user, default_model, default_max_tokens}` |
 | `GET, POST, DELETE /threads`; `GET, PATCH, DELETE /threads/{id}`; `POST /threads/{id}/turns` | Opt-in per-app persistent conversation threads (`apps.store_threads`, default false), mandatory PII/secret storage redaction, branching turns over SSE (`Idempotency-Key`), and self-erasure even after opt-out or grant loss |
-| `GET /requests/{id}`; `GET /usage` | Caller's own request status and the app's period usage |
+| `GET /requests/{id}`; `GET /usage` | Caller's own request status and the app's period usage (the summary fields of `GET /admin/usage` in [HTTP-ROUTES.md](HTTP-ROUTES.md)) |
 
 Also on app origins: `/_mw/auth/login|callback|logout` (logout answers as on the management
 origin). Public apps never need a session to read files. Every origin answers `GET /healthz`

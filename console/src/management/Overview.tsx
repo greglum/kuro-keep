@@ -26,9 +26,9 @@ import { Page, Section } from '../components/Page.tsx';
 import { Announce, ErrorNotice, Loading, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActivateButton } from './ActivateButton.tsx';
-import { summarizeGateway, type GatewayOverviewSummary } from './overviewSummary.ts';
+import { allowanceWarning, summarizeGateway, type GatewayOverviewSummary } from './overviewSummary.ts';
 import { loadReleases, readyRelease, type ReleaseList } from './releaseStatus.ts';
-import { loadUsage, share } from './Usage.tsx';
+import { loadUsage } from './Usage.tsx';
 import { resourceHref } from './catalog.ts';
 
 interface Fleet {
@@ -36,8 +36,6 @@ interface Fleet {
   releases: Record<string, ReleaseList | null>;
   resources: Resource[];
 }
-
-const NEAR = 0.8;
 
 export function OverviewView() {
   const [live, setLive] = useState('');
@@ -208,13 +206,13 @@ function NeedsYou({
   }
   if (spend.status === 'ok') {
     for (const row of spend.data.items) {
-      const used = share(row);
-      if (used != null && used >= NEAR)
+      const warning = allowanceWarning(row);
+      if (warning)
         items.push(
           <li key={`spend-${row.app_id}`}>
             <span>
-              <strong>{appName(row.app_id)}</strong> has used {Math.min(999, Math.round(used * 100))}% of its allowance this
-              month.
+              <strong>{appName(row.app_id)}</strong> has used {warning.percent}% of its allowance this month
+              {warning.held && `, including ${warning.held}`}.
             </span>
             <a class="button button-small" href={href('operations', 'usage')}>
               Allowance

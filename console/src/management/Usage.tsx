@@ -1,7 +1,7 @@
 /**
  * Usage in the current budget period beside each app's allowance. Admission counts open and
- * unresolved token estimates against the token limit until they settle, so they are shown, not
- * hidden. The allowance form opens in place under the table.
+ * unresolved estimates against the token and spending limits until they settle. Open and unresolved
+ * tokens are shown here; a charged amount is only what settled. The allowance form opens in place under the table.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { request, type Page as ListPage } from '../lib/api.ts';
@@ -13,18 +13,8 @@ import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { SubmitButton } from '../components/Controls.tsx';
 import { budgetBody, exactDollars, MAX_COST_DOLLARS } from './accountingBody.ts';
+import { tokensUsed } from './overviewSummary.ts';
 import { PrincipalBudgets } from './PrincipalBudgets.tsx';
-
-const tokensUsed = (r: UsageRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
-
-/** The larger of the token and cost shares of the allowance, or null with no limit. */
-export function share(r: UsageRow): number | null {
-  const parts = [
-    r.token_limit ? tokensUsed(r) / r.token_limit : null,
-    r.cost_limit_micros ? r.settled_cost_micros / r.cost_limit_micros : null,
-  ].filter((x): x is number => x != null);
-  return parts.length ? Math.max(...parts) : null;
-}
 
 const of = (used: string, limit: string | null) => (limit == null ? `${used} (no limit)` : `${used} of ${limit}`);
 
@@ -58,7 +48,8 @@ export function UsagePanel() {
           {(page) => (
             <>
               <p class="small">
-                Monthly periods, in UTC. Open and unresolved estimates count against the token limit until they settle.
+                Monthly periods, in UTC. Open and unresolved estimates count against the token and spending limits until
+                they settle.
               </p>
               {page.items.length === 0 ? (
                 <Empty>

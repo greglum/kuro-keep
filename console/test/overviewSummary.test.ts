@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { summarizeGateway } from '../src/management/overviewSummary.ts';
-import type { ApiKey, GuardrailLock, GuardrailPolicy, ModelRoute, PromptSummary, UsageBreakdown } from '../src/lib/types.ts';
+import { allowanceWarning, summarizeGateway } from '../src/management/overviewSummary.ts';
+import type { ApiKey, GuardrailLock, GuardrailPolicy, ModelRoute, PromptSummary, UsageBreakdown, UsageRow } from '../src/lib/types.ts';
 
 test('summarizeGateway counts active keys, enabled resources, active locks, and 30d totals', () => {
   const now = Date.parse('2026-11-28T00:00:00Z');
@@ -150,5 +150,42 @@ test('summarizeGateway counts active keys, enabled resources, active locks, and 
     requests30d: 20,
     costMicros30d: 1500,
     guardrailEvents30d: 5,
+  });
+});
+
+test('allowanceWarning counts held cost as admission does and names it only when it explains the share', () => {
+  const row = (patch: Partial<UsageRow>): UsageRow => ({
+    app_id: 'workbench',
+    period: '2026-12-01',
+    token_limit: 1_000,
+    cost_limit_micros: 5_000_000,
+    max_concurrent: 4,
+    settled_tokens: 0,
+    settled_cost_micros: 0,
+    open_tokens: 0,
+    unresolved_tokens: 0,
+    unresolved_count: 0,
+    held_cost_micros: 0,
+    ...patch,
+  });
+  // A fixed-price search holds the whole limit: no tokens and nothing settled, yet the next call is refused.
+  assert.deepEqual(allowanceWarning(row({ held_cost_micros: 5_000_000 })), {
+    percent: 100,
+    held: '$5.00 held for calls with no final charge yet',
+  });
+  assert.equal(allowanceWarning(row({ settled_cost_micros: 1_000_000, held_cost_micros: 3_000_000 }))?.percent, 80);
+  assert.equal(allowanceWarning(row({ settled_cost_micros: 1_000_000, held_cost_micros: 2_999_999 })), null);
+  assert.deepEqual(allowanceWarning(row({ settled_cost_micros: 5_000_000 })), { percent: 100, held: '' });
+  assert.deepEqual(
+    allowanceWarning(row({ settled_tokens: 900, held_cost_micros: 1 })),
+    { percent: 90, held: '' },
+    'the token share is larger, so the held cost does not explain it',
+  );
+  assert.equal(allowanceWarning(row({ cost_limit_micros: null, held_cost_micros: 5_000_000 })), null, 'no cost limit');
+  // Past the safe integer range the warning still shows, without an amount JSON may have rounded.
+  const large = Number.MAX_SAFE_INTEGER + 1;
+  assert.deepEqual(allowanceWarning(row({ cost_limit_micros: large, held_cost_micros: large })), {
+    percent: 100,
+    held: 'a held amount that cannot be shown exactly',
   });
 });
