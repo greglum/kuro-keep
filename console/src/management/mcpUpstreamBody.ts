@@ -19,6 +19,14 @@ export interface McpUpstream {
   updated_at: string;
 }
 
+/** The answer of `POST /admin/mcp-upstreams/{id}/discover`. Tool text is untrusted upstream content. */
+export interface McpToolDiscovery {
+  id: string;
+  protocol_version: string;
+  pages: number;
+  tools: { name: string; description?: string; input_schema: unknown }[];
+}
+
 export interface UpstreamDraft {
   id: string;
   display_name: string;
