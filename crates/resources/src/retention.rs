@@ -28,19 +28,21 @@ pub async fn prune(kernel: &Kernel) {
     }
     let days = i32::try_from(l.retention_days).unwrap_or(i32::MAX);
     let period = accounting::period_of(time::OffsetDateTime::now_utc());
-    // Idempotency rows outlive their window by the future skew (the app clock may be behind
-    // the database clock), the request timeout and 5 s. A key's age is checked before
-    // `accounting::reserve` waits for the budget lock and inserts the binding. Every
-    // reservation, failover included, runs inside its request, so a retry admitted just before
-    // expiry still finds the original. Not `ownerless`, which times an already committed hold.
-    // `embedded` ingest jobs with no key also wait this long since their last update.
+    // Idempotency rows outlive their window by the future skew, the request timeout and 5 s. A
+    // key's age is checked before `accounting::reserve` waits for the budget lock and inserts the
+    // binding. Every reservation, failover included, runs inside its request, so a retry admitted
+    // just before expiry still finds the original. The cutoff uses the app clock, which admits
+    // keys, so a database clock that runs ahead cannot prune a key this server still accepts. Not
+    // `ownerless`, which times an already committed hold. `embedded` ingest jobs with no key also
+    // wait this long since their last update.
+    let app_now = time::OffsetDateTime::now_utc();
     let margin = l
         .idempotency_future_skew_secs
         .saturating_add(l.request_timeout_secs)
         .saturating_add(5) as f64;
     // Every statement binds the same parameters through `p`; each uses what it needs.
-    let params =
-        "WITH p AS (SELECT $1::bigint AS batch, $2::int AS days, $3::date AS period, $4::float8 AS margin) ";
+    let params = "WITH p AS (SELECT $1::bigint AS batch, $2::int AS days, $3::date AS period,
+            $4::float8 AS margin, $5::timestamptz AS app_now) ";
     // `ctid = ANY(ARRAY(...))` runs the bounded select once and deletes only its rows (a TID
     // scan); `key IN (subquery)` planned a hash join over a scan of the whole table per batch.
     let statements: [(&str, &str); 9] = [
@@ -48,7 +50,7 @@ pub async fn prune(kernel: &Kernel) {
             "idempotency_keys",
             "DELETE FROM idempotency_keys WHERE ctid = ANY(ARRAY(
                SELECT ctid FROM idempotency_keys, p
-                 WHERE expires_at < now() - make_interval(secs => p.margin) LIMIT (SELECT batch FROM p)))",
+                 WHERE expires_at < p.app_now - make_interval(secs => p.margin) LIMIT (SELECT batch FROM p)))",
         ),
         (
             "corpus_ingest_jobs_pending",
@@ -144,7 +146,8 @@ pub async fn prune(kernel: &Kernel) {
                 .bind(batch)
                 .bind(days)
                 .bind(period)
-                .bind(margin);
+                .bind(margin)
+                .bind(app_now);
             let r = q.execute(&kernel.db).await;
             match r {
                 Ok(done) => {
