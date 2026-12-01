@@ -111,7 +111,8 @@ async function probe(frame, apiOrigins) {
     const form = document.createElement("form");
     form.method = "post";
     form.action = "/_mw/api/v1/app";
-    document.body.append(form);
+    // A stylesheet that never loads can leave the document without a body.
+    (document.body ?? document.documentElement).append(form);
     let formResult = "submitted";
     try {
       form.submit();
