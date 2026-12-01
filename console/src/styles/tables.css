@@ -71,6 +71,13 @@ td time {
   align-items: center;
   gap: 0.375rem;
 }
+/* Row actions stay on one line on a wide screen, so the column takes the width of all its buttons
+   from the free-text columns. Narrower, they may wrap. */
+@media (min-width: 56rem) {
+  .cell-actions .actions {
+    flex-wrap: nowrap;
+  }
+}
 .dim {
   color: var(--muted-foreground);
 }
