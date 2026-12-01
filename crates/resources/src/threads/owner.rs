@@ -257,7 +257,7 @@ async fn run_turn_owner(
                     send_sse(&mut sse_tx, owner.stall, sse, &pre_dispatch_cancel).await;
                 }
             }
-            GuardedEvent::ToolCallDelta(_) => {}
+            GuardedEvent::ToolCallDelta(_) | GuardedEvent::InvalidSignature(_) => {}
             GuardedEvent::Usage {
                 usage_json,
                 input_tokens: i,

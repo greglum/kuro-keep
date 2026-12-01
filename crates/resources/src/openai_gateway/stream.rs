@@ -237,7 +237,7 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
                         None,
                     ));
                 }
-                GuardedEvent::ToolCallDelta(d) if d.only_reports_invalid_signature() => {}
+                GuardedEvent::InvalidSignature(_) => {}
                 GuardedEvent::ToolCallDelta(d) => {
                     push_role(&mut st);
                     st.saw_tool_calls = true;
@@ -253,7 +253,7 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
                         tc["id"] = json!(id);
                         tc["type"] = json!("function");
                     }
-                    if let Some(sig) = d.thought_signature.filter(|s| !s.is_empty()) {
+                    if let Some(sig) = d.thought_signature {
                         tc["extra_content"] = json!({ "google": { "thought_signature": sig } });
                     }
                     st.queue.push_back(chunk_event(

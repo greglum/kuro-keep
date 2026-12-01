@@ -50,17 +50,24 @@ const OTHER: &str = "vllm-other";
 async fn guardrail_policies_scan_thought_signatures_on_input_and_output() {
     let h = setup().await;
     let seen = setup_gemini(&h, GUARDED).await;
-    for (stage, action) in [
-        ("input", "block"),
-        ("input", "redact"),
-        ("input", "audit"),
-        ("output", "block"),
-        ("output", "redact"),
-        ("output", "audit"),
+    for (stage, action, identity) in [
+        ("input", "block", false),
+        ("input", "redact", false),
+        ("input", "redact", true),
+        ("input", "audit", false),
+        ("output", "block", false),
+        ("output", "redact", false),
+        ("output", "redact", true),
+        ("output", "audit", false),
     ] {
-        let sig = format!("{stage}_sig_{action}");
+        let sig = format!("{stage}_sig_{action}_{identity}");
         let id = format!("{stage}-{action}-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        ap(&h, "/api/v1/admin/guardrails", json!({ "id": id, "display_name": id, "app_id": h.app_id, "stage": stage, "action": action, "priority": 5, "rules": [{ "kind": "regex", "name": "sig", "pattern": sig }] })).await;
+        let mut rule = json!({ "kind": "regex", "name": "sig", "pattern": sig });
+        if identity {
+            // Replacing a match with itself is still a match.
+            rule["replacement"] = json!(sig);
+        }
+        ap(&h, "/api/v1/admin/guardrails", json!({ "id": id, "display_name": id, "app_id": h.app_id, "stage": stage, "action": action, "priority": 5, "rules": [rule] })).await;
         let prompt = format!("SIG:{sig}");
         let (mut body, chat) = if stage == "input" {
             (request(GUARDED, echo_items(&sig), None), chat_echo(&sig))
@@ -150,30 +157,32 @@ fn fragment_cases() -> Vec<Fragments> {
 }
 
 /// OpenAI-compatible mock: the prompt selects the case, each fragment arrives in its own chunk.
-async fn setup_fragments(h: &Harness) {
+async fn setup_fragments(h: &Harness, model: &str) {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(|Json(b): Json<Value>| async move {
-            let idx: usize = b["messages"][0]["content"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let case = &fragment_cases()[idx];
-            let mut calls: Vec<Value> = case
-                .parts
+            let prompt = b["messages"][0]["content"].as_str().unwrap_or("").to_owned();
+            let frag = |p: &str| json!({ "tool_calls": [{ "index": 0, "extra_content": { "google": { "thought_signature": p } } }] });
+            let head = json!({ "tool_calls": [{ "index": 0, "id": "call_f", "type": "function", "function": { "name": "get_weather", "arguments": "{}" } }] });
+            let deltas = match prompt.as_str() {
+                "error" => vec![frag("bad fragment")],
+                "text" => vec![head, json!({ "content": "hello" }), frag("bad fragment"), json!({ "content": "world" })],
+                idx => {
+                    let case = &fragment_cases()[idx.parse::<usize>().unwrap_or(0)];
+                    let mut out: Vec<Value> = case.parts.iter().map(|p| frag(p)).collect();
+                    out.insert(usize::from(!case.id_first), head);
+                    out
+                }
+            };
+            let mut sse: String = deltas
                 .iter()
-                .map(|p| json!({ "index": 0, "extra_content": { "google": { "thought_signature": p } } }))
+                .map(|d| format!("data: {}\n\n", json!({ "choices": [{ "index": 0, "delta": d, "finish_reason": null }] })))
                 .collect();
-            let head = json!({ "index": 0, "id": "call_f", "type": "function", "function": { "name": "get_weather", "arguments": "{}" } });
-            calls.insert(usize::from(!case.id_first), head);
-            let mut sse: String = calls
-                .iter()
-                .map(|c| {
-                    let chunk = json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [c] }, "finish_reason": null }] });
-                    format!("data: {chunk}\n\n")
-                })
-                .collect();
-            let end = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }], "usage": { "prompt_tokens": 5, "completion_tokens": 5 } });
+            let end = if prompt == "error" {
+                json!({ "error": { "message": "overloaded" } })
+            } else {
+                json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }], "usage": { "prompt_tokens": 5, "completion_tokens": 5 } })
+            };
             sse.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
             (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream")], sse)
         }),
@@ -183,16 +192,16 @@ async fn setup_fragments(h: &Harness) {
     tokio::spawn(async move {
         let _ = axum::serve(l, app).await;
     });
-    let conn = json!({ "id": "frag", "display_name": "frag", "protocol": "openai_compatible", "preset": "vllm", "base_url": format!("http://{addr}/v1"), "auth": { "kind": "none" }, "allow_private_network": true });
+    let conn = json!({ "id": model, "display_name": model, "protocol": "openai_compatible", "preset": "vllm", "base_url": format!("http://{addr}/v1"), "auth": { "kind": "none" }, "allow_private_network": true });
     ap(h, "/api/v1/admin/connections", conn).await;
-    add_model(h, "frag", json!({ "connection": "frag" })).await;
+    add_model(h, model, json!({ "connection": model })).await;
 }
 
 /// One bad fragment, or a combined length over the cap, drops the whole signature.
 #[tokio::test]
 async fn a_bad_signature_fragment_invalidates_the_whole_signature() {
     let h = setup().await;
-    setup_fragments(&h).await;
+    setup_fragments(&h, "frag").await;
     for (idx, case) in fragment_cases().iter().enumerate() {
         let mut body = request("frag", json!(idx.to_string()), None);
         let json_out = ok(&h, body.clone()).await["output"].clone();
@@ -245,6 +254,36 @@ async fn a_bad_signature_fragment_invalidates_the_whole_signature() {
             .expect("block");
         assert_eq!(start.1["content_block"]["id"], "call_f", "{idx}");
     }
+}
+
+/// A bad fragment is not public output: it neither commits the response nor splits its text.
+#[tokio::test]
+async fn a_bad_signature_fragment_is_not_public_output() {
+    let h = setup().await;
+    setup_fragments(&h, "frag-public").await;
+    let tool = &tools_payload()[0];
+    let mut chat = chat_prompt("error");
+    chat["model"] = json!("frag-public");
+    let messages = json!({ "max_tokens": 32, "model": "frag-public", "messages": [{ "role": "user", "content": "error" }],
+        "tools": [{ "name": tool["name"], "input_schema": tool["parameters"] }] });
+    for (path, mut body) in [
+        ("/v1/responses", request("frag-public", json!("error"), None)),
+        ("/v1/chat/completions", chat),
+        ("/v1/messages", messages),
+    ] {
+        body["stream"] = json!(true);
+        let (status, _, raw) = raw_req(&h, &h.app_host, Method::POST, path, &h.token, &[], Some(body)).await;
+        let raw = String::from_utf8_lossy(&raw);
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{path}: {raw}");
+    }
+
+    let mut body = request("frag-public", json!("text"), None);
+    body["stream"] = json!(true);
+    let evs = post_sse(&h, body).await;
+    let out = &evs.last().expect("last").1["response"]["output"];
+    assert_eq!(out.as_array().map(Vec::len), Some(2), "{out}");
+    assert_eq!(out[1]["content"][0]["text"], "helloworld", "{out}");
+    assert_eq!(signature(out), None);
 }
 
 /// Stored signatures go back only to the resource that produced the stored response, per attempt.

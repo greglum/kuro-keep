@@ -17,7 +17,8 @@ pub(super) fn has_enforcing_policy(policies: &[PolicySpec], stage: EvalStage) ->
 }
 
 /// Evaluate a non-redactable field (e.g. JSON key, tool name, or JSON primitive):
-/// `audit` records hits; `block` or any `redact` mutation blocks to preserve structure.
+/// `audit` records hits; `block` or any `redact` match blocks to preserve structure, even when the
+/// replacement equals the matched text.
 pub(crate) fn evaluate_immutable_text(
     policies: &[PolicySpec],
     stage: EvalStage,
@@ -37,7 +38,7 @@ pub(crate) fn evaluate_immutable_text(
         *blocked_msg = out
             .block_message
             .or_else(|| Some("Blocked by guardrail policy.".into()));
-    } else if out.text != text {
+    } else if out.redacted {
         *blocked_msg = Some(unredactable_msg.to_owned());
     }
 }
@@ -69,7 +70,7 @@ pub(crate) fn evaluate_json_value(
                 *blocked_msg = out
                     .block_message
                     .or_else(|| Some("Blocked by guardrail policy.".into()));
-            } else if out.text != *s {
+            } else if out.redacted {
                 if allow_string_redaction {
                     *s = out.text;
                 } else {

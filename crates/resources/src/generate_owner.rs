@@ -307,6 +307,16 @@ async fn drive(
                     }
                 }
             }
+            // Not output: no time to first token, no delta count.
+            Some(Ok(ProviderEvent::InvalidSignature(index))) => {
+                if out.client.is_none() {
+                    match send(state, tx, StreamMsg::InvalidSignature(index)).await {
+                        Ok(()) => {}
+                        Err(SendErr::Closed) => out.client = Some(End::Disconnected),
+                        Err(SendErr::Stalled) => out.client = Some(End::SlowClient),
+                    }
+                }
+            }
             Some(Ok(ProviderEvent::Usage { input, output })) => out.usage = Some((input, output)),
             Some(Ok(ProviderEvent::Native(n))) => out.native.merge(n),
             Some(Ok(ProviderEvent::Done)) => {

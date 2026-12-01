@@ -31,7 +31,7 @@ pub(crate) fn guarded_to_sse(ev: GuardedEvent) -> Option<Event> {
     Some(match ev {
         GuardedEvent::Start(v) => event("start", v),
         GuardedEvent::Delta(text) => event("delta", json!({ "text": text })),
-        GuardedEvent::ToolCallDelta(_) => return None,
+        GuardedEvent::ToolCallDelta(_) | GuardedEvent::InvalidSignature(_) => return None,
         GuardedEvent::Usage { usage_json, .. } => event("usage", usage_json),
         GuardedEvent::Done {
             finish_reason,

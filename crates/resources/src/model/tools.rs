@@ -64,18 +64,7 @@ pub struct ToolCallDelta {
     pub id: Option<String>,
     pub name: Option<String>,
     pub arguments_delta: String,
-    /// `Some("")` reports an invalid fragment; see `merge_signature_fragment`.
     pub thought_signature: Option<String>,
-}
-
-impl ToolCallDelta {
-    /// Carries nothing but the report of an invalid signature fragment, so clients get no chunk.
-    pub(crate) fn only_reports_invalid_signature(&self) -> bool {
-        self.id.is_none()
-            && self.name.is_none()
-            && self.arguments_delta.is_empty()
-            && self.thought_signature.as_deref() == Some("")
-    }
 }
 
 /// Valid function name: 1-64 ASCII letters, digits, `_`, or `-`.
@@ -153,7 +142,7 @@ pub fn validate_tools(
 
 /// Append one streamed signature fragment. An invalid fragment, or a total over the cap, leaves an
 /// empty string that stays empty, so survivors never join into a signature the provider did not
-/// issue. Empty fails `is_valid_thought_signature`, and consumers drop it.
+/// issue. Consumers drop an empty signature.
 pub(crate) fn merge_signature_fragment(slot: &mut Option<String>, fragment: &str) {
     let invalid = slot.as_deref() == Some("") || !is_valid_thought_signature(fragment);
     let sig = slot.get_or_insert_default();
@@ -164,21 +153,34 @@ pub(crate) fn merge_signature_fragment(slot: &mut Option<String>, fragment: &str
     }
 }
 
-/// Merge a streaming `ToolCallDelta` into a positional `Vec<ToolCall>` accumulator.
-/// Enforces a cap of `MAX_TOOLS` distinct indices so a malformed provider cannot allocate unboundedly.
-pub fn merge_tool_delta(calls: &mut Vec<ToolCall>, delta: &ToolCallDelta) -> bool {
-    if delta.index >= MAX_TOOLS {
-        return false;
+fn tool_slot(calls: &mut Vec<ToolCall>, index: usize) -> Option<&mut ToolCall> {
+    if index >= MAX_TOOLS {
+        return None;
     }
-    if calls.len() <= delta.index {
-        calls.resize_with(delta.index + 1, || ToolCall {
+    if calls.len() <= index {
+        calls.resize_with(index + 1, || ToolCall {
             id: String::new(),
             name: String::new(),
             arguments: String::new(),
             thought_signature: None,
         });
     }
-    let slot = &mut calls[delta.index];
+    calls.get_mut(index)
+}
+
+/// Drop the whole signature of the call at `index`, now and for later fragments.
+pub(crate) fn invalidate_signature(calls: &mut Vec<ToolCall>, index: usize) {
+    if let Some(slot) = tool_slot(calls, index) {
+        slot.thought_signature = Some(String::new());
+    }
+}
+
+/// Merge a streaming `ToolCallDelta` into a positional `Vec<ToolCall>` accumulator.
+/// Enforces a cap of `MAX_TOOLS` distinct indices so a malformed provider cannot allocate unboundedly.
+pub fn merge_tool_delta(calls: &mut Vec<ToolCall>, delta: &ToolCallDelta) -> bool {
+    let Some(slot) = tool_slot(calls, delta.index) else {
+        return false;
+    };
     if let Some(id) = &delta.id
         && !id.is_empty()
     {
@@ -190,7 +192,9 @@ pub fn merge_tool_delta(calls: &mut Vec<ToolCall>, delta: &ToolCallDelta) -> boo
         slot.name.push_str(name);
     }
     slot.arguments.push_str(&delta.arguments_delta);
-    if let Some(sig) = &delta.thought_signature {
+    if let Some(sig) = &delta.thought_signature
+        && !sig.is_empty()
+    {
         merge_signature_fragment(&mut slot.thought_signature, sig);
     }
     true

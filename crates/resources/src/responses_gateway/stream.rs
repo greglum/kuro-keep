@@ -136,16 +136,16 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                         );
                     }
                 }
+                // Not output: invalidate the call, or remember it until the call opens.
+                GuardedEvent::InvalidSignature(index) => match st.tool_items.get_mut(index) {
+                    Some(Some(slot)) => slot.thought_signature = Some(String::new()),
+                    _ => {
+                        st.early_invalid_signatures.insert(index);
+                    }
+                },
                 GuardedEvent::ToolCallDelta(d) => {
                     if d.index >= MAX_TOOLS {
                         push_failed(&mut st, "upstream_failed", "Tool call index exceeded maximum.");
-                        continue;
-                    }
-                    // Reported before its call opened: remember it without opening an empty item.
-                    if d.only_reports_invalid_signature()
-                        && st.tool_items.get(d.index).is_none_or(Option::is_none)
-                    {
-                        st.early_invalid_signatures.insert(d.index);
                         continue;
                     }
                     close_message_item(&mut st);

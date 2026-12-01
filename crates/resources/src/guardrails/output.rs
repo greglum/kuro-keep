@@ -17,7 +17,7 @@ use super::{
 use crate::{
     model::{
         ResponseFormat, StreamMsg, TokenBreakdown, ToolCall, ToolCallDelta,
-        tools::{MAX_TOOLS, merge_tool_delta},
+        tools::{MAX_TOOLS, invalidate_signature, merge_tool_delta},
     },
     process_metrics::ProcessMetrics,
 };
@@ -51,6 +51,7 @@ pub(crate) enum GuardedEvent {
     Start(Value),
     Delta(String),
     ToolCallDelta(ToolCallDelta),
+    InvalidSignature(usize),
     Usage {
         usage_json: Value,
         input_tokens: Option<i64>,
@@ -196,6 +197,13 @@ pub(crate) fn guard_stream(
                         }
                     }
                 }
+                StreamMsg::InvalidSignature(index) => {
+                    if st.ctx.policies.is_empty() {
+                        st.queue.push_back(GuardedEvent::InvalidSignature(index));
+                    } else {
+                        invalidate_signature(&mut st.accumulated_tools, index);
+                    }
+                }
                 StreamMsg::Usage {
                     usage_json,
                     input_tokens,
@@ -325,6 +333,7 @@ pub(crate) async fn collect_guarded_stream(
                 }
                 buffered_bytes = buffered_bytes.saturating_add(bytes);
             }
+            StreamMsg::InvalidSignature(index) => invalidate_signature(&mut tool_calls, index),
             StreamMsg::Usage {
                 input_tokens: i,
                 output_tokens: o,

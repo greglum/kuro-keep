@@ -208,7 +208,7 @@ async fn try_target(
     while let Some(msg) = rx.recv().await {
         match &msg {
             StreamMsg::Start(_) => {}
-            StreamMsg::Usage { .. } => pending.push_back(msg),
+            StreamMsg::Usage { .. } | StreamMsg::InvalidSignature(_) => pending.push_back(msg),
             StreamMsg::Delta(_) | StreamMsg::ToolCallDelta(_) | StreamMsg::Done { .. } => {
                 pending.push_back(msg);
                 return TargetAttempt::Ready { rx, pending, req_id };
