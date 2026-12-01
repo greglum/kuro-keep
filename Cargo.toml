@@ -8,11 +8,8 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/greglum/kurokeep"
-homepage = "https://github.com/greglum/kurokeep"
 description = "Safe Rust AI, data, and application gateway with integrated operator console"
 readme = "README.md"
-keywords = ["ai-gateway", "llm", "mcp", "oidc", "pgvector"]
-categories = ["web-programming::http-server", "authentication", "database"]
 publish = false
 
 [workspace.dependencies]
