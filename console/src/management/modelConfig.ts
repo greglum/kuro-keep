@@ -2,7 +2,7 @@
  * The config a model resource form saves, as a pure function of the form and its choices, or the
  * first problem to show. The server checks every save again; its refusal shows as is.
  */
-import { MAX_COST_DOLLARS, typedUsdToMicros } from './accountingBody.ts';
+import { typedUsdToMicros } from './accountingBody.ts';
 import { buildOutput, type DecideDraft } from './decideContract.ts';
 
 export type Cap = 'model.generate' | 'model.embed' | 'model.decide';
@@ -15,12 +15,10 @@ export const CAPS: { id: Cap; label: string }[] = [
 export const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
 /**
  * USD per million tokens to micro-dollars per million tokens, from the typed decimal digits like the
- * accounting forms. NaN for text that is not a number, a negative amount or one past MAX_COST_DOLLARS.
+ * accounting forms. NaN for text that is not a number or a negative amount; the check below also
+ * refuses a result past Number.MAX_SAFE_INTEGER, the most the server's i64 price can hold exactly here.
  */
-const micros = (usd: string) => {
-  const dollars = Number(usd);
-  return dollars >= 0 && dollars <= MAX_COST_DOLLARS ? typedUsdToMicros(usd) : NaN;
-};
+const micros = (usd: string) => (Number(usd) >= 0 ? typedUsdToMicros(usd) : NaN);
 
 export interface ModelChoices {
   caps: Cap[];
@@ -72,7 +70,7 @@ export function modelConfig(f: FormData, c: ModelChoices): { config: Record<stri
     if (cacheWrite) pricing['cache_write_micros_per_mtok'] = micros(cacheWrite);
     if (reasoning) pricing['reasoning_micros_per_mtok'] = micros(reasoning);
     if (Object.values(pricing).some((v) => !Number.isSafeInteger(v) || v < 0)) {
-      return { problem: `Pricing values must be numbers from 0 to ${MAX_COST_DOLLARS} US dollars.` };
+      return { problem: 'Pricing values must be zero or positive numbers of at most 9,007,199,254.740991 US dollars.' };
     }
     config['pricing'] = pricing;
   } else if (c.needsPricing)
