@@ -19,7 +19,10 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [groupId, setGroupId] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [selectedId, setSelectedId] = useState('');
-  const [memberId, setMemberId] = useState('');
+  // A person pick belongs to the group it was made for. Each pick is a new object, so a late add
+  // clears only the pick it submitted.
+  const [pick, setPick] = useState({ group: '', id: '' });
+  const memberId = pick.group === selectedId ? pick.id : '';
   const [addMemberGroup, setAddMemberGroup] = useState('');
   const [removeMemberGroup, setRemoveMemberGroup] = useState('');
   const [grantGroup, setGrantGroup] = useState('');
@@ -42,9 +45,10 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [createState, createGroup, resetCreate] = useAction(
     (body: { id: string; display_name: string }) =>
       request<Group>('/admin/groups', { method: 'POST', body }).then((r) => {
-        setSelectedId(r.data.id);
-        setGroupId('');
-        setDisplayName('');
+        // groupId, displayName, and selectedId hold their values from submit time.
+        setSelectedId((cur) => (cur === selectedId ? r.data.id : cur));
+        setGroupId((cur) => (cur === groupId ? '' : cur));
+        setDisplayName((cur) => (cur === displayName ? '' : cur));
         return r;
       }),
     reloadGroups,
@@ -68,10 +72,12 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
       return request(`/admin/groups/${encodeURIComponent(body.groupId)}/members`, {
         method: 'POST',
         body: { principal_id: body.principalId },
+      }).then((r) => {
+        setPick((cur) => (cur === pick ? { group: '', id: '' } : cur));
+        return r;
       });
     },
     () => {
-      setMemberId('');
       reloadMembers();
       reloadGroups();
     },
@@ -211,7 +217,7 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
                           aria-pressed={selectedId === g.id}
                           onClick={() => {
                             setSelectedId(selectedId === g.id ? '' : g.id);
-                            setMemberId('');
+                            setPick({ group: '', id: '' });
                             if (addMemberState.status !== 'pending') resetAddMember();
                             if (grantState.status !== 'pending') resetGrant();
                           }}
@@ -258,7 +264,11 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
               <div class="form-row">
                 <label class="field">
                   <span>Add person</span>
-                  <select value={memberId} onChange={(e) => setMemberId(e.currentTarget.value)} required>
+                  <select
+                    value={memberId}
+                    onChange={(e) => setPick({ group: selectedId, id: e.currentTarget.value })}
+                    required
+                  >
                     <option value="">Choose a person</option>
                     {options.principals.map((p) => (
                       <option key={p.id} value={p.id}>
