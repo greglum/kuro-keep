@@ -85,6 +85,12 @@ const titles: Record<ApiError['kind'], string> = {
   unavailable: 'The service is unavailable',
 };
 
+/** Codes whose kind title would mislead: a 502 `upstream_failed` means a connected provider or
+ *  server failed, not Kurokeep. The server's message, which may name it, still shows below. */
+const codeTitles: Partial<Record<string, string>> = {
+  upstream_failed: 'A connected service failed',
+};
+
 /**
  * Reloading unmounts the button that asked for it, so focus moves first to the heading of the
  * section being reloaded (the view's h1 outside a section). The next Tab enters the new content,
@@ -124,7 +130,7 @@ export function ErrorNotice({ error, retry }: { error: ApiError; retry?: () => v
   const ownTitle = isFieldConflict(error);
   return (
     <div class={`notice notice-${tone}`} role={tone === 'error' ? 'alert' : undefined}>
-      <p class="notice-title">{ownTitle ? error.message : titles[error.kind]}</p>
+      <p class="notice-title">{ownTitle ? error.message : (codeTitles[error.code] ?? titles[error.kind])}</p>
       {showsMessage(error) && <p>{error.message}</p>}
       {error.fix && <p>{error.fix}</p>}
       {nextStep(error, retry)}
