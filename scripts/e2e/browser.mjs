@@ -22,9 +22,6 @@ const shots = process.env.E2E_SHOTS;
 const redact = (u) =>
   u.replace(/\/_preview\/[0-9a-f]{64}/gi, "/_preview/<token>");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// Same-origin platform paths the isolation probes call on purpose. The preview must refuse them,
-// so their failures and error statuses are not missing subresources.
-const PROBE_PATHS = ["/_mw/api/v1/app", "/api/v1/me"];
 
 const browser = await chromium.launch({
   executablePath: process.env.CHROME_PATH,
@@ -45,15 +42,18 @@ try {
 
 /** Every request, response, failure and console message on a page, across frames. */
 async function record(page, context, blockedHosts) {
-  const log = { requests: [], failed: [], console: [], reachedNetwork: [] };
-  page.on("request", (r) =>
+  const log = { requests: [], inFlight: new Set(), failed: [], console: [], reachedNetwork: [] };
+  page.on("requestfinished", (r) => log.inFlight.delete(r));
+  page.on("requestfailed", (r) => log.inFlight.delete(r));
+  page.on("request", (r) => {
+    log.inFlight.add(r);
     log.requests.push({
       url: redact(r.url()),
       type: r.resourceType(),
       method: r.method(),
       frame: redact(r.frame().url()),
-    }),
-  );
+    });
+  });
   page.on("response", (r) => {
     const hit = log.requests.find(
       (x) => x.url === redact(r.url()) && x.status === undefined,
@@ -83,7 +83,7 @@ async function record(page, context, blockedHosts) {
 
 /** Probes run inside the preview document. Returns what the browser allowed. */
 async function probe(frame, apiOrigins) {
-  return frame.evaluate(async ([origins, probePaths]) => {
+  return frame.evaluate(async (origins) => {
     const violations = [];
     document.addEventListener("securitypolicyviolation", (e) =>
       violations.push({
@@ -105,11 +105,12 @@ async function probe(frame, apiOrigins) {
         method: "POST",
         body: "{}",
       });
-    for (const p of probePaths) fetches[p] = await tryFetch(p);
+    fetches["/_mw/api/v1/app"] = await tryFetch("/_mw/api/v1/app");
+    fetches["/api/v1/me"] = await tryFetch("/api/v1/me");
     const before = location.href;
     const form = document.createElement("form");
     form.method = "post";
-    form.action = probePaths[0];
+    form.action = "/_mw/api/v1/app";
     document.body.append(form);
     let formResult = "submitted";
     try {
@@ -148,7 +149,7 @@ async function probe(frame, apiOrigins) {
       documentCookie: cookie,
       violations,
     };
-  }, [apiOrigins, PROBE_PATHS]);
+  }, apiOrigins);
 }
 
 async function describeDocument(frame) {
@@ -168,6 +169,30 @@ async function describeDocument(frame) {
   });
 }
 
+function pendingRequests(log, frameHost) {
+  return [...log.inFlight]
+    .filter((r) => isPreviewOrigin(r.url(), frameHost))
+    .map((r) => `${r.resourceType()} ${redact(new URL(r.url()).pathname)}`);
+}
+
+/**
+ * Loads lazy images, then waits up to 10 s for images and preview requests to finish. Whatever is
+ * still unfinished stays in the summary, and the render verdict fails on it.
+ */
+async function settle(frame, log, frameHost) {
+  await sleep(4000);
+  let quiet = 0;
+  for (let i = 0; i < 50 && quiet < 2; i++) {
+    const imagesDone = await frame.evaluate(() => {
+      const imgs = [...document.images];
+      for (const img of imgs) img.loading = "eager";
+      return imgs.every((img) => img.complete);
+    });
+    quiet = imagesDone && !pendingRequests(log, frameHost).length ? quiet + 1 : 0;
+    await sleep(200);
+  }
+}
+
 function isPreviewOrigin(urlStr, basePreview) {
   try {
     const u = new URL(urlStr);
@@ -182,12 +207,8 @@ function isPreviewOrigin(urlStr, basePreview) {
   }
 }
 
-const isProbe = (urlStr) => PROBE_PATHS.includes(new URL(urlStr).pathname);
-
-/** Preview-origin traffic, without the isolation probes, which are judged by their own checks. */
 function summarize(log, frameHost) {
-  const preview = log.requests.filter((r) => isPreviewOrigin(r.url, frameHost));
-  const own = preview.filter((r) => !isProbe(r.url));
+  const own = log.requests.filter((r) => isPreviewOrigin(r.url, frameHost));
   const byStatus = {};
   for (const r of own) {
     const kind = new URL(r.url).pathname.startsWith("/_r/")
@@ -200,11 +221,9 @@ function summarize(log, frameHost) {
   }
   return {
     previewRequests: own.length,
-    probeRequests: preview.length - own.length,
     byStatus,
-    failed: log.failed
-      .filter((f) => isPreviewOrigin(f.url, frameHost) && !isProbe(f.url))
-      .slice(0, 15),
+    pending: pendingRequests(log, frameHost),
+    failed: log.failed.filter((f) => isPreviewOrigin(f.url, frameHost)).slice(0, 15),
     examplesNot200: own
       .filter((r) => r.status !== 200 && r.status !== 302)
       .slice(0, 10)
@@ -240,10 +259,12 @@ async function preview(t) {
         );
       if (!frame) await sleep(200);
     }
-    await sleep(4000);
     out.iframe = { finalPath: frame ? redact(new URL(frame.url()).pathname) : null };
     if (frame) {
+      await settle(frame, log, t.preview);
       out.iframe.document = await describeDocument(frame);
+      // Before the probes, so their refused requests are not counted as missing subresources.
+      out.iframe.render = summarize(log, t.preview);
       out.iframe.probes = await probe(frame, t.apiOrigins);
     }
     out.iframe.consoleStillAt = redact(page.url());
@@ -262,12 +283,13 @@ async function preview(t) {
     const page = await context.newPage();
     const log = await record(page, context, t.apiOrigins);
     const resp = await page.goto(t.directUrl);
-    await sleep(4000);
+    await settle(page.mainFrame(), log, t.preview);
     out.direct = {
       status: resp?.status() ?? null,
       finalPath: redact(new URL(page.url()).pathname),
     };
     out.direct.document = await describeDocument(page.mainFrame());
+    out.direct.render = summarize(log, t.preview);
     out.direct.probes = await probe(page.mainFrame(), t.apiOrigins);
     out.direct.network = summarize(log, t.preview);
     await page.screenshot({ path: path.join(shots, "ac14-direct.png") });

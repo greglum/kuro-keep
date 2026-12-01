@@ -168,14 +168,14 @@ def ac14(st: State) -> dict[str, Any]:
     return ev
 
 
-def render_problems(where: str, net: dict, doc: dict) -> list[str]:
-    """Why one preview mode did not fully render: a transport failure, an HTTP error, or an unloaded image.
-
-    browser.mjs leaves the deliberate isolation probes out of `failed` and `byStatus`."""
+def render_problems(where: str, net: dict[str, Any], doc: dict[str, Any]) -> list[str]:
+    """Why one preview mode did not fully render. `net` is recorded before the isolation probes run."""
     problems = []
     if net["failed"]:
         examples = [f"{f['error']} {f['url'].removeprefix(PREVIEW)}" for f in net["failed"][:2]]
         problems.append(f"{where}: {len(net['failed'])} subresources failed, e.g. {examples}")
+    if net["pending"]:
+        problems.append(f"{where}: {len(net['pending'])} subresources still loading, e.g. {net['pending'][:2]}")
     # byStatus keys end in the status code, for example "pinned /_r/ 404" or "stable path no response".
     codes = {k: k.rsplit(" ", 1)[-1] for k in net["byStatus"]}
     http_errors = {k: n for k, n in net["byStatus"].items() if codes[k].isdigit() and int(codes[k]) >= 400}
@@ -193,7 +193,7 @@ def ac14_render(st: State) -> dict[str, Any]:
     out, problems = st["_ev"], []
     out["cookieless stable path status"] = stable
     for where in ("iframe", "direct"):
-        net, doc = b[where]["network"], b[where]["document"]
+        net, doc = b[where]["render"], b[where]["document"]
         out[where] = {
             "byStatus": net["byStatus"],
             "failed": len(net["failed"]),
