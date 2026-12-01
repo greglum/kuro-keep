@@ -34,7 +34,7 @@ Run fast targeted checks while iterating, then run full gates before finishing:
 - Full required gate: `make check` (`fmt-check`, `clippy`, `test-rust`, `test-console`, `check-docs`, `check-shell`)
 - Dependency changes (`Cargo.toml` / `Cargo.lock`): `make audit`
 - Deploy/packaging changes (`deploy/` or `scripts/`): `make check-shell && make test-probes && make check-kubernetes && make compose-config && make docker-build`
-  (`make check-kubernetes` runs `make helm-lint` plus offline `kubeconform` checks on the kustomization and Helm renders; it needs `kubectl`, `helm`, and `kubeconform`.)
+  (`make check-kubernetes` runs `make helm-lint` plus `kubeconform` checks (no cluster, but it downloads schemas) on the kustomization and Helm renders; it needs `kubectl`, `helm`, and `kubeconform`.)
 
 ## Style and prose
 

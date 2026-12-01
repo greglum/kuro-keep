@@ -1,7 +1,7 @@
 # Single-replica Kubernetes packaging
 
 Portable packaging (`deploy/kustomization.yaml` and Helm chart at `deploy/helm/kurokeep/`),
-validated offline. One Kurokeep replica (`Recreate`, so two pods never share the artifacts
+validated without a cluster. One Kurokeep replica (`Recreate`, so two pods never share the artifacts
 volume), one PostgreSQL StatefulSet, private by NetworkPolicy. TLS and hostnames belong to the
 cluster's ingress, which must forward `Host` and set `X-Forwarded-For`; set `trusted_proxies`
 in the ConfigMap to the ingress pod CIDR.
@@ -32,7 +32,7 @@ Before applying:
 Upgrade note: if a custom config read `file:/run/secrets/sql_reader_url`, switch it to the
 `env:KUROKEEP_<NAME>` form from step 3 before applying, because that file is no longer mounted.
 
-Validate offline, with no cluster, by running `make check-kubernetes` from the repository root.
+Validate with no cluster by running `make check-kubernetes` from the repository root. `kubeconform` downloads its schemas, so it needs network access.
 
 If you use previews, configure wildcard routing before upgrading. Keep the base preview host,
 such as `preview.example.test`, as the preview origin in the ConfigMap. Reserve

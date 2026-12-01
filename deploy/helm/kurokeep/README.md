@@ -26,7 +26,7 @@ For production deployments, set `image.digest` to a verified `sha256:...` digest
 
 If your `config.extraToml` read `file:/run/secrets/sql_reader_url`, switch it to `env:KUROKEEP_<NAME>` before upgrading, because that file is no longer mounted.
 
-Run `make check-kubernetes` from a checkout to validate the chart and the kustomization offline, with no cluster.
+Run `make check-kubernetes` from a checkout to validate the chart and the kustomization with no cluster. `kubeconform` downloads its schemas, so it needs network access.
 
 ## Upgrading from the KuroGate 0.4 chart
 
