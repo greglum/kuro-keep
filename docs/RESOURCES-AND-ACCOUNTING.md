@@ -103,10 +103,12 @@ request hash over key, operation, input hash, resource and resource revision. Ke
 `idempotency_window_secs` or more than `idempotency_future_skew_secs` (default 60 s) in the future
 are `key_expired`. A duplicate returns `200 {"duplicate": true, "request_id", "billing_state"}`
 for the original (`409 idempotency_conflict` if the hash differs), never dispatches and never
-replays output. Idempotency records are pruned only after their window plus the future skew and a
-margin. Dispatch intent is committed before the provider call; a client that leaves before that
-releases with no charge, and after it, only a provider's proof of no request releases without
-charge. Startup and shutdown mark every `reserved` or `dispatched` row `unresolved`. A request
+replays output. Idempotency records are pruned only after their window plus the future skew, the
+request timeout (a retry accepted just before expiry may still be waiting to reserve) and 5 s.
+Raising `idempotency_window_secs` makes already pruned keys acceptable again, so retries of older
+calls can be charged twice. Dispatch intent is committed before the provider call; a client that
+leaves before that releases with no charge, and after it, only a provider's proof of no request
+releases without charge. Startup and shutdown mark every `reserved` or `dispatched` row `unresolved`. A request
 dropped after its reservation committed but before its owner task started leaves a `reserved` row
 no task will end; the hourly retention releases such rows as `released_no_charge` once older
 than the request and model timeouts plus a minute, and logs a warning with their count. They

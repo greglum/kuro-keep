@@ -367,18 +367,25 @@ async fn ac09_restart_prune_late_settlement_and_reconciliation_preserve_obligati
         .await;
     assert_eq!(s, StatusCode::OK);
     let dispatched = e.rec.total();
-    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 minute' WHERE app_id = $1")
+    // 20 s is inside the margin (the 30 s request timeout plus 5 s): a retry admitted before
+    // expiry may still be waiting to reserve.
+    for (age, remaining) in [(20.0, true), (60.0, false)] {
+        sqlx::query(
+            "UPDATE idempotency_keys SET expires_at = now() - make_interval(secs => $2) WHERE app_id = $1",
+        )
         .bind(&e.app)
+        .bind(age)
         .execute(e.db())
         .await
         .unwrap();
-    resources::prune(&e.kernel).await;
-    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM idempotency_keys WHERE app_id = $1")
-        .bind(&e.app)
-        .fetch_one(e.db())
-        .await
-        .unwrap();
-    assert_eq!(kept, 0);
+        resources::prune(&e.kernel).await;
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM idempotency_keys WHERE app_id = $1")
+            .bind(&e.app)
+            .fetch_one(e.db())
+            .await
+            .unwrap();
+        assert_eq!(kept > 0, remaining, "{age} s past expiry");
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
