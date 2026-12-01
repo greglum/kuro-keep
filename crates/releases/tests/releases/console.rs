@@ -17,7 +17,7 @@ async fn console_at(base: &str) -> Env {
 
 #[tokio::test]
 async fn slashless_console_mount_redirects_to_its_trailing_slash() {
-    let mut e = console_at("/platform/").await;
+    let e = console_at("/platform/").await;
     for (path, location) in [
         ("/platform", "/platform/"),
         ("/platform?", "/platform/"),
@@ -27,8 +27,6 @@ async fn slashless_console_mount_redirects_to_its_trailing_slash() {
             "/platform?next=//evil.com/&y=%2F",
             "/platform/?next=//evil.com/&y=%2F",
         ),
-        ("//platform", "/platform/"),
-        ("/%70latform", "/platform/"),
         // A raw UTF-8 query cannot drop the Location header.
         ("/platform?q=\u{e9}", "/platform/?q=%C3%A9"),
     ] {
@@ -40,12 +38,6 @@ async fn slashless_console_mount_redirects_to_its_trailing_slash() {
             assert!(r.body.is_empty(), "{method} {path}");
         }
     }
-    // A delimiter in the mount stays part of the path.
-    e.mount_console("/tools#v2/").await;
-    let r = e.get(CONSOLE, "/tools%23v2?x=1").await;
-    assert_eq!(r.header("location"), "/tools%23v2/?x=1");
-    e.mount_console("/platform/").await;
-
     let post = e.send("POST", CONSOLE, "/platform", &[], vec![]).await;
     assert_eq!(post.status, StatusCode::NOT_FOUND);
 
@@ -76,8 +68,14 @@ async fn root_console_mount_never_redirects() {
         assert_eq!(r.header("location"), "", "{path}");
     }
     assert_eq!(e.get(CONSOLE, "/assets/app.js").await.body, "console-js");
-    // Config accepts these malformed bases; they must not become a `//` redirect or a loop.
-    for (base, path) in [("//", "/"), ("/a//", "/a/")] {
+    // Config accepts these bases; they must not become a `//` redirect, a loop or a wrong path.
+    for (base, path) in [
+        ("//", "/"),
+        ("//x/", "//x"),
+        ("/a//", "/a/"),
+        ("/tools#v2/", "/tools%23v2"),
+        ("/api/tools/", "/%61pi/tools"),
+    ] {
         e.mount_console(base).await;
         assert_eq!(e.get(CONSOLE, path).await.header("location"), "", "{base}");
     }

@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use kernel::{Code, Kernel, context::RequestCtx};
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use percent_encoding::{CONTROLS, utf8_percent_encode};
 use serde_json::json;
 
 use crate::{
@@ -32,21 +32,12 @@ fn not_found(ctx: &RequestCtx) -> Response {
     ctx.err(Code::NotFound).into_response()
 }
 
-/// What the decoded mount needs escaped to stay a path.
-const MOUNT_PATH: &AsciiSet = &CONTROLS.add(b' ').add(b'%').add(b'#').add(b'?');
-
-/// Send the slashless mount to `base`: the build's asset URLs are relative, so they resolve
-/// inside the mount only from its trailing-slash URL. The path comes from configuration, and it
-/// equals a decoded path plus one `/`, which holds no `//` or backslash, so the target stays on
-/// this origin.
-fn add_slash(base: &str, query: Option<&str>) -> Response {
-    let mut location = utf8_percent_encode(base, MOUNT_PATH).to_string();
-    if let Some(q) = query.filter(|q| !q.is_empty()) {
-        // Non-ASCII bytes are not valid in a `Location` header.
-        location.push('?');
-        location.extend(utf8_percent_encode(q, CONTROLS));
-    }
-    crate::app_origin::redirect(&location, 301)
+/// `base` when `raw` is exactly the mount without its trailing slash. The build's asset URLs are
+/// relative, so they resolve inside the mount only from its trailing-slash URL. Other spellings and
+/// malformed mounts such as `//` get no redirect, so the target is never `//host`.
+fn add_slash<'a>(raw: &str, base: &'a str) -> Option<&'a str> {
+    let plain = !raw.ends_with('/') && !raw.starts_with("//") && !raw.contains('\\');
+    (plain && base.strip_suffix('/') == Some(raw)).then_some(base)
 }
 
 pub async fn serve(kernel: &Kernel, ctx: &RequestCtx, parts: &Parts) -> Response {
@@ -59,15 +50,21 @@ pub async fn serve(kernel: &Kernel, ctx: &RequestCtx, parts: &Parts) -> Response
         return not_found(ctx);
     }
     let base = kernel.config.console_base_path.as_str();
-    let Some(path) = decode_path(raw) else {
-        return not_found(ctx);
-    };
-    // Under a malformed base such as `//` or `/a//`, a path ending in `/` would redirect to `//`
-    // or back to itself.
-    if !path.ends_with('/') && base.strip_suffix('/') == Some(path.as_str()) {
-        return add_slash(base, parts.uri.query());
+    if let Some(base) = add_slash(raw, base) {
+        let mut location = base.to_owned();
+        if let Some(q) = parts.uri.query().filter(|q| !q.is_empty()) {
+            // Non-ASCII bytes are not valid in a `Location` header.
+            location.push('?');
+            location.extend(utf8_percent_encode(q, CONTROLS));
+        }
+        return crate::app_origin::redirect(&location, 301);
     }
-    let Some(rel) = path.strip_prefix(base).map(str::to_owned) else {
+    let Some(rel) = decode_path(raw).and_then(|p| {
+        let with_slash = format!("{p}/");
+        p.strip_prefix(base)
+            .map(str::to_owned)
+            .or_else(|| (with_slash == base).then(String::new))
+    }) else {
         return not_found(ctx);
     };
     if rel == "config.json" {
