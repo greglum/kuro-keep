@@ -29,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Database recovery now keeps an app's conversation-storage opt-out made after the backup, and an off/on cycle no longer makes older stored responses readable again. See [RECOVERY.md](docs/RECOVERY.md).
 - Database recovery now keeps guardrail locks imposed after the backup, to their original expiry, so a locked caller stays locked. It refuses a backup that cannot hold such a lock. See [RECOVERY.md](docs/RECOVERY.md#guardrail-locks).
 - Enforced a single server per control database and a shared namespace for model routes and resources. Managed search rechecks access before committing a reservation.
+- `/v1/messages` no longer counts cached input twice: final `input_tokens` is now the uncached part, as in the Anthropic API. Accounting is unchanged.
 - Kept Console focus through pending actions and streaming, associated validation errors with their fields, and isolated fresh browser test runs.
 - Required CI on the tagged commit before publication and documented how to preserve Kubernetes storage during the chart rename.
 - `pull-update.sh` now reads `VERIFY_COSIGN`, `COSIGN_KEY`, and the Cosign identity settings from `site.env` when the environment does not set them. `VERIFY_COSIGN` and `DRY_RUN` must be `0` or `1`; any other value, such as `true`, now stops the update instead of silently skipping verification.
