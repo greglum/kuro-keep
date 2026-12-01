@@ -33,7 +33,7 @@ pub async fn prune(kernel: &Kernel) {
     // `accounting::reserve` waits for the budget lock and inserts the binding. Every
     // reservation, failover included, runs inside its request, so a retry admitted just before
     // expiry still finds the original. Not `ownerless`, which times an already committed hold.
-    // Pending ingest jobs with no key wait this long since their last update too.
+    // `embedded` ingest jobs with no key also wait this long since their last update.
     let margin = l
         .idempotency_future_skew_secs
         .saturating_add(l.request_timeout_secs)

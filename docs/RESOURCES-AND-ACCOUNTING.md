@@ -105,8 +105,9 @@ are `key_expired`. A duplicate returns `200 {"duplicate": true, "request_id", "b
 for the original (`409 idempotency_conflict` if the hash differs), never dispatches and never
 replays output. Idempotency records are pruned only after their window plus the future skew, the
 request timeout (a retry accepted just before expiry may still be waiting to reserve) and 5 s.
-Raising `idempotency_window_secs` makes already pruned keys acceptable again, so retries of older
-calls can be charged twice. Dispatch intent is committed before the provider call; a client that
+After raising
+`idempotency_window_secs`, keys of calls made before the change can outlive their records, so retrying
+those calls can be charged twice. Dispatch intent is committed before the provider call; a client that
 leaves before that releases with no charge, and after it, only a provider's proof of no request
 releases without charge. Startup and shutdown mark every `reserved` or `dispatched` row `unresolved`. A request
 dropped after its reservation committed but before its owner task started leaves a `reserved` row
