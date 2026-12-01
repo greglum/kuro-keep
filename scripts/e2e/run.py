@@ -35,23 +35,55 @@ CHECKS = [
 ]
 
 
+def selection_error(only: str) -> str | None:
+    """Return why an --only selection cannot run, or None. Checks share in-memory state, so a
+    selected check needs every check it depends on (transitively) in the same run. Missing
+    checks are never added automatically: some of them change server state."""
+    valid_ids = [c[0] for c in CHECKS]
+    requested = {x.strip() for x in only.split(",")}
+    unknown = sorted(requested.difference(valid_ids))
+    if unknown:
+        return f"invalid --only check id(s): {', '.join(unknown)}; valid ids: {', '.join(valid_ids)}"
+    needs = {c[0]: c[3] for c in CHECKS}
+    problems: list[str] = []
+    wanted = set(requested)
+    for cid in valid_ids:
+        if cid not in requested:
+            continue
+        closure: set[str] = set()
+        stack = list(needs[cid])
+        while stack:
+            n = stack.pop()
+            if n not in closure:
+                closure.add(n)
+                stack.extend(needs[n])
+        missing = closure - requested
+        if missing:
+            ordered = [x for x in valid_ids if x in closure]
+            problems.append(f"check {cid} needs {', '.join(ordered)} (missing {', '.join(x for x in ordered if x in missing)})")
+            wanted |= closure
+    if not problems:
+        return None
+    fix = ",".join(x for x in valid_ids if x in wanted)
+    return "; ".join(problems) + f". Run --only {fix}"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out")
     ap.add_argument("--only", help="comma-separated check ids (for iteration; full proof starts with --fresh)")
+    ap.add_argument("--check-selection", action="store_true", help="validate --only and exit; touches no stack")
     args = ap.parse_args()
-    valid_ids = [c[0] for c in CHECKS]
     only: set[str] | None = None
     if args.only is not None:
-        requested = [x.strip() for x in args.only.split(",")]
-        unknown = [x for x in requested if x not in valid_ids]
-        if unknown:
-            print(
-                f"error: invalid --only check id(s): {unknown}; valid ids: {', '.join(valid_ids)}",
-                file=sys.stderr,
-            )
+        if err := selection_error(args.only):
+            print(f"error: {err}", file=sys.stderr)
             return 2
-        only = set(requested)
+        only = {x.strip() for x in args.only.split(",")}
+    if args.check_selection:
+        return 0
+    if not args.out:
+        ap.error("--out is required")
     try:
         wait_for_fixture()
         server = compose("ps", "--quiet", "middleware").strip()
