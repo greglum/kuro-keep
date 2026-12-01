@@ -215,21 +215,7 @@ jobs:
             docker compose -f deploy/compose.yaml config -q
           docker compose -f deploy/compose.local.yaml config -q
           docker compose -f deploy/compose.quickstart.yaml config -q
-      - run: |
-          set -euo pipefail
-          make helm-lint
-          kubectl kustomize deploy | kubeconform -strict -summary
-          helm template kurokeep deploy/helm/kurokeep | kubeconform -strict -summary
-          helm template kurokeep deploy/helm/kurokeep \
-            --set ingress.enabled=true \
-            --set ingress.className=nginx \
-            --set "ingress.tls[0].secretName=kurokeep-tls" \
-            --set "ingress.tls[0].hosts[0]=console.example.test" \
-            --set serviceAccount.create=true \
-            --set postgres.enabled=false \
-            --set networkPolicy.enabled=true \
-            --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
-            | kubeconform -strict -summary
+      - run: make check-kubernetes
 
   docker-smoke:
     name: Docker build and check-config smoke test

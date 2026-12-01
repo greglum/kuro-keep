@@ -6,11 +6,10 @@ Single-replica Helm chart for Kurokeep with NetworkPolicy isolation, read-only r
 
 1. Create the secret named by `existingSecret` (default `kurokeep-secrets`) containing:
    - `control_db_url`: PostgreSQL connection string for `mw_control` (defaults to host `postgres:5432` when `postgres.enabled` is `true` for in-place upgrade compatibility; if overriding `postgres.serviceName` at initial install for multi-release namespaces, point at `<postgres.serviceName>:5432` instead, note Kubernetes keeps `StatefulSet.spec.serviceName` immutable after creation; use `sslmode=disable` inside the isolated NetworkPolicy or external `sslmode=verify-full`)
-   - `sql_reader_url`: PostgreSQL connection string for `mw_sql_reader`
    - `oidc_client_secret`: OIDC confidential client secret
 2. If `postgres.enabled` is `true`, create the secret named by `postgres.existingSecret` (default `postgres-secrets`) containing `postgres_password`, `control_db_url`, and `sql_reader_url`.
 3. If `postgres.enabled` is `false` while `networkPolicy.enabled` stays `true`, the default NetworkPolicy permits TCP `5432` egress only to in-namespace pods matching `app.kubernetes.io/name: postgres`. Add an egress rule via `networkPolicy.extraEgress` allowing TCP `5432` to your external PostgreSQL host (or set `networkPolicy.enabled: false` if your cluster manages policies elsewhere).
-4. **SQL and vector `database_url` secret symlinks**: Kubernetes stores each Secret key as a symlink, and Kurokeep opens resource `database_url` files without following symlinks. Do not point SQL or vector resources at `file:/run/secrets/...`. Instead, inject `KUROKEEP_<NAME>` through `extraEnv` with `valueFrom.secretKeyRef` and reference `env:KUROKEEP_<NAME>` in the resource configuration (`MW_<NAME>` remains accepted as a legacy alias).
+4. **SQL and vector `database_url` secret symlinks**: Kubernetes stores each Secret key as a symlink, and Kurokeep opens resource `database_url` files without following symlinks. Do not point SQL or vector resources at `file:/run/secrets/...`. The app pod no longer mounts `sql_reader_url` (only `postgres-secrets` needs it). Instead, inject `KUROKEEP_<NAME>` through `extraEnv` with `valueFrom.secretKeyRef` and reference `env:KUROKEEP_<NAME>` in the resource configuration (`MW_<NAME>` remains accepted as a legacy alias).
 
 ## Installing
 
@@ -24,6 +23,10 @@ helm install kurokeep oci://ghcr.io/greglum/charts/kurokeep \
 Install chart version 0.5.0 once the release workflow publishes it. For a checkout build, point Helm at the local chart directory and set the image reference explicitly.
 
 For production deployments, set `image.digest` to a verified `sha256:...` digest from the release workflow instead of relying on floating tags.
+
+If your `config.extraToml` read `file:/run/secrets/sql_reader_url`, switch it to `env:KUROKEEP_<NAME>` before upgrading, because that file is no longer mounted.
+
+Run `make check-kubernetes` from a checkout to validate the chart and the kustomization with no cluster. `kubeconform` downloads its schemas, so it needs network access.
 
 ## Upgrading from the KuroGate 0.4 chart
 

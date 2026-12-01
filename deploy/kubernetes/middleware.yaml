@@ -114,8 +114,6 @@ spec:
             items:
               - key: control_db_url
                 path: control_db_url
-              - key: sql_reader_url
-                path: sql_reader_url
               - key: oidc_client_secret
                 path: oidc_client_secret
         - name: artifacts
