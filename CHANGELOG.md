@@ -32,6 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Required CI on the tagged commit before publication and documented how to preserve Kubernetes storage during the chart rename.
 - `pull-update.sh` now reads `VERIFY_COSIGN`, `COSIGN_KEY`, and the Cosign identity settings from `site.env` when the environment does not set them. `VERIFY_COSIGN` and `DRY_RUN` must be `0` or `1`; any other value, such as `true`, now stops the update instead of silently skipping verification.
 - Kubernetes and Helm app pods no longer mount `sql_reader_url`; only the PostgreSQL init script reads it.
+- `recovery.sh drill` and `restore` now fail when the backup manifest lists an invalid release. Before, only the releases listed ahead of it were checked and the copy could still be marked ready to promote.
 
 ## [0.4.0] - 2026-11-28
 
