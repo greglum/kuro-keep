@@ -5,24 +5,49 @@
 # revocations over from the live database, hold paid resources (HELD, read by recovery.sh), and check
 # it against the manifest.
 
+verify_set() { box sh -c "$container_cli" sh verify-backup "$1" >/dev/null; }
+
+# Make sure data/backups/<stamp> holds a set that verifies, copying it in from S3 when the host has
+# no such set or only one that fails verification (such as the manifest-only directory an
+# interrupted download left before downloads went through a temporary directory).
+ensure_set() {
+  local stamp=$1
+  if box test -d "$SETS/$stamp"; then
+    verify_set "$SETS/$stamp" && return 0
+    log "set $stamp on the host does not verify; copying it in from S3"
+  fi
+  fetch_set "$stamp"
+}
+
 # Copy a set from S3 into the container. Root never opens files on the data volume (the
 # container owns it): each file lands in a root-only directory and is written in by the container.
+# The set is assembled in a temporary directory beside the final one, verified there, and only then
+# renamed into place, so an interrupted download leaves nothing at the final path and the next run
+# downloads again. A set already at the final path (one that failed verification) is moved aside to
+# .<stamp>.unverified.* for the operator to inspect and remove, never deleted. All of this runs under
+# state/promote.lock, so no other fetch or backup touches these names meanwhile.
 fetch_set() {
-  local stamp=$1 bucket region copy f
+  local stamp=$1 bucket region copy part f
   setting() { sed -n "s/^$1=//p" "$ROOT/site.env" | tail -n1; }
   bucket=$(setting BACKUP_BUCKET) region=$(setting BACKUP_REGION)
-  [[ -n $bucket && -n $region ]] || die "no set $stamp on the host, and no BACKUP_BUCKET/BACKUP_REGION in site.env"
+  [[ -n $bucket && -n $region ]] || die "no set $stamp that verifies on the host, and no BACKUP_BUCKET/BACKUP_REGION in site.env"
+  # Temporary directories a killed run left behind for this stamp.
+  box sh -c 'rm -rf -- "$1/.$2.fetch."*' sh "$SETS" "$stamp" || die "cannot clear old downloads of $stamp"
+  part=$(box mktemp -d "$SETS/.$stamp.fetch.XXXXXX") || die "cannot make a download directory in the container"
   copy=$(mktemp -d "$ROOT/state/restore-download.XXXXXX")
-  # shellcheck disable=SC2064 # expand $copy now
-  trap "rm -rf -- '$copy'" EXIT
+  # shellcheck disable=SC2064 # expand $copy and $part now
+  trap "rm -rf -- '$copy'; box rm -rf -- '$part' || true" EXIT
   for f in recovery-manifest.json control.dump artifacts.tar; do
     aws s3api get-object --region "$region" --bucket "$bucket" --key "backups/$stamp/$f" \
       --checksum-mode ENABLED "$copy/$f" >/dev/null || die "download of backups/$stamp/$f failed"
-    box sh -c 'mkdir -p -- "$1" && cat > "$1/$2"' sh "$SETS/$stamp" "$f" <"$copy/$f" \
-      || die "cannot write $f into the container"
+    box sh -c 'cat > "$1/$2"' sh "$part" "$f" <"$copy/$f" || die "cannot write $f into the container"
     rm -f -- "$copy/$f"
   done
   rmdir -- "$copy"
+  verify_set "$part" || die "the copy of s3://$bucket/backups/$stamp does not verify"
+  box sh -c 'set -e
+    if [ -e "$2" ]; then mv -T -- "$2" "$1/.$3.unverified.${4##*.}"; fi
+    mv -T -- "$4" "$2"' sh "$SETS" "$SETS/$stamp" "$stamp" "$part" || die "cannot move the copy of $stamp into place"
   trap - EXIT
   log "copied s3://$bucket/backups/$stamp into data/backups/$stamp"
 }
