@@ -3,6 +3,7 @@
 //!    membership source drift, and API keys revoked on live cannot be resurrected by a restore.
 //! 2. Post-2018 live DB + pre-2018 restored backup (lacking group tables): recovery succeeds
 //!    cleanly and removes revoked direct grants before startup migrations run.
+//! 3. Conversation storage opt-outs and active guardrail locks made on live after the backup hold.
 
 use sqlx::{migrate::Migrator, postgres::PgPoolOptions, types::Uuid};
 
@@ -418,4 +419,88 @@ async fn recovery_revocation_sql_keeps_conversation_storage_opt_outs() {
         .await
         .expect("revocations-read.sql on a pre-2020 live database");
     assert!(inserts.iter().all(|row| !row.contains("apps.threads")));
+}
+
+#[tokio::test]
+async fn recovery_revocation_sql_keeps_active_guardrail_locks() {
+    let base = std::env::var("MW_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_revocation_recovery".into());
+    let url = format!("{base}_locks");
+    kernel::test_db::create_database(&url, true).await;
+    let db = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("locks db");
+    kernel::MIGRATOR.run(&db).await.expect("migrations");
+
+    // Live: 'new' was locked after the snapshot, 'longer' holds a later lock than the copy does,
+    // 'shorter' an earlier one, 'cleared' was unlocked, and 'gone' is an app the copy lacks.
+    sqlx::raw_sql(
+        r"INSERT INTO principals (id, issuer, subject) VALUES (gen_random_uuid(), 'http://localhost:9090', 'locked');
+          INSERT INTO apps (id, display_name, enabled)
+            SELECT a, a, true FROM unnest(ARRAY['new', 'longer', 'shorter', 'cleared', 'gone']) a;
+          INSERT INTO guardrail_policies (id, display_name, stage, action, rules)
+            VALUES ('pii', 'PII', 'both', 'block', '[]');
+          INSERT INTO guardrail_locks (id, policy_id, app_id, principal_id, reason, locked_until, cleared_at)
+            SELECT gen_random_uuid(), 'pii', a.id, p.id, 'it''s \ locked',
+                   now() + interval '20 days 1.234567 seconds', CASE WHEN a.id = 'cleared' THEN now() END
+              FROM apps a, principals p;
+          CREATE TABLE live_locks AS SELECT * FROM guardrail_locks",
+    )
+    .execute(&db)
+    .await
+    .expect("live locks");
+    let inserts: Vec<String> = sqlx::query_scalar(READ_SQL)
+        .fetch_all(&db)
+        .await
+        .expect("revocations-read.sql");
+    sqlx::raw_sql(
+        "DELETE FROM guardrail_locks WHERE app_id = 'new';
+         DELETE FROM apps WHERE id = 'gone';
+         UPDATE guardrail_locks SET id = gen_random_uuid(), cleared_at = NULL, locked_until = now() + CASE app_id
+           WHEN 'longer' THEN interval '1 day' ELSE interval '29 days' END;
+         CREATE TABLE copy_locks AS SELECT * FROM guardrail_locks",
+    )
+    .execute(&db)
+    .await
+    .expect("snapshot locks");
+
+    let mut conn = db.acquire().await.expect("conn");
+    apply_live_and_revocations(&mut conn, &inserts).await;
+
+    // One active lock per app: the live expiry for the first two, the copy's own for the others.
+    let locks: Vec<(String, bool, bool)> = sqlx::query_as(
+        r"SELECT x.app_id, x.locked_until = l.locked_until AND x.reason = l.reason,
+                 EXISTS (SELECT 1 FROM copy_locks c WHERE c.id = x.id AND c.locked_until = x.locked_until)
+            FROM guardrail_locks x JOIN live_locks l USING (app_id, principal_id, policy_id)
+           WHERE x.cleared_at IS NULL AND x.locked_until > now() ORDER BY 1",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("check locks");
+    assert_eq!(
+        locks,
+        vec![
+            ("cleared".into(), false, true),
+            ("longer".into(), true, false),
+            ("new".into(), true, false),
+            ("shorter".into(), false, true),
+        ],
+        "a restore must keep live locks to their original expiry"
+    );
+
+    // A backup without the policy, then without the table, cannot hold the lock: recovery refuses.
+    for missing in ["DELETE FROM guardrail_policies", "DROP TABLE guardrail_locks"] {
+        sqlx::raw_sql(missing)
+            .execute(&mut *conn)
+            .await
+            .expect("older copy");
+        let err = sqlx::query("SELECT pg_temp.apply_revocations()")
+            .execute(&mut *conn)
+            .await
+            .expect_err("a lock the copy cannot hold must fail recovery")
+            .to_string();
+        assert!(err.contains("active guardrail lock"), "{missing}: {err}");
+    }
 }
