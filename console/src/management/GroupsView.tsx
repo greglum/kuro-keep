@@ -2,7 +2,7 @@
  * Group/team RBAC management: create and delete groups, manage manual memberships alongside
  * OIDC-synced rows, and grant app or resource access to a group.
  */
-import { useRef, useState } from 'preact/hooks';
+import { useState } from 'preact/hooks';
 import { request, requestAll, type AllItems } from '../lib/api.ts';
 import { manyIssuers, personLabel } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
@@ -19,9 +19,10 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [groupId, setGroupId] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [selectedId, setSelectedId] = useState('');
-  const [memberId, setMemberId] = useState('');
-  // Counts person picks, so a late add keeps a newer pick even when it is the same person.
-  const memberPickRef = useRef(0);
+  // A person pick belongs to the group it was made for. Each pick is a new object, so a late add
+  // clears only the pick it submitted.
+  const [pick, setPick] = useState({ group: '', id: '' });
+  const memberId = pick.group === selectedId ? pick.id : '';
   const [addMemberGroup, setAddMemberGroup] = useState('');
   const [removeMemberGroup, setRemoveMemberGroup] = useState('');
   const [grantGroup, setGrantGroup] = useState('');
@@ -68,12 +69,11 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [addMemberState, addMember, resetAddMember] = useAction(
     (body: { groupId: string; principalId: string }) => {
       setAddMemberGroup(body.groupId);
-      const submitPick = memberPickRef.current;
       return request(`/admin/groups/${encodeURIComponent(body.groupId)}/members`, {
         method: 'POST',
         body: { principal_id: body.principalId },
       }).then((r) => {
-        if (memberPickRef.current === submitPick) setMemberId('');
+        setPick((cur) => (cur === pick ? { group: '', id: '' } : cur));
         return r;
       });
     },
@@ -217,7 +217,7 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
                           aria-pressed={selectedId === g.id}
                           onClick={() => {
                             setSelectedId(selectedId === g.id ? '' : g.id);
-                            setMemberId('');
+                            setPick({ group: '', id: '' });
                             if (addMemberState.status !== 'pending') resetAddMember();
                             if (grantState.status !== 'pending') resetGrant();
                           }}
@@ -266,10 +266,7 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
                   <span>Add person</span>
                   <select
                     value={memberId}
-                    onChange={(e) => {
-                      memberPickRef.current += 1;
-                      setMemberId(e.currentTarget.value);
-                    }}
+                    onChange={(e) => setPick({ group: selectedId, id: e.currentTarget.value })}
                     required
                   >
                     <option value="">Choose a person</option>
