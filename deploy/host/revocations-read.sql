@@ -3,8 +3,9 @@
 -- now off or tightened, for revocations-apply.sql to compare a restored copy against. Keys are
 -- listed by what is still active, not by what was revoked, so a key revoked, deleted or missing on
 -- live is revoked in the copy. Every app's conversation storage flag and generation are listed too,
--- read through to_jsonb so a live database still before migration 2020_threads (a failed upgrade)
--- can be read: it lists none, and the copy then stores no conversations. Read only.
+-- read through to_jsonb so a live database left at migration 2018 or 2019 by a failed upgrade can
+-- be read: it lists none, and the copy then stores no conversations. The group tables and API keys
+-- must exist (2018_groups, 0004_api_keys). Read only.
 SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   SELECT 'user_app_access' AS t, jsonb_build_object('p', principal_id, 'a', app_id)::text AS k
     FROM user_app_access
