@@ -3,7 +3,7 @@
  * OIDC-synced rows, and grant app or resource access to a group.
  */
 import { useState } from 'preact/hooks';
-import { request, type Page as ListPage } from '../lib/api.ts';
+import { request, requestAll, type AllItems } from '../lib/api.ts';
 import { manyIssuers, personLabel } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import { hasControlChar, VALID_ID } from '../lib/validate.ts';
@@ -28,15 +28,15 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [grantOp, setGrantOp] = useState('');
 
   const [groups, reloadGroups] = useLoad('groups', (signal) =>
-    request<ListPage<Group>>('/admin/groups', { signal, query: { limit: 200 } }),
+    requestAll<Group>('/admin/groups', { signal }),
   );
 
-  const [members, reloadMembers] = useLoad<ListPage<GroupMember>>(
+  const [members, reloadMembers] = useLoad<AllItems<GroupMember>>(
     selectedId === '' ? 'group-members:empty' : `group-members:id:${selectedId}`,
     (signal) =>
       selectedId
-        ? request<ListPage<GroupMember>>(`/admin/groups/${encodeURIComponent(selectedId)}/members`, { signal })
-        : Promise.resolve({ data: { items: [] }, requestId: '' }),
+        ? requestAll<GroupMember>(`/admin/groups/${encodeURIComponent(selectedId)}/members`, { signal })
+        : Promise.resolve({ data: { items: [], truncated: false }, requestId: '' }),
   );
 
   const [createState, createGroup, resetCreate] = useAction(
@@ -170,6 +170,9 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
 
       <Section title="Groups" panel={false}>
         <ActionStatus state={deleteState} pending="Deleting group" />
+        {groups.status === 'ok' && groups.data.truncated && (
+          <p class="notice notice-warn">Only the loaded portion is shown: the console reads at most 10,000 groups.</p>
+        )}
         <Show load={groups} label="Loading groups" retry={reloadGroups}>
           {(page) =>
             page.items.length === 0 ? (
@@ -275,6 +278,9 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
               )}
             </form>
             {removeMemberGroup === selectedId && <ActionStatus state={removeMemberState} pending="Removing member" />}
+            {members.status === 'ok' && members.data.truncated && (
+              <p class="notice notice-warn">Only the loaded portion is shown: the console reads at most 10,000 members.</p>
+            )}
             <Show load={members} label="Loading members" retry={reloadMembers}>
               {(page) =>
                 page.items.length === 0 ? (
