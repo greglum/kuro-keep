@@ -11,7 +11,7 @@ import { Section } from '../components/Page.tsx';
 import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
-import { MAX_COST_DOLLARS, usdToMicros } from './accountingBody.ts';
+import { MAX_COST_DOLLARS, typedUsdToMicros } from './accountingBody.ts';
 
 const tokensUsed = (r: PrincipalBudgetRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
 
@@ -84,7 +84,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
               void saveCap({
                 principalId,
                 token_limit: parsedTokens,
-                cost_limit_micros: parsedUsd == null ? null : usdToMicros(parsedUsd),
+                cost_limit_micros: parsedUsd == null ? null : typedUsdToMicros(costUsd.trim()),
               });
             }}
             onChange={() => {

@@ -6,7 +6,7 @@ import { resourceConfig } from '../src/management/resourceConfig.ts';
 import { modelConfig } from '../src/management/modelConfig.ts';
 import { sqlSettings, emptyOperation } from '../src/management/sqlConfig.ts';
 import { labelRow } from '../src/management/decideContract.ts';
-import { budgetBody, exactDollars, reconcileBody } from '../src/management/accountingBody.ts';
+import { budgetBody, exactDollars, reconcileBody, typedUsdToMicros } from '../src/management/accountingBody.ts';
 import { ingestSuccessMessage, keyForSubmit, shouldClearKeyOnError } from '../src/management/corpusIngest.ts';
 
 const form = (fields: Record<string, string>) => {
@@ -161,6 +161,12 @@ test('model resource config checks capabilities, source, contract and pricing', 
     { input_micros_per_mtok: 100_000, output_micros_per_mtok: 2_500_000 },
     30,
   ]);
+  // Prices have no upper limit in the form, so large ones also come from the typed digits.
+  const dear = modelConfig(form({ price_in: '8589934592.03', price_out: '1' }), base);
+  assert.deepEqual('config' in dear && dear.config['pricing'], {
+    input_micros_per_mtok: 8_589_934_592_030_000,
+    output_micros_per_mtok: 1_000_000,
+  });
   const inline = modelConfig(form({ endpoint: 'http://f', embed_model: 'e', embed_version: '1', embed_dimensions: '8' }), {
     ...base,
     caps: ['model.embed'],
@@ -204,6 +210,10 @@ test('money forms: a blank cost is no limit or the resource rates, and dollars b
   assert.deepEqual(budgetBody(form({ ...budget, cost: ' ' })), { token_limit: 5000, cost_limit_micros: null, max_concurrent: 2 });
   assert.equal(budgetBody(form({ ...budget, cost: '0' })).cost_limit_micros, 0);
   assert.equal(budgetBody(form({ ...budget, cost: '1.005' })).cost_limit_micros, 1_005_000, 'rounded, not 1004999.9999999999');
+  // The typed digits decide a large amount: binary floating point made this one micro high.
+  assert.equal(budgetBody(form({ ...budget, cost: '8589934592.03' })).cost_limit_micros, 8_589_934_592_030_000);
+  // The per-user allowance form calls the parser directly.
+  assert.equal(typedUsdToMicros('8589934592.03'), 8_589_934_592_030_000);
 
   const filled = form({ reason: ' checked the usage page ', input_tokens: '10', output_tokens: '20', cost: '0.25' });
   assert.deepEqual(reconcileBody('settled', filled), {
@@ -223,6 +233,10 @@ test('money forms: a blank cost is no limit or the resource rates, and dollars b
   const large = reconcileBody('settled', form({ reason: 'r', input_tokens: '1', output_tokens: '2', cost: '8589934592.000001' }));
   assert.equal(large.cost_micros, 8_589_934_592_000_001);
   assert.equal(exactDollars(large.cost_micros!), '$8589934592.000001');
+  // Exponents and signed ties round half up, as Math.round does.
+  for (const [cost, micros] of [['5e-7', 1], ['-5e-7', -0], ['-5.1e-7', -1]] as const) {
+    assert.equal(reconcileBody('settled', form({ reason: 'r', cost })).cost_micros, micros, cost);
+  }
   assert.equal(exactDollars(0), '$0.00');
   assert.equal(exactDollars(12_345), '$0.012345');
   assert.equal(exactDollars(8_589_934_592_000_001), '$8589934592.000001');

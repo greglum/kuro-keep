@@ -2,6 +2,7 @@
  * The config a model resource form saves, as a pure function of the form and its choices, or the
  * first problem to show. The server checks every save again; its refusal shows as is.
  */
+import { typedUsdToMicros } from './accountingBody.ts';
 import { buildOutput, type DecideDraft } from './decideContract.ts';
 
 export type Cap = 'model.generate' | 'model.embed' | 'model.decide';
@@ -12,8 +13,6 @@ export const CAPS: { id: Cap; label: string }[] = [
 ];
 
 export const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
-/** USD per million tokens to micro-dollars per million tokens. */
-const micros = (usd: string) => Math.round(Number(usd) * 1_000_000);
 
 export interface ModelChoices {
   caps: Cap[];
@@ -57,13 +56,14 @@ export function modelConfig(f: FormData, c: ModelChoices): { config: Record<stri
   const reasoning = text(f, 'price_reasoning');
   if (input || output || cacheRead || cacheWrite || reasoning) {
     if (!input || !output) return { problem: 'Pricing needs both the input and the output price.' };
+    // USD per million tokens to micro-dollars per million tokens, from the typed digits.
     const pricing: Record<string, number> = {
-      input_micros_per_mtok: micros(input),
-      output_micros_per_mtok: micros(output),
+      input_micros_per_mtok: typedUsdToMicros(input),
+      output_micros_per_mtok: typedUsdToMicros(output),
     };
-    if (cacheRead) pricing['cache_read_micros_per_mtok'] = micros(cacheRead);
-    if (cacheWrite) pricing['cache_write_micros_per_mtok'] = micros(cacheWrite);
-    if (reasoning) pricing['reasoning_micros_per_mtok'] = micros(reasoning);
+    if (cacheRead) pricing['cache_read_micros_per_mtok'] = typedUsdToMicros(cacheRead);
+    if (cacheWrite) pricing['cache_write_micros_per_mtok'] = typedUsdToMicros(cacheWrite);
+    if (reasoning) pricing['reasoning_micros_per_mtok'] = typedUsdToMicros(reasoning);
     if (Object.values(pricing).some((v) => !Number.isFinite(v) || v < 0)) {
       return { problem: 'Pricing values must be zero or positive numbers.' };
     }
