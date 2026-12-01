@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use kernel::{Code, Kernel, context::RequestCtx};
+use percent_encoding::{CONTROLS, utf8_percent_encode};
 use serde_json::json;
 
 use crate::{
@@ -31,6 +32,14 @@ fn not_found(ctx: &RequestCtx) -> Response {
     ctx.err(Code::NotFound).into_response()
 }
 
+/// `base` when `raw` is exactly the mount without its trailing slash. The build's asset URLs are
+/// relative, so they resolve inside the mount only from its trailing-slash URL. Other spellings and
+/// malformed mounts such as `//` get no redirect, so the target is never `//host`.
+fn add_slash<'a>(raw: &str, base: &'a str) -> Option<&'a str> {
+    let plain = !raw.ends_with('/') && !raw.starts_with("//") && !raw.contains('\\');
+    (plain && base.strip_suffix('/') == Some(raw)).then_some(base)
+}
+
 pub async fn serve(kernel: &Kernel, ctx: &RequestCtx, parts: &Parts) -> Response {
     let raw = parts.uri.path();
     // Platform paths answer JSON and never fall back to the console index.
@@ -41,6 +50,15 @@ pub async fn serve(kernel: &Kernel, ctx: &RequestCtx, parts: &Parts) -> Response
         return not_found(ctx);
     }
     let base = kernel.config.console_base_path.as_str();
+    if let Some(base) = add_slash(raw, base) {
+        let mut location = base.to_owned();
+        if let Some(q) = parts.uri.query().filter(|q| !q.is_empty()) {
+            // Non-ASCII bytes are not valid in a `Location` header.
+            location.push('?');
+            location.extend(utf8_percent_encode(q, CONTROLS));
+        }
+        return crate::app_origin::redirect(&location, 301);
+    }
     let Some(rel) = decode_path(raw).and_then(|p| {
         let with_slash = format!("{p}/");
         p.strip_prefix(base)

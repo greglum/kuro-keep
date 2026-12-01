@@ -120,13 +120,7 @@ pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> 
         config: Arc::new(config),
         db,
     };
-    let (routes, handle) = releases::init(kernel.clone()).await.expect("releases init");
-    let router = routes
-        .bounded
-        .merge(routes.upload)
-        .layer(from_fn(test_session))
-        .layer(from_fn_with_state(kernel.clone(), resolve_origin))
-        .with_state(kernel.clone());
+    let (router, handle) = serve(&kernel).await;
     Env {
         kernel,
         router,
@@ -134,6 +128,17 @@ pub async fn env_with(apps: &[(&str, &str)], tune: impl FnOnce(&mut Limits)) -> 
         operator,
         _dir: dir,
     }
+}
+
+async fn serve(kernel: &Kernel) -> (Router, releases::Handle) {
+    let (routes, handle) = releases::init(kernel.clone()).await.expect("releases init");
+    let router = routes
+        .bounded
+        .merge(routes.upload)
+        .layer(from_fn(test_session))
+        .layer(from_fn_with_state(kernel.clone(), resolve_origin))
+        .with_state(kernel.clone());
+    (router, handle)
 }
 
 fn origin(host: &str, kind: OriginKind, app: Option<&str>) -> OriginConfig {
@@ -195,6 +200,12 @@ impl Reply {
 }
 
 impl Env {
+    /// Restart the server with the console mounted at `base`.
+    pub async fn mount_console(&mut self, base: &str) {
+        Arc::make_mut(&mut self.kernel.config).console_base_path = base.into();
+        (self.router, self.handle) = serve(&self.kernel).await;
+    }
+
     pub async fn send(
         &self,
         method: &str,
