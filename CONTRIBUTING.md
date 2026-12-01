@@ -23,12 +23,14 @@ If you change dependencies, run:
 make audit
 ```
 
-If you change packaging or container scripts, verify Docker builds and compose configs:
+If you change packaging or container scripts (`deploy/` or `scripts/`), run the packaging checks. `make check-kubernetes` runs `make helm-lint` and validates the kustomization and Helm renders with `kubeconform`; it needs `kubectl`, `helm`, and `kubeconform`.
 
 ```bash
+make check-shell
+make test-probes
+make check-kubernetes
+make compose-config
 make docker-build
-bash deploy/host/tests/apply-release-probe.sh
-bash deploy/host/tests/pull-update-probe.sh
 ```
 
 ## Coding standards
