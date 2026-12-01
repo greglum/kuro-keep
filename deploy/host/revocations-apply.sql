@@ -4,10 +4,14 @@
 -- membership) and turns off each operator flag, app, resource and connection the live database has
 -- off, makes protected each app the live database protects, and takes private-network access from
 -- each connection the live database denies it, so a restore never brings back access revoked after
--- its snapshot. It also revokes each API key the live database does not list as unrevoked. Nothing
--- the live database added is copied: a restore keeps the backup's grants otherwise. Group and API
--- key reconciliation run only when the restored copy has those tables (migrations 2018_groups and
--- 0004_api_keys), while legacy revocation checks always run. Prints the counts it changed.
+-- its snapshot. It also revokes each API key the live database does not list as unrevoked. An app
+-- keeps storing conversations only if it does so on live too, and takes the greater conversation
+-- generation of the two, so an opt-out stays in force and stored responses from before an off/on
+-- cycle stay fenced. An app missing on live stops storing and, if it was storing, moves to a new
+-- generation, as an opt-out would. Nothing the live database added is copied: a restore keeps the backup's
+-- grants otherwise. Group, API key and conversation storage reconciliation run only when the
+-- restored copy has those tables or columns (migrations 2018_groups, 0004_api_keys and
+-- 2020_threads), while legacy revocation checks always run. Prints the counts it changed.
 CREATE OR REPLACE FUNCTION pg_temp.apply_revocations() RETURNS text LANGUAGE plpgsql AS $revocations$
 DECLARE
   legacy_grants bigint := 0;
@@ -20,6 +24,7 @@ DECLARE
   apps_prot bigint := 0;
   conns_pub bigint := 0;
   keys_revoked bigint := 0;
+  apps_threads bigint := 0;
 BEGIN
   WITH
     a AS (DELETE FROM user_app_access x WHERE NOT EXISTS (SELECT 1 FROM pg_temp.live
@@ -119,8 +124,31 @@ BEGIN
     INTO keys_revoked;
   END IF;
 
+  -- A separate statement from the apps UPDATE above, which already changed these rows.
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'apps'::regclass
+               AND attname = 'threads_generation' AND NOT attisdropped) THEN
+    EXECUTE $threads$
+      WITH
+        lv AS (SELECT k::jsonb ->> 'a' AS id, (k::jsonb ->> 's')::boolean AS s,
+                      (k::jsonb ->> 'g')::bigint AS g
+                 FROM pg_temp.live WHERE t = 'apps.threads'),
+        nx AS (SELECT x.id,
+                      x.store_threads AND COALESCE(lv.s, false) AS s,
+                      GREATEST(x.threads_generation, lv.g,
+                               CASE WHEN x.store_threads AND lv.id IS NULL
+                                    THEN x.threads_generation + 1 END) AS g
+                 FROM apps x LEFT JOIN lv ON lv.id = x.id),
+        up AS (UPDATE apps x SET store_threads = nx.s, threads_generation = nx.g FROM nx
+                WHERE nx.id = x.id
+                  AND (x.store_threads, x.threads_generation) IS DISTINCT FROM (nx.s, nx.g)
+               RETURNING 1)
+      SELECT count(*) FROM up
+    $threads$
+    INTO apps_threads;
+  END IF;
+
   RETURN format(
-    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked',
+    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled',
     legacy_grants + grp_grants,
     grp_rows,
     demoted_ops,
@@ -129,7 +157,8 @@ BEGIN
     conns_off,
     apps_prot,
     conns_pub,
-    keys_revoked
+    keys_revoked,
+    apps_threads
   );
 END;
 $revocations$;
