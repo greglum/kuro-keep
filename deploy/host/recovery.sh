@@ -21,8 +21,9 @@
 # restore refuse to start when either exists, and when the live control_db_url names mw_restore. They
 # need PostgreSQL running, not the middleware server, and hold state/promote.lock.
 #
-# A restore first removes from the copy every grant the live database no longer has and turns off
-# what the live database has off (revocations-read.sql, revocations-apply.sql), so access revoked
+# A restore first removes from the copy every grant the live database no longer has, revokes every
+# API key revoked or missing there, and turns off what the live database has off
+# (revocations-read.sql, revocations-apply.sql), so access revoked
 # after the snapshot does not come back; promote repeats that with the server stopped. It then
 # holds every resource that does paid work (docs/RECOVERY.md step 4), lists them in
 # state/restore-<stamp>.held for reenable, and names the set in the copy's database comment, which

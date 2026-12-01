@@ -229,6 +229,13 @@ def ac11(st: State) -> dict[str, Any]:
     psql("postgres", "DROP DATABASE IF EXISTS mw_restore")
     # The fixture app is public in the set, then off and protected on live: both must carry over.
     visibility = psql("mw_control", "SELECT asset_visibility FROM apps WHERE id = 'fixture'")
+    # Two API keys in the set; one is revoked on live after it. GET /v1/models makes no provider call.
+    o = op(st)
+    me = next(p["id"] for p in o.get("/admin/principals?limit=200").json["items"] if p["subject"] == "operator-1")
+    body = {"app_id": "workbench", "principal_id": me}
+    made = [o.post("/admin/api-keys", {**body, "name": f"e2e-restore-{n}"}) for n in (1, 2)]
+    expect(all(r.status == 201 for r in made), f"create api keys {[r.status for r in made]}")
+    keys = [r.json for r in made]
     psql("mw_control", "UPDATE apps SET asset_visibility = 'public' WHERE id = 'fixture'")
     try:
         out = _recovery("set", BACKUP).splitlines()
@@ -259,6 +266,7 @@ def ac11(st: State) -> dict[str, Any]:
             "INSERT INTO user_resource_grants (principal_id, resource_id, operation) "  # noqa: S608 - fixed SQL
             f"SELECT principal_id, resource_id, operation FROM e2e_saved_grants WHERE {second}",
         )
+        expect(o.post(f"/admin/api-keys/{keys[0]['id']}/revoke").status == 200, "revoke api key")
         psql("mw_control", "UPDATE resources SET enabled = false WHERE id = 'fixture-model'")
         psql("mw_control", "UPDATE apps SET enabled = false, asset_visibility = 'protected' WHERE id = 'fixture'")
         # docs/RECOVERY.md: one command restores into mw_restore and data/restore, carries those
@@ -272,6 +280,8 @@ def ac11(st: State) -> dict[str, Any]:
             "BEGIN; DELETE FROM user_resource_grants; "
             "INSERT INTO user_resource_grants SELECT * FROM e2e_saved_grants; DROP TABLE e2e_saved_grants; COMMIT;",
         )
+        for k in keys:
+            o.post(f"/admin/api-keys/{k['id']}/revoke")
     state = dict(ln.removeprefix("state ").split("=", 1) for ln in out if ln.startswith("state "))
     expect(state.get("database") == "mw_restore", f"restore reported {state}")
     copy = set(psql("mw_restore", f"SELECT {key} FROM user_resource_grants").splitlines())  # noqa: S608 - ids read from the local test database
@@ -327,6 +337,9 @@ def ac11(st: State) -> dict[str, Any]:
     )
     expect(ids.get(want) == "unresolved", f"restored operation state {ids.get(want)}")
     expect(redispatched == 0, f"{redispatched} dispatches after restore")
+    auth = [request(f"{RESTORE_CONSOLE}/v1/models", headers={"authorization": f"Bearer {k['token']}"}) for k in keys]
+    ev["restored"]["api_keys"] = [f"{r.status} {(r.json or {}).get('error', {}).get('code', '')}".strip() for r in auth]
+    expect(ev["restored"]["api_keys"] == ["401 api_key_revoked", "200"], f"api keys after restore: {ev['restored']['api_keys']}")
     expect(not any(models.values()), f"model resources enabled after restore: {models}")
     compose("rm", "-sf", "middleware-restore", profile=True)
     return ev

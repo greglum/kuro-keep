@@ -4,9 +4,10 @@
 -- membership) and turns off each operator flag, app, resource and connection the live database has
 -- off, makes protected each app the live database protects, and takes private-network access from
 -- each connection the live database denies it, so a restore never brings back access revoked after
--- its snapshot. Nothing the live database added is copied: a restore keeps the backup's grants
--- otherwise. Group table reconciliation runs conditionally when migration 2018_groups is present
--- in the restored copy, while legacy revocation checks always run. Prints the counts it changed.
+-- its snapshot. It also revokes each API key the live database does not list as unrevoked. Nothing
+-- the live database added is copied: a restore keeps the backup's grants otherwise. Group and API
+-- key reconciliation run only when the restored copy has those tables (migrations 2018_groups and
+-- 0004_api_keys), while legacy revocation checks always run. Prints the counts it changed.
 CREATE OR REPLACE FUNCTION pg_temp.apply_revocations() RETURNS text LANGUAGE plpgsql AS $revocations$
 DECLARE
   legacy_grants bigint := 0;
@@ -18,6 +19,7 @@ DECLARE
   conns_off bigint := 0;
   apps_prot bigint := 0;
   conns_pub bigint := 0;
+  keys_revoked bigint := 0;
 BEGIN
   WITH
     a AS (DELETE FROM user_app_access x WHERE NOT EXISTS (SELECT 1 FROM pg_temp.live
@@ -106,8 +108,19 @@ BEGIN
     INTO grp_grants, grp_rows;
   END IF;
 
+  IF to_regclass('api_keys') IS NOT NULL THEN
+    EXECUTE $keys$
+      WITH rk AS (UPDATE api_keys x SET revoked_at = now()
+                   WHERE revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM pg_temp.live
+                     WHERE t = 'api_keys.active' AND k = x.id::text)
+                  RETURNING 1)
+      SELECT count(*) FROM rk
+    $keys$
+    INTO keys_revoked;
+  END IF;
+
   RETURN format(
-    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks',
+    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked',
     legacy_grants + grp_grants,
     grp_rows,
     demoted_ops,
@@ -115,7 +128,8 @@ BEGIN
     res_off,
     conns_off,
     apps_prot,
-    conns_pub
+    conns_pub,
+    keys_revoked
   );
 END;
 $revocations$;

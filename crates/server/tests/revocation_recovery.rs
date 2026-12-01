@@ -1,6 +1,6 @@
 //! Recovery revocation SQL (`deploy/host/revocations-{read,apply}.sql`) integration tests:
-//! 1. Post-2018 live & restored DB: deleted groups, revoked group grants, and OIDC-vs-manual
-//!    membership source drift cannot be resurrected by a backup restore.
+//! 1. Post-2018 live & restored DB: deleted groups, revoked group grants, OIDC-vs-manual
+//!    membership source drift, and API keys revoked on live cannot be resurrected by a restore.
 //! 2. Post-2018 live DB + pre-2018 restored backup (lacking group tables): recovery succeeds
 //!    cleanly and removes revoked direct grants before startup migrations run.
 
@@ -85,10 +85,32 @@ async fn recovery_revocation_sql_reconciles_deleted_groups_grants_and_membership
         .await
         .expect("live oidc member");
 
+    // Two API keys: one revoked on live after the snapshot, one still active.
+    let (key_revoked, key_kept) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO api_keys (id, name, key_prefix, secret_hash, principal_id, app_id, revoked_at)
+         VALUES ($1, 'revoked', 'kkp_revoked1', repeat('0', 64), $3, $4, now()),
+                ($2, 'kept', 'kkp_kept0001', repeat('1', 64), $3, $4, NULL)",
+    )
+    .bind(key_revoked)
+    .bind(key_kept)
+    .bind(user_id)
+    .bind(app_id)
+    .execute(&db)
+    .await
+    .expect("api keys");
+
     let inserts: Vec<String> = sqlx::query_scalar(READ_SQL)
         .fetch_all(&db)
         .await
         .expect("revocations-read.sql");
+
+    // The backup still has the revoked key active.
+    sqlx::query("UPDATE api_keys SET revoked_at = NULL WHERE id = $1")
+        .bind(key_revoked)
+        .execute(&db)
+        .await
+        .expect("restored key");
 
     // Mutate DB to resemble an older restored backup: g_keep has a 'manual' membership (must NOT
     // outlive live 'oidc'), g_keep has a revoked group_app, and g_drop still has grants/members.
@@ -160,6 +182,17 @@ async fn recovery_revocation_sql_reconciles_deleted_groups_grants_and_membership
     assert!(
         !stale_app_grant,
         "revoked group_app grant must not survive restore"
+    );
+
+    let revoked: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM api_keys WHERE revoked_at IS NOT NULL ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("check api keys");
+    assert_eq!(
+        revoked,
+        vec![key_revoked],
+        "only the key revoked on live must be revoked after restore"
     );
 }
 
