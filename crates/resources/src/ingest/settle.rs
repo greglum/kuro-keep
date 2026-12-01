@@ -46,7 +46,7 @@ pub(super) async fn settle_embed_outcome(
                     .iter()
                     .all(|v| v.len() == expected_dims && v.iter().all(|x| x.is_finite()));
             if !valid {
-                settle_and_record_embed(
+                let recorded = settle_and_record_embed(
                     db,
                     metrics,
                     request_id,
@@ -59,8 +59,9 @@ pub(super) async fn settle_embed_outcome(
                     )),
                 )
                 .await?;
-                requests::finish(db, metrics, request_id, Code::UpstreamFailed.as_str()).await;
-                return Err(ApiError::new(Code::UpstreamFailed));
+                let err = recorded.unwrap_or_else(|| ApiError::new(Code::UpstreamFailed));
+                requests::finish(db, metrics, request_id, err.code.as_str()).await;
+                return Err(err);
             }
             if let Err(e) = settle_and_record_embed(
                 db,
@@ -95,15 +96,19 @@ pub(super) async fn settle_embed_outcome(
                     "Embedding provider failed after dispatch; check Operations ledger before retrying.",
                 )
             };
-            settle_and_record_embed(db, metrics, request_id, terminal, None, None, Some(failure)).await?;
-            requests::finish(db, metrics, request_id, Code::UpstreamFailed.as_str()).await;
-            Err(ApiError::new(Code::UpstreamFailed))
+            let recorded =
+                settle_and_record_embed(db, metrics, request_id, terminal, None, None, Some(failure)).await?;
+            let err = recorded.unwrap_or_else(|| ApiError::new(Code::UpstreamFailed));
+            requests::finish(db, metrics, request_id, err.code.as_str()).await;
+            Err(err)
         }
     }
 }
 
 /// Atomically settle/finalize `paid_operations` AND update `corpus_ingest_jobs` in ONE control-DB
 /// transaction, eliminating any window where embedding spend is settled without saved vectors.
+/// Returns the recorded error of a job that had already failed: billing still moves, the job keeps
+/// that error, and the caller answers with it.
 async fn settle_and_record_embed(
     db: &PgPool,
     metrics: &ProcessMetrics,
@@ -112,10 +117,10 @@ async fn settle_and_record_embed(
     vectors: Option<&[Vec<f32>]>,
     usage_json: Option<&Value>,
     failure: Option<(&str, &str)>,
-) -> ApiResult<()> {
+) -> ApiResult<Option<ApiError>> {
     let mut tx = db.begin().await?;
     let finished = ledger::finish(&mut *tx, request_id, terminal).await?;
-    match (vectors, usage_json, failure) {
+    let recorded = match (vectors, usage_json, failure) {
         (Some(vecs), Some(usage), None) => {
             let pending_vectors = serde_json::to_value(vecs).map_err(ApiError::internal)?;
             sqlx::query(
@@ -128,18 +133,20 @@ async fn settle_and_record_embed(
             .bind(usage)
             .execute(&mut *tx)
             .await?;
+            // A job that is no longer `pending` is answered by `commit_job`.
+            None
         }
         _ => {
             let (code, msg) =
                 failure.unwrap_or(("upstream_failed", "Embedding failed before vector persistence."));
-            mark_job_failed(&mut tx, request_id, code, msg).await?;
+            mark_job_failed(&mut tx, request_id, code, msg).await?
         }
-    }
+    };
     tx.commit().await?;
     if let Some(settled) = finished.settled {
         metrics.record_settled(&settled);
     }
-    Ok(())
+    Ok(recorded)
 }
 
 pub(super) async fn release_dispatch_failed(
@@ -148,8 +155,8 @@ pub(super) async fn release_dispatch_failed(
     request_id: Uuid,
     code: Code,
     outcome: &str,
-) -> ApiResult<()> {
-    settle_and_record_embed(
+) -> ApiResult<ApiError> {
+    let recorded = settle_and_record_embed(
         db,
         metrics,
         request_id,
@@ -162,8 +169,9 @@ pub(super) async fn release_dispatch_failed(
         )),
     )
     .await?;
+    let outcome = recorded.as_ref().map_or(outcome, |e| e.code.as_str());
     requests::finish(db, metrics, request_id, outcome).await;
-    Ok(())
+    Ok(recorded.unwrap_or_else(|| ApiError::new(code)))
 }
 
 pub(super) async fn fail_invalid_usage(
@@ -174,7 +182,7 @@ pub(super) async fn fail_invalid_usage(
     pricing: Option<Pricing>,
 ) -> ApiResult<ApiError> {
     let terminal = Terminal::unresolved("invalid_usage", None, bound, pricing);
-    settle_and_record_embed(
+    let recorded = settle_and_record_embed(
         db,
         metrics,
         request_id,
@@ -187,6 +195,7 @@ pub(super) async fn fail_invalid_usage(
         )),
     )
     .await?;
-    requests::finish(db, metrics, request_id, Code::UpstreamFailed.as_str()).await;
-    Ok(ApiError::new(Code::UpstreamFailed))
+    let err = recorded.unwrap_or_else(|| ApiError::new(Code::UpstreamFailed));
+    requests::finish(db, metrics, request_id, err.code.as_str()).await;
+    Ok(err)
 }

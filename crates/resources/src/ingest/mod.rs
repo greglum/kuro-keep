@@ -376,8 +376,7 @@ async fn own_ingest(
     let _slot = match paid::dispatch_or_err(state, &ticket, gone.cancelled()).await {
         Ok(s) => s,
         Err((code, outcome)) => {
-            release_dispatch_failed(db, &state.metrics, request_id, code, outcome).await?;
-            return Err(ApiError::new(code));
+            return Err(release_dispatch_failed(db, &state.metrics, request_id, code, outcome).await?);
         }
     };
 
