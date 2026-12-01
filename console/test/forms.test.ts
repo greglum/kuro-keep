@@ -7,7 +7,7 @@ import { resourceConfig } from '../src/management/resourceConfig.ts';
 import { modelConfig } from '../src/management/modelConfig.ts';
 import { sqlSettings, emptyOperation } from '../src/management/sqlConfig.ts';
 import { labelRow } from '../src/management/decideContract.ts';
-import { budgetBody, exactDollars, reconcileBody, typedUsdToMicros } from '../src/management/accountingBody.ts';
+import { budgetBody, exactDollars, MAX_COST_DOLLARS, reconcileBody, typedUsdToMicros } from '../src/management/accountingBody.ts';
 import { ingestSuccessMessage, keyForSubmit, shouldClearKeyOnError } from '../src/management/corpusIngest.ts';
 
 const form = (fields: Record<string, string>) => {
@@ -288,6 +288,11 @@ test('money forms: a blank cost is no limit or the resource rates, and dollars b
   assert.equal(exactDollars(0), '$0.00');
   assert.equal(exactDollars(12_345), '$0.012345');
   assert.equal(exactDollars(8_589_934_592_000_001), '$8589934592.000001');
+  // An unchanged allowance save sends the stored micros: the prefill is exact, up to the field's max.
+  for (const micros of [0, 12_345, 9_000_000_000_000_001, MAX_COST_DOLLARS * 1_000_000]) {
+    const cost = exactDollars(micros, '');
+    assert.equal(budgetBody(form({ ...budget, cost })).cost_limit_micros, micros, cost);
+  }
 });
 
 test('corpus ingest retains idempotency key across unchanged retries unless key itself is rejected', () => {

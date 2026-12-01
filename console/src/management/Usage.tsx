@@ -12,7 +12,7 @@ import { Section } from '../components/Page.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { SubmitButton } from '../components/Controls.tsx';
-import { budgetBody, MAX_COST_DOLLARS } from './accountingBody.ts';
+import { budgetBody, exactDollars, MAX_COST_DOLLARS } from './accountingBody.ts';
 import { PrincipalBudgets } from './PrincipalBudgets.tsx';
 
 const tokensUsed = (r: UsageRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
@@ -314,9 +314,9 @@ function BudgetForm({ row, onDone, onCancel }: { row: UsageRow; onDone: () => vo
           type="number"
           min={0}
           max={MAX_COST_DOLLARS}
-          step={0.01}
+          step={0.000001}
           inputMode="decimal"
-          defaultValue={row.cost_limit_micros == null ? '' : String(row.cost_limit_micros / 1_000_000)}
+          defaultValue={row.cost_limit_micros == null ? '' : exactDollars(row.cost_limit_micros, '')}
           aria-describedby="cost-help"
         />
         <small id="cost-help">Blank for no spending limit.</small>
