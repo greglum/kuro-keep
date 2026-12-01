@@ -2,7 +2,7 @@
  * Group/team RBAC management: create and delete groups, manage manual memberships alongside
  * OIDC-synced rows, and grant app or resource access to a group.
  */
-import { useState } from 'preact/hooks';
+import { useRef, useState } from 'preact/hooks';
 import { request, requestAll, type AllItems } from '../lib/api.ts';
 import { manyIssuers, personLabel } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
@@ -20,6 +20,8 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [displayName, setDisplayName] = useState('');
   const [selectedId, setSelectedId] = useState('');
   const [memberId, setMemberId] = useState('');
+  // Counts person picks, so a late add keeps a newer pick even when it is the same person.
+  const memberPickRef = useRef(0);
   const [addMemberGroup, setAddMemberGroup] = useState('');
   const [removeMemberGroup, setRemoveMemberGroup] = useState('');
   const [grantGroup, setGrantGroup] = useState('');
@@ -42,9 +44,10 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [createState, createGroup, resetCreate] = useAction(
     (body: { id: string; display_name: string }) =>
       request<Group>('/admin/groups', { method: 'POST', body }).then((r) => {
-        setSelectedId(r.data.id);
-        setGroupId('');
-        setDisplayName('');
+        // groupId, displayName, and selectedId hold their values from submit time.
+        setSelectedId((cur) => (cur === selectedId ? r.data.id : cur));
+        setGroupId((cur) => (cur === groupId ? '' : cur));
+        setDisplayName((cur) => (cur === displayName ? '' : cur));
         return r;
       }),
     reloadGroups,
@@ -65,13 +68,16 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [addMemberState, addMember, resetAddMember] = useAction(
     (body: { groupId: string; principalId: string }) => {
       setAddMemberGroup(body.groupId);
+      const submitPick = memberPickRef.current;
       return request(`/admin/groups/${encodeURIComponent(body.groupId)}/members`, {
         method: 'POST',
         body: { principal_id: body.principalId },
+      }).then((r) => {
+        if (memberPickRef.current === submitPick) setMemberId('');
+        return r;
       });
     },
     () => {
-      setMemberId('');
       reloadMembers();
       reloadGroups();
     },
@@ -258,7 +264,14 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
               <div class="form-row">
                 <label class="field">
                   <span>Add person</span>
-                  <select value={memberId} onChange={(e) => setMemberId(e.currentTarget.value)} required>
+                  <select
+                    value={memberId}
+                    onChange={(e) => {
+                      memberPickRef.current += 1;
+                      setMemberId(e.currentTarget.value);
+                    }}
+                    required
+                  >
                     <option value="">Choose a person</option>
                     {options.principals.map((p) => (
                       <option key={p.id} value={p.id}>
