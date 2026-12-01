@@ -338,3 +338,84 @@ async fn recovery_revocation_sql_handles_pre_2018_backup_against_current_live_db
     );
     assert!(kept_app_survived, "active direct app grant must survive");
 }
+
+#[tokio::test]
+async fn recovery_revocation_sql_keeps_conversation_storage_opt_outs() {
+    let base = std::env::var("MW_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_revocation_recovery".into());
+    let url = format!("{base}_threads");
+    kernel::test_db::create_database(&url, true).await;
+    let db = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("threads db");
+    kernel::MIGRATOR.run(&db).await.expect("migrations");
+
+    // Live state: one app opted out after the snapshot (the opt-out bumped its generation), one
+    // cycled off then on (storing again, at a higher generation).
+    sqlx::query(
+        "INSERT INTO apps (id, display_name, enabled, store_threads, threads_generation)
+         VALUES ('opted-out', 'o', true, false, 3), ('cycled', 'c', true, true, 5),
+                ('off-same', 's', true, false, 4)",
+    )
+    .execute(&db)
+    .await
+    .expect("live apps");
+    let inserts: Vec<String> = sqlx::query_scalar(READ_SQL)
+        .fetch_all(&db)
+        .await
+        .expect("revocations-read.sql");
+
+    // Snapshot state: both apps stored conversations at their older generations, and an app that is
+    // gone from live still stores them.
+    sqlx::query("UPDATE apps SET store_threads = true, threads_generation = 2 WHERE id = 'opted-out'")
+        .execute(&db)
+        .await
+        .expect("snapshot opted-out");
+    sqlx::query("UPDATE apps SET store_threads = true WHERE id = 'off-same'")
+        .execute(&db)
+        .await
+        .expect("snapshot off-same");
+    sqlx::query("UPDATE apps SET threads_generation = 4 WHERE id = 'cycled'")
+        .execute(&db)
+        .await
+        .expect("snapshot cycled");
+    sqlx::query(
+        "INSERT INTO apps (id, display_name, enabled, store_threads, threads_generation)
+         VALUES ('gone', 'g', true, true, 7)",
+    )
+    .execute(&db)
+    .await
+    .expect("snapshot-only app");
+
+    let mut conn = db.acquire().await.expect("conn");
+    apply_live_and_revocations(&mut conn, &inserts).await;
+
+    let apps: Vec<(String, bool, i64)> =
+        sqlx::query_as("SELECT id, store_threads, threads_generation FROM apps ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("check apps");
+    assert_eq!(
+        apps,
+        vec![
+            ("cycled".into(), true, 5),
+            ("gone".into(), false, 8),
+            ("off-same".into(), false, 4),
+            ("opted-out".into(), false, 3),
+        ],
+        "a restore must keep live opt-outs and never reuse an older conversation generation"
+    );
+
+    // A live database left before 2020_threads by a failed upgrade can still be read.
+    sqlx::query("ALTER TABLE apps DROP COLUMN store_threads, DROP COLUMN threads_generation")
+        .execute(&db)
+        .await
+        .expect("pre-2020 live apps");
+    let inserts: Vec<String> = sqlx::query_scalar(READ_SQL)
+        .fetch_all(&db)
+        .await
+        .expect("revocations-read.sql on a pre-2020 live database");
+    assert!(inserts.iter().all(|row| !row.contains("apps.threads")));
+}

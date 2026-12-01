@@ -42,15 +42,18 @@ try {
 
 /** Every request, response, failure and console message on a page, across frames. */
 async function record(page, context, blockedHosts) {
-  const log = { requests: [], failed: [], console: [], reachedNetwork: [] };
-  page.on("request", (r) =>
+  const log = { requests: [], inFlight: new Set(), failed: [], console: [], reachedNetwork: [] };
+  page.on("requestfinished", (r) => log.inFlight.delete(r));
+  page.on("requestfailed", (r) => log.inFlight.delete(r));
+  page.on("request", (r) => {
+    log.inFlight.add(r);
     log.requests.push({
       url: redact(r.url()),
       type: r.resourceType(),
       method: r.method(),
       frame: redact(r.frame().url()),
-    }),
-  );
+    });
+  });
   page.on("response", (r) => {
     const hit = log.requests.find(
       (x) => x.url === redact(r.url()) && x.status === undefined,
@@ -108,7 +111,8 @@ async function probe(frame, apiOrigins) {
     const form = document.createElement("form");
     form.method = "post";
     form.action = "/_mw/api/v1/app";
-    document.body.append(form);
+    // A stylesheet that never loads can leave the document without a body.
+    (document.body ?? document.documentElement).append(form);
     let formResult = "submitted";
     try {
       form.submit();
@@ -166,6 +170,32 @@ async function describeDocument(frame) {
   });
 }
 
+function pendingRequests(log, frameHost) {
+  return [...log.inFlight]
+    .filter((r) => isPreviewOrigin(r.url(), frameHost))
+    .map((r) => `${r.resourceType()} ${redact(new URL(r.url()).pathname)}`);
+}
+
+/**
+ * Loads lazy images, then waits up to 10 s for images and preview requests to finish. Whatever is
+ * still unfinished stays in the summary, and the render verdict fails on it.
+ */
+async function settle(frame, log, frameHost) {
+  await sleep(4000);
+  let quiet = 0;
+  for (let i = 0; i < 50; i++) {
+    const imagesDone = await frame.evaluate(() => {
+      const imgs = [...document.images];
+      for (const img of imgs) img.loading = "eager";
+      return imgs.every((img) => img.complete);
+    });
+    quiet = imagesDone && !pendingRequests(log, frameHost).length ? quiet + 1 : 0;
+    // No sleep after the last look, so nothing can be inserted before the document is judged.
+    if (quiet === 2) return;
+    await sleep(200);
+  }
+}
+
 function isPreviewOrigin(urlStr, basePreview) {
   try {
     const u = new URL(urlStr);
@@ -195,6 +225,7 @@ function summarize(log, frameHost) {
   return {
     previewRequests: own.length,
     byStatus,
+    pending: pendingRequests(log, frameHost),
     failed: log.failed.filter((f) => isPreviewOrigin(f.url, frameHost)).slice(0, 15),
     examplesNot200: own
       .filter((r) => r.status !== 200 && r.status !== 302)
@@ -203,6 +234,16 @@ function summarize(log, frameHost) {
     consoleErrors: log.console.filter((m) => m.type === "error").slice(0, 20),
     reachedNetwork: log.reachedNetwork,
   };
+}
+
+/** A stylesheet that never loads also stalls the screenshot, which must not lose the evidence. */
+async function screenshot(page, name) {
+  try {
+    await page.screenshot({ path: path.join(shots, name), timeout: 10000 });
+    return name;
+  } catch (err) {
+    return `failed: ${err.name}`;
+  }
 }
 
 async function preview(t) {
@@ -231,18 +272,17 @@ async function preview(t) {
         );
       if (!frame) await sleep(200);
     }
-    await sleep(4000);
     out.iframe = { finalPath: frame ? redact(new URL(frame.url()).pathname) : null };
     if (frame) {
+      await settle(frame, log, t.preview);
       out.iframe.document = await describeDocument(frame);
+      // Before the probes, so their refused requests are not counted as missing subresources.
+      out.iframe.render = summarize(log, t.preview);
       out.iframe.probes = await probe(frame, t.apiOrigins);
     }
     out.iframe.consoleStillAt = redact(page.url());
     out.iframe.network = summarize(log, t.preview);
-    await page.screenshot({
-      path: path.join(shots, "ac14-console-iframe.png"),
-      fullPage: false,
-    });
+    out.iframe.screenshot = await screenshot(page, "ac14-console-iframe.png");
     await context.close();
   }
   // 2. A direct top-level visit of a fresh one-time URL (no console cookie).
@@ -252,16 +292,17 @@ async function preview(t) {
     });
     const page = await context.newPage();
     const log = await record(page, context, t.apiOrigins);
-    const resp = await page.goto(t.directUrl);
-    await sleep(4000);
+    const resp = await page.goto(t.directUrl, { waitUntil: "commit" }); // settle() waits for the rest
+    await settle(page.mainFrame(), log, t.preview);
     out.direct = {
       status: resp?.status() ?? null,
       finalPath: redact(new URL(page.url()).pathname),
     };
     out.direct.document = await describeDocument(page.mainFrame());
+    out.direct.render = summarize(log, t.preview);
     out.direct.probes = await probe(page.mainFrame(), t.apiOrigins);
     out.direct.network = summarize(log, t.preview);
-    await page.screenshot({ path: path.join(shots, "ac14-direct.png") });
+    out.direct.screenshot = await screenshot(page, "ac14-direct.png");
     await context.close();
   }
   return out;
