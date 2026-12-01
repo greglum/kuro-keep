@@ -140,11 +140,11 @@ Operators can register external Streamable HTTP MCP servers on the management or
 
 - **Fail closed**: `enabled: true` is refused with `422 validation_failed` at `/enabled` on `POST` and `PATCH`, and a database check keeps every row disabled.
 - **Auth**: `{kind: none}` or `{kind: bearer, secret}`. Other kinds and any `header` are refused. `secret` is a reference under the connection scope (`env:KUROKEEP_CONN_*` or a file inside `connection_secrets_dir`, see [CONNECTIONS.md](CONNECTIONS.md)) and reads back only as `{ref, set}`.
-- **Endpoint**: follows the model connection rules in [EGRESS.md](EGRESS.md), with at most 2048 bytes and no whitespace or control characters. A change to `endpoint_url`, `auth`, or `allow_private_network` checks all three together.
+- **Endpoint**: follows the model connection rules in [EGRESS.md](EGRESS.md), with at most 2048 bytes and no whitespace or control characters. A change to `endpoint_url`, `auth`, or `allow_private_network` checks all three together. To move an upstream to another endpoint with a new credential, save a new `secret` reference in the same `PATCH`. If you replace the contents behind the old reference first, a discovery can send the new credential to the old endpoint.
 - **Audit**: `mcp_upstream.create`, `mcp_upstream.update`, and `mcp_upstream.delete`, including refused attempts. The detail never carries the auth block.
 - **Discovery**: checks the stored row again, reads the credential, confirms the row is unchanged (`409` if not), then sends `initialize` and `tools/list` to that URL over the pinned client, with no redirects. It offers MCP `2025-11-25` and accepts `2025-06-18` and `2025-03-26`. Nothing is stored or exposed. Tool text is untrusted.
 - **Discovery limits**: two at once (`503 overloaded`, not audited), 10 seconds (or `model_timeout_secs` if lower), 1 MiB read, 20 pages, 200 tools; per tool a 128-byte visible ASCII name, 8 KiB description, and 64 KiB schema. Going over one of the upstream limits, a repeated or invalid cursor, or an answer repeating the credential fails the call with `502`. An event stream must end after its answer.
-- **Discovery audit**: `mcp_upstream.discover_attempt` before anything is sent, then `mcp_upstream.discover` with counts or a fixed `reason`, never upstream text.
+- **Discovery audit**: `mcp_upstream.discover_attempt` before anything is sent, then `mcp_upstream.discover` with counts or a fixed `reason`, never upstream text. The second record is dropped if the database cannot write it within 5 seconds, so an attempt with no outcome means the result is unknown.
 
 ---
 
