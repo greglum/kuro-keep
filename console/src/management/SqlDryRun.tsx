@@ -5,6 +5,7 @@
  */
 import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
+import { emptyText, formatCell } from '../lib/sqlResult.ts';
 import { useAction } from '../lib/hooks.ts';
 import { ActionStatus, Empty, useFieldFeedback } from '../components/State.tsx';
 import { DataTable, type Column } from '../components/Table.tsx';
@@ -31,23 +32,17 @@ interface DryRunResult {
   elapsed_ms: number;
 }
 
-/** A cell as text: null stays visible, JSON values are written out. */
-const cellText = (v: unknown) => (v == null ? null : typeof v === 'object' ? JSON.stringify(v) : String(v));
-
 function ResultTable({ result }: { result: DryRunResult }) {
   if (result.rows.length === 0)
     return (
       <Empty>
-        <p>The operation ran and returned no rows.</p>
+        <p>{emptyText(result.truncated)}</p>
       </Empty>
     );
   const columns: Column<unknown[]>[] = result.columns.map((name, j) => ({
     key: String(j),
     label: name,
-    cell: (row) => {
-      const t = cellText(row[j]);
-      return t == null ? <span class="dim">null</span> : t;
-    },
+    cell: (row) => (row[j] == null ? <span class="dim">null</span> : formatCell(row[j])),
   }));
   return <DataTable label={`Dry run of ${result.operation}`} rows={result.rows} columns={columns} rowKey={(_, i) => String(i)} />;
 }

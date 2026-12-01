@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { emptyOperation, emptyParam, paramsEmptyText } from '../src/management/sqlConfig.ts';
 import { coerce, readParams, runSearch } from '../src/app/calls.ts';
 import { configure } from '../src/lib/api.ts';
+import { emptyText, factsText, formatCell } from '../src/lib/sqlResult.ts';
 
 const op = (sql: string, params = 0) => ({
   ...emptyOperation(),
@@ -70,4 +71,25 @@ test('runSearch maps search.query results and falls back to vector search only f
   urls.length = 0;
   await runSearch({ ...target, contract: 'vector.search' }, 'q', 3);
   assert.deepEqual(urls, ['/api/vector/r/search']);
+});
+
+test('SQL results never present a rounded integer or partial facts as complete', () => {
+  // As the Console receives them: both IDs parse to 9007199254740992.
+  const [a, b, nested] = JSON.parse('[9007199254740993, 9007199254740992, {"id": 9007199254740993}]') as unknown[];
+  for (const cell of [a, b, nested]) assert.doesNotMatch(formatCell(cell), /9007199254740992/);
+  assert.equal(formatCell(Number.MAX_SAFE_INTEGER), '9007199254740991');
+  assert.equal(formatCell(1e300), 'about 1.00000e+300 (too large to show exactly)');
+  assert.equal(formatCell(-1e20), 'about -1.00000e+20 (too large to show exactly)');
+  for (const jsonb of ['{"id":18446744073709555713}', '18446744073709555713'])
+    assert.doesNotMatch(formatCell(JSON.parse(jsonb)), /1844674407370955/, 'JSONB has no integer limit');
+  assert.equal(formatCell({ n: 1.5 }), '{"n":1.5}');
+
+  const facts = (n: number, truncated = false) =>
+    factsText('orders', { columns: ['id'], rows: Array.from({ length: n }, (_, i) => [i]), truncated });
+  assert.equal(facts(2), 'Facts from orders:\nid\n0\n1');
+  assert.doesNotMatch(facts(50), /partial/);
+  for (const partial of [facts(51), facts(50, true), facts(0, true)]) assert.match(partial, /partial/);
+  assert.notEqual(facts(0), facts(0, true));
+  assert.doesNotMatch(facts(51), /\n50$/);
+  assert.notEqual(emptyText(true), emptyText(false));
 });
