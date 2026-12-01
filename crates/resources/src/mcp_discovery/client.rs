@@ -8,6 +8,7 @@ use std::{collections::HashSet, path::Path, time::Duration};
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use super::{
     Failure,
@@ -41,53 +42,11 @@ pub(super) struct Found {
     pub tools: Vec<Tool>,
 }
 
-/// Discover the tools of one upstream whose settings were just validated. `limit` covers the
-/// whole exchange, so an upstream that trickles its answers cannot hold it longer.
-pub(super) async fn discover(
-    settings: &Settings,
-    secrets_dir: &Path,
-    limit: Duration,
-) -> Result<Found, Failure> {
-    tokio::time::timeout(limit, exchange(settings, secrets_dir, limit))
-        .await
-        .unwrap_or(Err(Failure::Timeout))
-}
-
-async fn exchange(settings: &Settings, secrets_dir: &Path, limit: Duration) -> Result<Found, Failure> {
-    let reach = Reach {
-        allow_private: settings.allow_private_network,
-        ..Reach::default()
-    };
-    let (http, credential) = auth::connect(&settings.auth, reach, limit, secrets_dir)
-        .await
-        .map_err(|_| Failure::Credential)?;
-    let mut up = Upstream {
-        http,
-        credential,
-        url: &settings.endpoint_url,
-        revision: None,
-        session: None,
-        bytes_left: MAX_BYTES,
-        last_id: 0,
-    };
-    let revision = up.initialize().await?;
-    let (pages, tools) = up.list().await?;
-    if let Some((_, value)) = &up.credential
-        && answer::mentions(&tools, value)
-    {
-        return Err(Failure::CredentialEcho);
-    }
-    Ok(Found {
-        revision,
-        pages,
-        tools,
-    })
-}
-
-struct Upstream<'a> {
+/// One exchange with the endpoint and credential it was connected with.
+pub(super) struct Upstream {
     http: reqwest::Client,
     credential: Option<AuthHeader>,
-    url: &'a str,
+    url: String,
     /// Set once the upstream has agreed to it.
     revision: Option<&'static str>,
     session: Option<HeaderValue>,
@@ -95,7 +54,50 @@ struct Upstream<'a> {
     last_id: u64,
 }
 
-impl Upstream<'_> {
+impl Upstream {
+    /// Read the credential and build the client for settings that were just validated. Sends nothing.
+    pub async fn new(settings: &Settings, secrets_dir: &Path, limit: Duration) -> Result<Self, Failure> {
+        let reach = Reach {
+            allow_private: settings.allow_private_network,
+            ..Reach::default()
+        };
+        let (http, credential) = auth::connect(&settings.auth, reach, limit, secrets_dir)
+            .await
+            .map_err(|_| Failure::Credential)?;
+        Ok(Self {
+            http,
+            credential,
+            url: settings.endpoint_url.clone(),
+            revision: None,
+            session: None,
+            bytes_left: MAX_BYTES,
+            last_id: 0,
+        })
+    }
+
+    /// `deadline` covers the whole exchange, so an upstream that trickles its answers cannot hold
+    /// it longer.
+    pub async fn discover(self, deadline: Instant) -> Result<Found, Failure> {
+        tokio::time::timeout_at(deadline, self.exchange())
+            .await
+            .unwrap_or(Err(Failure::Timeout))
+    }
+
+    async fn exchange(mut self) -> Result<Found, Failure> {
+        let revision = self.initialize().await?;
+        let (pages, tools) = self.list().await?;
+        if let Some((_, value)) = &self.credential
+            && answer::mentions(&tools, value)
+        {
+            return Err(Failure::CredentialEcho);
+        }
+        Ok(Found {
+            revision,
+            pages,
+            tools,
+        })
+    }
+
     async fn initialize(&mut self) -> Result<&'static str, Failure> {
         let params = json!({
             "protocolVersion": REVISION,
@@ -174,7 +176,7 @@ impl Upstream<'_> {
     }
 
     async fn post(&self, body: &Value) -> Result<reqwest::Response, Failure> {
-        let mut req = auth::post(&self.http, self.url, self.credential.as_ref(), body)
+        let mut req = auth::post(&self.http, &self.url, self.credential.as_ref(), body)
             .map_err(|_| Failure::NotConnected)?
             .header(ACCEPT, "application/json, text/event-stream");
         if let Some(revision) = self.revision {

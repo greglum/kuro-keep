@@ -21,7 +21,9 @@ async fn discover(dir: &Path, url: String, allow_private_network: bool) -> Resul
             .expect("auth"),
         allow_private_network,
     };
-    client::discover(&settings, dir, Duration::from_secs(1)).await
+    let limit = Duration::from_secs(1);
+    let upstream = client::Upstream::new(&settings, dir, limit).await?;
+    upstream.discover(tokio::time::Instant::now() + limit).await
 }
 
 #[tokio::test]
@@ -70,7 +72,8 @@ async fn a_hostile_upstream_fails_bounded() {
 #[test]
 fn only_a_whole_answer_to_this_request_is_read() {
     let read = |body: &str| answer::json(body.as_bytes(), 2).err();
-    assert_eq!(read(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#), None);
+    // Surrounding JSON whitespace is allowed; some encoders end with a newline.
+    assert_eq!(read("\r\n {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\t \n"), None);
     for bad in [
         r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
         r#"{"jsonrpc":"2.0","id":"2","result":{}}"#,

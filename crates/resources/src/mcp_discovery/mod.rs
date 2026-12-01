@@ -3,17 +3,16 @@
 //! served by `/mcp`. The row is read and validated again here, because it may have been written
 //! under other rules, and the credential is read only for this exchange (`client`).
 //!
-//! The exchange runs in a tracked task, so its outcome is audited even when the caller has gone,
-//! which stops it.
-//! `mcp_upstream.discover_attempt` is committed before anything is sent: an attempt that cannot
-//! be audited is not made. Audit detail holds counts and fixed reasons, never upstream text.
+//! The exchange runs in a tracked task, which stops when the caller has gone and still audits its
+//! outcome. `mcp_upstream.discover_attempt` is committed before anything is sent: an attempt that
+//! cannot be audited is not made. Audit detail holds counts and fixed reasons, never upstream text.
 
 mod answer;
 mod client;
 #[cfg(test)]
 mod tests;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::{Json, extract::State as AxState};
 use kernel::{
@@ -23,9 +22,14 @@ use kernel::{
     error::REQUEST_ID,
     id::{invalid_id, is_valid_id},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+use client::Upstream;
 
 use crate::{
     mcp_upstreams::{COLUMNS, Row},
@@ -35,12 +39,20 @@ use crate::{
 const TARGET: &str = "mcp_upstream";
 const ACTION: &str = "mcp_upstream.discover";
 
-/// Longest exchange, DNS and credential read included. `model_timeout_secs` also caps it, since
+/// Discoveries running at once in this process; another is refused, not queued. Each holds its
+/// place until its outcome is audited.
+pub(crate) const MAX_CONCURRENT: usize = 2;
+
+/// Longest run from the first row read to the last answer. `model_timeout_secs` also caps it, since
 /// the config keeps that below `request_timeout_secs`.
 const MAX_SECS: u64 = 10;
+/// Longest wait for the final audit write, as long as the pool waits for a connection.
+const AUDIT_LIMIT: Duration = Duration::from_secs(5);
 
-/// Why an exchange gave no tools. Every text here is fixed: nothing the upstream sent is in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why an exchange gave no tools: fixed words for the message and the audit `reason`, with
+/// nothing the upstream sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Failure {
     Credential,
     NotConnected,
@@ -56,53 +68,21 @@ enum Failure {
     Timeout,
 }
 
-impl Failure {
-    /// The audit `reason`.
-    fn reason(self) -> &'static str {
-        match self {
-            Self::Credential => "credential",
-            Self::NotConnected => "not_connected",
-            Self::Http => "http",
-            Self::Unreadable => "unreadable",
-            Self::Malformed => "malformed",
-            Self::Revision => "revision",
-            Self::RpcError => "rpc_error",
-            Self::Cursor => "cursor",
-            Self::Limit => "limit",
-            Self::Tool => "tool",
-            Self::CredentialEcho => "credential_echo",
-            Self::Timeout => "timeout",
-        }
-    }
-
-    fn message(self) -> &'static str {
-        match self {
-            Self::Credential => "The upstream MCP credential could not be read.",
-            Self::NotConnected => {
-                "The upstream MCP server could not be reached or its address is not allowed."
-            }
-            Self::Http => "The upstream MCP server did not accept the request.",
-            Self::Unreadable => "The upstream MCP answer failed or was too large.",
-            Self::Malformed => "The upstream MCP answer was not valid.",
-            Self::Revision => "The upstream MCP server offers no supported protocol revision or no tools.",
-            Self::RpcError => "The upstream MCP server answered with an error.",
-            Self::Cursor => "The upstream MCP server sent an invalid or repeated cursor.",
-            Self::Limit => "The upstream MCP server lists too many tools or pages.",
-            Self::Tool => "The upstream MCP server listed a tool that is invalid or too large.",
-            Self::CredentialEcho => "The upstream MCP answer contained the credential.",
-            Self::Timeout => "The upstream MCP server took too long.",
-        }
-    }
+/// Refuse with `code`, recording why.
+fn stop(detail: &mut Value, code: Code, reason: impl Serialize) -> ApiError {
+    detail["reason"] = json!(reason);
+    ApiError::new(code)
 }
 
-impl From<Failure> for ApiError {
-    fn from(f: Failure) -> Self {
-        let code = match f {
-            Failure::Credential => Code::Unavailable,
-            _ => Code::UpstreamFailed,
-        };
-        ApiError::with_message(code, f.message())
-    }
+fn failed(detail: &mut Value, f: Failure) -> ApiError {
+    let code = match f {
+        Failure::Credential => Code::Unavailable,
+        _ => Code::UpstreamFailed,
+    };
+    let mut e = stop(detail, code, f);
+    let reason = detail["reason"].as_str().unwrap_or_default();
+    e.message = Some(format!("Upstream MCP discovery failed ({reason})."));
+    e
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/mcp-upstreams/{id}/discover", tag = "mcp-upstreams", params(("id" = String, Path)), responses((status = 200, description = "The tools the upstream lists now; nothing is stored or exposed", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Upstream failure, unavailable or internal error", body = kernel::openapi::ErrorBody)))]
@@ -113,6 +93,13 @@ pub async fn discover(
     PathArgs(id): PathArgs<String>,
 ) -> ApiResult<Json<Value>> {
     let actor = op.principal.id;
+    if state.shutdown.is_cancelled() || state.tracker.is_closed() {
+        return Err(ApiError::new(Code::Unavailable));
+    }
+    let slots = state.mcp_discoveries.clone();
+    let permit = slots
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(Code::Overloaded))?;
     let call = Call {
         actor,
         request: ctx.id,
@@ -123,7 +110,9 @@ pub async fn discover(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let owner = state.clone();
     state.tracker.spawn(REQUEST_ID.scope(ctx.id, async move {
-        let _ = tx.send(own(&owner, &call).await);
+        let out = own(&owner, &call).await;
+        drop(permit);
+        let _ = tx.send(out);
     }));
     rx.await.map_err(|_| ApiError::new(Code::Unavailable))?
 }
@@ -142,40 +131,61 @@ impl Call {
     }
 }
 
-/// Run the exchange and record its outcome.
+/// Run the exchange and record its outcome, both within a bounded time.
 async fn own(state: &State, call: &Call) -> ApiResult<Json<Value>> {
     let db = &state.kernel.db;
     let started = Instant::now();
     let mut detail = json!({});
-    let result = run(state, call, &mut detail).await;
+    let result = tokio::select! {
+        found = run(state, call, &mut detail) => found,
+        () = state.shutdown.cancelled() => Err(stop(&mut detail, Code::Unavailable, "shutdown")),
+        () = call.gone.cancelled() => Err(stop(&mut detail, Code::Unavailable, "caller_gone")),
+    };
     detail["elapsed_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     match result {
         Ok(v) => {
-            audit::record(db, call.success(ACTION, detail)).await?;
+            let write = audit::record(db, call.success(ACTION, detail));
+            tokio::time::timeout(AUDIT_LIMIT, write)
+                .await
+                .map_err(|_| ApiError::new(Code::Unavailable))??;
             Ok(Json(v))
         }
         Err(e) => {
             detail["code"] = json!(e.code.as_str());
-            audit::refused(db, call.actor, call.request, ACTION, (TARGET, &call.id), detail).await;
+            let target = (TARGET, call.id.as_str());
+            let write = audit::refused(db, call.actor, call.request, ACTION, target, detail);
+            if tokio::time::timeout(AUDIT_LIMIT, write).await.is_err() {
+                tracing::warn!(action = ACTION, "audit write timed out");
+            }
             Err(e)
         }
     }
 }
 
 async fn run(state: &State, call: &Call, detail: &mut Value) -> ApiResult<Value> {
-    let id = call.id.as_str();
-    if state.shutdown.is_cancelled() || state.tracker.is_closed() {
-        return Err(ApiError::new(Code::Unavailable));
-    }
-    if !is_valid_id(id) {
+    let limit = Duration::from_secs(state.kernel.config.limits.model_timeout_secs.min(MAX_SECS));
+    let deadline = Instant::now() + limit;
+    let prepared = tokio::time::timeout_at(deadline, prepare(state, call, limit, detail)).await;
+    let upstream = prepared.unwrap_or_else(|_| Err(stop(detail, Code::Unavailable, "timeout")))?;
+    let found = upstream.discover(deadline).await.map_err(|f| failed(detail, f))?;
+    detail["pages"] = json!(found.pages);
+    detail["tools"] = json!(found.tools.len());
+    Ok(json!({
+        "id": call.id,
+        "protocol_version": found.revision,
+        "pages": found.pages,
+        "tools": found.tools,
+    }))
+}
+
+/// Validate and audit the stored row, then read its credential. Sends nothing.
+async fn prepare(state: &State, call: &Call, limit: Duration, detail: &mut Value) -> ApiResult<Upstream> {
+    if !is_valid_id(&call.id) {
         return Err(invalid_id());
     }
     let db = &state.kernel.db;
     let dir = &state.kernel.config.connection_secrets_dir;
-    let sql = format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = $1");
-    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(id)
-        .fetch_optional(db)
+    let row = load(db, &call.id)
         .await?
         .ok_or_else(|| ApiError::new(Code::NotFound))?;
     let settings = row.settings();
@@ -190,24 +200,21 @@ async fn run(state: &State, call: &Call, detail: &mut Value) -> ApiResult<Value>
         "allow_private_network": settings.allow_private_network,
     });
     audit::record(db, call.success("mcp_upstream.discover_attempt", attempt)).await?;
-    let limit = Duration::from_secs(state.kernel.config.limits.model_timeout_secs.min(MAX_SECS));
-    let found = tokio::select! {
-        found = client::discover(&settings, dir, limit) => found,
-        () = state.shutdown.cancelled() => return Err(stopped(detail, "shutdown")),
-        () = call.gone.cancelled() => return Err(stopped(detail, "caller_gone")),
-    };
-    let found = found.inspect_err(|f| detail["reason"] = json!(f.reason()))?;
-    detail["pages"] = json!(found.pages);
-    detail["tools"] = json!(found.tools.len());
-    Ok(json!({
-        "id": id,
-        "protocol_version": found.revision,
-        "pages": found.pages,
-        "tools": found.tools,
-    }))
+    let upstream = Upstream::new(&settings, dir, limit)
+        .await
+        .map_err(|f| failed(detail, f))?;
+    // The credential may have been replaced for an endpoint saved after the audited one, so it is
+    // sent only while the audited row stands. `updated_at` also catches a change made and undone.
+    match load(db, &call.id).await? {
+        Some(now) if now.settings() == settings && now.updated_at == row.updated_at => Ok(upstream),
+        _ => Err(stop(detail, Code::Conflict, "changed")),
+    }
 }
 
-fn stopped(detail: &mut Value, reason: &'static str) -> ApiError {
-    detail["reason"] = json!(reason);
-    ApiError::new(Code::Unavailable)
+async fn load(db: &PgPool, id: &str) -> Result<Option<Row>, sqlx::Error> {
+    let sql = format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = $1");
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(db)
+        .await
 }

@@ -194,7 +194,6 @@ async fn refused_discovery_makes_no_connection() {
     cleanup(&h).await;
 }
 
-/// `slow` runs the whole 10-second limit.
 #[tokio::test]
 async fn upstream_failures_leak_no_secret_or_payload() {
     let h = mcp_support::setup().await;
@@ -204,7 +203,6 @@ async fn upstream_failures_leak_no_secret_or_payload() {
     for (n, (case, reason)) in [
         ("redirect", "http"),
         ("oversize", "unreadable"),
-        ("slow", "timeout"),
         ("cycle", "cursor"),
         ("rpc-error", "rpc_error"),
         ("echo", "credential_echo"),
@@ -214,9 +212,7 @@ async fn upstream_failures_leak_no_secret_or_payload() {
     {
         let id = format!("up-{}-f{n}", tag(&h));
         register(&h, &id, format!("http://{addr}/{case}")).await;
-        let body = tokio::time::timeout(Duration::from_secs(20), discover(&h, &id))
-            .await
-            .expect("bounded");
+        let body = discover(&h, &id).await;
         let text = body.1.to_string();
         assert_refused(body, StatusCode::BAD_GATEWAY, "upstream_failed", None);
         let rows = outcomes(&h, &id).await;
@@ -240,5 +236,96 @@ async fn upstream_failures_leak_no_secret_or_payload() {
         rec.all().iter().all(|s| s.path != "/pages"),
         "no redirect followed"
     );
+    cleanup(&h).await;
+}
+
+/// A change between the audited read and the first send stops the send. A trigger on this id's
+/// attempt row makes the change inside that gap, every time.
+#[tokio::test]
+async fn a_row_changed_after_the_attempt_is_audited_sends_nothing() {
+    let h = mcp_support::setup().await;
+    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("fixture");
+    let (id, name) = (format!("up-{}-c", tag(&h)), format!("move_{}", tag(&h)));
+    register(&h, &id, format!("http://{addr}/pages")).await;
+    let moved = format!("endpoint_url = 'http://{addr}/cycle'");
+    for change in [
+        moved.as_str(),
+        "auth = '{\"kind\":\"none\"}'",
+        "updated_at = updated_at + interval '1 second'",
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN UPDATE mcp_upstreams SET {change} WHERE id = '{id}'; RETURN NEW; END $$;
+             CREATE OR REPLACE TRIGGER {name} BEFORE INSERT ON audit_events FOR EACH ROW
+             WHEN (NEW.target_id = '{id}' AND NEW.action = 'mcp_upstream.discover_attempt')
+             EXECUTE FUNCTION {name}();"
+        )))
+        .execute(&h.db)
+        .await
+        .expect("change trigger");
+        assert_refused(discover(&h, &id).await, StatusCode::CONFLICT, "conflict", None);
+        let refused = json!({ "code": "conflict", "reason": "changed" });
+        assert_eq!(
+            outcomes(&h, &id).await.last(),
+            Some(&json!(["mcp_upstream.discover", "refused", refused])),
+            "{change}"
+        );
+    }
+    assert_eq!(rec.total(), 0, "nothing was sent");
+    let drop = format!("DROP TRIGGER {name} ON audit_events; DROP FUNCTION {name}();");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(drop))
+        .execute(&h.db)
+        .await
+        .expect("drop trigger");
+    cleanup(&h).await;
+}
+
+/// Two slow discoveries fill the limit. When their callers leave, both are stopped and audited,
+/// and the places are free again.
+#[tokio::test]
+async fn concurrent_discoveries_are_limited_and_stop_with_their_callers() {
+    let h = mcp_support::setup().await;
+    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("fixture");
+    let ids = ["a", "b", "c"].map(|n| format!("up-{}-l{n}", tag(&h)));
+    for (id, case) in ids.iter().zip(["slow", "slow", "pages"]) {
+        register(&h, id, format!("http://{addr}/{case}")).await;
+    }
+    let running = async {
+        while rec.all().iter().filter(|s| s.method == "tools/list").count() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        discover(&h, &ids[2]).await
+    };
+    let third = tokio::select! {
+        _ = futures::future::select(Box::pin(discover(&h, &ids[0])), Box::pin(discover(&h, &ids[1]))) => {
+            panic!("a slow discovery ended")
+        }
+        third = running => third,
+    };
+    assert_refused(third, StatusCode::SERVICE_UNAVAILABLE, "overloaded", None);
+    assert!(rec.all().iter().all(|s| s.path == "/slow"));
+
+    let freed = async {
+        while discover(&h, &ids[2]).await.0 != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for id in &ids[..2] {
+            while outcomes(&h, id).await.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let refused = json!({ "code": "unavailable", "reason": "caller_gone" });
+            assert_eq!(
+                outcomes(&h, id).await[1],
+                json!(["mcp_upstream.discover", "refused", refused])
+            );
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), freed)
+        .await
+        .expect("places freed before the discovery limit");
     cleanup(&h).await;
 }
