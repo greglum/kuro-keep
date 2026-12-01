@@ -58,6 +58,7 @@ check-shell:
 test-probes:
 	bash deploy/host/tests/apply-release-probe.sh
 	bash deploy/host/tests/pull-update-probe.sh
+	bash deploy/host/tests/recovery-reenable-probe.sh
 
 helm-lint:
 	helm lint deploy/helm/kurokeep
