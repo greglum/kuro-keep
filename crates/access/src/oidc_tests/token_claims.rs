@@ -163,13 +163,13 @@ async fn azp_must_match_client_id_when_present_even_for_single_aud() {
 }
 
 #[tokio::test]
-async fn id_token_rejects_bad_issuer_expiry_algorithm_and_crit() {
+async fn id_token_rejects_bad_issuer_expiry_signature_algorithm_and_crit() {
     enum Case {
         ValidRs256,
         WrongIss,
         ExpiredPastLeeway,
         AlgHs256Confusion,
-        AlgNone,
+        TamperedPayload,
         UnknownCrit,
     }
 
@@ -183,7 +183,7 @@ async fn id_token_rejects_bad_issuer_expiry_algorithm_and_crit() {
         ("wrong_iss", Case::WrongIss, false),
         ("expired_past_leeway", Case::ExpiredPastLeeway, false),
         ("alg_hs256_confusion", Case::AlgHs256Confusion, false),
-        ("alg_none", Case::AlgNone, false),
+        ("tampered_payload", Case::TamperedPayload, false),
         ("unknown_crit_header", Case::UnknownCrit, false),
     ];
 
@@ -208,15 +208,12 @@ async fn id_token_rejects_bad_issuer_expiry_algorithm_and_crit() {
                 header.alg = Algorithm::HS256;
                 jsonwebtoken::encode(&header, &claims, &hmac_key).expect("sign hs256 confusion")
             }
-            Case::AlgNone => {
-                let raw_header = serde_json::to_vec(&json!({
-                    "typ": "JWT",
-                    "alg": "none",
-                    "kid": "k1",
-                }))
-                .expect("serialize alg none header");
-                let raw_claims = serde_json::to_vec(&claims).expect("serialize claims");
-                format!("{}.{}.", b64(&raw_header), b64(&raw_claims))
+            Case::TamperedPayload => {
+                let signed = jsonwebtoken::encode(&header, &claims, &enc).expect("sign before tampering");
+                let parts: Vec<&str> = signed.split('.').collect();
+                claims["sub"] = json!("mallory");
+                let payload = serde_json::to_vec(&claims).expect("serialize claims");
+                format!("{}.{}.{}", parts[0], b64(&payload), parts[2])
             }
             Case::UnknownCrit => {
                 header.crit = Some(vec!["x-unknown-ext".to_owned()]);
