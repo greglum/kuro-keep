@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks that Kurokeep Markdown documentation names paths, env vars, links, and make targets
-# that exist in this repository.
+# that exist in this repository, that the image toolchains match the repo pins, and that the
+# AGENTS.md migration pointer names the newest migration.
 # Usage: scripts/check-docs.sh [--list]
 set -euo pipefail
 mw="$(cd "$(dirname "$0")/.." && pwd)"
@@ -175,8 +176,28 @@ chart_script = "deploy/helm/kurokeep/files/10-roles.sh"
 with open(os.path.join(mw, init_script), "rb") as init, open(os.path.join(mw, chart_script), "rb") as chart:
     report(chart_script, 1, "parity", init_script, init.read() == chart.read())
 
+def pin(rel, pattern):
+    with open(os.path.join(mw, rel), encoding="utf-8") as fh:
+        found = re.findall(pattern, fh.read(), re.M)
+    return found[0] if len(found) == 1 else f"{len(found)} matches"
+
+# CI reads rust-toolchain.toml and console/.nvmrc, so only the image can drift from them.
+newest = max(n for n in os.listdir(os.path.join(mw, "migrations")) if re.fullmatch(r"2\d{3}_\w+\.sql", n))
+drifted = 0
+for what, actual, expected in (
+    ("deploy/Dockerfile Rust image", pin("deploy/Dockerfile", r"^FROM rust:([\d.]+)\S* AS builder$"),
+     pin("rust-toolchain.toml", r'^channel = "([\d.]+)"$')),
+    ("deploy/Dockerfile Node image", pin("deploy/Dockerfile", r"^FROM node:([\d.]+)\S* AS console$"),
+     pin("console/.nvmrc", r"^([\d.]+)$")),
+    ("AGENTS.md migration pointer", pin("AGENTS.md", r"currently up to `migrations/([^`]+)`"), newest),
+):
+    if actual != expected:
+        drifted += 1
+        print(f"check-docs: {what} is {actual}, expected {expected}")
+
 if failures:
     print(f"check-docs: {failures} broken reference(s) in {len(mds)} files")
+if failures or drifted:
     sys.exit(1)
 print(f"check-docs: {seen} references in {len(mds)} files, all found")
 PY
