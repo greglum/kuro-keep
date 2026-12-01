@@ -98,7 +98,19 @@ fn a_blocked_prompt_finishes_as_a_content_filter_with_usage() {
     let text = r#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]}}]}"#;
     let delta = || ProviderEvent::Delta("x".into());
     assert_eq!(run(&[text, block]), vec![delta()]);
-    assert_eq!(run(&[block, text]), vec![finish("SAFETY"), delta()]);
+    assert_eq!(run(&[block, text]), vec![delta()]);
+    // A candidate after a block keeps the usage the stream already reported, and only that.
+    let usage = r#"data: {"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":4}}"#;
+    let stop = r#"data: {"candidates":[{"finishReason":"STOP"}]}"#;
+    let want = [
+        finish("STOP"),
+        ProviderEvent::Usage { input: 7, output: 4 },
+        ProviderEvent::Done,
+    ];
+    assert_eq!(run(&[usage, block, stop]), want);
+    let blocked =
+        r#"data: {"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":7}}"#;
+    assert_eq!(run(&[blocked, stop]), vec![finish("STOP"), ProviderEvent::Done]);
 }
 
 #[test]

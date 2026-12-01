@@ -262,6 +262,10 @@ struct Events {
     finished: bool,
     /// A candidate was seen: only its finish reason ends the stream.
     candidate: bool,
+    /// A listed prompt block. It is the finish only if the body ends with no candidate seen.
+    block: Option<String>,
+    /// The usage for that finish, when the block reports no output count.
+    block_usage: Option<ProviderEvent>,
     usage: Option<ProviderEvent>,
     next_tool: usize,
     call_prefix: String,
@@ -278,6 +282,8 @@ impl Events {
         Self {
             finished: false,
             candidate: false,
+            block: None,
+            block_usage: None,
             usage: None,
             next_tool: 0,
             call_prefix: uuid::Uuid::new_v4().simple().to_string(),
@@ -366,10 +372,7 @@ impl Dialect for Events {
         }
         let mut out = Vec::new();
         if let Some(candidate) = chunk.candidates.as_deref().and_then(|cs| cs.first()) {
-            // A candidate after a prompt block replaces it.
-            if !std::mem::replace(&mut self.candidate, true) && std::mem::take(&mut self.finished) {
-                self.usage = None;
-            }
+            self.candidate = true;
             if let Some(parts) = candidate.content.as_ref().and_then(|c| c.parts.as_deref()) {
                 for p in parts {
                     if p.thought == Some(true) {
@@ -430,15 +433,13 @@ impl Dialect for Events {
                 };
                 out.extend(Native::finish(mapped).map(|n| Ok(ProviderEvent::Native(n))));
             }
-        } else if !self.candidate
-            && let Some(reason) = chunk
-                .prompt_feedback
-                .as_ref()
-                .and_then(|f| f["blockReason"].as_str())
+        } else if let Some(reason) = chunk
+            .prompt_feedback
+            .as_ref()
+            .and_then(|f| f["blockReason"].as_str())
             && PROMPT_BLOCK.contains(&reason)
         {
-            self.finished = true;
-            out.extend(Native::finish(reason).map(|n| Ok(ProviderEvent::Native(n))));
+            self.block = Some(reason.to_owned());
         }
         if let Some(usage_meta) = &chunk.usage_metadata {
             let paths = &[
@@ -450,16 +451,24 @@ impl Dialect for Events {
             if let Some(u) = usage(usage_meta, self.finished) {
                 self.keep_larger(u);
             }
+            if !self.candidate {
+                self.block_usage = usage(usage_meta, true);
+            }
         }
         out
     }
 
     /// The body ended cleanly: a normal finish ends the stream, with the last usage seen.
     fn end(&mut self) -> Vec<Item> {
+        let mut out: Vec<Item> = Vec::new();
         if !self.finished {
-            return Vec::new();
+            let Some(reason) = self.block.take().filter(|_| !self.candidate) else {
+                return out;
+            };
+            out.extend(Native::finish(&reason).map(|n| Ok(ProviderEvent::Native(n))));
+            self.usage = self.usage.take().or(self.block_usage.take());
         }
-        let mut out: Vec<Item> = self.usage.take().into_iter().map(Ok).collect();
+        out.extend(self.usage.take().map(Ok));
         out.push(Ok(ProviderEvent::Done));
         out
     }
