@@ -2,8 +2,8 @@
  * Group/team RBAC management: create and delete groups, manage manual memberships alongside
  * OIDC-synced rows, and grant app or resource access to a group.
  */
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { request } from '../lib/api.ts';
+import { useState } from 'preact/hooks';
+import { request, requestAll, type AllItems } from '../lib/api.ts';
 import { manyIssuers, personLabel } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import { hasControlChar, VALID_ID } from '../lib/validate.ts';
@@ -11,98 +11,9 @@ import type { Group, GroupMember, Operation } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ActionStatus, Empty, ErrorNotice, Loading, Show, useFieldFeedback } from '../components/State.tsx';
-import {
-  emptyMoreSlice,
-  GROUPS_PAGE_LIMIT,
-  loadingMoreSlice,
-  MEMBERS_PAGE_LIMIT,
-  pagerStatusText,
-  PageTracker,
-  resolvePagedLoad,
-  type MoreSlice,
-  type PagedData,
-} from './groupsPaging.ts';
+import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { operationsOf } from './grantPlan.ts';
 import type { Options } from './GrantForm.tsx';
-
-const groupKeyOf = (g: Group) => g.id;
-const memberKeyOf = (m: GroupMember) => m.principal_id;
-
-function useAppendingPages<T>(key: string, path: string | null, limit: number, keyOf: (item: T) => string) {
-  const [tracker] = useState(() => new PageTracker<T>());
-  const loadMoreRef = useRef<HTMLButtonElement>(null);
-  const refreshRef = useRef<HTMLButtonElement>(null);
-  const focusRef = useRef(false);
-  const [more, setMore] = useState<MoreSlice<T>>(() => emptyMoreSlice(key));
-
-  useEffect(() => {
-    tracker.reset(key);
-    focusRef.current = false;
-    setMore((cur) => (cur.key === key ? cur : emptyMoreSlice(key)));
-    return () => tracker.abort();
-  }, [key, tracker]);
-
-  const [rawLoad, rawReload] = useLoad<PagedData<T>>(key, (s) => tracker.loadInitial(key, path, limit, keyOf, s));
-
-  const reload = () => {
-    tracker.abort();
-    focusRef.current = false;
-    setMore((cur) => (cur.status === 'loading' ? { ...cur, status: 'idle' } : cur));
-    rawReload();
-  };
-
-  const load = resolvePagedLoad(rawLoad, more, key);
-  const slice = load.status === 'ok' ? load.data : null;
-  const nextCursor = slice?.nextCursor ?? null;
-  const status = slice?.status;
-
-  useEffect(() => {
-    if (!focusRef.current || status === 'loading') return;
-    if (nextCursor === null && !loadMoreRef.current) {
-      focusRef.current = false;
-      const active = document.activeElement;
-      if (!active || active === document.body) refreshRef.current?.focus({ preventScroll: true });
-    } else if (nextCursor !== null || status === 'error') {
-      focusRef.current = false;
-    }
-  }, [nextCursor, status]);
-
-  const loadMore = (cur: MoreSlice<T>) => {
-    if (!path || cur.status === 'loading' || cur.nextCursor === null) return;
-    focusRef.current = document.activeElement === loadMoreRef.current;
-    setMore(loadingMoreSlice(cur));
-    void tracker.loadMore(cur, path, limit, keyOf, (next) => {
-      const active = document.activeElement;
-      if (active === loadMoreRef.current) focusRef.current = true;
-      else if (active && active !== document.body) focusRef.current = false;
-      setMore(next);
-    });
-  };
-
-  const pager = (noun: string, plural: string, row: MoreSlice<T>) => {
-    const busy = row.status === 'loading';
-    return (
-      <>
-        <div class="form-actions pager">
-          {row.nextCursor !== null && (
-            <button ref={loadMoreRef} type="button" class="button button-small" aria-disabled={busy || undefined} onClick={() => loadMore(row)}>
-              Load more {plural}
-            </button>
-          )}
-          <button ref={refreshRef} type="button" class="button button-small button-quiet" onClick={reload}>
-            Refresh {plural}
-          </button>
-        </div>
-        <span class="visually-hidden" role="status">{pagerStatusText(noun, plural, row.items.length, row.lastAdded)}</span>
-        {busy && <Loading label={`Loading more ${plural}`} />}
-        {row.status === 'error' && row.error && <ErrorNotice error={row.error} retry={() => loadMore(row)} />}
-      </>
-    );
-  };
-
-  return { load, reload, pager };
-}
 
 export function GroupsView({ options, onGrantChange }: { options: Options; onGrantChange: () => void }) {
   const [groupId, setGroupId] = useState('');
@@ -116,18 +27,16 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [grantResourceId, setGrantResourceId] = useState(options.resources[0]?.id ?? '');
   const [grantOp, setGrantOp] = useState('');
 
-  const { load: groups, reload: reloadGroups, pager: groupsPager } = useAppendingPages<Group>(
-    'groups',
-    '/admin/groups',
-    GROUPS_PAGE_LIMIT,
-    groupKeyOf,
+  const [groups, reloadGroups] = useLoad('groups', (signal) =>
+    requestAll<Group>('/admin/groups', { signal }),
   );
 
-  const { load: members, reload: reloadMembers, pager: membersPager } = useAppendingPages<GroupMember>(
+  const [members, reloadMembers] = useLoad<AllItems<GroupMember>>(
     selectedId === '' ? 'group-members:empty' : `group-members:id:${selectedId}`,
-    selectedId ? `/admin/groups/${encodeURIComponent(selectedId)}/members` : null,
-    MEMBERS_PAGE_LIMIT,
-    memberKeyOf,
+    (signal) =>
+      selectedId
+        ? requestAll<GroupMember>(`/admin/groups/${encodeURIComponent(selectedId)}/members`, { signal })
+        : Promise.resolve({ data: { items: [], truncated: false }, requestId: '' }),
   );
 
   const [createState, createGroup, resetCreate] = useAction(
@@ -261,74 +170,74 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
 
       <Section title="Groups" panel={false}>
         <ActionStatus state={deleteState} pending="Deleting group" />
+        {groups.status === 'ok' && groups.data.truncated && (
+          <p class="notice notice-warn">Only the loaded portion is shown: the console reads at most 10,000 groups.</p>
+        )}
         <Show load={groups} label="Loading groups" retry={reloadGroups}>
-          {(slice) => (
-            <>
-              {slice.items.length === 0 ? (
-                <Empty>
-                  <p>No groups created yet.</p>
-                </Empty>
-              ) : (
-                <DataTable
-                  label="Groups table"
-                  rows={slice.items}
-                  rowKey={groupKeyOf}
-                  columns={[
-                    {
-                      label: 'Group',
-                      head: true,
-                      cell: (g) => (
-                        <>
-                          {g.display_name} <code>{g.id}</code>
-                        </>
-                      ),
-                    },
-                    { label: 'Members', cell: (g) => String(g.member_count ?? 0) },
-                    {
-                      label: 'Created',
-                      cell: (g) => (g.created_at ? <Time value={g.created_at} /> : <span class="dim">Unknown</span>),
-                    },
-                    {
-                      label: 'Actions',
-                      actions: true,
-                      hiddenLabel: true,
-                      cell: (g) => (
-                        <span class="actions">
-                          <button
-                            type="button"
-                            class="button button-small"
-                            aria-pressed={selectedId === g.id}
-                            onClick={() => {
-                              setSelectedId(selectedId === g.id ? '' : g.id);
-                              setMemberId('');
-                              if (addMemberState.status !== 'pending') resetAddMember();
-                              if (grantState.status !== 'pending') resetGrant();
-                            }}
-                          >
-                            {selectedId === g.id ? 'Hide' : 'Manage'}
-                            <span class="visually-hidden"> {g.id}</span>
-                          </button>
-                          <InlineConfirm
-                            label={
-                              <>
-                                Delete<span class="visually-hidden"> {g.id}</span>
-                              </>
-                            }
-                            confirm="Delete group"
-                            busy={deleteState.status === 'pending'}
-                            onConfirm={() => void deleteGroup(g.id)}
-                          >
-                            Deletes {g.id}, all memberships, and all grants for this group.
-                          </InlineConfirm>
-                        </span>
-                      ),
-                    },
-                  ]}
-                />
-              )}
-              {groupsPager('group', 'groups', slice)}
-            </>
-          )}
+          {(page) =>
+            page.items.length === 0 ? (
+              <Empty>
+                <p>No groups created yet.</p>
+              </Empty>
+            ) : (
+              <DataTable
+                label="Groups table"
+                rows={page.items}
+                rowKey={(g) => g.id}
+                columns={[
+                  {
+                    label: 'Group',
+                    head: true,
+                    cell: (g) => (
+                      <>
+                        {g.display_name} <code>{g.id}</code>
+                      </>
+                    ),
+                  },
+                  { label: 'Members', cell: (g) => String(g.member_count ?? 0) },
+                  {
+                    label: 'Created',
+                    cell: (g) => (g.created_at ? <Time value={g.created_at} /> : <span class="dim">Unknown</span>),
+                  },
+                  {
+                    label: 'Actions',
+                    actions: true,
+                    hiddenLabel: true,
+                    cell: (g) => (
+                      <span class="actions">
+                        <button
+                          type="button"
+                          class="button button-small"
+                          aria-pressed={selectedId === g.id}
+                          onClick={() => {
+                            setSelectedId(selectedId === g.id ? '' : g.id);
+                            setMemberId('');
+                            if (addMemberState.status !== 'pending') resetAddMember();
+                            if (grantState.status !== 'pending') resetGrant();
+                          }}
+                        >
+                          {selectedId === g.id ? 'Hide' : 'Manage'}
+                          <span class="visually-hidden"> {g.id}</span>
+                        </button>
+                        <InlineConfirm
+                          label={
+                            <>
+                              Delete<span class="visually-hidden"> {g.id}</span>
+                            </>
+                          }
+                          confirm="Delete group"
+                          busy={deleteState.status === 'pending'}
+                          onConfirm={() => void deleteGroup(g.id)}
+                        >
+                          Deletes {g.id}, all memberships, and all grants for this group.
+                        </InlineConfirm>
+                      </span>
+                    ),
+                  },
+                ]}
+              />
+            )
+          }
         </Show>
       </Section>
 
@@ -369,54 +278,54 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
               )}
             </form>
             {removeMemberGroup === selectedId && <ActionStatus state={removeMemberState} pending="Removing member" />}
+            {members.status === 'ok' && members.data.truncated && (
+              <p class="notice notice-warn">Only the loaded portion is shown: the console reads at most 10,000 members.</p>
+            )}
             <Show load={members} label="Loading members" retry={reloadMembers}>
-              {(slice) => (
-                <>
-                  {slice.items.length === 0 ? (
-                    <Empty>
-                      <p>No members in {selectedId} yet.</p>
-                    </Empty>
-                  ) : (
-                    <DataTable
-                      label={`Members of ${selectedId}`}
-                      rows={slice.items}
-                      rowKey={memberKeyOf}
-                      columns={[
-                        {
-                          label: 'Person',
-                          head: true,
-                          cell: (m) => (m.display_name ? `${m.subject} · ${m.display_name}` : m.subject),
-                        },
-                        {
-                          label: 'Source',
-                          cell: (m) => <span class="badge">{m.source === 'oidc' ? 'OIDC' : 'Manual'}</span>,
-                        },
-                        { label: 'Added', cell: (m) => <Time value={m.added_at} /> },
-                        {
-                          label: 'Actions',
-                          actions: true,
-                          hiddenLabel: true,
-                          cell: (m) => (
-                            <InlineConfirm
-                              label={
-                                <>
-                                  Remove<span class="visually-hidden"> {m.subject}</span>
-                                </>
-                              }
-                              confirm="Remove member"
-                              busy={removeMemberState.status === 'pending'}
-                              onConfirm={() => void removeMember({ groupId: selectedId, principalId: m.principal_id })}
-                            >
-                              Group grants stop applying to {m.subject} immediately.
-                            </InlineConfirm>
-                          ),
-                        },
-                      ]}
-                    />
-                  )}
-                  {membersPager('member', 'members', slice)}
-                </>
-              )}
+              {(page) =>
+                page.items.length === 0 ? (
+                  <Empty>
+                    <p>No members in {selectedId} yet.</p>
+                  </Empty>
+                ) : (
+                  <DataTable
+                    label={`Members of ${selectedId}`}
+                    rows={page.items}
+                    rowKey={(m) => m.principal_id}
+                    columns={[
+                      {
+                        label: 'Person',
+                        head: true,
+                        cell: (m) => (m.display_name ? `${m.subject} · ${m.display_name}` : m.subject),
+                      },
+                      {
+                        label: 'Source',
+                        cell: (m) => <span class="badge">{m.source === 'oidc' ? 'OIDC' : 'Manual'}</span>,
+                      },
+                      { label: 'Added', cell: (m) => <Time value={m.added_at} /> },
+                      {
+                        label: 'Actions',
+                        actions: true,
+                        hiddenLabel: true,
+                        cell: (m) => (
+                          <InlineConfirm
+                            label={
+                              <>
+                                Remove<span class="visually-hidden"> {m.subject}</span>
+                              </>
+                            }
+                            confirm="Remove member"
+                            busy={removeMemberState.status === 'pending'}
+                            onConfirm={() => void removeMember({ groupId: selectedId, principalId: m.principal_id })}
+                          >
+                            Group grants stop applying to {m.subject} immediately.
+                          </InlineConfirm>
+                        ),
+                      },
+                    ]}
+                  />
+                )
+              }
             </Show>
 
             <div class="card-form stack">
