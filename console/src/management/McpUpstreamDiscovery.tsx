@@ -5,7 +5,7 @@
  * shown only while the loaded list still holds that record unchanged. Tool names and descriptions
  * come from the upstream and are untrusted, so they render as plain text only.
  */
-import { useState } from 'preact/hooks';
+import { useRef, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction, type ActionState } from '../lib/hooks.ts';
 import { Section } from '../components/Page.tsx';
@@ -26,6 +26,9 @@ export interface ToolDiscovery {
 /** One discovery at a time for the whole list. A click while one is pending sends nothing. */
 export function useToolDiscovery(): ToolDiscovery {
   const [target, setTarget] = useState<McpUpstream | null>(null);
+  // `busy` is from the last render, so two clicks in one task would both pass it and the second
+  // would relabel the first one's answer. This ref closes that gap before the target changes.
+  const startedRef = useRef(false);
   const [state, run] = useAction((u: McpUpstream) => request<McpToolDiscovery>(discoverPath(u.id), { method: 'POST' }));
   const busy = state.status === 'pending';
   return {
@@ -33,9 +36,12 @@ export function useToolDiscovery(): ToolDiscovery {
     target,
     busy,
     start: (u) => {
-      if (busy) return;
+      if (startedRef.current) return;
+      startedRef.current = true;
       setTarget(u);
-      void run(u);
+      void run(u).finally(() => {
+        startedRef.current = false;
+      });
     },
   };
 }
