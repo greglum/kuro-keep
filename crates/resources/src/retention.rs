@@ -31,8 +31,8 @@ pub async fn prune(kernel: &Kernel) {
     // Idempotency rows outlive their window by the future skew, the request timeout and 5 s. A
     // key's age is checked before `accounting::reserve` waits for the budget lock and inserts the
     // binding. Every reservation, failover included, runs inside its request, so a retry admitted
-    // just before expiry still finds the original. The cutoff uses the app clock, which admits
-    // keys, so a database clock that runs ahead cannot prune a key this server still accepts. Not
+    // just before expiry still finds the original. Both the app clock, which admits keys, and the
+    // database clock must pass the cutoff, so neither running ahead prunes a key early. Not
     // `ownerless`, which times an already committed hold. `embedded` ingest jobs with no key also
     // wait this long since their last update.
     let app_now = time::OffsetDateTime::now_utc();
@@ -50,7 +50,8 @@ pub async fn prune(kernel: &Kernel) {
             "idempotency_keys",
             "DELETE FROM idempotency_keys WHERE ctid = ANY(ARRAY(
                SELECT ctid FROM idempotency_keys, p
-                 WHERE expires_at < p.app_now - make_interval(secs => p.margin) LIMIT (SELECT batch FROM p)))",
+                 WHERE expires_at < LEAST(now(), p.app_now) - make_interval(secs => p.margin)
+                 LIMIT (SELECT batch FROM p)))",
         ),
         (
             "corpus_ingest_jobs_pending",
