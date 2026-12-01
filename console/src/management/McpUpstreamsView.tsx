@@ -1,7 +1,8 @@
 /**
  * Upstream MCP records at `#/resources/mcp-upstreams`: list by ID, register, edit and delete. The
- * records are inert (nothing contacts an upstream), so there is no enable action. The console
- * shows whether a bearer reference is set, never the reference or the token.
+ * records cannot be enabled, and the console does not contact an upstream (an operator can ask the
+ * discovery route to), so there is no enable action. The console shows whether a bearer reference
+ * is set, never the reference or the token.
  */
 import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
@@ -92,8 +93,8 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
       title="MCP upstreams"
       intro={
         <p>
-          Records of external MCP servers. They are inert: nothing contacts these servers yet, and <code>/mcp</code> offers none of
-          their tools.
+          Records of external MCP servers. Kurokeep contacts one only when an operator asks for its tools through the API, and{' '}
+          <code>/mcp</code> offers none of them.
         </p>
       }
     >

@@ -1,0 +1,208 @@
+//! The Streamable HTTP exchange with one upstream: `initialize`, the `initialized` notification,
+//! then `tools/list` until it gives no cursor. Every request is a `POST` to the registered URL
+//! over the egress-pinned provider client (no redirects, retries or proxy). There is no `GET`
+//! stream, no resumption and no legacy HTTP+SSE fallback, whose endpoint the upstream chooses.
+//! The client offers no capabilities, so requests the upstream sends back are not answered.
+
+use std::{collections::HashSet, path::Path, time::Duration};
+
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::{
+    Failure,
+    answer::{self, Tool},
+};
+use crate::{
+    egress::Reach,
+    mcp::{HEADER_PROTOCOL, PROTOCOL_VERSION},
+    mcp_upstreams::Settings,
+    model::{AuthHeader, auth, read_capped},
+};
+
+/// The revision offered: the one docs/ROADMAP.md targets for upstream servers. An upstream may
+/// answer an earlier Streamable HTTP revision; `initialize` and `tools/list` are the same in all.
+const REVISION: &str = "2025-11-25";
+const REVISIONS: [&str; 3] = [REVISION, "2025-06-18", PROTOCOL_VERSION];
+
+const HEADER_SESSION: &str = "mcp-session-id";
+const MAX_SESSION_BYTES: usize = 1024;
+/// Bytes read from the upstream in one discovery, over all its answers.
+pub(super) const MAX_BYTES: usize = 1 << 20;
+/// Tools in one discovery: the largest page an operator list gives (`kernel::page_limit`).
+pub(super) const MAX_TOOLS: usize = 200;
+pub(super) const MAX_PAGES: usize = 20;
+const MAX_CURSOR_BYTES: usize = 1024;
+
+#[derive(Debug)]
+pub(super) struct Found {
+    pub revision: &'static str,
+    pub pages: usize,
+    pub tools: Vec<Tool>,
+}
+
+/// One exchange with the endpoint and credential it was connected with.
+pub(super) struct Upstream {
+    http: reqwest::Client,
+    credential: Option<AuthHeader>,
+    url: String,
+    /// Set once the upstream has agreed to it.
+    revision: Option<&'static str>,
+    session: Option<HeaderValue>,
+    bytes_left: usize,
+    last_id: u64,
+}
+
+impl Upstream {
+    /// Read the credential and build the client for settings that were just validated. Sends nothing.
+    pub async fn new(settings: &Settings, secrets_dir: &Path, limit: Duration) -> Result<Self, Failure> {
+        let reach = Reach {
+            allow_private: settings.allow_private_network,
+            ..Reach::default()
+        };
+        let (http, credential) = auth::connect(&settings.auth, reach, limit, secrets_dir)
+            .await
+            .map_err(|_| Failure::Credential)?;
+        Ok(Self {
+            http,
+            credential,
+            url: settings.endpoint_url.clone(),
+            revision: None,
+            session: None,
+            bytes_left: MAX_BYTES,
+            last_id: 0,
+        })
+    }
+
+    /// `deadline` covers the whole exchange, so an upstream that trickles its answers cannot hold
+    /// it longer.
+    pub async fn discover(self, deadline: Instant) -> Result<Found, Failure> {
+        tokio::time::timeout_at(deadline, self.exchange())
+            .await
+            .unwrap_or(Err(Failure::Timeout))
+    }
+
+    async fn exchange(mut self) -> Result<Found, Failure> {
+        let revision = self.initialize().await?;
+        let (pages, tools) = self.list().await?;
+        if let Some((_, value)) = &self.credential
+            && answer::mentions(&tools, value)
+        {
+            return Err(Failure::CredentialEcho);
+        }
+        Ok(Found {
+            revision,
+            pages,
+            tools,
+        })
+    }
+
+    async fn initialize(&mut self) -> Result<&'static str, Failure> {
+        let params = json!({
+            "protocolVersion": REVISION,
+            "capabilities": {},
+            "clientInfo": { "name": "kurokeep", "version": env!("CARGO_PKG_VERSION") },
+        });
+        let (headers, result) = self.call("initialize", params).await?;
+        let revision = REVISIONS
+            .into_iter()
+            .find(|r| result["protocolVersion"] == *r)
+            .ok_or(Failure::Revision)?;
+        if !result["capabilities"]["tools"].is_object() {
+            return Err(Failure::Revision);
+        }
+        self.revision = Some(revision);
+        self.session = session_id(&headers)?;
+        // Answered `202` without a body, which is never read.
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        self.post(&note).await?;
+        Ok(revision)
+    }
+
+    async fn list(&mut self) -> Result<(usize, Vec<Tool>), Failure> {
+        let mut tools = Vec::new();
+        let mut names = HashSet::new();
+        let mut cursors = HashSet::new();
+        let mut params = json!({});
+        for page in 1..=MAX_PAGES {
+            let (_, result) = self.call("tools/list", params).await?;
+            let listed = result["tools"].as_array().ok_or(Failure::Malformed)?;
+            if tools.len() + listed.len() > MAX_TOOLS {
+                return Err(Failure::Limit);
+            }
+            for raw in listed {
+                let tool = Tool::read(raw)?;
+                if !names.insert(tool.name.clone()) {
+                    return Err(Failure::Tool);
+                }
+                tools.push(tool);
+            }
+            let cursor = match &result["nextCursor"] {
+                Value::Null => return Ok((page, tools)),
+                Value::String(c) if (1..=MAX_CURSOR_BYTES).contains(&c.len()) => c,
+                _ => return Err(Failure::Cursor),
+            };
+            if !cursors.insert(cursor.clone()) {
+                return Err(Failure::Cursor);
+            }
+            params = json!({ "cursor": cursor });
+        }
+        Err(Failure::Limit)
+    }
+
+    /// One JSON-RPC request, and the result in the answer that carries its id.
+    async fn call(&mut self, method: &str, params: Value) -> Result<(HeaderMap, Value), Failure> {
+        self.last_id += 1;
+        let id = self.last_id;
+        let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let resp = self.post(&body).await?;
+        let headers = resp.headers().clone();
+        let media = headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(|v| v.trim().to_ascii_lowercase());
+        let bytes = read_capped(resp, self.bytes_left)
+            .await
+            .map_err(|_| Failure::Unreadable)?;
+        self.bytes_left -= bytes.len();
+        let result = match media.as_deref() {
+            Some("application/json") => answer::json(&bytes, id)?,
+            Some("text/event-stream") => answer::event_stream(&bytes, id)?,
+            _ => return Err(Failure::Malformed),
+        };
+        Ok((headers, result))
+    }
+
+    async fn post(&self, body: &Value) -> Result<reqwest::Response, Failure> {
+        let mut req = auth::post(&self.http, &self.url, self.credential.as_ref(), body)
+            .map_err(|_| Failure::NotConnected)?
+            .header(ACCEPT, "application/json, text/event-stream");
+        if let Some(revision) = self.revision {
+            req = req.header(HEADER_PROTOCOL, revision);
+        }
+        if let Some(session) = &self.session {
+            req = req.header(HEADER_SESSION, session.clone());
+        }
+        auth::send(req).await.map_err(|e| match e.no_charge_proof {
+            true => Failure::NotConnected,
+            false => Failure::Http,
+        })
+    }
+}
+
+/// The session id to send back, if the upstream gave one: one bounded header of visible ASCII.
+fn session_id(headers: &HeaderMap) -> Result<Option<HeaderValue>, Failure> {
+    let mut ids = headers.get_all(HEADER_SESSION).iter();
+    let Some(id) = ids.next() else {
+        return Ok(None);
+    };
+    let visible = id.as_bytes().iter().all(u8::is_ascii_graphic);
+    if ids.next().is_some() || !visible || !(1..=MAX_SESSION_BYTES).contains(&id.len()) {
+        return Err(Failure::Malformed);
+    }
+    let mut id = id.clone();
+    id.set_sensitive(true);
+    Ok(Some(id))
+}

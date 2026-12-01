@@ -12,6 +12,7 @@ use utoipa::OpenApi;
     crate::admin_mcp_upstreams::create,
     crate::admin_mcp_upstreams::patch,
     crate::admin_mcp_upstreams::remove,
+    crate::mcp_discovery::discover,
     crate::admin_resources::list,
     crate::admin_resources::create,
     crate::admin_resources::patch,

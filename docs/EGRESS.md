@@ -9,6 +9,8 @@ and its connection (`search/resp.rs`) resolves the host itself, checks every add
 rule and connects only to a checked address. MongoDB is deferred because its driver resolves
 hosts itself and cannot be held to these rules. Managed retrieval connections (Azure AI Search,
 Bedrock Knowledge Bases, Vertex AI Search) follow the same rules through the same pinned client.
+Upstream MCP discovery follows the same rules through the same pinned client, checked on save and
+again before each discovery.
 Bedrock Knowledge Bases always counts as sending a credential; Azure AI Search and Vertex AI
 Search do when their auth kind is not `none`. A `bedrock_kb` `base_url` may only name Bedrock's
 own hosts ([SEARCH-MANAGED.md](SEARCH-MANAGED.md), "Bedrock endpoints"). One

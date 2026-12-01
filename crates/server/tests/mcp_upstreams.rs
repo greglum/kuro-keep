@@ -1,10 +1,13 @@
 //! Operator CRUD of upstream MCP registrations (`/api/v1/admin/mcp-upstreams`): redaction, audit,
 //! egress and secret scope checks, and proof that a registration is inert (no outbound
-//! connection, no change to `/mcp`). The operator-only check is `admin_operator_wiring`'s.
+//! connection, no change to `/mcp`). The operator-only check is `admin_operator_wiring`'s. The one
+//! action that contacts an upstream is tested in `discovery`.
 
 #![allow(clippy::unwrap_used)]
 
 // The harness carries SQL and model helpers this suite does not use.
+#[path = "mcp_upstreams/discovery.rs"]
+mod discovery;
 #[allow(dead_code)]
 mod mcp_support;
 
@@ -24,7 +27,7 @@ use serde_json::{Value, json};
 
 const BASE: &str = "/api/v1/admin/mcp-upstreams";
 const PUBLIC_URL: &str = "https://mcp.example.test/mcp";
-/// Never sent to an upstream; must not appear in any response or audit row.
+/// Sent to an upstream only by discovery; must not appear in any response or audit row.
 const SECRET_VALUE: &str = "upstream-token-value-7f3a";
 
 fn tag(h: &Harness) -> &str {

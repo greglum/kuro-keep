@@ -174,6 +174,8 @@ pub struct Shared {
     pub key_tpm: TokenBuckets<Uuid>,
     /// Bounds concurrent pgvector writer connections under `resource_pool_max`.
     pub writer_slots: Arc<Semaphore>,
+    /// Bounds concurrent upstream MCP discoveries (`mcp_discovery`).
+    pub mcp_discoveries: Arc<Semaphore>,
     /// Bounded monotonic Prometheus counters scoped to this server instance.
     pub metrics: Arc<crate::process_metrics::ProcessMetrics>,
     /// Optional OTLP/HTTP JSON GenAI exporter handle scoped to this server instance.
@@ -202,6 +204,7 @@ impl Shared {
             stall: l.stream_stall,
             key_tpm: TokenBuckets::new(MAX_KEY_TPM_BUCKETS),
             writer_slots: Arc::new(Semaphore::new(writer_slots)),
+            mcp_discoveries: Arc::new(Semaphore::new(crate::mcp_discovery::MAX_CONCURRENT)),
             metrics: Arc::new(crate::process_metrics::ProcessMetrics::new()),
             telemetry,
             kernel,
