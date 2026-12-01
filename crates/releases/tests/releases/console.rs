@@ -17,7 +17,7 @@ async fn console_at(base: &str) -> Env {
 
 #[tokio::test]
 async fn slashless_console_mount_redirects_to_its_trailing_slash() {
-    let e = console_at("/platform/").await;
+    let mut e = console_at("/platform/").await;
     for (path, location) in [
         ("/platform", "/platform/"),
         ("/platform?", "/platform/"),
@@ -40,6 +40,12 @@ async fn slashless_console_mount_redirects_to_its_trailing_slash() {
             assert!(r.body.is_empty(), "{method} {path}");
         }
     }
+    // A delimiter in the mount stays part of the path.
+    e.mount_console("/tools#v2/").await;
+    let r = e.get(CONSOLE, "/tools%23v2?x=1").await;
+    assert_eq!(r.header("location"), "/tools%23v2/?x=1");
+    e.mount_console("/platform/").await;
+
     let post = e.send("POST", CONSOLE, "/platform", &[], vec![]).await;
     assert_eq!(post.status, StatusCode::NOT_FOUND);
 

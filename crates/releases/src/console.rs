@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use kernel::{Code, Kernel, context::RequestCtx};
-use percent_encoding::{CONTROLS, utf8_percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::json;
 
 use crate::{
@@ -32,17 +32,20 @@ fn not_found(ctx: &RequestCtx) -> Response {
     ctx.err(Code::NotFound).into_response()
 }
 
+/// What the decoded mount needs escaped to stay a path.
+const MOUNT_PATH: &AsciiSet = &CONTROLS.add(b' ').add(b'%').add(b'#').add(b'?');
+
 /// Send the slashless mount to `base`: the build's asset URLs are relative, so they resolve
 /// inside the mount only from its trailing-slash URL. The path comes from configuration, and it
 /// equals a decoded path plus one `/`, which holds no `//` or backslash, so the target stays on
 /// this origin.
 fn add_slash(base: &str, query: Option<&str>) -> Response {
-    let location = match query.filter(|q| !q.is_empty()) {
-        Some(q) => format!("{base}?{q}"),
-        None => base.to_owned(),
-    };
-    // Non-ASCII bytes are not valid in a `Location` header.
-    let location = utf8_percent_encode(&location, CONTROLS).to_string();
+    let mut location = utf8_percent_encode(base, MOUNT_PATH).to_string();
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        // Non-ASCII bytes are not valid in a `Location` header.
+        location.push('?');
+        location.extend(utf8_percent_encode(q, CONTROLS));
+    }
     crate::app_origin::redirect(&location, 301)
 }
 
