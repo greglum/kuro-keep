@@ -180,7 +180,9 @@ them from that list first.
 
 A caller locked by a guardrail on the live database stays locked after a restore, until the live
 lock's own expiry. If the copy has an active lock for the same policy, app and principal, the later
-expiry applies. A lock is skipped when its app or principal is not in the copy.
+expiry applies. A lock is skipped when its app or principal is not in the copy. Guardrail hits
+recorded after the backup are not carried, so a caller's count toward a future lock restarts from
+the backup's hits.
 
 Unlocks are not carried over. A lock the copy had, from the backup or from an earlier `restore`
 step, stays until its own expiry even if it was cleared on live since. Clear it again in the console
@@ -188,15 +190,17 @@ after promoting.
 
 If the copy has the app and the principal but the backup is older than the lock's policy (or than
 migration 2014_guardrails), the copy cannot hold the lock. `drill`, `restore`, `promote` and
-`recover` then fail and name each such lock. Restore a newer set, or accept that the caller gets
+`recover` then fail and name such locks, one per policy, app and principal: if live has more for the
+same three, a retry names the next. Restore a newer set, or accept that the caller gets
 back in: clear the lock on the live database first, in the console or, when the server is stopped,
-with `UPDATE guardrail_locks SET cleared_at = now() WHERE id = '<lock id>'` there. To keep the
+with `UPDATE guardrail_locks SET cleared_at = now() WHERE id = '<lock id>'` there. That update writes
+no `guardrail.lock_clear` audit event, so record the lock ID and the time for a later recovery. To keep the
 caller out, first remove their access to the app, direct and through groups; the restore carries
 that over.
 
 With `--grants-as-of-snapshot`, no locks are carried over and there is no command to create one.
 For each `guardrail.lock` audit event at or after `snapshot_at` with no later `guardrail.lock_clear`
-for the same lock, add the event's `lock_minutes`
+or recorded manual unlock for the same lock, add the event's `lock_minutes`
 to its time. Until that expiry, remove the caller's access to the app, direct and through groups.
 
 ### What a restore cannot recover
