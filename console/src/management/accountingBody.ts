@@ -48,11 +48,11 @@ export function typedUsdToMicros(typed: string): number {
 }
 
 /** Every micro of an amount, for a review before money is recorded: at least cents, never rounded. */
-export function exactDollars(value: number): string {
+export function exactDollars(value: number, symbol = '$'): string {
   const amount = Math.abs(value);
   const fraction = amount % 1_000_000;
   const whole = (amount - fraction) / 1_000_000;
-  return `${value < 0 ? '-' : ''}$${whole}.${String(fraction).padStart(6, '0').replace(/0{1,4}$/, '')}`;
+  return `${value < 0 ? '-' : ''}${symbol}${whole}.${String(fraction).padStart(6, '0').replace(/0{1,4}$/, '')}`;
 }
 
 export function budgetBody(f: FormData): Pick<Budget, 'token_limit' | 'cost_limit_micros' | 'max_concurrent'> {
