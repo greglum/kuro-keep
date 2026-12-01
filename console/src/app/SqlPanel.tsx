@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { useAction } from '../lib/hooks.ts';
+import { emptyText, formatCell } from '../lib/sqlResult.ts';
 import type { AppResource, SqlOperation, SqlParam, SqlResult } from '../lib/types.ts';
 import { ActionStatus, Empty, useFieldFeedback } from '../components/State.tsx';
 import { readParams, runSql, type ParamValue } from './calls.ts';
@@ -136,16 +137,11 @@ export function SqlParamFields({
   );
 }
 
-export function formatCell(cell: unknown): string {
-  if (cell == null) return '';
-  return typeof cell === 'object' ? JSON.stringify(cell) : String(cell);
-}
-
 export function SqlTable({ result, caption }: { result: SqlResult; caption: string }) {
   if (result.rows.length === 0)
     return (
       <Empty>
-        <p>The operation ran and returned no rows.</p>
+        <p>{emptyText(result.truncated)}</p>
       </Empty>
     );
   return (

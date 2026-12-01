@@ -7,11 +7,12 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError } from '../lib/api.ts';
+import { factsText } from '../lib/sqlResult.ts';
 import type { AppResource, SqlResult, VectorResult } from '../lib/types.ts';
 import { Empty, ErrorNotice, RequestId } from '../components/State.tsx';
 import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
 import { positiveInt, readParams, runSearch, runSql } from './calls.ts';
-import { formatCell, sqlChoices, SqlChoiceFields, SqlTable, type SqlChoice } from './SqlPanel.tsx';
+import { sqlChoices, SqlChoiceFields, SqlTable, type SqlChoice } from './SqlPanel.tsx';
 import { corpusChoices, CorpusSelect, Matches, type CorpusChoice } from './SearchPanel.tsx';
 import { MaxTokens, ModelSelect, modelChoices } from './GeneratePanel.tsx';
 import { StopButton, StreamView } from './StreamView.tsx';
@@ -28,11 +29,7 @@ const SYSTEM =
 
 function compose(question: string, sql: SqlResult | null, opName: string, search: VectorResult): string {
   const parts: string[] = [];
-  if (sql) {
-    const head = sql.columns.join('\t');
-    const rows = sql.rows.slice(0, 50).map((r) => r.map((v) => formatCell(v)).join('\t'));
-    parts.push(`Facts from ${opName}:\n${[head, ...rows].join('\n')}`);
-  }
+  if (sql) parts.push(factsText(opName, sql));
   const sources = search.matches.map((m, i) => `[${i + 1}] ${m.title || m.document_id} (${m.source_ref}): ${m.text}`);
   parts.push(`Sources:\n${sources.join('\n\n') || '(none)'}`);
   parts.push(`Question: ${question}`);
