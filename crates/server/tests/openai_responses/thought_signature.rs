@@ -13,22 +13,25 @@ use super::gp_support::{Harness, setup};
 use super::responses_support::{add_model, ap, bad, count_resp, ok, post_sse, set_store, tools_payload, txt};
 
 const MODEL: &str = "gem-signed";
-const SIG: &str = "Co8CAdHtim9opaque+/signature==";
+pub(super) const SIG: &str = "Co8CAdHtim9opaque+/signature==";
 
-type Seen = Arc<Mutex<Vec<Value>>>;
+pub(super) type Seen = Arc<Mutex<Vec<Value>>>;
 
 /// Capturing Gemini mock: a signed and an unsigned call until tool results arrive, then text.
-async fn setup_gemini(h: &Harness) -> Seen {
+/// A `SIG:<value>` prompt picks the signature.
+pub(super) async fn setup_gemini(h: &Harness, model: &str) -> Seen {
     let seen: Seen = Arc::default();
     let sc = seen.clone();
     let app = Router::new().fallback(move |Json(b): Json<Value>| {
         let sc = sc.clone();
         async move {
+            let prompt = b["contents"][0]["parts"][0]["text"].as_str().unwrap_or("");
+            let sig = prompt.strip_prefix("SIG:").unwrap_or(SIG).to_owned();
             let parts = if b.to_string().contains("functionResponse") {
                 json!([{ "text": "54F cloudy" }])
             } else {
                 json!([
-                    { "functionCall": { "id": "call_a", "name": "get_weather", "args": { "city": "SEA" } }, "thoughtSignature": SIG },
+                    { "functionCall": { "id": "call_a", "name": "get_weather", "args": { "city": "SEA" } }, "thoughtSignature": sig },
                     { "functionCall": { "id": "call_b", "name": "get_weather", "args": { "city": "PDX" } } },
                 ])
             };
@@ -46,19 +49,23 @@ async fn setup_gemini(h: &Harness) -> Seen {
     tokio::spawn(async move {
         let _ = axum::serve(l, app).await;
     });
-    let secret = h.kernel.config.connection_secrets_dir.join("gem-signed-key");
+    let secret = h
+        .kernel
+        .config
+        .connection_secrets_dir
+        .join(format!("{model}-key"));
     std::fs::write(&secret, "test-secret-key").expect("write secret");
-    let conn = json!({ "id": MODEL, "display_name": MODEL, "protocol": "gemini", "preset": "gemini_api", "base_url": format!("http://{addr}/v1beta"), "auth": { "kind": "api_key_header", "secret": format!("file:{}", secret.display()) }, "allow_private_network": true });
+    let conn = json!({ "id": model, "display_name": model, "protocol": "gemini", "preset": "gemini_api", "base_url": format!("http://{addr}/v1beta"), "auth": { "kind": "api_key_header", "secret": format!("file:{}", secret.display()) }, "allow_private_network": true });
     ap(h, "/api/v1/admin/connections", conn).await;
-    add_model(h, MODEL, json!({ "connection": MODEL })).await;
+    add_model(h, model, json!({ "connection": model })).await;
     seen
 }
 
-fn request(input: Value, previous: Option<&Value>) -> Value {
-    json!({ "model": MODEL, "input": input, "tools": tools_payload(), "max_output_tokens": 32, "previous_response_id": previous })
+pub(super) fn request(model: &str, input: Value, previous: Option<&Value>) -> Value {
+    json!({ "model": model, "input": input, "tools": tools_payload(), "max_output_tokens": 32, "previous_response_id": previous })
 }
 
-fn results() -> Vec<Value> {
+pub(super) fn results() -> Vec<Value> {
     ["call_a", "call_b"]
         .into_iter()
         .map(|id| json!({ "type": "function_call_output", "call_id": id, "output": "54F cloudy" }))
@@ -66,7 +73,7 @@ fn results() -> Vec<Value> {
 }
 
 /// The latest provider request carries the signature on the matching call and only there.
-fn assert_provider_saw_signature(seen: &Seen, ctx: &str) {
+pub(super) fn assert_provider_saw_signature(seen: &Seen, ctx: &str) {
     let body = seen.lock().expect("lock").last().expect("request").clone();
     let calls: Vec<Value> = body["contents"]
         .as_array()
@@ -85,12 +92,12 @@ fn assert_provider_saw_signature(seen: &Seen, ctx: &str) {
 async fn gemini_thought_signature_survives_chaining_and_client_echo() {
     let h = setup().await;
     set_store(&h, true).await;
-    let seen = setup_gemini(&h).await;
+    let seen = setup_gemini(&h, MODEL).await;
 
     // previous_response_id continuation, JSON then SSE.
     let mut output = Value::Null;
     for stream in [false, true] {
-        let mut first = request(json!("Weather?"), None);
+        let mut first = request(MODEL, json!("Weather?"), None);
         first["stream"] = json!(stream);
         let resp = if stream {
             let evs = post_sse(&h, first).await;
@@ -107,7 +114,7 @@ async fn gemini_thought_signature_survives_chaining_and_client_echo() {
         } else {
             ok(&h, first).await
         };
-        ok(&h, request(json!(results()), Some(&resp["id"]))).await;
+        ok(&h, request(MODEL, json!(results()), Some(&resp["id"]))).await;
         assert_provider_saw_signature(&seen, &format!("stream={stream}"));
 
         output = resp["output"].clone();
@@ -129,9 +136,9 @@ async fn gemini_thought_signature_survives_chaining_and_client_echo() {
     let mut echo = vec![json!({ "type": "message", "role": "user", "content": "Weather?" })];
     echo.extend(output.as_array().expect("output").clone());
     echo.extend(results());
-    let echoed = ok(&h, request(json!(echo), None)).await;
+    let echoed = ok(&h, request(MODEL, json!(echo), None)).await;
     assert_provider_saw_signature(&seen, "echo");
-    let next = ok(&h, request(json!("More?"), Some(&echoed["id"]))).await;
+    let next = ok(&h, request(MODEL, json!("More?"), Some(&echoed["id"]))).await;
     assert_eq!(txt(&next), "54F cloudy");
     assert_provider_saw_signature(&seen, "stored echo");
 
@@ -147,7 +154,7 @@ async fn gemini_thought_signature_survives_chaining_and_client_echo() {
         let mut input = echo.clone();
         input[1]["extra_content"]["google"]["thought_signature"] = sig;
         let sent = seen.lock().expect("lock").len();
-        let err = bad(&h, request(json!(input), None), StatusCode::BAD_REQUEST).await;
+        let err = bad(&h, request(MODEL, json!(input), None), StatusCode::BAD_REQUEST).await;
         assert_eq!(err["error"]["code"], code, "{err}");
         assert_eq!(seen.lock().expect("lock").len() - sent, dispatched, "{err}");
     }

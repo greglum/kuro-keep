@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, pin::Pin};
+use std::{
+    collections::{HashSet, VecDeque},
+    pin::Pin,
+};
 
 use axum::response::sse::Event;
 use futures::Stream;
@@ -47,6 +50,7 @@ pub(super) struct StreamFold {
     pub(super) active_msg: Option<MessageItem>,
     pub(super) completed_msgs: Vec<MessageItem>,
     pub(super) tool_items: Vec<Option<StreamToolItem>>,
+    pub(super) early_invalid_signatures: HashSet<usize>,
     pub(super) input_tokens: i64,
     pub(super) output_tokens: i64,
     pub(super) breakdown: TokenBreakdown,

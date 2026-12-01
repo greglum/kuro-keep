@@ -64,7 +64,18 @@ pub struct ToolCallDelta {
     pub id: Option<String>,
     pub name: Option<String>,
     pub arguments_delta: String,
+    /// `Some("")` reports an invalid fragment; see `merge_signature_fragment`.
     pub thought_signature: Option<String>,
+}
+
+impl ToolCallDelta {
+    /// Carries nothing but the report of an invalid signature fragment, so clients get no chunk.
+    pub(crate) fn only_reports_invalid_signature(&self) -> bool {
+        self.id.is_none()
+            && self.name.is_none()
+            && self.arguments_delta.is_empty()
+            && self.thought_signature.as_deref() == Some("")
+    }
 }
 
 /// Valid function name: 1-64 ASCII letters, digits, `_`, or `-`.
@@ -140,6 +151,19 @@ pub fn validate_tools(
     Ok(total_chars)
 }
 
+/// Append one streamed signature fragment. An invalid fragment, or a total over the cap, leaves an
+/// empty string that stays empty, so survivors never join into a signature the provider did not
+/// issue. Empty fails `is_valid_thought_signature`, and consumers drop it.
+pub(crate) fn merge_signature_fragment(slot: &mut Option<String>, fragment: &str) {
+    let invalid = slot.as_deref() == Some("") || !is_valid_thought_signature(fragment);
+    let sig = slot.get_or_insert_default();
+    if invalid || sig.len() + fragment.len() > MAX_THOUGHT_SIG_LEN {
+        sig.clear();
+    } else {
+        sig.push_str(fragment);
+    }
+}
+
 /// Merge a streaming `ToolCallDelta` into a positional `Vec<ToolCall>` accumulator.
 /// Enforces a cap of `MAX_TOOLS` distinct indices so a malformed provider cannot allocate unboundedly.
 pub fn merge_tool_delta(calls: &mut Vec<ToolCall>, delta: &ToolCallDelta) -> bool {
@@ -166,12 +190,8 @@ pub fn merge_tool_delta(calls: &mut Vec<ToolCall>, delta: &ToolCallDelta) -> boo
         slot.name.push_str(name);
     }
     slot.arguments.push_str(&delta.arguments_delta);
-    if let Some(sig) = &delta.thought_signature
-        && !sig.is_empty()
-    {
-        slot.thought_signature
-            .get_or_insert_with(String::new)
-            .push_str(sig);
+    if let Some(sig) = &delta.thought_signature {
+        merge_signature_fragment(&mut slot.thought_signature, sig);
     }
     true
 }

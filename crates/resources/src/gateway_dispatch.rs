@@ -180,13 +180,17 @@ async fn try_target(
     // post-ticket no-charge retry onto a fallback target does not record them twice.
     *pending_hits = None;
     let req_id = ticket.request_id;
+    let mut messages = input.messages.clone();
+    if let Some(guard) = &input.chain_guard {
+        guard.strip_foreign_signatures(target_model, &mut messages);
+    }
     let (_, mut rx) = generate::spawn_guarded_model_stream(
         state,
         ticket,
         &admitted.config,
         target_model,
         input.system.clone(),
-        input.messages.clone(),
+        messages,
         input.max_tokens,
         input.provider_options.clone(),
         crate::model::tools::ToolParams {

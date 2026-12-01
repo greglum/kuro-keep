@@ -114,10 +114,13 @@ impl Dialect for OpenAiDialect {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                let thought_signature = tc["extra_content"]["google"]["thought_signature"]
-                    .as_str()
-                    .filter(|s| super::tools::is_valid_thought_signature(s))
-                    .map(str::to_owned);
+                // An invalid fragment is reported as empty, so the whole signature is dropped.
+                let thought_signature = match &tc["extra_content"]["google"]["thought_signature"] {
+                    Value::Null => None,
+                    Value::String(s) if s.is_empty() => None,
+                    Value::String(s) if super::tools::is_valid_thought_signature(s) => Some(s.clone()),
+                    _ => Some(String::new()),
+                };
                 if id.is_some()
                     || name.is_some()
                     || !arguments_delta.is_empty()

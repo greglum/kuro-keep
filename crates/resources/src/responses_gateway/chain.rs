@@ -1,6 +1,8 @@
 //! Storage consent planning, bounded `previous_response_id` chain traversal, and
 //! normalized turn assembly for `/v1/responses`.
 
+use std::ops::Range;
+
 use kernel::{ApiError, ApiResult, Code, config::Limits};
 use serde_json::Value;
 use uuid::Uuid;
@@ -18,6 +20,7 @@ pub(crate) const MAX_CHAIN_DEPTH: i32 = 64;
 
 #[derive(Debug, Clone)]
 pub(crate) struct StoredTurn {
+    pub resource_id: String,
     pub input_items: Vec<NormalizedItem>,
     pub output_items: Vec<NormalizedItem>,
 }
@@ -56,6 +59,7 @@ pub(crate) struct AssembledTurn {
     pub reasoning: Option<Value>,
     pub metadata: serde_json::Map<String, Value>,
     pub turn_item_refs: Vec<TurnItemRef>,
+    pub signature_origins: Vec<(Range<usize>, String)>,
     pub raw_input_items: Value,
     pub estimated_input_tokens: i64,
     pub has_tool_history: bool,
@@ -64,6 +68,7 @@ pub(crate) struct AssembledTurn {
 #[derive(sqlx::FromRow)]
 struct ChainRow {
     id: Uuid,
+    resource_id: String,
     chain_depth: i32,
     input_items: Value,
     output_items: Value,
@@ -111,18 +116,18 @@ pub(crate) async fn prepare_storage(
 
     let rows: Vec<ChainRow> = sqlx::query_as(
         "WITH RECURSIVE chain AS (
-            SELECT id, previous_response_id, chain_depth, input_items, output_items,
+            SELECT id, resource_id, previous_response_id, chain_depth, input_items, output_items,
                    1 AS hop, ARRAY[id] AS visited, false AS is_cycle
               FROM responses
              WHERE id = $1 AND app_id = $2 AND principal_id = $3 AND threads_generation = $4
             UNION ALL
-            SELECT r.id, r.previous_response_id, r.chain_depth, r.input_items, r.output_items,
+            SELECT r.id, r.resource_id, r.previous_response_id, r.chain_depth, r.input_items, r.output_items,
                    c.hop + 1, c.visited || r.id, (r.id = ANY(c.visited))
               FROM responses r JOIN chain c ON r.id = c.previous_response_id
              WHERE r.app_id = $2 AND r.principal_id = $3 AND r.threads_generation = $4
                AND NOT c.is_cycle AND c.hop <= 64
         )
-        SELECT id, chain_depth, input_items, output_items, is_cycle FROM chain ORDER BY hop DESC",
+        SELECT id, resource_id, chain_depth, input_items, output_items, is_cycle FROM chain ORDER BY hop DESC",
     )
     .bind(prev_id)
     .bind(app_id)
@@ -155,6 +160,7 @@ pub(crate) async fn prepare_storage(
     for row in rows {
         ancestor_ids.push(row.id);
         ancestors.push(StoredTurn {
+            resource_id: row.resource_id,
             input_items: parse_stored_items(&row.input_items)?,
             output_items: parse_stored_items(&row.output_items)?,
         });
@@ -310,7 +316,9 @@ pub(super) fn assemble_turn(
     });
 
     let (mut messages, mut pairing, mut pending) = (Vec::new(), ToolPairingValidator::default(), None);
+    let mut signature_origins = Vec::with_capacity(ancestors.len());
     for turn in ancestors {
+        let start = messages.len();
         let _ = push_items(
             &turn.input_items,
             &mut sys_parts,
@@ -321,6 +329,7 @@ pub(super) fn assemble_turn(
         )?;
         flush_assistant(&mut pending, &mut messages, &mut pairing)?;
         push_stored_output(&turn.output_items, &mut messages, &mut pairing)?;
+        signature_origins.push((start..messages.len(), turn.resource_id.clone()));
     }
 
     let raw_input_items = Value::Array(parsed.input_items.iter().map(item_to_json).collect());
@@ -404,6 +413,7 @@ pub(super) fn assemble_turn(
         reasoning: parsed.reasoning,
         metadata: parsed.metadata,
         turn_item_refs,
+        signature_origins,
         raw_input_items,
         estimated_input_tokens,
         has_tool_history,

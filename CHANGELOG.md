@@ -25,7 +25,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
-- `/v1/responses` keeps the Gemini thought signature on function calls in JSON and SSE output, storage, and echoed items, so a tool-result continuation sends it back to Gemini.
+- `/v1/responses` keeps the Gemini thought signature on function calls in JSON and SSE output, storage, and echoed items, so a tool-result continuation sends it back to the resource that issued it.
+- Guardrail policies now scan thought signatures on input and output: `block` and `redact` refuse a match, `audit` records it. A bad streamed fragment now drops the whole signature from collected responses and `/v1/responses` streams.
 - Database recovery now revokes each restored API key that is revoked or missing in the live database, so a key revoked after the backup stays revoked. See [RECOVERY.md](docs/RECOVERY.md).
 - Database recovery now keeps an app's conversation-storage opt-out made after the backup, and an off/on cycle no longer makes older stored responses readable again. See [RECOVERY.md](docs/RECOVERY.md).
 - Enforced a single server per control database and a shared namespace for model routes and resources. Managed search rechecks access before committing a reservation.

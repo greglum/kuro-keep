@@ -1,6 +1,8 @@
 //! Mandatory PII/secret storage redaction, dispatch-time chain revalidation, persistence,
 //! retrieval, and self-erasure for `/v1/responses`.
 
+use std::ops::Range;
+
 use kernel::{ApiError, ApiResult, Code};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -8,6 +10,7 @@ use uuid::Uuid;
 
 use super::{chain::MAX_CHAIN_DEPTH, parse::bad, wire::ResponseMeta};
 use crate::{
+    model::Message,
     state::State,
     threads::guard::{
         lock_app_access_in, redact_for_storage, redact_json_for_storage, redact_json_with_nested_for_storage,
@@ -21,6 +24,21 @@ pub(crate) struct ResponseChainGuard {
     pub principal_id: Uuid,
     pub expected_generation: i64,
     pub ancestor_ids: Vec<Uuid>,
+    /// Message ranges loaded from each stored response and the resource that produced it.
+    pub signature_origins: Vec<(Range<usize>, String)>,
+}
+
+impl ResponseChainGuard {
+    /// Drop thought signatures that another resource's stored response carried.
+    pub(crate) fn strip_foreign_signatures(&self, target: &str, messages: &mut [Message]) {
+        for (range, _) in self.signature_origins.iter().filter(|(_, r)| r != target) {
+            for msg in messages.get_mut(range.clone()).into_iter().flatten() {
+                for tc in &mut msg.tool_calls {
+                    tc.thought_signature = None;
+                }
+            }
+        }
+    }
 }
 
 /// Revalidate opt-in consent, app access, generation, and full ancestor existence inside a

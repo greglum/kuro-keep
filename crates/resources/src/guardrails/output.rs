@@ -101,6 +101,10 @@ async fn evaluate_text_and_tools(
         .iter()
         .filter(|tc| !tc.id.is_empty() || !tc.name.is_empty() || !tc.arguments.is_empty())
         .cloned()
+        .map(|mut tc| {
+            tc.thought_signature = tc.thought_signature.filter(|s| !s.is_empty());
+            tc
+        })
         .collect();
     evaluate_output_parts_with_policies(
         guard.db,

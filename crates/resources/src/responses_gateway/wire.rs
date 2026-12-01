@@ -112,8 +112,8 @@ pub(super) fn build_message_item(id: &str, text: &str) -> Value {
     })
 }
 
-/// A signature that streamed fragments grew past the validated limit is dropped, so every stored
-/// item can be parsed again on continuation.
+/// A signature invalidated while streaming is dropped, so every stored item can be parsed again on
+/// continuation.
 pub(super) fn build_function_call_item(
     id: &str,
     call_id: &str,

@@ -1,7 +1,11 @@
 //! Streaming SSE builder for `POST /v1/responses`, emitting named OpenAI Responses events
 //! with strictly monotonic `sequence_number` and committing persisted rows before `response.completed`.
 
-use std::{collections::VecDeque, convert::Infallible, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    convert::Infallible,
+    time::Duration,
+};
 
 use axum::{
     http::HeaderValue,
@@ -25,7 +29,10 @@ use crate::{
         engine::PolicySpec,
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
-    model::{ResponseFormat, StreamMsg, TokenBreakdown, tools::MAX_TOOLS},
+    model::{
+        ResponseFormat, StreamMsg, TokenBreakdown,
+        tools::{MAX_TOOLS, merge_signature_fragment},
+    },
     openai_gateway::stream::attach_routing_headers,
     process_metrics::ProcessMetrics,
 };
@@ -93,6 +100,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
         active_msg: None,
         completed_msgs: Vec::new(),
         tool_items: Vec::new(),
+        early_invalid_signatures: HashSet::new(),
         input_tokens: 0,
         output_tokens: 0,
         breakdown: TokenBreakdown::default(),
@@ -133,6 +141,13 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                         push_failed(&mut st, "upstream_failed", "Tool call index exceeded maximum.");
                         continue;
                     }
+                    // Reported before its call opened: remember it without opening an empty item.
+                    if d.only_reports_invalid_signature()
+                        && st.tool_items.get(d.index).is_none_or(Option::is_none)
+                    {
+                        st.early_invalid_signatures.insert(d.index);
+                        continue;
+                    }
                     close_message_item(&mut st);
                     if st.tool_items.len() <= d.index {
                         st.tool_items.resize_with(d.index + 1, || None);
@@ -158,7 +173,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                             call_id,
                             name,
                             arguments: String::new(),
-                            thought_signature: None,
+                            thought_signature: st.early_invalid_signatures.remove(&d.index).then(String::new),
                         });
                     } else if let Some(slot) = st.tool_items[d.index].as_mut() {
                         if let Some(id) = d.id {
@@ -171,7 +186,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                     if let Some(sig) = d.thought_signature
                         && let Some(slot) = st.tool_items[d.index].as_mut()
                     {
-                        slot.thought_signature.get_or_insert_default().push_str(&sig);
+                        merge_signature_fragment(&mut slot.thought_signature, &sig);
                     }
                     if !d.arguments_delta.is_empty()
                         && let Some(slot) = st.tool_items[d.index].as_mut()
@@ -342,6 +357,7 @@ mod tests {
             active_msg: None,
             completed_msgs: Vec::new(),
             tool_items: Vec::new(),
+            early_invalid_signatures: HashSet::new(),
             input_tokens: 0,
             output_tokens: 0,
             breakdown: TokenBreakdown::default(),

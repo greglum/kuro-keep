@@ -307,6 +307,18 @@ pub(super) fn evaluate_input_parts(
                 if s.blocked.is_some() {
                     break 'msgs;
                 }
+                evaluate_immutable_text(
+                    policies,
+                    EvalStage::Input,
+                    tc.thought_signature.as_deref().unwrap_or_default(),
+                    &mut s.remaining,
+                    &mut s.hits,
+                    &mut s.blocked,
+                    "Tool call signature violated a guardrail policy.",
+                );
+                if s.blocked.is_some() {
+                    break 'msgs;
+                }
                 tc.arguments = evaluate_tool_arguments(
                     policies,
                     EvalStage::Input,
@@ -427,6 +439,18 @@ pub(crate) async fn evaluate_output_parts_with_policies(
                 &mut s.hits,
                 &mut s.blocked,
                 "Tool call name violated a guardrail policy.",
+            );
+            if s.blocked.is_some() {
+                break;
+            }
+            evaluate_immutable_text(
+                policies,
+                EvalStage::Output,
+                tc.thought_signature.as_deref().unwrap_or_default(),
+                &mut s.remaining,
+                &mut s.hits,
+                &mut s.blocked,
+                "Tool call signature violated a guardrail policy.",
             );
             if s.blocked.is_some() {
                 break;
