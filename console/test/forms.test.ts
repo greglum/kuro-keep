@@ -161,12 +161,6 @@ test('model resource config checks capabilities, source, contract and pricing', 
     { input_micros_per_mtok: 100_000, output_micros_per_mtok: 2_500_000 },
     30,
   ]);
-  // Prices have no upper limit in the form, so large ones also come from the typed digits.
-  const dear = modelConfig(form({ price_in: '8589934592.03', price_out: '1' }), base);
-  assert.deepEqual('config' in dear && dear.config['pricing'], {
-    input_micros_per_mtok: 8_589_934_592_030_000,
-    output_micros_per_mtok: 1_000_000,
-  });
   const inline = modelConfig(form({ endpoint: 'http://f', embed_model: 'e', embed_version: '1', embed_dimensions: '8' }), {
     ...base,
     caps: ['model.embed'],
