@@ -128,7 +128,7 @@ Prompt templates are exposed via `prompts/list` and `prompts/get` (readable by a
 
 ### Upstream MCP registrations (inert)
 
-Operators can register external Streamable HTTP MCP servers on the management origin. Registrations are inert: Kurokeep makes no DNS lookup and no outbound connection for them, and `POST /mcp` exposes no upstream tools. Tool discovery, grants, and proxied execution are not implemented yet.
+Operators can register external Streamable HTTP MCP servers on the management origin, under Console -> **Resources -> MCP upstreams** or with the routes below. Registrations are inert: Kurokeep makes no DNS lookup and no outbound connection for them, and `POST /mcp` exposes no upstream tools. Tool discovery, grants, and proxied execution are not implemented yet.
 
 | Route | Purpose |
 | --- | --- |

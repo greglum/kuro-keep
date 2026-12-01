@@ -1,0 +1,84 @@
+/**
+ * An upstream MCP record as the server lists it, and what its form sends: the create body, or for
+ * an edit only the fields that changed. A record is inert, so no body carries `enabled`. A bearer
+ * secret is always a reference; text that is not one is refused here and never leaves the browser.
+ */
+import type { CredentialView } from '../lib/types.ts';
+import { SECRET_REF } from './connectionPresets.ts';
+
+export type UpstreamAuthKind = 'none' | 'bearer';
+
+/** One row of `GET /admin/mcp-upstreams`. The secret is a reference and whether it resolves. */
+export interface McpUpstream {
+  id: string;
+  display_name: string;
+  endpoint_url: string;
+  auth: { kind: UpstreamAuthKind; secret: CredentialView | null };
+  allow_private_network: boolean;
+  enabled: boolean;
+  updated_at: string;
+}
+
+export interface UpstreamDraft {
+  id: string;
+  display_name: string;
+  endpoint_url: string;
+  kind: UpstreamAuthKind;
+  /** The reference as typed. Blank on an edit keeps the stored one. */
+  secret: string;
+  allow_private_network: boolean;
+}
+
+/** `field` is the pointer of the control at fault, or '' for the whole form. */
+export interface Problem {
+  problem: string;
+  field: string;
+}
+
+export type BodyResult = { body: Record<string, unknown> } | Problem;
+
+export const SECRET_FIELD = '/auth/secret';
+
+const NOT_A_REFERENCE: Problem = {
+  field: SECRET_FIELD,
+  problem:
+    'Enter a reference, not the token itself: env:KUROKEEP_CONN_<NAME>, or file: and a path inside the server’s connections directory.',
+};
+
+/** The server also refuses `..` in a file path, but without naming the field. */
+const isReference = (secret: string) => SECRET_REF.test(secret) && !secret.includes('..');
+
+function authBody(kind: UpstreamAuthKind, secret: string): Record<string, unknown> | Problem {
+  if (kind === 'none') return { kind };
+  return isReference(secret) ? { kind, secret } : NOT_A_REFERENCE;
+}
+
+export function createUpstreamBody(d: UpstreamDraft): BodyResult {
+  const auth = authBody(d.kind, d.secret.trim());
+  if ('problem' in auth) return auth as Problem;
+  return {
+    body: {
+      id: d.id.trim(),
+      display_name: d.display_name.trim(),
+      endpoint_url: d.endpoint_url.trim(),
+      auth,
+      allow_private_network: d.allow_private_network,
+    },
+  };
+}
+
+export function patchUpstreamBody(u: McpUpstream, d: UpstreamDraft): BodyResult {
+  const body: Record<string, unknown> = {};
+  const name = d.display_name.trim();
+  if (name !== u.display_name) body['display_name'] = name;
+  const url = d.endpoint_url.trim();
+  if (url !== u.endpoint_url) body['endpoint_url'] = url;
+  const secret = d.secret.trim();
+  if (d.kind !== u.auth.kind || (d.kind === 'bearer' && secret !== '')) {
+    const auth = authBody(d.kind, secret);
+    if ('problem' in auth) return auth as Problem;
+    body['auth'] = auth;
+  }
+  if (d.allow_private_network !== u.allow_private_network) body['allow_private_network'] = d.allow_private_network;
+  return Object.keys(body).length > 0 ? { body } : { problem: 'Nothing to save: no field changed.', field: '' };
+}

@@ -1,7 +1,7 @@
 /**
  * Resources grouped by what an app can do with them: language, embedding and decision models, SQL
  * databases and search. A model is listed in every model group whose capability it serves; each
- * card names its provider. Connections have their own page under the same nav.
+ * card names its provider. Connections and upstream MCP records have their own pages under the same nav.
  */
 import { useState } from 'preact/hooks';
 import { requestAll } from '../lib/api.ts';
@@ -10,6 +10,7 @@ import type { Connection, Resource } from '../lib/types.ts';
 import { Page, Section, SubNav } from '../components/Page.tsx';
 import { Announce, Empty, Show } from '../components/State.tsx';
 import { ConnectionsView } from './ConnectionsView.tsx';
+import { McpUpstreamsView } from './McpUpstreamsView.tsx';
 import { PromptsView } from './PromptsView.tsx';
 import { RoutingView } from './RoutingView.tsx';
 import { ResourceCard } from './ResourceCard.tsx';
@@ -22,6 +23,7 @@ export function ResourcesView({ route }: { route: string[] }) {
   if (route[0] === 'connections') return <ConnectionsView id={route[1]} nav={<ResourceNav current="connections" />} />;
   if (route[0] === 'prompts') return <PromptsView nav={<ResourceNav current="prompts" />} />;
   if (route[0] === 'routing') return <RoutingView nav={<ResourceNav current="routing" />} />;
+  if (route[0] === 'mcp-upstreams') return <McpUpstreamsView nav={<ResourceNav current="mcp-upstreams" />} />;
   const group = groupFor(route[0]);
   return (
     <Page title={group.label} intro={<p>{group.intro}</p>}>
@@ -42,6 +44,7 @@ function ResourceNav({ current }: { current: string }) {
         { id: 'routing', label: 'Routing' },
         { id: 'prompts', label: 'Prompts' },
         { id: 'connections', label: 'Connections' },
+        { id: 'mcp-upstreams', label: 'MCP upstreams' },
       ]}
     />
   );
