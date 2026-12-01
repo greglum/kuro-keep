@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { ApiError } from './api.ts';
-import { asApiError, loadStarted, settle, type Load } from './loadState.ts';
+import { asApiError, loadFor, loadStarted, settle, type KeyedLoad, type Load } from './loadState.ts';
 
 export type { Load };
 
@@ -11,23 +11,20 @@ export function useLoad<T>(
   key: string,
   fn: (signal: AbortSignal) => Promise<{ data: T; requestId: string }>,
 ): [Load<T>, () => void] {
-  const [state, setState] = useState<Load<T>>({ status: 'loading' });
+  const [stored, setStored] = useState<KeyedLoad<T>>({ key, load: { status: 'loading' } });
   const [tick, setTick] = useState(0);
   const fnRef = useRef(fn);
-  const keyRef = useRef(key);
   useLayoutEffect(() => {
     fnRef.current = fn;
   });
   useEffect(() => {
     const ctrl = new AbortController();
-    const sameKey = keyRef.current === key;
-    keyRef.current = key;
-    setState((s) => loadStarted(s, sameKey));
-    void settle(fnRef.current(ctrl.signal), ctrl.signal, setState);
+    setStored((s) => ({ key, load: loadStarted(s.load, s.key === key) }));
+    void settle<T>(fnRef.current(ctrl.signal), ctrl.signal, (load) => setStored({ key, load }));
     return () => ctrl.abort();
   }, [key, tick]);
   const reload = useCallback(() => setTick((t) => t + 1), []);
-  return [state, reload];
+  return [loadFor(stored, key), reload];
 }
 
 export type ActionState<T> =
