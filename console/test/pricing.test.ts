@@ -87,4 +87,11 @@ test('modelConfig includes optional cache and reasoning rates only when set and 
     { ...choices, needsPricing: false },
   );
   assert.ok('problem' in partial);
+
+  // Float math made this 124; the typed decimal rounds half up to 125, like the accounting forms.
+  const exact = modelConfig(mkForm({ generate_model: 'm', price_in: '0.0001245', price_out: '1e-6' }), choices);
+  assert.ok('config' in exact);
+  assert.deepEqual(exact.config['pricing'], { input_micros_per_mtok: 125, output_micros_per_mtok: 1 });
+  for (const bad of ['abc', '-1', '-0.0000001', '1e300'])
+    assert.ok('problem' in modelConfig(mkForm({ generate_model: 'm', price_in: bad, price_out: '1' }), choices), bad);
 });

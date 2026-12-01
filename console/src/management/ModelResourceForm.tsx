@@ -17,6 +17,7 @@ import { modelSettings } from './catalog.ts';
 import { pricingRule, type PricingRule } from './pricingRule.ts';
 import { DecideFields } from './DecideFields.tsx';
 import { draftOf } from './decideContract.ts';
+import { MAX_COST_DOLLARS } from './accountingBody.ts';
 import { CAPS, modelConfig, text, type Cap } from './modelConfig.ts';
 
 const usd = (m: number | null | undefined) => (m == null ? '' : String(m / 1_000_000));
@@ -237,6 +238,7 @@ export function ModelResourceForm({
               name="price_in"
               type="number"
               min={0}
+              max={MAX_COST_DOLLARS}
               step="any"
               inputMode="decimal"
               required={needsPricing}
@@ -249,6 +251,7 @@ export function ModelResourceForm({
               name="price_out"
               type="number"
               min={0}
+              max={MAX_COST_DOLLARS}
               step="any"
               inputMode="decimal"
               required={needsPricing}
@@ -263,6 +266,7 @@ export function ModelResourceForm({
               name="price_cache_read"
               type="number"
               min={0}
+              max={MAX_COST_DOLLARS}
               step="any"
               inputMode="decimal"
               placeholder="Same as input"
@@ -275,6 +279,7 @@ export function ModelResourceForm({
               name="price_cache_write"
               type="number"
               min={0}
+              max={MAX_COST_DOLLARS}
               step="any"
               inputMode="decimal"
               placeholder="Same as input"
@@ -287,6 +292,7 @@ export function ModelResourceForm({
               name="price_reasoning"
               type="number"
               min={0}
+              max={MAX_COST_DOLLARS}
               step="any"
               inputMode="decimal"
               placeholder="Same as output"
