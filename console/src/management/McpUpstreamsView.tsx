@@ -71,7 +71,6 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
     (u: McpUpstream) => request<{ deleted: boolean; id: string }>(onePath(u.id), { method: 'DELETE' }),
     ({ id }) => {
       const text = `Deleted ${id}.`;
-      discovery.forget(id);
       if (editingRef.current?.u.id === id) showEditor(null);
       if (deleting?.id === id) {
         afterCloseRef.current = text;
@@ -181,14 +180,13 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
           }
         </Show>
       </Section>
-      <DiscoveryResult discovery={discovery} />
+      <DiscoveryResult discovery={discovery} rows={list.status === 'ok' ? list.data.items : []} />
       {editing && (
         <Section title={`Edit ${editing.u.display_name}`} id={EDIT_ID}>
           <UpstreamForm
             key={editing.n}
             existing={editing.u}
             onDone={(u) => {
-              discovery.forget(u.id);
               if (editingRef.current?.n === editing.n) {
                 showEditor(null);
                 setNotice(`Saved ${u.id}.`);

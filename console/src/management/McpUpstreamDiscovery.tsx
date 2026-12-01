@@ -1,8 +1,9 @@
 /**
- * "Discover tools" on the MCP upstreams list: one explicit click sends one
+ * "Discover tools" on the MCP upstreams list: one explicit click asks for one discovery through
  * `POST /admin/mcp-upstreams/{id}/discover`, and nothing else on the page ever does. The answer lives
- * only in component state, so a reload or a visit later shows nothing until the next click. Tool
- * names and descriptions come from the upstream and are untrusted, so they render as plain text only.
+ * only in component state, so a reload or a visit later shows nothing until the next click. It is
+ * shown only while the loaded list still holds that record unchanged. Tool names and descriptions
+ * come from the upstream and are untrusted, so they render as plain text only.
  */
 import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
@@ -20,14 +21,12 @@ export interface ToolDiscovery {
   target: McpUpstream | null;
   busy: boolean;
   start: (u: McpUpstream) => void;
-  /** Drop the shown result when it came from `id` (the record was edited or deleted). */
-  forget: (id: string) => void;
 }
 
 /** One discovery at a time for the whole list. A click while one is pending sends nothing. */
 export function useToolDiscovery(): ToolDiscovery {
   const [target, setTarget] = useState<McpUpstream | null>(null);
-  const [state, run, reset] = useAction((u: McpUpstream) => request<McpToolDiscovery>(discoverPath(u.id), { method: 'POST' }));
+  const [state, run] = useAction((u: McpUpstream) => request<McpToolDiscovery>(discoverPath(u.id), { method: 'POST' }));
   const busy = state.status === 'pending';
   return {
     state,
@@ -37,11 +36,6 @@ export function useToolDiscovery(): ToolDiscovery {
       if (busy) return;
       setTarget(u);
       void run(u);
-    },
-    forget: (id) => {
-      if (busy || target?.id !== id) return;
-      reset();
-      setTarget(null);
     },
   };
 }
@@ -75,10 +69,14 @@ export function DiscoveryStatus({ discovery }: { discovery: ToolDiscovery }) {
   );
 }
 
-/** The last answer, below the list. Shown until the next discovery or a change to that record. */
-export function DiscoveryResult({ discovery }: { discovery: ToolDiscovery }) {
+/**
+ * The last answer, below the list. Hidden once `rows` no longer holds the record as it was when
+ * asked, so an edit, a delete, or a reload that drops it (even mid-request) never shows old tools.
+ */
+export function DiscoveryResult({ discovery, rows }: { discovery: ToolDiscovery; rows: readonly McpUpstream[] }) {
   const { state, target } = discovery;
   if (state.status !== 'ok' || !target) return null;
+  if (!rows.some((u) => u.id === target.id && u.updated_at === target.updated_at)) return null;
   const d = state.data;
   return (
     <Section title={`Tools from ${target.display_name}`}>
