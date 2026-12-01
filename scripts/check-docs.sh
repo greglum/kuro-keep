@@ -184,7 +184,7 @@ def pin(rel, pattern):
 
 # CI reads rust-toolchain.toml and console/.nvmrc, so only the image can drift from them.
 VERSION = r"(\d+\.\d+\.\d+)"
-IMAGE = VERSION + r"-[a-z-]+@sha256:[0-9a-f]{64} AS "
+IMAGE = VERSION + r"-(?!alpha|beta|rc)[a-z][a-z0-9.-]*@sha256:[0-9a-f]{64} AS "
 newest = max(e.name for e in os.scandir(os.path.join(mw, "migrations"))
              if e.is_file() and re.fullmatch(r"2\d{3}_.+\.sql", e.name))
 for rel, kind, actual, expected in (
