@@ -23,7 +23,9 @@ export function positiveInt(
 /** Convert form text into the declared parameter type; returns an error message or the value. */
 export function coerce(param: SqlParam, raw: FormDataEntryValue | null): { value: ParamValue } | { error: string } {
   const text = typeof raw === 'string' ? raw.trim() : '';
-  if (param.type === 'bool') return { value: raw === 'on' };
+  // A required bool is a checkbox ('on' or absent). An optional bool is a select whose blank
+  // choice sends null, which the server binds as SQL NULL, the same as leaving it out.
+  if (param.type === 'bool') return { value: param.required ? raw === 'on' : text === '' ? null : text === 'true' };
   if (text === '') return param.required ? { error: `${param.name} is required.` } : { value: null };
   if (param.type === 'int') {
     if (!/^-?\d+$/.test(text)) return { error: `${param.name} must be a whole number.` };

@@ -85,10 +85,21 @@ export function SqlParamFields({
         const field = sqlParamField(p.name);
         const feedback = fields?.props(field);
         return (
-          <label class={p.type === 'bool' ? 'check' : 'field'} key={`${keyBase}-${p.name}`}>
-            {p.type === 'bool' ? (
+          <label class={p.type === 'bool' && p.required ? 'check' : 'field'} key={`${keyBase}-${p.name}`}>
+            {p.type === 'bool' && p.required ? (
               <>
                 <input type="checkbox" name={`${prefix}${p.name}`} id={`${idBase}-${p.name}`} {...feedback} /> {p.name}
+              </>
+            ) : p.type === 'bool' ? (
+              <>
+                <span>
+                  {p.name} <span class="dim">(bool)</span>
+                </span>
+                <select name={`${prefix}${p.name}`} id={`${idBase}-${p.name}`} {...feedback}>
+                  <option value="">Not set</option>
+                  <option value="true">True</option>
+                  <option value="false">False</option>
+                </select>
               </>
             ) : (
               <>
