@@ -38,6 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Kept Console focus through pending actions and streaming, associated validation errors with their fields, and isolated fresh browser test runs.
 - A prompt that Gemini blocks for safety or policy now finishes as `content_filter` with its reported usage instead of failing as an upstream error. See [ADAPTERS.md](docs/ADAPTERS.md).
 - Required CI on the tagged commit before publication and documented how to preserve Kubernetes storage during the chart rename.
+- Usage breakdowns no longer count a successful idempotent retry (`duplicate`) as an error. It still counts as a request and adds no charge.
 - `pull-update.sh` now reads `VERIFY_COSIGN`, `COSIGN_KEY`, and the Cosign identity settings from `site.env` when the environment does not set them. `VERIFY_COSIGN` and `DRY_RUN` must be `0` or `1`; any other value, such as `true`, now stops the update instead of silently skipping verification.
 - Kubernetes and Helm app pods no longer mount `sql_reader_url`; only the PostgreSQL init script reads it.
 - Opening a subpath-mounted Console without its trailing slash, such as `/platform`, now redirects to `/platform/` and keeps the query string. It previously loaded the page but not its assets.
