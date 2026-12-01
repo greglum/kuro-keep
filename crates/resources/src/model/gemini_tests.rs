@@ -99,6 +99,24 @@ fn a_blocked_prompt_finishes_as_a_content_filter_with_usage() {
     let delta = || ProviderEvent::Delta("x".into());
     assert_eq!(run(&[text, block]), vec![delta()]);
     assert_eq!(run(&[block, text]), vec![delta()]);
+    // Later chunks without a usable total keep the block's usage, and equal output takes the later.
+    for (first, later, input) in [
+        (r#"{"promptTokenCount":7}"#, r#"{"cachedContentTokenCount":1}"#, 7),
+        (
+            r#"{"promptTokenCount":7,"candidatesTokenCount":0}"#,
+            r#"{"promptTokenCount":9}"#,
+            9,
+        ),
+    ] {
+        let first =
+            format!(r#"data: {{"promptFeedback":{{"blockReason":"SAFETY"}},"usageMetadata":{first}}}"#);
+        let later = format!(r#"data: {{"usageMetadata":{later}}}"#);
+        let out = run(&[&first, &later]);
+        assert!(
+            out.contains(&ProviderEvent::Usage { input, output: 0 }),
+            "{out:?}"
+        );
+    }
     // A candidate after a block keeps the usage the stream already reported, and only that.
     let usage = r#"data: {"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":4}}"#;
     let stop = r#"data: {"candidates":[{"finishReason":"STOP"}]}"#;

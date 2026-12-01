@@ -264,7 +264,7 @@ struct Events {
     candidate: bool,
     /// A listed prompt block. It is the finish only if the body ends with no candidate seen.
     block: Option<String>,
-    /// The usage for that finish, when the block reports no output count.
+    /// The usage for that finish. A block may report no output count.
     block_usage: Option<ProviderEvent>,
     usage: Option<ProviderEvent>,
     next_tool: usize,
@@ -289,16 +289,19 @@ impl Events {
             call_prefix: uuid::Uuid::new_v4().simple().to_string(),
         }
     }
-    /// A later complete usage replaces an earlier one unless it reports fewer output tokens:
-    /// a trailing chunk with a smaller count must not lower what the call is billed.
-    fn keep_larger(&mut self, u: ProviderEvent) {
-        let out = |e: &ProviderEvent| match e {
-            ProviderEvent::Usage { output, .. } => *output,
-            _ => 0,
-        };
-        if self.usage.as_ref().is_none_or(|old| out(&u) >= out(old)) {
-            self.usage = Some(u);
-        }
+}
+
+/// A later complete usage replaces an earlier one unless it reports fewer output tokens:
+/// a trailing chunk with a smaller count must not lower what the call is billed.
+fn keep_larger(kept: &mut Option<ProviderEvent>, u: Option<ProviderEvent>) {
+    let out = |e: &ProviderEvent| match e {
+        ProviderEvent::Usage { output, .. } => *output,
+        _ => 0,
+    };
+    if let Some(u) = u
+        && kept.as_ref().is_none_or(|old| out(&u) >= out(old))
+    {
+        *kept = Some(u);
     }
 }
 
@@ -448,11 +451,9 @@ impl Dialect for Events {
                 "toolUsePromptTokenCount",
             ];
             out.extend(Native::counts(usage_meta, paths).map(|n| Ok(ProviderEvent::Native(n))));
-            if let Some(u) = usage(usage_meta, self.finished) {
-                self.keep_larger(u);
-            }
+            keep_larger(&mut self.usage, usage(usage_meta, self.finished));
             if !self.candidate {
-                self.block_usage = usage(usage_meta, true);
+                keep_larger(&mut self.block_usage, usage(usage_meta, true));
             }
         }
         out
@@ -466,7 +467,7 @@ impl Dialect for Events {
                 return out;
             };
             out.extend(Native::finish(&reason).map(|n| Ok(ProviderEvent::Native(n))));
-            self.usage = self.usage.take().or(self.block_usage.take());
+            self.usage = self.block_usage.take();
         }
         out.extend(self.usage.take().map(Ok));
         out.push(Ok(ProviderEvent::Done));
