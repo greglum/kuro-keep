@@ -168,6 +168,24 @@ def ac14(st: State) -> dict[str, Any]:
     return ev
 
 
+def render_problems(where: str, net: dict[str, Any], doc: dict[str, Any]) -> list[str]:
+    """Why one preview mode did not fully render. `net` is recorded before the isolation probes run."""
+    problems = []
+    if net["failed"]:
+        examples = [f"{f['error']} {f['url'].removeprefix(PREVIEW)}" for f in net["failed"][:2]]
+        problems.append(f"{where}: {len(net['failed'])} subresources failed, e.g. {examples}")
+    if net["pending"]:
+        problems.append(f"{where}: {len(net['pending'])} subresources still loading, e.g. {net['pending'][:2]}")
+    # byStatus keys end in the status code, for example "pinned /_r/ 404" or "stable path no response".
+    codes = {k: k.rsplit(" ", 1)[-1] for k in net["byStatus"]}
+    http_errors = {k: n for k, n in net["byStatus"].items() if codes[k].isdigit() and int(codes[k]) >= 400}
+    if http_errors:
+        problems.append(f"{where}: subresources answered HTTP errors {http_errors}, e.g. {net.get('examplesNot200', [])[:2]}")
+    if doc["imagesLoaded"] < doc["images"]:
+        problems.append(f"{where}: {doc['imagesLoaded']} of {doc['images']} images loaded")
+    return problems
+
+
 def ac14_render(st: State) -> dict[str, Any]:
     """What the operator actually sees: every preview subresource should load in both modes."""
     b = st["preview_browser"]
@@ -175,14 +193,13 @@ def ac14_render(st: State) -> dict[str, Any]:
     out, problems = st["_ev"], []
     out["cookieless stable path status"] = stable
     for where in ("iframe", "direct"):
-        net, doc = b[where]["network"], b[where]["document"]
+        net, doc = b[where]["render"], b[where]["document"]
         out[where] = {
             "byStatus": net["byStatus"],
             "failed": len(net["failed"]),
             "failed_examples": [f"{f['error']} {f['url'].removeprefix(PREVIEW)}" for f in net["failed"][:5]],
             "imagesLoaded": f"{doc['imagesLoaded']}/{doc['images']}",
         }
-        if net["failed"]:
-            problems.append(f"{where}: {len(net['failed'])} subresources failed, e.g. {out[where]['failed_examples'][:2]}")
+        problems += render_problems(where, net, doc)
     expect(not problems, "; ".join(problems) + f" (a stable path without the cookie answers {stable})")
     return out
