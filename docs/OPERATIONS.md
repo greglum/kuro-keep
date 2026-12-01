@@ -216,8 +216,8 @@ release; do not copy the set off by hand as root.
   reservation (`429 allowance_exhausted`). It is off by default; set it on any deployment with priced models.
 - No container can reach the instance metadata service: the host drops forwarded traffic to it
   (`metadata_guard`) and the hop limit is 1. Host scripts use the instance role. Bedrock models and
-  Knowledge Bases need host-vended, Bedrock-only credentials: set `AWS_CREDENTIALS_DIR` and
-  `AWS_EC2_METADATA_DISABLED=true` in `site.env` and follow
+  Knowledge Bases need host-vended, Bedrock-only credentials: set `KUROKEEP_AWS_CREDENTIALS_DIR` and
+  `KUROKEEP_AWS_EC2_METADATA_DISABLED=true` in `site.env` and follow
   [EGRESS.md](EGRESS.md#host-vended-aws-credentials). Write the config file before the stack starts.
 
 ## OpenTelemetry GenAI export

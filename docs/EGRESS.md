@@ -64,13 +64,16 @@ them to files. Kurokeep reads them through the AWS SDK's `credential_process` se
 metadata guard and the hop limit of 1. Kurokeep ships the reading side only: the host job that
 gets and renews the credentials belongs to your deployment.
 
-Host settings for `deploy/compose.yaml`, set in `site.env`. All are optional:
+Host settings for `deploy/compose.yaml`, set in `site.env`. All are optional. They carry a
+`KUROKEEP_` prefix because the host update service also loads `site.env`, and the host AWS CLI must
+keep using the instance role. Compose passes them into the container as `AWS_CONFIG_FILE` and
+`AWS_EC2_METADATA_DISABLED`:
 
 | Setting | Default | Value for this setup |
 | --- | --- | --- |
-| `AWS_CREDENTIALS_DIR` | `./aws` in the project directory | A host directory, ideally on tmpfs, such as `/run/kurokeep-aws`. It is mounted read-only at `/etc/middleware/aws`. |
-| `AWS_CONFIG_FILE` | `/etc/middleware/aws/config` | Keep the default. It is a path inside the container. |
-| `AWS_EC2_METADATA_DISABLED` | `false` | `true`, so the SDK does not try the blocked metadata service. |
+| `KUROKEEP_AWS_CREDENTIALS_DIR` | `./aws` in the project directory | A host directory, ideally on tmpfs, such as `/run/kurokeep-aws`. It is mounted read-only at `/etc/middleware/aws`. |
+| `KUROKEEP_AWS_CONFIG_FILE` | `/etc/middleware/aws/config` | Keep the default. It is a path inside the container. |
+| `KUROKEEP_AWS_EC2_METADATA_DISABLED` | `false` | `true`, so the SDK does not try the blocked metadata service. |
 
 The directory holds two files. The `config` file names the command. Both `/bin/cat` and the
 `/bin/sh` that the SDK uses to run it are in the runtime image:
