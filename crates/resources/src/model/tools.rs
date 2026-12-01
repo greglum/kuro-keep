@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use kernel::{ApiError, ApiResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 /// Maximum number of tool definitions permitted in one chat completion request.
 pub const MAX_TOOLS: usize = 64;
@@ -89,6 +90,18 @@ pub fn is_valid_tool_name(name: &str) -> bool {
 /// Valid tool call id: 1-128 printable non-control ASCII characters.
 pub fn is_valid_tool_call_id(id: &str) -> bool {
     (1..=MAX_TOOL_CALL_ID_LEN).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Server-generated id that mandatory redaction can never match: the UUID hex written with the
+/// letters `a` to `p`, so it has no digit, uppercase letter, `@`, `-`, or `.`. Keeps the hex
+/// length and sort order.
+pub(crate) fn generated_id(prefix: &str, id: Uuid) -> String {
+    let letters = id
+        .as_bytes()
+        .iter()
+        .flat_map(|b| [b >> 4, b & 15])
+        .map(|nibble| char::from(b'a' + nibble));
+    format!("{prefix}_{}", letters.collect::<String>())
 }
 
 /// Valid opaque provider thought signature: 1-16384 printable non-control ASCII characters.

@@ -10,7 +10,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::super::wire::{ResponseMeta, build_function_call_item, build_message_item};
-use crate::{guardrails::output::GuardedEvent, model::TokenBreakdown};
+use crate::{
+    guardrails::output::GuardedEvent,
+    model::{TokenBreakdown, tools::generated_id},
+};
 
 pub(super) struct StreamToolItem {
     pub(super) output_index: usize,
@@ -82,7 +85,7 @@ pub(super) fn open_message_item(st: &mut StreamFold) {
     }
     let output_index = st.next_output_index;
     st.next_output_index += 1;
-    let item_id = format!("msg_{}", Uuid::now_v7().simple());
+    let item_id = generated_id("msg", Uuid::now_v7());
     push_sse(
         &mut st.queue,
         &mut st.next_seq,

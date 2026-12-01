@@ -31,7 +31,7 @@ use crate::{
     },
     model::{
         ResponseFormat, StreamMsg, TokenBreakdown,
-        tools::{MAX_TOOLS, merge_signature_fragment},
+        tools::{MAX_TOOLS, generated_id, merge_signature_fragment},
     },
     openai_gateway::stream::attach_routing_headers,
     process_metrics::ProcessMetrics,
@@ -155,7 +155,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                     if st.tool_items[d.index].is_none() {
                         let output_index = st.next_output_index;
                         st.next_output_index += 1;
-                        let item_id = format!("fc_{}", Uuid::now_v7().simple());
+                        let item_id = generated_id("fc", Uuid::now_v7());
                         let call_id = d.id.unwrap_or_default();
                         let name = d.name.unwrap_or_default();
                         push_sse(
