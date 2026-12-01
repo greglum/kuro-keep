@@ -22,6 +22,9 @@ const shots = process.env.E2E_SHOTS;
 const redact = (u) =>
   u.replace(/\/_preview\/[0-9a-f]{64}/gi, "/_preview/<token>");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Same-origin platform paths the isolation probes call on purpose. The preview must refuse them,
+// so their failures and error statuses are not missing subresources.
+const PROBE_PATHS = ["/_mw/api/v1/app", "/api/v1/me"];
 
 const browser = await chromium.launch({
   executablePath: process.env.CHROME_PATH,
@@ -80,7 +83,7 @@ async function record(page, context, blockedHosts) {
 
 /** Probes run inside the preview document. Returns what the browser allowed. */
 async function probe(frame, apiOrigins) {
-  return frame.evaluate(async (origins) => {
+  return frame.evaluate(async ([origins, probePaths]) => {
     const violations = [];
     document.addEventListener("securitypolicyviolation", (e) =>
       violations.push({
@@ -102,12 +105,11 @@ async function probe(frame, apiOrigins) {
         method: "POST",
         body: "{}",
       });
-    fetches["/_mw/api/v1/app"] = await tryFetch("/_mw/api/v1/app");
-    fetches["/api/v1/me"] = await tryFetch("/api/v1/me");
+    for (const p of probePaths) fetches[p] = await tryFetch(p);
     const before = location.href;
     const form = document.createElement("form");
     form.method = "post";
-    form.action = "/_mw/api/v1/app";
+    form.action = probePaths[0];
     document.body.append(form);
     let formResult = "submitted";
     try {
@@ -146,7 +148,7 @@ async function probe(frame, apiOrigins) {
       documentCookie: cookie,
       violations,
     };
-  }, apiOrigins);
+  }, [apiOrigins, PROBE_PATHS]);
 }
 
 async function describeDocument(frame) {
@@ -180,8 +182,12 @@ function isPreviewOrigin(urlStr, basePreview) {
   }
 }
 
+const isProbe = (urlStr) => PROBE_PATHS.includes(new URL(urlStr).pathname);
+
+/** Preview-origin traffic, without the isolation probes, which are judged by their own checks. */
 function summarize(log, frameHost) {
-  const own = log.requests.filter((r) => isPreviewOrigin(r.url, frameHost));
+  const preview = log.requests.filter((r) => isPreviewOrigin(r.url, frameHost));
+  const own = preview.filter((r) => !isProbe(r.url));
   const byStatus = {};
   for (const r of own) {
     const kind = new URL(r.url).pathname.startsWith("/_r/")
@@ -194,8 +200,11 @@ function summarize(log, frameHost) {
   }
   return {
     previewRequests: own.length,
+    probeRequests: preview.length - own.length,
     byStatus,
-    failed: log.failed.filter((f) => isPreviewOrigin(f.url, frameHost)).slice(0, 15),
+    failed: log.failed
+      .filter((f) => isPreviewOrigin(f.url, frameHost) && !isProbe(f.url))
+      .slice(0, 15),
     examplesNot200: own
       .filter((r) => r.status !== 200 && r.status !== 302)
       .slice(0, 10)

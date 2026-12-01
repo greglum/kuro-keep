@@ -168,6 +168,24 @@ def ac14(st: State) -> dict[str, Any]:
     return ev
 
 
+def render_problems(where: str, net: dict, doc: dict) -> list[str]:
+    """Why one preview mode did not fully render: a transport failure, an HTTP error, or an unloaded image.
+
+    browser.mjs leaves the deliberate isolation probes out of `failed` and `byStatus`."""
+    problems = []
+    if net["failed"]:
+        examples = [f"{f['error']} {f['url'].removeprefix(PREVIEW)}" for f in net["failed"][:2]]
+        problems.append(f"{where}: {len(net['failed'])} subresources failed, e.g. {examples}")
+    # byStatus keys end in the status code, for example "pinned /_r/ 404" or "stable path no response".
+    codes = {k: k.rsplit(" ", 1)[-1] for k in net["byStatus"]}
+    http_errors = {k: n for k, n in net["byStatus"].items() if codes[k].isdigit() and int(codes[k]) >= 400}
+    if http_errors:
+        problems.append(f"{where}: subresources answered HTTP errors {http_errors}, e.g. {net.get('examplesNot200', [])[:2]}")
+    if doc["imagesLoaded"] < doc["images"]:
+        problems.append(f"{where}: {doc['imagesLoaded']} of {doc['images']} images loaded")
+    return problems
+
+
 def ac14_render(st: State) -> dict[str, Any]:
     """What the operator actually sees: every preview subresource should load in both modes."""
     b = st["preview_browser"]
@@ -182,7 +200,6 @@ def ac14_render(st: State) -> dict[str, Any]:
             "failed_examples": [f"{f['error']} {f['url'].removeprefix(PREVIEW)}" for f in net["failed"][:5]],
             "imagesLoaded": f"{doc['imagesLoaded']}/{doc['images']}",
         }
-        if net["failed"]:
-            problems.append(f"{where}: {len(net['failed'])} subresources failed, e.g. {out[where]['failed_examples'][:2]}")
+        problems += render_problems(where, net, doc)
     expect(not problems, "; ".join(problems) + f" (a stable path without the cookie answers {stable})")
     return out
