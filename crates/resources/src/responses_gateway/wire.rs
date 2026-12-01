@@ -5,7 +5,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::parse::format_response_id;
-use crate::model::{ResponseFormat, TokenBreakdown, ToolCall, ToolChoice, ToolDefinition};
+use crate::{
+    model::{
+        ResponseFormat, TokenBreakdown, ToolCall, ToolChoice, ToolDefinition,
+        tools::is_valid_thought_signature,
+    },
+    openai_gateway::tools::attach_thought_signature,
+};
 
 #[derive(Clone)]
 pub(super) struct ResponseMeta {
@@ -106,15 +112,28 @@ pub(super) fn build_message_item(id: &str, text: &str) -> Value {
     })
 }
 
-pub(super) fn build_function_call_item(id: &str, call_id: &str, name: &str, arguments: &str) -> Value {
-    json!({
+/// A signature that streamed fragments grew past the validated limit is dropped, so every stored
+/// item can be parsed again on continuation.
+pub(super) fn build_function_call_item(
+    id: &str,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    thought_signature: Option<&str>,
+) -> Value {
+    let mut item = json!({
         "id": id,
         "type": "function_call",
         "status": "completed",
         "call_id": call_id,
         "name": name,
         "arguments": arguments,
-    })
+    });
+    attach_thought_signature(
+        &mut item,
+        thought_signature.filter(|s| is_valid_thought_signature(s)),
+    );
+    item
 }
 
 pub(super) fn build_output_items(text: &str, tool_calls: &[ToolCall]) -> Value {
@@ -131,6 +150,7 @@ pub(super) fn build_output_items(text: &str, tool_calls: &[ToolCall]) -> Value {
             &tc.id,
             &tc.name,
             &tc.arguments,
+            tc.thought_signature.as_deref(),
         ));
     }
     Value::Array(items)

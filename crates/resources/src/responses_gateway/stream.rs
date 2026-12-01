@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::{
     store,
-    wire::{ResponseMeta, build_function_call_item, completion_status, responses_usage_json},
+    wire::{ResponseMeta, completion_status, responses_usage_json},
 };
 use crate::{
     guardrails::{
@@ -158,6 +158,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                             call_id,
                             name,
                             arguments: String::new(),
+                            thought_signature: None,
                         });
                     } else if let Some(slot) = st.tool_items[d.index].as_mut() {
                         if let Some(id) = d.id {
@@ -166,6 +167,11 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                         if let Some(name) = d.name {
                             slot.name.push_str(&name);
                         }
+                    }
+                    if let Some(sig) = d.thought_signature
+                        && let Some(slot) = st.tool_items[d.index].as_mut()
+                    {
+                        slot.thought_signature.get_or_insert_default().push_str(&sig);
                     }
                     if !d.arguments_delta.is_empty()
                         && let Some(slot) = st.tool_items[d.index].as_mut()
@@ -212,7 +218,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                             "response.output_item.done",
                             json!({
                                 "output_index": tc.output_index,
-                                "item": build_function_call_item(&tc.item_id, &tc.call_id, &tc.name, &tc.arguments),
+                                "item": tc.to_item(),
                             }),
                         );
                     }
@@ -355,6 +361,7 @@ mod tests {
             call_id: "call_1".into(),
             name: "fn_1".into(),
             arguments: "{}".into(),
+            thought_signature: None,
         }));
         open_message_item(&mut st);
         if let Some(m) = st.active_msg.as_mut() {

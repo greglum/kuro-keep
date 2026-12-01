@@ -15,6 +15,19 @@ pub(super) struct StreamToolItem {
     pub(super) call_id: String,
     pub(super) name: String,
     pub(super) arguments: String,
+    pub(super) thought_signature: Option<String>,
+}
+
+impl StreamToolItem {
+    pub(super) fn to_item(&self) -> Value {
+        build_function_call_item(
+            &self.item_id,
+            &self.call_id,
+            &self.name,
+            &self.arguments,
+            self.thought_signature.as_deref(),
+        )
+    }
 }
 
 pub(super) struct MessageItem {
@@ -132,10 +145,7 @@ pub(super) fn collect_ordered_outputs(st: &StreamFold) -> Vec<Value> {
         indexed.push((msg.output_index, build_message_item(&msg.item_id, &msg.text)));
     }
     for tc in st.tool_items.iter().flatten() {
-        indexed.push((
-            tc.output_index,
-            build_function_call_item(&tc.item_id, &tc.call_id, &tc.name, &tc.arguments),
-        ));
+        indexed.push((tc.output_index, tc.to_item()));
     }
     indexed.sort_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, v)| v).collect()

@@ -1,10 +1,14 @@
 use kernel::{ApiError, ApiResult};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::bad;
-use crate::model::{
-    ToolCall,
-    tools::{has_reserved_serde_json_key, is_valid_tool_call_id, is_valid_tool_name},
+use crate::{
+    model::{
+        ToolCall,
+        tools::{has_reserved_serde_json_key, is_valid_tool_call_id, is_valid_tool_name},
+    },
+    openai_gateway::tools::{OpenAiExtraContent, attach_thought_signature, extract_thought_signature},
 };
 
 #[derive(Debug, Clone)]
@@ -85,11 +89,17 @@ fn parse_item_object(obj: &Map<String, Value>, field: &'static str) -> ApiResult
             {
                 return Err(bad("function_call arguments must be valid JSON.", field));
             }
+            let extra = obj
+                .get("extra_content")
+                .map(Option::<OpenAiExtraContent>::deserialize)
+                .transpose()
+                .map_err(|_| bad("Invalid function_call extra_content.", field))?
+                .flatten();
             Ok(NormalizedItem::FunctionCall(ToolCall {
                 id,
                 name,
                 arguments,
-                thought_signature: None,
+                thought_signature: extract_thought_signature(extra, field)?,
             }))
         }
         "function_call_output" => {
@@ -151,12 +161,16 @@ pub(crate) fn item_to_json(item: &NormalizedItem) -> Value {
             "role": role,
             "content": [{ "type": if role == "assistant" { "output_text" } else { "input_text" }, "text": text }],
         }),
-        NormalizedItem::FunctionCall(tc) => json!({
-            "type": "function_call",
-            "call_id": tc.id,
-            "name": tc.name,
-            "arguments": tc.arguments,
-        }),
+        NormalizedItem::FunctionCall(tc) => {
+            let mut obj = json!({
+                "type": "function_call",
+                "call_id": tc.id,
+                "name": tc.name,
+                "arguments": tc.arguments,
+            });
+            attach_thought_signature(&mut obj, tc.thought_signature.as_deref());
+            obj
+        }
         NormalizedItem::FunctionCallOutput { call_id, output } => json!({
             "type": "function_call_output",
             "call_id": call_id,

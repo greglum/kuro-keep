@@ -100,7 +100,7 @@ pub(super) async fn commit_response(
                 ensure_immutable_fields(
                     item,
                     safe_item,
-                    &["id", "call_id", "name"],
+                    &["id", "call_id", "name", "extra_content"],
                     "Stored response item",
                 )?;
             }

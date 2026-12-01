@@ -2,6 +2,8 @@
 
 mod gp_support;
 mod responses_support;
+#[path = "openai_responses/thought_signature.rs"]
+mod thought_signature;
 
 use axum::http::{Method, StatusCode};
 use gp_support::{json_of, setup};

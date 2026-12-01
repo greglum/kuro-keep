@@ -41,7 +41,7 @@ pub(super) struct OpenAiToolCall {
 }
 
 #[derive(Deserialize)]
-struct OpenAiExtraContent {
+pub(crate) struct OpenAiExtraContent {
     #[serde(default)]
     google: Option<GoogleExtraContent>,
 }
@@ -56,6 +56,25 @@ struct GoogleExtraContent {
 struct OpenAiToolCallFunction {
     name: String,
     arguments: String,
+}
+
+/// Read and validate `extra_content.google.thought_signature` from a client or stored tool call.
+pub(crate) fn extract_thought_signature(
+    extra: Option<OpenAiExtraContent>,
+    field: &'static str,
+) -> ApiResult<Option<String>> {
+    let sig = extra.and_then(|e| e.google).and_then(|g| g.thought_signature);
+    if sig.as_deref().is_some_and(|s| !is_valid_thought_signature(s)) {
+        return Err(ApiError::validation("Invalid tool_call thought_signature.").field(field));
+    }
+    Ok(sig)
+}
+
+/// Add `extra_content.google.thought_signature` to a tool-call object; no signature adds nothing.
+pub(crate) fn attach_thought_signature(obj: &mut Value, sig: Option<&str>) {
+    if let Some(sig) = sig {
+        obj["extra_content"] = json!({ "google": { "thought_signature": sig } });
+    }
 }
 
 /// Parse and validate OpenAI `tools[]` and `tool_choice`, returning normalized definitions,
@@ -150,15 +169,7 @@ pub(super) fn parse_assistant_tool_calls(raw: Vec<OpenAiToolCall>) -> ApiResult<
             )
             .field("messages"));
         }
-        let thought_signature = tc
-            .extra_content
-            .and_then(|e| e.google)
-            .and_then(|g| g.thought_signature);
-        if let Some(ref sig) = thought_signature
-            && !is_valid_thought_signature(sig)
-        {
-            return Err(ApiError::validation("Invalid tool_call thought_signature.").field("messages"));
-        }
+        let thought_signature = extract_thought_signature(tc.extra_content, "messages")?;
         out.push(ToolCall {
             id: tc.id,
             name: tc.function.name,
@@ -252,9 +263,7 @@ pub(super) fn openai_tool_calls_json(calls: &[ToolCall]) -> Vec<Value> {
                     "arguments": tc.arguments,
                 }
             });
-            if let Some(sig) = &tc.thought_signature {
-                obj["extra_content"] = json!({ "google": { "thought_signature": sig } });
-            }
+            attach_thought_signature(&mut obj, tc.thought_signature.as_deref());
             obj
         })
         .collect()
