@@ -235,6 +235,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::model::tools::{generated_id, is_valid_tool_call_id};
 
     #[test]
     fn redact_json_for_storage_masks_nested_pii_and_preserves_non_strings() {
@@ -274,5 +275,23 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn generated_ids_never_match_storage_redaction() {
+        let scan = |id: &str| redact_json_with_nested_for_storage(&json!([{ "id": id }])).expect("scanned");
+        let old = "fc_01a233704caa7174a71959530265017d";
+        // An id in the old format, or any other card-like id, is still scanned.
+        assert_ne!(scan(old), json!([{ "id": old }]));
+
+        for hex in [&old[3..], "4532015112830366abcdef7890abcdef"] {
+            let uuid = Uuid::parse_str(hex).expect("uuid");
+            for prefix in ["fc", "msg", "call"] {
+                // `_0` is the call index the Gemini adapter appends.
+                let id = generated_id(prefix, uuid) + "_0";
+                assert_eq!(scan(&id), json!([{ "id": id }]));
+                assert!(is_valid_tool_call_id(&id));
+            }
+        }
     }
 }

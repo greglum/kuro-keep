@@ -8,7 +8,7 @@ use super::parse::format_response_id;
 use crate::{
     model::{
         ResponseFormat, TokenBreakdown, ToolCall, ToolChoice, ToolDefinition,
-        tools::is_valid_thought_signature,
+        tools::{generated_id, is_valid_thought_signature},
     },
     openai_gateway::tools::attach_thought_signature,
 };
@@ -139,14 +139,11 @@ pub(super) fn build_function_call_item(
 pub(super) fn build_output_items(text: &str, tool_calls: &[ToolCall]) -> Value {
     let mut items = Vec::with_capacity(tool_calls.len() + 1);
     if !text.is_empty() || tool_calls.is_empty() {
-        items.push(build_message_item(
-            &format!("msg_{}", Uuid::now_v7().simple()),
-            text,
-        ));
+        items.push(build_message_item(&generated_id("msg", Uuid::now_v7()), text));
     }
     for tc in tool_calls {
         items.push(build_function_call_item(
-            &format!("fc_{}", Uuid::now_v7().simple()),
+            &generated_id("fc", Uuid::now_v7()),
             &tc.id,
             &tc.name,
             &tc.arguments,

@@ -271,7 +271,7 @@ impl Events {
             finished: false,
             usage: None,
             next_tool: 0,
-            call_prefix: uuid::Uuid::new_v4().simple().to_string(),
+            call_prefix: super::tools::generated_id("call", uuid::Uuid::new_v4()),
         }
     }
     /// A later complete usage replaces an earlier one unless it reports fewer output tokens:
@@ -381,7 +381,7 @@ impl Dialect for Events {
                             .as_deref()
                             .filter(|s| super::tools::is_valid_tool_call_id(s))
                             .map(str::to_owned)
-                            .unwrap_or_else(|| format!("call_{}_{idx}", self.call_prefix));
+                            .unwrap_or_else(|| format!("{}_{idx}", self.call_prefix));
                         let thought_signature = p
                             .thought_signature
                             .as_deref()
