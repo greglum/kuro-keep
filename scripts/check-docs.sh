@@ -177,29 +177,27 @@ with open(os.path.join(mw, init_script), "rb") as init, open(os.path.join(mw, ch
     report(chart_script, 1, "parity", init_script, init.read() == chart.read())
 
 def pin(rel, pattern):
+    """The one value `pattern` captures in `rel`, or None when it is not there exactly once."""
     with open(os.path.join(mw, rel), encoding="utf-8") as fh:
         found = re.findall(pattern, fh.read(), re.M)
-    if len(found) != 1:
-        sys.exit(f"check-docs: {rel} has {len(found)} matches for {pattern}, expected 1")
-    return found[0]
+    return found[0] if len(found) == 1 else None
 
 # CI reads rust-toolchain.toml and console/.nvmrc, so only the image can drift from them.
-newest = max(n for n in os.listdir(os.path.join(mw, "migrations")) if re.fullmatch(r"2\d{3}_\w+\.sql", n))
-drifted = 0
-for what, actual, expected in (
-    ("deploy/Dockerfile Rust image", pin("deploy/Dockerfile", r"^FROM rust:([\d.]+)\S* AS builder$"),
-     pin("rust-toolchain.toml", r'^channel = "([\d.]+)"$')),
-    ("deploy/Dockerfile Node image", pin("deploy/Dockerfile", r"^FROM node:([\d.]+)\S* AS console$"),
-     pin("console/.nvmrc", r"^([\d.]+)$")),
-    ("AGENTS.md migration pointer", pin("AGENTS.md", r"currently up to `migrations/([^`]+)`"), newest),
+VERSION = r"(\d+\.\d+\.\d+)"
+IMAGE = VERSION + r"-[a-z-]+@sha256:[0-9a-f]{64} AS "
+newest = max(e.name for e in os.scandir(os.path.join(mw, "migrations"))
+             if e.is_file() and re.fullmatch(r"2\d{3}_.+\.sql", e.name))
+for rel, kind, actual, expected in (
+    ("deploy/Dockerfile", "rust-pin", pin("deploy/Dockerfile", "^FROM rust:" + IMAGE + "builder$"),
+     pin("rust-toolchain.toml", '^channel = "' + VERSION + '"$')),
+    ("deploy/Dockerfile", "node-pin", pin("deploy/Dockerfile", "^FROM node:" + IMAGE + "console$"),
+     pin("console/.nvmrc", "^" + VERSION + "$")),
+    ("AGENTS.md", "migration", pin("AGENTS.md", r"currently up to `migrations/([^`]+)`"), newest),
 ):
-    if actual != expected:
-        drifted += 1
-        print(f"check-docs: {what} is {actual}, expected {expected}")
+    report(rel, 1, kind, f"{actual} (expected {expected})", actual is not None and actual == expected)
 
 if failures:
     print(f"check-docs: {failures} broken reference(s) in {len(mds)} files")
-if failures or drifted:
     sys.exit(1)
 print(f"check-docs: {seen} references in {len(mds)} files, all found")
 PY
