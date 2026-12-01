@@ -10,7 +10,7 @@ MISE_NODE_BIN := $(HOME)/.local/share/mise/installs/node/$(NODE_VERSION)/bin
 ARGS ?=
 PREVIEW_VALUES := deploy/helm/kurokeep/examples/preview-ingress.values.yaml
 
-.PHONY: check test test-rust console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint compose-config audit deny docker-build quickstart demo
+.PHONY: check test test-rust console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint check-kubernetes compose-config audit deny docker-build quickstart demo
 
 check: fmt-check clippy test-rust test-console check-docs check-shell
 
@@ -88,6 +88,21 @@ helm-lint:
 		echo "preview ingress: $(PREVIEW_VALUES) is missing $$missing" >&2; \
 		echo "Minted previews open on subdomains. See Preview ingress in deploy/helm/kurokeep/README.md." >&2; exit 1; \
 	fi; echo "preview ingress: wildcard route, TLS host and Secret match $$preview_host"
+
+check-kubernetes: helm-lint
+	kubectl kustomize deploy | kubeconform -strict -summary
+	helm template kurokeep deploy/helm/kurokeep | kubeconform -strict -summary
+	helm template kurokeep deploy/helm/kurokeep \
+		--set ingress.enabled=true \
+		--set ingress.className=nginx \
+		--set "ingress.tls[0].secretName=kurokeep-tls" \
+		--set "ingress.tls[0].hosts[0]=console.example.test" \
+		--set serviceAccount.create=true \
+		--set postgres.enabled=false \
+		--set networkPolicy.enabled=true \
+		--set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+		| kubeconform -strict -summary
+	helm template kurokeep deploy/helm/kurokeep -f "$(PREVIEW_VALUES)" | kubeconform -strict -summary
 
 compose-config:
 	ACME_EMAIL=ops@example.test \

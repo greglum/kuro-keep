@@ -52,7 +52,7 @@ ingress:
   tls: []
 
 # Kubernetes Secrets containing runtime credentials (never stored in ConfigMaps).
-# Expected keys: control_db_url, sql_reader_url, oidc_client_secret.
+# Expected keys: control_db_url, oidc_client_secret.
 existingSecret: kurokeep-secrets
 
 # Resource database/model env vars referenced via config (`env:KUROKEEP_<NAME>`).

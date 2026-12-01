@@ -66,6 +66,10 @@ services:
       KUROKEEP_ENV: production
       RUST_LOG: ${RUST_LOG:-info}
       MW_HEALTH_HOST: ${CONSOLE_HOST:?set CONSOLE_HOST in .env}
+      # Optional host-vended Bedrock credentials (docs/EGRESS.md). A missing config file reads as
+      # empty, and instance metadata stays enabled unless the host sets it to "true".
+      AWS_CONFIG_FILE: ${KUROKEEP_AWS_CONFIG_FILE:-/etc/middleware/aws/config}
+      AWS_EC2_METADATA_DISABLED: ${KUROKEEP_AWS_EC2_METADATA_DISABLED:-false}
     secrets:
       - control_db_url
       - sql_reader_url
@@ -73,6 +77,9 @@ services:
     volumes:
       - ./config/middleware.toml:/etc/middleware/middleware.toml:ro
       - ./data:/var/lib/middleware
+      # A directory, not a file, so the container sees files the host replaces by rename. Without
+      # KUROKEEP_AWS_CREDENTIALS_DIR, Docker creates an empty ./aws in the project directory.
+      - ${KUROKEEP_AWS_CREDENTIALS_DIR:-./aws}:/etc/middleware/aws:ro
     tmpfs:
       - /tmp:size=64m
     networks:

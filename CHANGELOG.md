@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Upstream MCP server registrations (inert)**: Operators can list, create, update, and delete upstream MCP server records at `/api/v1/admin/mcp-upstreams` (`migrations/2023_mcp_upstreams.sql`). Endpoints pass the egress URL check, secrets are `env:` or `file:` references shown only as `{ref, set}`, and every change is audited. Records cannot be enabled yet and are never contacted or served by `/mcp`. See [MCP-AND-GATEWAY.md](docs/MCP-AND-GATEWAY.md).
+- **Host-vended Bedrock credentials**: `credential_process` support and optional Compose settings. See [EGRESS.md](docs/EGRESS.md#host-vended-aws-credentials).
 - **OpenAI Responses API (`/v1/responses`)**: Added `POST /v1/responses`, `GET /v1/responses/{id}`, and `DELETE /v1/responses/{id}` (`Authorization: Bearer kkp_...`) supporting JSON and SSE streaming, tool calling, `text.format` structured outputs, capability-gated `reasoning.effort` forwarding (`reasoning.summary` items deferred), opt-in storage via `apps.store_threads` (`store: false` works statelessly), `previous_response_id` chains capped at 64 hops, field-aware PII/secret storage redaction, `apps.threads_generation` fencing, self-erasure `DELETE`, and pre-dispatch billing. Valid `text.verbosity` values are accepted for client compatibility and have no effect on generation.
 - **Native Anthropic Messages API (`/v1/messages`)**: Added `POST /v1/messages` (`x-api-key` or `Authorization: Bearer`, failing closed on conflicts) with Anthropic error envelopes, `system` prompts, `tool_use`/`tool_result`, `tools`/`tool_choice`, capability-gated `thinking` config forwarding (streamed thinking blocks and image/PDF blocks deferred), routing failover, guardrails, and JSON or Anthropic SSE streaming across OpenAI-compatible, Anthropic, Gemini, and Bedrock adapters. Added configurable `[limits].model_max_items`.
 - **Console API key quickstart**: Updated `console/src/management/ApiKeysView.tsx` to show how to list models available to the key and filter curl quickstart snippets by the key's scopes.
@@ -25,6 +27,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Enforced a single server per control database and a shared namespace for model routes and resources. Managed search rechecks access before committing a reservation.
 - Kept Console focus through pending actions and streaming, associated validation errors with their fields, and isolated fresh browser test runs.
 - Required CI on the tagged commit before publication and documented how to preserve Kubernetes storage during the chart rename.
+- `pull-update.sh` now reads `VERIFY_COSIGN`, `COSIGN_KEY`, and the Cosign identity settings from `site.env` when the environment does not set them. `VERIFY_COSIGN` and `DRY_RUN` must be `0` or `1`; any other value, such as `true`, now stops the update instead of silently skipping verification.
+- Kubernetes and Helm app pods no longer mount `sql_reader_url`; only the PostgreSQL init script reads it.
 
 ## [0.4.0] - 2026-11-28
 

@@ -15,8 +15,8 @@ default) also covers the fallback, so a request to an unmatched app-origin path 
 `x-mw-request-id` and echo a W3C `traceparent` header (`421 unknown_origin` responses carry
 `x-mw-request-id` only).
 
-Cursor-paged lists (`apps`, `apps/{app}/releases`, `resources`, `connections`, `documents`,
-`corpus-grants`, `principals`, `grants`, `requests`, `operations`, `audit`) take `limit`
+Cursor-paged lists (`apps`, `apps/{app}/releases`, `resources`, `connections`, `mcp-upstreams`,
+`documents`, `corpus-grants`, `principals`, `grants`, `requests`, `operations`, `audit`) take `limit`
 (default 50, clamped to 1-200) and an opaque `cursor`, and answer `{items, next_cursor}` where
 `next_cursor` is null once a page comes back short (a full last page still carries a cursor, and
 the page after it is empty). Group lists also return `{items, next_cursor}`, with a limit of 50
@@ -60,6 +60,7 @@ Management origin, prefix `/api/v1` (all need a management session; mutations ne
 | `GET, POST /admin/resources`; `PATCH /admin/resources/{id}` `{enabled?, display_name?}` | operator | Resource registry. List answers `{items, next_cursor}`; create `{id, kind, display_name, config, enabled?}` answers `201 {id, kind, current_revision: 1, config}` (config redacted); an existing id is `409` |
 | `POST /admin/resources/{id}/revisions` `{config, expected_revision?}` | operator | New config revision: `201 {id, current_revision, capabilities, config}`; a stale `expected_revision` is `409` |
 | `GET, POST /admin/connections`; `PATCH /admin/connections/{id}` | operator | Model and search provider connections. List answers `{items, next_cursor}`; create answers `201` with the connection and its secret shown only as `{ref, set}`; an existing id is `409`, an unknown one `404`. Fields, presets and rules: [CONNECTIONS.md](CONNECTIONS.md) |
+| `GET, POST /admin/mcp-upstreams`; `PATCH, DELETE /admin/mcp-upstreams/{id}` | operator | Inert upstream MCP registrations, never contacted and not served by `/mcp`. List answers `{items, next_cursor}`; create `{id, display_name, endpoint_url, auth?, allow_private_network?, enabled?}` answers `201` with the secret shown only as `{ref, set}`; `PATCH` takes the same fields except `id`; `DELETE` answers `200 {deleted: true, id}`. `enabled: true` is `422` on `/enabled`; an existing id is `409`, an unknown one `404`. Rules: [MCP-AND-GATEWAY.md](MCP-AND-GATEWAY.md) |
 | `GET /admin/resources/{id}/schema` | operator | SQL resources: `{engine, schema, tables: [{name, kind, columns: [{name, type, nullable}]}], truncated, warnings}` for the current revision; bounded and read through the resource login ([SQL.md](SQL.md)) |
 | `POST /admin/resources/{id}/dry-run` `{operation, params?, config?}` | operator | Run one named operation from the current revision, or from a proposed SQL `config` (validated, never saved or cached), at most 20 rows: `{operation, engine, revision, columns, rows, truncated, elapsed_ms}` (`revision` null for a proposed config). Audited as `resource.dry_run` with parameter names only ([SQL.md](SQL.md)) |
 | `GET /admin/resources/{id}/capabilities` | operator | Model resources: `{id, revision, capabilities, available_provider_options}`, the current revision's capability matrix per operation and the provider options its connection's preset could enable ([CAPABILITIES.md](CAPABILITIES.md)). Vector resources answer the same shape with the search matrix and an empty `available_provider_options`. Not the `capabilities` operation list on resource rows |
