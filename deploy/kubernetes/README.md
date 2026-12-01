@@ -66,8 +66,8 @@ directory and the `config` file. In short:
 
 A cluster administrator first creates a volume and a claim. The shipped namespace enforces Pod
 Security `restricted`, which refuses a hostPath volume in a Pod but allows a claim, so leave the
-namespace labels as they are. This still exposes a node directory, so review it as such. Replace the
-node name, save this outside the kustomization and apply it with `kubectl apply -f`:
+namespace labels as they are. This still exposes a node directory, so review it as such. Set the
+affinity value to the node's `kubernetes.io/hostname` label, which can differ from the node name, save this outside the kustomization and apply it with `kubectl apply -f`:
 
 ```yaml
 apiVersion: v1
@@ -91,7 +91,7 @@ spec:
         - matchExpressions:
             - key: kubernetes.io/hostname
               operator: In
-              values: [REPLACE-with-node-name]
+              values: [REPLACE-with-hostname-label]
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
