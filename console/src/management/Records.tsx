@@ -16,6 +16,7 @@ import { billing, count, short } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { App, RequestRecord, Resource } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
+import { useCursorPager } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import {
@@ -34,29 +35,11 @@ export const LIMIT = 50;
 export const EXPORT_LIMIT = 5000;
 
 export function usePaged<T>(path: string, query: Record<string, string | number | undefined>) {
-  const [cursors, setCursors] = useState<string[]>([]);
-  const cursor = cursors[cursors.length - 1];
+  const { cursor, resetPaging, pager: renderPager } = useCursorPager();
   const fullQuery = { ...query, limit: LIMIT, cursor };
   const key = recordsLoaderKey(path, fullQuery);
   const [load, reload] = useLoad(key, (signal) => request<ListPage<T>>(path, { signal, query: fullQuery }));
-  const resetPaging = () => setCursors([]);
-  const pager = (next: string | null | undefined) => (
-    <div class="form-actions pager">
-      {cursors.length > 0 && (
-        <button type="button" class="button button-small" onClick={() => setCursors((c) => c.slice(0, -1))}>
-          Newer
-        </button>
-      )}
-      {next && (
-        <button type="button" class="button button-small" onClick={() => setCursors((c) => [...c, next])}>
-          Older
-        </button>
-      )}
-      <button type="button" class="button button-small button-quiet" onClick={reload}>
-        Refresh
-      </button>
-    </div>
-  );
+  const pager = (next: string | null | undefined) => renderPager(next, reload);
   return { load, reload, pager, resetPaging };
 }
 
