@@ -14,6 +14,9 @@ import { ActionStatus, Empty } from '../components/State.tsx';
 import type { McpToolDiscovery, McpUpstream } from './mcpUpstreamBody.ts';
 
 const discoverPath = (id: string) => `/admin/mcp-upstreams/${encodeURIComponent(id)}/discover`;
+const sameRecord = (a: McpUpstream, b: McpUpstream | null) => b?.id === a.id && b.updated_at === a.updated_at;
+/** Whether the discovery's record is still in the loaded list as it was when asked. */
+const current = (target: McpUpstream | null, rows: readonly McpUpstream[]) => rows.some((u) => sameRecord(u, target));
 
 export interface ToolDiscovery {
   state: ActionState<McpToolDiscovery>;
@@ -55,7 +58,7 @@ export function DiscoverButton({ u, discovery }: { u: McpUpstream; discovery: To
       aria-disabled={discovery.busy || undefined}
       onClick={() => discovery.start(u)}
     >
-      {discovery.busy && discovery.target?.id === u.id ? 'Discovering' : 'Discover tools'}
+      {discovery.busy && sameRecord(u, discovery.target) ? 'Discovering' : 'Discover tools'}
       <span class="visually-hidden"> {u.id}</span>
     </button>
   );
@@ -64,13 +67,14 @@ export function DiscoverButton({ u, discovery }: { u: McpUpstream; discovery: To
 const toolCount = (n: number) => `${n} ${n === 1 ? 'tool' : 'tools'}`;
 
 /** Pending and error lines, in a live region that stays mounted above the list. */
-export function DiscoveryStatus({ discovery }: { discovery: ToolDiscovery }) {
+export function DiscoveryStatus({ discovery, rows }: { discovery: ToolDiscovery; rows: readonly McpUpstream[] }) {
   const name = discovery.target?.id ?? '';
+  const live = current(discovery.target, rows);
   return (
     <ActionStatus
       state={discovery.state}
       pending={`Asking ${name} for its tools`}
-      announce={(d) => `${d.id} lists ${toolCount(d.tools.length)}.`}
+      announce={(d) => (live ? `${d.id} lists ${toolCount(d.tools.length)}.` : '')}
     />
   );
 }
@@ -82,7 +86,7 @@ export function DiscoveryStatus({ discovery }: { discovery: ToolDiscovery }) {
 export function DiscoveryResult({ discovery, rows }: { discovery: ToolDiscovery; rows: readonly McpUpstream[] }) {
   const { state, target } = discovery;
   if (state.status !== 'ok' || !target) return null;
-  if (!rows.some((u) => u.id === target.id && u.updated_at === target.updated_at)) return null;
+  if (!current(target, rows)) return null;
   const d = state.data;
   return (
     <Section title={`Tools from ${target.display_name}`}>

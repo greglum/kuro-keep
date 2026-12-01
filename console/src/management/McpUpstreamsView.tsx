@@ -66,6 +66,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
   // The dialog returns focus to its opener as it closes, so the result is announced after that.
   const afterCloseRef = useRef('');
   const discovery = useToolDiscovery();
+  const rows = list.status === 'ok' ? list.data.items : [];
 
   const [remove, runRemove, resetRemove] = useAction(
     (u: McpUpstream) => request<{ deleted: boolean; id: string }>(onePath(u.id), { method: 'DELETE' }),
@@ -105,7 +106,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
       <Section title="Registered" id={LIST_ID} panel={false}>
         <Announce text={notice} />
         {!deleting && <ActionStatus state={remove} pending="Deleting" />}
-        <DiscoveryStatus discovery={discovery} />
+        <DiscoveryStatus discovery={discovery} rows={rows} />
         {list.status === 'ok' && list.data.truncated && (
           <p class="notice notice-warn">Only the loaded portion is shown: the console reads at most 10,000 MCP upstreams.</p>
         )}
@@ -180,7 +181,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
           }
         </Show>
       </Section>
-      <DiscoveryResult discovery={discovery} rows={list.status === 'ok' ? list.data.items : []} />
+      <DiscoveryResult discovery={discovery} rows={rows} />
       {editing && (
         <Section title={`Edit ${editing.u.display_name}`} id={EDIT_ID}>
           <UpstreamForm
