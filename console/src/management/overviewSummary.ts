@@ -68,6 +68,13 @@ const NEAR = 0.8;
 
 export const tokensUsed = (r: UsageRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
 
+/** The part of `limit` used. No limit uses none of it, and any use of a zero limit uses all of it. */
+const share = (used: number, limit: number | null) => {
+  if (limit === null) return 0;
+  if (limit === 0) return used > 0 ? 1 : 0;
+  return used / limit;
+};
+
 export interface AllowanceWarning {
   percent: number;
   /** The held cost, in words, when it is part of the share shown. Empty otherwise. */
@@ -80,8 +87,8 @@ export interface AllowanceWarning {
  * An amount JSON may have rounded still warns, but is not shown as exact.
  */
 export function allowanceWarning(r: UsageRow): AllowanceWarning | null {
-  const tokens = r.token_limit ? tokensUsed(r) / r.token_limit : 0;
-  const cost = r.cost_limit_micros ? (r.settled_cost_micros + r.held_cost_micros) / r.cost_limit_micros : 0;
+  const tokens = share(tokensUsed(r), r.token_limit);
+  const cost = share(r.settled_cost_micros + r.held_cost_micros, r.cost_limit_micros);
   const used = Math.max(tokens, cost);
   if (used < NEAR) return null;
   const amount = Number.isSafeInteger(r.held_cost_micros)

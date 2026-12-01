@@ -182,6 +182,12 @@ test('allowanceWarning counts held cost as admission does and names it only when
     'the token share is larger, so the held cost does not explain it',
   );
   assert.equal(allowanceWarning(row({ cost_limit_micros: null, held_cost_micros: 5_000_000 })), null, 'no cost limit');
+  // A limit lowered to zero while a call is outstanding still names the hold. Zero use needs no warning.
+  assert.deepEqual(allowanceWarning(row({ cost_limit_micros: 0, held_cost_micros: 3_500 })), {
+    percent: 100,
+    held: '$0.0035 held for calls with no final charge yet',
+  });
+  assert.equal(allowanceWarning(row({ cost_limit_micros: 0 })), null);
   // Past the safe integer range the warning still shows, without an amount JSON may have rounded.
   const large = Number.MAX_SAFE_INTEGER + 1;
   assert.deepEqual(allowanceWarning(row({ cost_limit_micros: large, held_cost_micros: large })), {
