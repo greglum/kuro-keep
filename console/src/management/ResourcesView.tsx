@@ -55,6 +55,8 @@ interface Catalog {
   connections: Connection[];
   /** The connection list failed: rows still render, and say so instead of "Unknown connection". */
   connectionsFailed: boolean;
+  /** The resource list stopped at the read cap: a group with no rows may still have matches past it. */
+  truncated: boolean;
 }
 
 /** Connections name the provider of model resources; without them the rows still render. */
@@ -66,7 +68,12 @@ async function loadCatalog(signal: AbortSignal) {
       () => null,
     ),
   ]);
-  const data: Catalog = { resources: r.data.items, connections: c ?? [], connectionsFailed: c === null };
+  const data: Catalog = {
+    resources: r.data.items,
+    connections: c ?? [],
+    connectionsFailed: c === null,
+    truncated: r.data.truncated,
+  };
   return { data, requestId: r.requestId };
 }
 
@@ -82,7 +89,7 @@ function GroupList({ group }: { group: Group }) {
     <>
       <Section title="Registered" panel={false}>
         <Show load={catalog} label="Loading resources" retry={reload}>
-          {({ resources, connections, connectionsFailed }) => {
+          {({ resources, connections, connectionsFailed, truncated }) => {
             const inGroup = resources.filter((r) => r.capabilities.includes(group.capability));
             const failedNotice = connectionsFailed && group.kind === 'model' && <ConnectionsFailed retry={reload} />;
             if (inGroup.length === 0)
@@ -90,13 +97,20 @@ function GroupList({ group }: { group: Group }) {
                 <>
                   {failedNotice}
                   <Empty>
-                    <p>No {group.noun}s yet. Add one below.</p>
+                    {truncated ? (
+                      <p>No {group.noun}s in the loaded portion (the first 10,000 resources). More may lie past it.</p>
+                    ) : (
+                      <p>No {group.noun}s yet. Add one below.</p>
+                    )}
                   </Empty>
                 </>
               );
             return (
               <>
                 {failedNotice}
+                {truncated && (
+                  <p class="notice notice-warn">Only the loaded portion is shown: the console reads at most 10,000 resources.</p>
+                )}
                 <ul class="cards">
                   {inGroup.map((r) => (
                     <li key={r.id}>
