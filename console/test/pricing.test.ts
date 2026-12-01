@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { exactDollars } from '../src/management/accountingBody.ts';
 import { modelConfig } from '../src/management/modelConfig.ts';
 import { pricingRule } from '../src/management/pricingRule.ts';
 
@@ -87,4 +88,17 @@ test('modelConfig includes optional cache and reasoning rates only when set and 
     { ...choices, needsPricing: false },
   );
   assert.ok('problem' in partial);
+
+  // Float math made this 124; the typed decimal rounds half up to 125, like the accounting forms.
+  const exact = modelConfig(mkForm({ generate_model: 'm', price_in: '0.0001245', price_out: '1e-6' }), choices);
+  assert.ok('config' in exact);
+  assert.deepEqual(exact.config['pricing'], { input_micros_per_mtok: 125, output_micros_per_mtok: 1 });
+  // A stored price shown in the form and saved unchanged keeps every micro, up to the largest exact one.
+  for (const stored of [8589934592000019, 9007199254000001, Number.MAX_SAFE_INTEGER]) {
+    const kept = modelConfig(mkForm({ generate_model: 'm', price_in: exactDollars(stored, ''), price_out: '1' }), choices);
+    assert.ok('config' in kept);
+    assert.equal((kept.config['pricing'] as Record<string, number>)['input_micros_per_mtok'], stored);
+  }
+  for (const bad of ['abc', '-1', '-0.0000001', '1e300', '9007199254.740992'])
+    assert.ok('problem' in modelConfig(mkForm({ generate_model: 'm', price_in: bad, price_out: '1' }), choices), bad);
 });

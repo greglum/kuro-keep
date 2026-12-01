@@ -17,9 +17,11 @@ import { modelSettings } from './catalog.ts';
 import { pricingRule, type PricingRule } from './pricingRule.ts';
 import { DecideFields } from './DecideFields.tsx';
 import { draftOf } from './decideContract.ts';
+import { exactDollars } from './accountingBody.ts';
 import { CAPS, modelConfig, text, type Cap } from './modelConfig.ts';
 
-const usd = (m: number | null | undefined) => (m == null ? '' : String(m / 1_000_000));
+// Every digit of the stored price, so saving it unchanged sends back the same micros.
+const usd = (m: number | null | undefined) => (m == null ? '' : exactDollars(m, ''));
 
 /** Why pricing is required or not, shown above the price fields. */
 const PRICING_NOTE: Record<PricingRule, string> = {
