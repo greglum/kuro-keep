@@ -30,12 +30,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Database recovery now keeps guardrail locks imposed after the backup, to their original expiry, so a locked caller stays locked. It refuses a backup that cannot hold such a lock. See [RECOVERY.md](docs/RECOVERY.md#guardrail-locks).
 - Enforced a single server per control database and a shared namespace for model routes and resources. Managed search rechecks access before committing a reservation.
 - Kept Console focus through pending actions and streaming, associated validation errors with their fields, and isolated fresh browser test runs.
+- A prompt that Gemini blocks for safety or policy now finishes as `content_filter` with its reported usage instead of failing as an upstream error. See [ADAPTERS.md](docs/ADAPTERS.md).
 - Required CI on the tagged commit before publication and documented how to preserve Kubernetes storage during the chart rename.
 - `pull-update.sh` now reads `VERIFY_COSIGN`, `COSIGN_KEY`, and the Cosign identity settings from `site.env` when the environment does not set them. `VERIFY_COSIGN` and `DRY_RUN` must be `0` or `1`; any other value, such as `true`, now stops the update instead of silently skipping verification.
 - Kubernetes and Helm app pods no longer mount `sql_reader_url`; only the PostgreSQL init script reads it.
 - Opening a subpath-mounted Console without its trailing slash, such as `/platform`, now redirects to `/platform/` and keeps the query string. It previously loaded the page but not its assets.
 - `recovery.sh drill` and `restore` now fail when the backup manifest lists an invalid release. Before, only the releases listed ahead of it were checked and the copy could still be marked ready to promote.
-- A prompt that Gemini blocks for safety or policy now finishes as `content_filter` with its reported usage instead of failing as an upstream error. See [ADAPTERS.md](docs/ADAPTERS.md).
 
 ## [0.4.0] - 2026-11-28
 
