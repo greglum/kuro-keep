@@ -32,7 +32,9 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   UNION ALL SELECT 'group_corpus_grants',
          jsonb_build_object('g', group_id, 'r', resource_id, 'c', corpus)::text
     FROM group_corpus_grants
-  UNION ALL SELECT 'api_keys.active', id::text FROM api_keys WHERE revoked_at IS NULL
+  -- A key expired on live is left out, so the copy revokes it even if its snapshot row had a later expiry.
+  UNION ALL SELECT 'api_keys.active', id::text FROM api_keys
+    WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
   UNION ALL SELECT 'principals.off', id::text FROM principals WHERE NOT is_operator
   UNION ALL SELECT 'apps.off', id FROM apps WHERE NOT enabled
   UNION ALL SELECT 'resources.off', id FROM resources WHERE NOT enabled
