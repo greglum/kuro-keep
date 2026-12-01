@@ -3,11 +3,12 @@
  * Listing uses the read pool; ingestion and deletion require `writer_database_url` on the resource.
  */
 import { useRef, useState } from 'preact/hooks';
-import { ApiError, idempotencyKey, request, requestAll } from '../lib/api.ts';
+import { ApiError, idempotencyKey, nextCursor, request, requestAll } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { App, Corpus, CorpusDocument, Resource } from '../lib/types.ts';
 import { ActionStatus, Announce, Show, useFieldFeedback } from '../components/State.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
+import { useCursorPager } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
 import {
   ingestSuccessMessage,
@@ -40,13 +41,19 @@ export function CorpusIngest({
   const [showIngest, setShowIngest] = useState(false);
   const [notice, setNotice] = useState('');
 
+  // Documents sort by id, so the pager reads Previous and Next. A new corpus starts on page one.
+  const { cursor, firstPage, pager } = useCursorPager({
+    scope: `${resourceId}/${activeCorpus}`,
+    back: 'Previous',
+    forward: 'Next',
+  });
   const [docs, reloadDocs] = useLoad(
-    `docs-${resourceId}-${activeCorpus}`,
+    `docs-${resourceId}-${activeCorpus}-${cursor ?? ''}`,
     (signal) =>
       activeCorpus
         ? request<{ items: CorpusDocument[]; next_cursor: string | null }>(
             `/admin/resources/${encodeURIComponent(resourceId)}/documents`,
-            { query: { corpus: activeCorpus, limit: 50 }, signal },
+            { query: { corpus: activeCorpus, limit: 50, cursor }, signal },
           )
         : Promise.resolve({ data: { items: [], next_cursor: null }, requestId: '' }),
   );
@@ -79,61 +86,66 @@ export function CorpusIngest({
             </select>
           </label>
           <Show load={docs} label="Loading documents" retry={reloadDocs}>
-            {(page) =>
-              page.items.length === 0 ? (
-                <p class="dim">No documents in {activeCorpus}.</p>
-              ) : (
-                <DataTable
-                  label={`Documents in ${activeCorpus}`}
-                  rows={page.items}
-                  rowKey={(d) => d.id}
-                  columns={[
-                    {
-                      label: 'Document',
-                      head: true,
-                      wrap: true,
-                      cell: (d) => (
-                        <>
-                          {d.title} <code class="dim">{d.id}</code>
-                        </>
-                      ),
-                    },
-                    {
-                      label: 'Source',
-                      wrap: true,
-                      cell: (d) => <code>{d.source_ref}</code>,
-                    },
-                    { label: 'Visibility', cell: (d) => d.visibility },
-                    { label: 'Chunks', cell: (d) => String(d.chunks) },
-                    ...(hasWriter
-                      ? [
-                          {
-                            label: 'Actions',
-                            actions: true,
-                            hiddenLabel: true,
-                            cell: (d: CorpusDocument) => (
-                              <span class="actions">
-                                <InlineConfirm
-                                  label={
-                                    <>
-                                      Delete<span class="visually-hidden"> {d.title}</span>
-                                    </>
-                                  }
-                                  confirm="Delete"
-                                  busy={delState.status === 'pending'}
-                                  onConfirm={() => void runDelete(d)}
-                                >
-                                  Removes chunks and document grants.
-                                </InlineConfirm>
-                              </span>
-                            ),
-                          },
-                        ]
-                      : []),
-                  ]}
-                />
-              )
-            }
+            {(page) => (
+              <>
+                {page.items.length === 0 ? (
+                  <p class="dim">
+                    {firstPage ? `No documents in ${activeCorpus}.` : `No more documents in ${activeCorpus}.`}
+                  </p>
+                ) : (
+                  <DataTable
+                    label={`Documents in ${activeCorpus}`}
+                    rows={page.items}
+                    rowKey={(d) => d.id}
+                    columns={[
+                      {
+                        label: 'Document',
+                        head: true,
+                        wrap: true,
+                        cell: (d) => (
+                          <>
+                            {d.title} <code class="dim">{d.id}</code>
+                          </>
+                        ),
+                      },
+                      {
+                        label: 'Source',
+                        wrap: true,
+                        cell: (d) => <code>{d.source_ref}</code>,
+                      },
+                      { label: 'Visibility', cell: (d) => d.visibility },
+                      { label: 'Chunks', cell: (d) => String(d.chunks) },
+                      ...(hasWriter
+                        ? [
+                            {
+                              label: 'Actions',
+                              actions: true,
+                              hiddenLabel: true,
+                              cell: (d: CorpusDocument) => (
+                                <span class="actions">
+                                  <InlineConfirm
+                                    label={
+                                      <>
+                                        Delete<span class="visually-hidden"> {d.title}</span>
+                                      </>
+                                    }
+                                    confirm="Delete"
+                                    busy={delState.status === 'pending'}
+                                    onConfirm={() => void runDelete(d)}
+                                  >
+                                    Removes chunks and document grants.
+                                  </InlineConfirm>
+                                </span>
+                              ),
+                            },
+                          ]
+                        : []),
+                    ]}
+                  />
+                )}
+                {pager(nextCursor(page))}
+              </>
+            )}
           </Show>
           <ActionStatus state={delState} pending="Deleting" />
         </div>

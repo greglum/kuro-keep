@@ -4,26 +4,42 @@
  */
 import { useState } from 'preact/hooks';
 
-export function useCursorPager() {
-  const [cursors, setCursors] = useState<string[]>([]);
+interface PagerOptions {
+  /** Paging starts over on page one whenever this value changes (for example, the selected corpus). */
+  scope?: string;
+  /** Button labels. Lists sorted newest first keep the defaults. */
+  back?: string;
+  forward?: string;
+}
+
+export function useCursorPager({ scope = '', back = 'Newer', forward = 'Older' }: PagerOptions = {}) {
+  const [stack, setStack] = useState<{ scope: string; cursors: string[] }>({ scope, cursors: [] });
+  const cursors = stack.scope === scope ? stack.cursors : [];
   const cursor = cursors[cursors.length - 1];
-  const resetPaging = () => setCursors([]);
-  const pager = (next: string | null | undefined, onRefresh: () => void) => (
-    <div class="form-actions pager">
-      {cursors.length > 0 && (
-        <button type="button" class="button button-small" onClick={() => setCursors((c) => c.slice(0, -1))}>
-          Newer
-        </button>
-      )}
-      {next && (
-        <button type="button" class="button button-small" onClick={() => setCursors((c) => [...c, next])}>
-          Older
-        </button>
-      )}
-      <button type="button" class="button button-small button-quiet" onClick={onRefresh}>
-        Refresh
-      </button>
-    </div>
-  );
-  return { cursor, resetPaging, pager };
+  const move = (change: (c: string[]) => string[]) =>
+    setStack((s) => ({ scope, cursors: change(s.scope === scope ? s.cursors : []) }));
+  const resetPaging = () => setStack({ scope, cursors: [] });
+  const pager = (next: string | null | undefined, onRefresh?: () => void) => {
+    if (cursors.length === 0 && !next && !onRefresh) return null;
+    return (
+      <div class="form-actions pager">
+        {cursors.length > 0 && (
+          <button type="button" class="button button-small" onClick={() => move((c) => c.slice(0, -1))}>
+            {back}
+          </button>
+        )}
+        {next && (
+          <button type="button" class="button button-small" onClick={() => move((c) => [...c, next])}>
+            {forward}
+          </button>
+        )}
+        {onRefresh && (
+          <button type="button" class="button button-small button-quiet" onClick={onRefresh}>
+            Refresh
+          </button>
+        )}
+      </div>
+    );
+  };
+  return { cursor, firstPage: cursors.length === 0, resetPaging, pager };
 }
