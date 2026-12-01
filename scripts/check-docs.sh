@@ -179,7 +179,9 @@ with open(os.path.join(mw, init_script), "rb") as init, open(os.path.join(mw, ch
 def pin(rel, pattern):
     with open(os.path.join(mw, rel), encoding="utf-8") as fh:
         found = re.findall(pattern, fh.read(), re.M)
-    return found[0] if len(found) == 1 else f"{len(found)} matches"
+    if len(found) != 1:
+        sys.exit(f"check-docs: {rel} has {len(found)} matches for {pattern}, expected 1")
+    return found[0]
 
 # CI reads rust-toolchain.toml and console/.nvmrc, so only the image can drift from them.
 newest = max(n for n in os.listdir(os.path.join(mw, "migrations")) if re.fullmatch(r"2\d{3}_\w+\.sql", n))
