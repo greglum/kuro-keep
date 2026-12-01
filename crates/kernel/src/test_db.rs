@@ -4,8 +4,8 @@
 use sqlx::{Connection, PgConnection};
 
 /// Create the database named by `url` through the server's `postgres` database, dropping it
-/// first when `recreate`. The name must be a plain identifier. Losing a parallel create race is
-/// fine, so a failed `CREATE DATABASE` is ignored; connecting afterwards surfaces real failures.
+/// first when `recreate`. The name must be a plain identifier. A database-name conflict is
+/// accepted in either mode. Other `CREATE DATABASE` errors cause a panic with the original error.
 pub async fn create_database(url: &str, recreate: bool) {
     let parsed = url::Url::parse(url).expect("test database URL");
     let name = parsed.path().trim_start_matches('/');
@@ -26,7 +26,17 @@ pub async fn create_database(url: &str, recreate: bool) {
         .await
         .expect("drop the test database");
     }
-    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+    if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
         .execute(&mut admin)
-        .await;
+        .await
+        && !error
+            .as_database_error()
+            .is_some_and(|db| match db.code().as_deref() {
+                Some("42P04") => true,
+                Some("23505") => db.constraint() == Some("pg_database_datname_index"),
+                _ => false,
+            })
+    {
+        panic!("create test database {name:?}: {error:?}");
+    }
 }
