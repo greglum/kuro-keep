@@ -1,7 +1,8 @@
 /**
- * Pure aggregation helpers for the operator Overview gateway and governance card.
+ * Pure helpers for the operator Overview: the gateway and governance card, and the allowance warning.
  */
-import type { ApiKey, GuardrailLock, GuardrailPolicy, ModelRoute, PromptSummary, UsageBreakdown } from '../lib/types.ts';
+import type { ApiKey, GuardrailLock, GuardrailPolicy, ModelRoute, PromptSummary, UsageBreakdown, UsageRow } from '../lib/types.ts';
+import { exactDollars } from './accountingBody.ts';
 import { apiKeyStatus } from './apiKeyBody.ts';
 
 export interface GatewayOverviewInput {
@@ -60,5 +61,41 @@ export function summarizeGateway(input: GatewayOverviewInput, nowMs: number = Da
     requests30d,
     costMicros30d,
     guardrailEvents30d,
+  };
+}
+
+const NEAR = 0.8;
+
+export const tokensUsed = (r: UsageRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
+
+/** The part of `limit` used. No limit uses none of it, and any use of a zero limit uses all of it. */
+const share = (used: number, limit: number | null) => {
+  if (limit === null) return 0;
+  if (limit === 0) return used > 0 ? 1 : 0;
+  return used / limit;
+};
+
+export interface AllowanceWarning {
+  percent: number;
+  /** The held cost, in words, when it is part of the share shown. Empty otherwise. */
+  held: string;
+}
+
+/**
+ * An app near or past its allowance: the larger of its token and cost shares, or null below the
+ * warning level or with no limit. Admission counts held cost with settled cost, so this does too.
+ * An amount JSON may have rounded still warns, but is not shown as exact.
+ */
+export function allowanceWarning(r: UsageRow): AllowanceWarning | null {
+  const tokens = share(tokensUsed(r), r.token_limit);
+  const cost = share(r.settled_cost_micros + r.held_cost_micros, r.cost_limit_micros);
+  const used = Math.max(tokens, cost);
+  if (used < NEAR) return null;
+  const amount = Number.isSafeInteger(r.held_cost_micros)
+    ? `${exactDollars(r.held_cost_micros)} held for calls with no final charge yet`
+    : 'a held amount that cannot be shown exactly';
+  return {
+    percent: Math.min(999, Math.round(used * 100)),
+    held: r.held_cost_micros > 0 && cost >= tokens ? amount : '',
   };
 }

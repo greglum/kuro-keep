@@ -32,6 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Database recovery now keeps an app's conversation-storage opt-out made after the backup, and an off/on cycle no longer makes older stored responses readable again. See [RECOVERY.md](docs/RECOVERY.md).
 - Database recovery now keeps guardrail locks imposed after the backup, to their original expiry, so a locked caller stays locked. It refuses a backup that cannot hold such a lock. See [RECOVERY.md](docs/RECOVERY.md#guardrail-locks).
 - Enforced a single server per control database and a shared namespace for model routes and resources. Managed search rechecks access before committing a reservation.
+- The usage summary now returns `held_cost_micros`, and the Console allowance warning counts it as admission does. An app whose cost limit is fully held no longer looks unused.
 - `/v1/messages` no longer counts cached input twice: final `input_tokens` is now the uncached part, as in the Anthropic API. Accounting is unchanged.
 - Kept Console focus through pending actions and streaming, associated validation errors with their fields, and isolated fresh browser test runs.
 - A prompt that Gemini blocks for safety or policy now finishes as `content_filter` with its reported usage instead of failing as an upstream error. See [ADAPTERS.md](docs/ADAPTERS.md).

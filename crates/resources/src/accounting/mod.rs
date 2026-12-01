@@ -22,6 +22,22 @@ use crate::config::Pricing;
 const KEY_WINDOW_FIX: &str =
     "The key's time is outside the accepted window; make a new key with the current Unix time.";
 
+/// SQL for the rows that count against an app's allowance until they resolve. Admission and the
+/// usage summary both use it and `held_cost`, so what is reported is what is enforced.
+macro_rules! held_states {
+    () => {
+        "state IN ('reserved', 'dispatched', 'unresolved')"
+    };
+}
+
+/// SQL for the cost those rows hold. A row with no estimate holds none.
+macro_rules! held_cost {
+    () => {
+        "COALESCE(SUM(COALESCE(est_cost_micros, 0)), 0)"
+    };
+}
+pub(crate) use {held_cost, held_states};
+
 pub struct IdemKey {
     pub raw: String,
     pub issued: i64,
@@ -239,17 +255,21 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
     // One statement reads the app's settled total and its holds, so a concurrent settle (which
     // does not take the budget row lock) is seen either as its hold or as its usage, never both
     // or neither. Holds count whatever their period until they are resolved.
-    let (used_tokens, used_cost, open): (i64, i64, i64) = sqlx::query_as(
+    let (used_tokens, used_cost, open): (i64, i64, i64) = sqlx::query_as(concat!(
         "SELECT (COALESCE(t.settled_tokens, 0) + h.tokens)::bigint,
                 (COALESCE(t.settled_cost_micros, 0) + h.cost)::bigint,
                 h.open
            FROM (SELECT COALESCE(SUM(est_tokens), 0) AS tokens,
-                        COALESCE(SUM(COALESCE(est_cost_micros, 0)), 0) AS cost,
+                        ",
+        held_cost!(),
+        " AS cost,
                         COUNT(*) FILTER (WHERE state IN ('reserved', 'dispatched')) AS open
                    FROM paid_operations
-                  WHERE app_id = $2 AND state IN ('reserved', 'dispatched', 'unresolved')) h
+                  WHERE app_id = $2 AND ",
+        held_states!(),
+        ") h
            LEFT JOIN paid_app_period_totals t ON t.app_id = $2 AND t.period = $1",
-    )
+    ))
     .bind(period)
     .bind(r.app)
     .fetch_one(&mut *conn)
