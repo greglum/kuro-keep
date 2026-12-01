@@ -16,6 +16,7 @@ pub struct BreakdownQuery {
 }
 
 /// `GET /api/v1/admin/usage/breakdown`: aggregate usage by model, virtual API key, and guardrail policy.
+/// A `duplicate` row is an idempotent replay answered 200, so `errors` leaves it out.
 #[utoipa::path(get, path = "/api/v1/admin/usage/breakdown", tag = "usage", responses((status = 200, description = "Usage breakdown by model, key, and guardrail policy", body = serde_json::Value), (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody)))]
 pub async fn breakdown(
     AxState(state): AxState<State>,
@@ -37,7 +38,7 @@ pub async fn breakdown(
                 'operation', r.operation,
                 'requests', COUNT(*),
                 'ok_requests', COUNT(*) FILTER (WHERE r.outcome = 'ok'),
-                'errors', COUNT(*) FILTER (WHERE r.outcome NOT IN ('ok', 'started')),
+                'errors', COUNT(*) FILTER (WHERE r.outcome NOT IN ('ok', 'started', 'duplicate')),
                 'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0)), 0)::bigint,
                 'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint,
                 'p50_ms', ROUND(percentile_cont(0.5) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL))::bigint,
@@ -63,7 +64,7 @@ pub async fn breakdown(
                 'key_prefix', k.key_prefix,
                 'app_id', k.app_id,
                 'requests', COUNT(r.id),
-                'errors', COUNT(r.id) FILTER (WHERE r.outcome NOT IN ('ok', 'started')),
+                'errors', COUNT(r.id) FILTER (WHERE r.outcome NOT IN ('ok', 'started', 'duplicate')),
                 'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0)), 0)::bigint,
                 'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint,
                 'p50_ms', ROUND(percentile_cont(0.5) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL))::bigint,
@@ -87,7 +88,7 @@ pub async fn breakdown(
         "SELECT jsonb_build_object(
                 'day', to_char(date_trunc('day', r.started_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD'),
                 'requests', COUNT(*),
-                'errors', COUNT(*) FILTER (WHERE r.outcome NOT IN ('ok', 'started')),
+                'errors', COUNT(*) FILTER (WHERE r.outcome NOT IN ('ok', 'started', 'duplicate')),
                 'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0)), 0)::bigint,
                 'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint
             )
@@ -108,7 +109,7 @@ pub async fn breakdown(
         "SELECT jsonb_build_object(
                 'requests', COUNT(*),
                 'ok_requests', COUNT(*) FILTER (WHERE r.outcome = 'ok'),
-                'errors', COUNT(*) FILTER (WHERE r.outcome NOT IN ('ok', 'started')),
+                'errors', COUNT(*) FILTER (WHERE r.outcome NOT IN ('ok', 'started', 'duplicate')),
                 'settled_tokens', COALESCE(SUM(COALESCE(p.input_tokens, 0) + COALESCE(p.output_tokens, 0)), 0)::bigint,
                 'cost_micros', COALESCE(SUM(p.cost_micros), 0)::bigint,
                 'p50_ms', ROUND(percentile_cont(0.5) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL))::bigint,
