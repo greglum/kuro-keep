@@ -96,11 +96,11 @@ embedding models other than `gemini-embedding-001`.
 
 `model/bedrock.rs` uses the AWS SDK `ConverseStream` for generation and `InvokeModel` (Titan Text
 Embeddings V2) for embeddings, with SDK retries disabled, explicit connect (`min(5s, timeout)`),
-read, and operation attempt timeouts. Credentials come from the AWS default chain: environment
-variables, then the shared profile (which can run a `credential_process` that reads host-vended
-credentials), then the instance role. On the production host the metadata
-guard blocks the instance role, so Bedrock there needs host-vended credentials. Setup and rotation
-steps are in [EGRESS.md](EGRESS.md#host-vended-aws-credentials). Unit tests cover request
+read, and operation attempt timeouts. Credentials come from the AWS SDK's default
+provider chain. Kurokeep documents two sources: the instance role, where the host can reach instance
+metadata, and host-vended credentials that a `credential_process` profile reads from a file. The
+production metadata guard blocks the instance role, so Bedrock there needs host-vended credentials.
+Setup and rotation steps are in [EGRESS.md](EGRESS.md#host-vended-aws-credentials). Unit tests cover request
 construction, stream event handling, embed parsing, and reading a replaced host credential file
 through `credential_process`.
 
