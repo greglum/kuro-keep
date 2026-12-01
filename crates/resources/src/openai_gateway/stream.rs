@@ -237,6 +237,7 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
                         None,
                     ));
                 }
+                GuardedEvent::InvalidSignature(_) => {}
                 GuardedEvent::ToolCallDelta(d) => {
                     push_role(&mut st);
                     st.saw_tool_calls = true;

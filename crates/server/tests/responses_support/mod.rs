@@ -213,7 +213,7 @@ pub fn ev_has(evs: &[(String, Value)], name: &str) -> bool {
     evs.iter().any(|(n, _)| n == name)
 }
 
-pub async fn setup_vllm_so(h: &Harness) -> Arc<Mutex<Vec<Value>>> {
+pub async fn setup_vllm_so(h: &Harness, model: &str) -> Arc<Mutex<Vec<Value>>> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sc = seen.clone();
     let app = Router::new().route(
@@ -234,9 +234,9 @@ pub async fn setup_vllm_so(h: &Harness) -> Arc<Mutex<Vec<Value>>> {
     tokio::spawn(async move {
         let _ = axum::serve(l, app).await;
     });
-    let conn = json!({ "id": "vllm-so", "display_name": "vllm-so", "protocol": "openai_compatible", "preset": "vllm", "base_url": format!("http://{addr}/v1"), "auth": { "kind": "none" }, "allow_private_network": true });
+    let conn = json!({ "id": model, "display_name": model, "protocol": "openai_compatible", "preset": "vllm", "base_url": format!("http://{addr}/v1"), "auth": { "kind": "none" }, "allow_private_network": true });
     ap(h, "/api/v1/admin/connections", conn).await;
-    add_model(h, "so-vllm", json!({ "connection": "vllm-so" })).await;
+    add_model(h, model, json!({ "connection": model })).await;
     seen
 }
 

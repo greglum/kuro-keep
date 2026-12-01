@@ -1,7 +1,11 @@
 //! Streaming SSE builder for `POST /v1/responses`, emitting named OpenAI Responses events
 //! with strictly monotonic `sequence_number` and committing persisted rows before `response.completed`.
 
-use std::{collections::VecDeque, convert::Infallible, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    convert::Infallible,
+    time::Duration,
+};
 
 use axum::{
     http::HeaderValue,
@@ -18,14 +22,17 @@ use uuid::Uuid;
 
 use super::{
     store,
-    wire::{ResponseMeta, build_function_call_item, completion_status, responses_usage_json},
+    wire::{ResponseMeta, completion_status, responses_usage_json},
 };
 use crate::{
     guardrails::{
         engine::PolicySpec,
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
-    model::{ResponseFormat, StreamMsg, TokenBreakdown, tools::MAX_TOOLS},
+    model::{
+        ResponseFormat, StreamMsg, TokenBreakdown,
+        tools::{MAX_TOOLS, generated_id, merge_signature_fragment},
+    },
     openai_gateway::stream::attach_routing_headers,
     process_metrics::ProcessMetrics,
 };
@@ -93,6 +100,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
         active_msg: None,
         completed_msgs: Vec::new(),
         tool_items: Vec::new(),
+        early_invalid_signatures: HashSet::new(),
         input_tokens: 0,
         output_tokens: 0,
         breakdown: TokenBreakdown::default(),
@@ -128,6 +136,13 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                         );
                     }
                 }
+                // Not output: invalidate the call, or remember it until the call opens.
+                GuardedEvent::InvalidSignature(index) => match st.tool_items.get_mut(index) {
+                    Some(Some(slot)) => slot.thought_signature = Some(String::new()),
+                    _ => {
+                        st.early_invalid_signatures.insert(index);
+                    }
+                },
                 GuardedEvent::ToolCallDelta(d) => {
                     if d.index >= MAX_TOOLS {
                         push_failed(&mut st, "upstream_failed", "Tool call index exceeded maximum.");
@@ -140,7 +155,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                     if st.tool_items[d.index].is_none() {
                         let output_index = st.next_output_index;
                         st.next_output_index += 1;
-                        let item_id = format!("fc_{}", Uuid::now_v7().simple());
+                        let item_id = generated_id("fc", Uuid::now_v7());
                         let call_id = d.id.unwrap_or_default();
                         let name = d.name.unwrap_or_default();
                         push_sse(
@@ -158,6 +173,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                             call_id,
                             name,
                             arguments: String::new(),
+                            thought_signature: st.early_invalid_signatures.remove(&d.index).then(String::new),
                         });
                     } else if let Some(slot) = st.tool_items[d.index].as_mut() {
                         if let Some(id) = d.id {
@@ -166,6 +182,11 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                         if let Some(name) = d.name {
                             slot.name.push_str(&name);
                         }
+                    }
+                    if let Some(sig) = d.thought_signature
+                        && let Some(slot) = st.tool_items[d.index].as_mut()
+                    {
+                        merge_signature_fragment(&mut slot.thought_signature, &sig);
                     }
                     if !d.arguments_delta.is_empty()
                         && let Some(slot) = st.tool_items[d.index].as_mut()
@@ -212,7 +233,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                             "response.output_item.done",
                             json!({
                                 "output_index": tc.output_index,
-                                "item": build_function_call_item(&tc.item_id, &tc.call_id, &tc.name, &tc.arguments),
+                                "item": tc.to_item(),
                             }),
                         );
                     }
@@ -336,6 +357,7 @@ mod tests {
             active_msg: None,
             completed_msgs: Vec::new(),
             tool_items: Vec::new(),
+            early_invalid_signatures: HashSet::new(),
             input_tokens: 0,
             output_tokens: 0,
             breakdown: TokenBreakdown::default(),
@@ -355,6 +377,7 @@ mod tests {
             call_id: "call_1".into(),
             name: "fn_1".into(),
             arguments: "{}".into(),
+            thought_signature: None,
         }));
         open_message_item(&mut st);
         if let Some(m) = st.active_msg.as_mut() {

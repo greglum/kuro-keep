@@ -416,6 +416,7 @@ pub(super) fn stream_messages_response(p: StreamParams) -> Response {
             match ev {
                 GuardedEvent::Start(_) => {}
                 GuardedEvent::Delta(text) => st.push_text_delta(text),
+                GuardedEvent::InvalidSignature(_) => {}
                 GuardedEvent::ToolCallDelta(d) => st.push_tool_delta(d),
                 GuardedEvent::Usage {
                     input_tokens,

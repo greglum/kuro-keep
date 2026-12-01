@@ -180,13 +180,17 @@ async fn try_target(
     // post-ticket no-charge retry onto a fallback target does not record them twice.
     *pending_hits = None;
     let req_id = ticket.request_id;
+    let mut messages = input.messages.clone();
+    if let Some(guard) = &input.chain_guard {
+        guard.strip_foreign_signatures(target_model, &mut messages);
+    }
     let (_, mut rx) = generate::spawn_guarded_model_stream(
         state,
         ticket,
         &admitted.config,
         target_model,
         input.system.clone(),
-        input.messages.clone(),
+        messages,
         input.max_tokens,
         input.provider_options.clone(),
         crate::model::tools::ToolParams {
@@ -205,6 +209,13 @@ async fn try_target(
         match &msg {
             StreamMsg::Start(_) => {}
             StreamMsg::Usage { .. } => pending.push_back(msg),
+            // One per tool index says it all, so repeats never grow the queue.
+            StreamMsg::InvalidSignature(i) => {
+                let held = |m: &StreamMsg| matches!(m, StreamMsg::InvalidSignature(j) if j == i);
+                if !pending.iter().any(held) {
+                    pending.push_back(msg);
+                }
+            }
             StreamMsg::Delta(_) | StreamMsg::ToolCallDelta(_) | StreamMsg::Done { .. } => {
                 pending.push_back(msg);
                 return TargetAttempt::Ready { rx, pending, req_id };

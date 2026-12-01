@@ -149,6 +149,7 @@ pub async fn create(
         principal_id: key.principal.id,
         expected_generation: storage.threads_generation,
         ancestor_ids: storage.ancestor_ids.clone(),
+        signature_origins: assembled.signature_origins,
     });
     let mut dispatch = GatewayDispatchInput {
         model: assembled.model,

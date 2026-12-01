@@ -114,10 +114,15 @@ impl Dialect for OpenAiDialect {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                let thought_signature = tc["extra_content"]["google"]["thought_signature"]
-                    .as_str()
-                    .filter(|s| super::tools::is_valid_thought_signature(s))
-                    .map(str::to_owned);
+                let thought_signature = match &tc["extra_content"]["google"]["thought_signature"] {
+                    Value::Null => None,
+                    Value::String(s) if s.is_empty() => None,
+                    Value::String(s) if super::tools::is_valid_thought_signature(s) => Some(s.clone()),
+                    _ => {
+                        out.push(Ok(ProviderEvent::InvalidSignature(index)));
+                        None
+                    }
+                };
                 if id.is_some()
                     || name.is_some()
                     || !arguments_delta.is_empty()
@@ -208,6 +213,7 @@ pub fn events_with(resp: reqwest::Response, cap: usize, dialect: impl Dialect) -
                     item,
                     Ok(ProviderEvent::Delta(_)
                         | ProviderEvent::ToolCallDelta(_)
+                        | ProviderEvent::InvalidSignature(_)
                         | ProviderEvent::Usage { .. }
                         | ProviderEvent::Native(_))
                 );

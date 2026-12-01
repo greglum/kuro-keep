@@ -349,7 +349,7 @@ async fn drive(state: &State, t: &Ticket, req: GenerateRequest) -> Driven {
                         t
                     });
             }
-            Some(Ok(ProviderEvent::ToolCallDelta(_))) => {}
+            Some(Ok(ProviderEvent::ToolCallDelta(_) | ProviderEvent::InvalidSignature(_))) => {}
             Some(Ok(ProviderEvent::Usage { input, output })) => usage = Some((input, output)),
             Some(Ok(ProviderEvent::Native(n))) => native.merge(n),
             Some(Ok(ProviderEvent::Done)) => return (usage, End::Done, text, native),

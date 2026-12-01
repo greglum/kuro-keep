@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, pin::Pin};
+use std::{
+    collections::{HashSet, VecDeque},
+    pin::Pin,
+};
 
 use axum::response::sse::Event;
 use futures::Stream;
@@ -7,7 +10,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::super::wire::{ResponseMeta, build_function_call_item, build_message_item};
-use crate::{guardrails::output::GuardedEvent, model::TokenBreakdown};
+use crate::{
+    guardrails::output::GuardedEvent,
+    model::{TokenBreakdown, tools::generated_id},
+};
 
 pub(super) struct StreamToolItem {
     pub(super) output_index: usize,
@@ -15,6 +21,19 @@ pub(super) struct StreamToolItem {
     pub(super) call_id: String,
     pub(super) name: String,
     pub(super) arguments: String,
+    pub(super) thought_signature: Option<String>,
+}
+
+impl StreamToolItem {
+    pub(super) fn to_item(&self) -> Value {
+        build_function_call_item(
+            &self.item_id,
+            &self.call_id,
+            &self.name,
+            &self.arguments,
+            self.thought_signature.as_deref(),
+        )
+    }
 }
 
 pub(super) struct MessageItem {
@@ -34,6 +53,7 @@ pub(super) struct StreamFold {
     pub(super) active_msg: Option<MessageItem>,
     pub(super) completed_msgs: Vec<MessageItem>,
     pub(super) tool_items: Vec<Option<StreamToolItem>>,
+    pub(super) early_invalid_signatures: HashSet<usize>,
     pub(super) input_tokens: i64,
     pub(super) output_tokens: i64,
     pub(super) breakdown: TokenBreakdown,
@@ -65,7 +85,7 @@ pub(super) fn open_message_item(st: &mut StreamFold) {
     }
     let output_index = st.next_output_index;
     st.next_output_index += 1;
-    let item_id = format!("msg_{}", Uuid::now_v7().simple());
+    let item_id = generated_id("msg", Uuid::now_v7());
     push_sse(
         &mut st.queue,
         &mut st.next_seq,
@@ -132,10 +152,7 @@ pub(super) fn collect_ordered_outputs(st: &StreamFold) -> Vec<Value> {
         indexed.push((msg.output_index, build_message_item(&msg.item_id, &msg.text)));
     }
     for tc in st.tool_items.iter().flatten() {
-        indexed.push((
-            tc.output_index,
-            build_function_call_item(&tc.item_id, &tc.call_id, &tc.name, &tc.arguments),
-        ));
+        indexed.push((tc.output_index, tc.to_item()));
     }
     indexed.sort_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, v)| v).collect()

@@ -34,6 +34,9 @@ use crate::{connection::Auth, egress};
 pub enum ProviderEvent {
     Delta(String),
     ToolCallDelta(ToolCallDelta),
+    /// A tool call index whose thought signature had an invalid fragment. Not public output: it
+    /// only drops that call's whole signature.
+    InvalidSignature(usize),
     Usage {
         input: i64,
         output: i64,
@@ -77,6 +80,7 @@ pub(crate) enum StreamMsg {
     Start(Value),
     Delta(String),
     ToolCallDelta(ToolCallDelta),
+    InvalidSignature(usize),
     Usage {
         usage_json: Value,
         input_tokens: Option<i64>,

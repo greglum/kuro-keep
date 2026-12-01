@@ -5,7 +5,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::parse::format_response_id;
-use crate::model::{ResponseFormat, TokenBreakdown, ToolCall, ToolChoice, ToolDefinition};
+use crate::{
+    model::{
+        ResponseFormat, TokenBreakdown, ToolCall, ToolChoice, ToolDefinition,
+        tools::{generated_id, is_valid_thought_signature},
+    },
+    openai_gateway::tools::attach_thought_signature,
+};
 
 #[derive(Clone)]
 pub(super) struct ResponseMeta {
@@ -106,31 +112,42 @@ pub(super) fn build_message_item(id: &str, text: &str) -> Value {
     })
 }
 
-pub(super) fn build_function_call_item(id: &str, call_id: &str, name: &str, arguments: &str) -> Value {
-    json!({
+/// A signature invalidated while streaming is dropped, so every stored item can be parsed again on
+/// continuation.
+pub(super) fn build_function_call_item(
+    id: &str,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    thought_signature: Option<&str>,
+) -> Value {
+    let mut item = json!({
         "id": id,
         "type": "function_call",
         "status": "completed",
         "call_id": call_id,
         "name": name,
         "arguments": arguments,
-    })
+    });
+    attach_thought_signature(
+        &mut item,
+        thought_signature.filter(|s| is_valid_thought_signature(s)),
+    );
+    item
 }
 
 pub(super) fn build_output_items(text: &str, tool_calls: &[ToolCall]) -> Value {
     let mut items = Vec::with_capacity(tool_calls.len() + 1);
     if !text.is_empty() || tool_calls.is_empty() {
-        items.push(build_message_item(
-            &format!("msg_{}", Uuid::now_v7().simple()),
-            text,
-        ));
+        items.push(build_message_item(&generated_id("msg", Uuid::now_v7()), text));
     }
     for tc in tool_calls {
         items.push(build_function_call_item(
-            &format!("fc_{}", Uuid::now_v7().simple()),
+            &generated_id("fc", Uuid::now_v7()),
             &tc.id,
             &tc.name,
             &tc.arguments,
+            tc.thought_signature.as_deref(),
         ));
     }
     Value::Array(items)

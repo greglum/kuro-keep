@@ -2,6 +2,10 @@
 
 mod gp_support;
 mod responses_support;
+#[path = "openai_responses/signature_boundaries.rs"]
+mod signature_boundaries;
+#[path = "openai_responses/thought_signature.rs"]
+mod thought_signature;
 
 use axum::http::{Method, StatusCode};
 use gp_support::{json_of, setup};
@@ -62,7 +66,7 @@ async fn openai_responses_stateless_streaming_tools_and_opt_in_persistence() {
     .await;
     assert_eq!(fv["error"]["code"], "unsupported_capability");
 
-    let seen = setup_vllm_so(&h).await;
+    let seen = setup_vllm_so(&h, "so-vllm").await;
     let jv = ok(
         &h,
         json!({ "model": "so-vllm", "input": "Return JSON", "text": fmt_obj, "max_output_tokens": 32 }),

@@ -17,7 +17,7 @@ use super::{
 use crate::{
     model::{
         ResponseFormat, StreamMsg, TokenBreakdown, ToolCall, ToolCallDelta,
-        tools::{MAX_TOOLS, merge_tool_delta},
+        tools::{MAX_TOOLS, invalidate_signature, merge_tool_delta},
     },
     process_metrics::ProcessMetrics,
 };
@@ -51,6 +51,7 @@ pub(crate) enum GuardedEvent {
     Start(Value),
     Delta(String),
     ToolCallDelta(ToolCallDelta),
+    InvalidSignature(usize),
     Usage {
         usage_json: Value,
         input_tokens: Option<i64>,
@@ -101,6 +102,10 @@ async fn evaluate_text_and_tools(
         .iter()
         .filter(|tc| !tc.id.is_empty() || !tc.name.is_empty() || !tc.arguments.is_empty())
         .cloned()
+        .map(|mut tc| {
+            tc.thought_signature = tc.thought_signature.filter(|s| !s.is_empty());
+            tc
+        })
         .collect();
     evaluate_output_parts_with_policies(
         guard.db,
@@ -190,6 +195,13 @@ pub(crate) fn guard_stream(
                         } else {
                             st.buffered_bytes = st.buffered_bytes.saturating_add(bytes);
                         }
+                    }
+                }
+                StreamMsg::InvalidSignature(index) => {
+                    if st.ctx.policies.is_empty() {
+                        st.queue.push_back(GuardedEvent::InvalidSignature(index));
+                    } else {
+                        invalidate_signature(&mut st.accumulated_tools, index);
                     }
                 }
                 StreamMsg::Usage {
@@ -321,6 +333,7 @@ pub(crate) async fn collect_guarded_stream(
                 }
                 buffered_bytes = buffered_bytes.saturating_add(bytes);
             }
+            StreamMsg::InvalidSignature(index) => invalidate_signature(&mut tool_calls, index),
             StreamMsg::Usage {
                 input_tokens: i,
                 output_tokens: o,
