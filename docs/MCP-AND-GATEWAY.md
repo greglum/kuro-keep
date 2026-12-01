@@ -113,7 +113,7 @@ Tools, prompts, and resources are filtered by **both** the key's scopes and the 
 
 - `sql.query` exposes `sql__<resource>__<operation>` tools typed from declared parameters (`text`, `int`, `bool`, `date`). Statements execute through the read-only database role and never expose SQL definitions.
 - `search.query` or `vector.search` exposes `search__<resource>` tools with corpus and document visibility filtering enforced before ranking.
-- `model.generate` exposes `model__<resource>` tools with input/output guardrails and microdollar billing enabled.
+- `model.generate` exposes `model__<resource>` tools with input/output guardrails and microdollar billing enabled. `structuredContent` is `{request_id, model, content, finish_reason?, usage}`. `finish_reason` is [normalized](CAPABILITIES.md#native-values): `length` or a provider `content_filter` can come with partial text and `isError: false`. It is absent when the provider reports none. A guardrail block is an `isError` result without it.
 
 Quick handshake and tool discovery:
 
