@@ -215,8 +215,10 @@ release; do not copy the set off by hand as root.
   set, by `limits.model_monthly_cost_micros`, a monthly ceiling across every app checked at
   reservation (`429 allowance_exhausted`). It is off by default; set it on any deployment with priced models.
 - No container can reach the instance metadata service: the host drops forwarded traffic to it
-  (`metadata_guard`) and the hop limit is 1. Host scripts use the instance role; a model resource
-  that calls Bedrock needs a deliberate host-side credential path first.
+  (`metadata_guard`) and the hop limit is 1. Host scripts use the instance role. Bedrock models and
+  Knowledge Bases need host-vended, Bedrock-only credentials: set `AWS_CREDENTIALS_DIR` and
+  `AWS_EC2_METADATA_DISABLED=true` in `site.env` and follow
+  [EGRESS.md](EGRESS.md#host-vended-aws-credentials). Write the config file before the stack starts.
 
 ## OpenTelemetry GenAI export
 

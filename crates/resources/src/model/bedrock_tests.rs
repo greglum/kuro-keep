@@ -9,6 +9,49 @@ use aws_sdk_bedrockruntime::{
 use super::*;
 use crate::model::Message;
 
+/// Host-vended credentials (docs/EGRESS.md) need aws-config's `credentials-process` feature,
+/// which only fails at run time when missing. The same provider must also see a replaced file.
+#[cfg(unix)]
+// `ProfileFiles` is a deprecated alias; its replacement is in `aws-runtime`, not a direct dependency.
+#[allow(deprecated)]
+#[tokio::test]
+async fn credential_process_reads_a_replaced_host_file() {
+    use aws_config::profile::{
+        ProfileFileCredentialsProvider,
+        profile_file::{ProfileFileKind, ProfileFiles},
+    };
+    use aws_credential_types::provider::ProvideCredentials as _;
+
+    let path = std::env::temp_dir().join(format!("mw-credential-process-{}", uuid::Uuid::new_v4()));
+    let vend = |key: &str| {
+        let body = format!(
+            r#"{{"Version":1,"AccessKeyId":"{key}","SecretAccessKey":"s","SessionToken":"t","Expiration":"2099-01-01T00:00:00Z"}}"#
+        );
+        std::fs::write(&path, body).expect("write credentials");
+    };
+    let config = format!("[default]\ncredential_process = /bin/cat '{}'\n", path.display());
+    let provider = ProfileFileCredentialsProvider::builder()
+        .profile_name("default")
+        .profile_files(
+            ProfileFiles::builder()
+                .with_contents(ProfileFileKind::Config, config)
+                .build(),
+        )
+        .build();
+
+    for key in ["AKIDFIRST", "AKIDSECOND"] {
+        vend(key);
+        let creds = provider.provide_credentials().await.expect("vended credentials");
+        assert_eq!(creds.access_key_id(), key);
+        assert!(creds.expiry().is_some());
+    }
+    std::fs::remove_file(&path).expect("remove credentials");
+    assert!(
+        provider.provide_credentials().await.is_err(),
+        "a missing file fails closed"
+    );
+}
+
 /// Builds the client and a ConverseStream request without sending anything, and verifies
 /// unrepresentable numeric schema constraints fail closed as `not_sent` instead of becoming 0.0.
 #[test]
