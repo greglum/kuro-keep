@@ -99,8 +99,8 @@ failure removes the copy; `drill` removes it after the checks pass too.
 3. Carry revocations over from the live database (next section): remove each grant it no longer
    has (user-app, group-app, app-resource, user-resource, group-resource, corpus grants, group
    memberships, and removed groups), turn off each operator flag, app, resource and connection it
-   has off, make protected each app it protects, and deny private networks to each connection it
-   denies them.
+   has off, make protected each app it protects, deny private networks to each connection it
+   denies them, and revoke each API key that is revoked or missing there.
 4. Remove every session and preview, and hold every resource that does paid work: model resources,
    and vector resources on a managed search connection (Azure AI Search, Bedrock Knowledge Bases,
    Vertex AI Search), whose queries are priced and reserved on the vector resource itself. Only
@@ -153,7 +153,7 @@ The comparison needs the live database. When it is lost or cannot be read, `dril
 `promote` and `recover` refuse; rerun them with `--grants-as-of-snapshot` to keep the backup's grants unchanged, then
 re-apply each revocation made at or after `snapshot_at` by hand from exported audit logs: removed
 user-app access, group-app access, app-resource, user-resource, group-resource, corpus and document grants,
-group memberships, publisher grants, operator demotions, disabled apps, resources or connections, apps made protected and connections
+group memberships, publisher grants, revoked API keys, operator demotions, disabled apps, resources or connections, apps made protected and connections
 denied private networks. A demoted operator who is still
 listed in the config's `bootstrap_operators` is made an operator again at the next start, so remove
 them from that list first.

@@ -1,6 +1,8 @@
 -- Run on the live control database as mw_control by recovery.sh. Prints one INSERT per grant that
--- still exists and per principal, app, resource or connection that is now off or tightened, for
--- revocations-apply.sql to compare a restored copy against. Read only.
+-- still exists, per API key still unrevoked, and per principal, app, resource or connection that is
+-- now off or tightened, for revocations-apply.sql to compare a restored copy against. Keys are
+-- listed by what is still active, not by what was revoked, so a key revoked, deleted or missing on
+-- live is revoked in the copy. Read only.
 SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   SELECT 'user_app_access' AS t, jsonb_build_object('p', principal_id, 'a', app_id)::text AS k
     FROM user_app_access
@@ -30,6 +32,7 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   UNION ALL SELECT 'group_corpus_grants',
          jsonb_build_object('g', group_id, 'r', resource_id, 'c', corpus)::text
     FROM group_corpus_grants
+  UNION ALL SELECT 'api_keys.active', id::text FROM api_keys WHERE revoked_at IS NULL
   UNION ALL SELECT 'principals.off', id::text FROM principals WHERE NOT is_operator
   UNION ALL SELECT 'apps.off', id FROM apps WHERE NOT enabled
   UNION ALL SELECT 'resources.off', id FROM resources WHERE NOT enabled
