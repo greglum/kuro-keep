@@ -71,11 +71,27 @@ by polling, so operators should wait for shutdown before starting a replacement.
 
 ## Authorization
 
-`kernel::authz::authorize(tx, principal, app, resource, operation)` checks, in one read:
-current user-app access, app-resource-operation grant, user-resource-operation grant, resource
-enabled, app enabled. It returns a `GrantSnapshot` (ids and current config revision) recorded on
-the request. Declared dependencies grant nothing. Revocation deletes the grant row; the next call
-fails. Rollback of a release never touches grants.
+`kernel::authz::authorize(tx, principal, app, resource, operation)` decides in one read with no
+cache (a refusal reads again for its reason): the app and the resource are enabled, the resource kind matches the operation, the app has
+an app-resource grant for the operation, and the principal has app access and an operation grant
+on the resource. Each principal check passes through a direct row or a group row:
+
+- App access: a `user_app_access` row, or a `group_app_access` row for a group the principal
+  belongs to.
+- Operation grant: a `user_resource_grants` row, or a `group_resource_grants` row for a group the
+  principal belongs to.
+
+Deleting a direct row or a group grant removes only that path. Access ends on the next call only
+when no other path still grants it. Removing a member from a group through the groups admin route
+ends the access that group gave, on the next call, under the same rule.
+
+OIDC group sync runs at sign-in, and only when a groups claim is configured. It adds memberships
+only in groups that already exist here. It removes only `source = 'oidc'` memberships, and removes
+all of those when the claim is absent or not a list. An IdP group change therefore reaches these
+memberships at the user's next sign-in. Sync never removes manual memberships.
+
+It returns a `GrantSnapshot` (ids and current config revision) recorded on the request. Declared
+dependencies grant nothing. Rollback of a release never touches grants.
 
 Operations: `sql.query`, `search.query`, `vector.search`, `model.generate`, `model.embed`, `model.decide`
 (a typed decision on a model resource's generation endpoint; [DECISIONS.md](DECISIONS.md)).
