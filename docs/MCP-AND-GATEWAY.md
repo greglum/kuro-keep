@@ -126,6 +126,22 @@ curl https://app.example.test/mcp \
 
 Prompt templates are exposed via `prompts/list` and `prompts/get` (readable by any valid app-bound API key for enabled global or app-scoped prompts), and sanitized resource metadata (`kurokeep://<kind>/<id>` and `kurokeep://corpus/<resource>/<corpus>`, with legacy `kurogate://` reads accepted) via `resources/list` and `resources/read`.
 
+### Upstream MCP registrations (inert)
+
+Operators can register external Streamable HTTP MCP servers on the management origin. Registrations are inert: Kurokeep makes no DNS lookup and no outbound connection for them, and `POST /mcp` exposes no upstream tools. Tool discovery, grants, and proxied execution are not implemented yet.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/admin/mcp-upstreams` | List by `id` (`limit`, `cursor`) answering `{items, next_cursor}` |
+| `POST /api/v1/admin/mcp-upstreams` | Register (`201`): `id`, `display_name`, `endpoint_url`, `auth` (default `none`), `allow_private_network` (default false), `enabled` (false only) |
+| `PATCH /api/v1/admin/mcp-upstreams/{id}` | Change any field except `id`. An empty patch is `422` |
+| `DELETE /api/v1/admin/mcp-upstreams/{id}` | Remove: `200 {"deleted": true, "id": "..."}` |
+
+- **Fail closed**: `enabled: true` is refused with `422 validation_failed` at `/enabled` on `POST` and `PATCH`, and a database check keeps every row disabled.
+- **Auth**: `{kind: none}` or `{kind: bearer, secret}`. Other kinds and any `header` are refused. `secret` is a reference under the connection scope (`env:KUROKEEP_CONN_*` or a file inside `connection_secrets_dir`, see [CONNECTIONS.md](CONNECTIONS.md)) and reads back only as `{ref, set}`.
+- **Endpoint**: follows the model connection rules in [EGRESS.md](EGRESS.md), with at most 2048 bytes and no whitespace or control characters. A change to `endpoint_url`, `auth`, or `allow_private_network` checks all three together.
+- **Audit**: `mcp_upstream.create`, `mcp_upstream.update`, and `mcp_upstream.delete`, including refused attempts. The detail never carries the auth block.
+
 ---
 
 ## 4. Guardrails and Lockouts
