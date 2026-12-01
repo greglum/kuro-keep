@@ -161,8 +161,8 @@ fn job_response(j: &JobRow, duplicate: bool, resumed: bool) -> Response {
     Json(body).into_response()
 }
 
-fn recorded_failure(j: &JobRow) -> ApiError {
-    let code = match j.error_code.as_deref() {
+fn recorded_failure(error_code: Option<&str>, error_message: Option<String>) -> ApiError {
+    let code = match error_code {
         Some("conflict") => Code::Conflict,
         Some("validation_failed") => Code::ValidationFailed,
         Some("unsupported_capability") => Code::UnsupportedCapability,
@@ -172,30 +172,40 @@ fn recorded_failure(j: &JobRow) -> ApiError {
     };
     ApiError::with_message(
         code,
-        j.error_message
-            .clone()
-            .unwrap_or_else(|| "Document ingestion failed before vector commit.".to_owned()),
+        error_message.unwrap_or_else(|| "Document ingestion failed before vector commit.".to_owned()),
     )
 }
 
+/// Fail an unfinished job. A job that already failed (retention expired it) keeps its first
+/// recorded error, which is returned so a late owner answers with it.
 pub(super) async fn mark_job_failed(
     tx: &mut PgConnection,
     request_id: Uuid,
     code: &str,
     msg: &str,
-) -> ApiResult<()> {
-    sqlx::query(
+) -> ApiResult<Option<ApiError>> {
+    let updated = sqlx::query(
         "UPDATE corpus_ingest_jobs
             SET state = 'failed', pending_chunks = NULL, pending_vectors = NULL,
                 error_code = $2, error_message = $3, updated_at = now()
-          WHERE request_id = $1",
+          WHERE request_id = $1 AND state IN ('pending', 'embedded')",
     )
     .bind(request_id)
     .bind(code)
     .bind(msg)
-    .execute(tx)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated == 1 {
+        return Ok(None);
+    }
+    let recorded: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT error_code, error_message FROM corpus_ingest_jobs WHERE request_id = $1 AND state = 'failed'",
+    )
+    .bind(request_id)
+    .fetch_optional(tx)
     .await?;
-    Ok(())
+    Ok(recorded.map(|(code, message)| recorded_failure(code.as_deref(), message)))
 }
 
 /// Commit (or resume) a persisted `corpus_ingest_jobs` row while holding `resources FOR SHARE`.
@@ -232,7 +242,7 @@ pub async fn commit_job(
     }
     if job.state == "failed" {
         tx.commit().await?;
-        return Err(recorded_failure(&job));
+        return Err(recorded_failure(job.error_code.as_deref(), job.error_message));
     }
     if job.state == "pending" {
         return Err(ApiError::with_message(

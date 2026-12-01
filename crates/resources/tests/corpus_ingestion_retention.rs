@@ -41,18 +41,21 @@ async fn retention_clears_expired_pending_text_and_late_work_fails_safely() {
     .unwrap();
 
     let path = format!("/api/v1/admin/resources/{vec_res}/documents");
-    let idem = key();
-    let headers = [("idempotency-key", idem.as_str())];
-    let call = e.call(
-        "POST",
-        &path,
-        &headers,
+    // Two uploads the provider holds: once released, it answers the first and fails the second.
+    let (idem_ok, idem_fail) = (key(), key());
+    let (head_ok, head_fail) = (
+        [("idempotency-key", idem_ok.as_str())],
+        [("idempotency-key", idem_fail.as_str())],
+    );
+    let body = |document: &str, content: &str| {
         json!({
             "app_id": e.app, "corpus": corpus, "corpus_title": "Late", "embedding_resource": model,
-            "document_id": "late", "title": "Late", "source_ref": "late.md", "visibility": "corpus",
-            "content": "Held by the provider [[hang]]"
-        }),
-    );
+            "document_id": document, "title": "Late", "source_ref": "late.md", "visibility": "corpus",
+            "content": content
+        })
+    };
+    let answered = e.call("POST", &path, &head_ok, body("late", "[[hang]]"));
+    let failed = e.call("POST", &path, &head_fail, body("late-fail", "[[hang]] [[fail]]"));
     let before = e.rec.total();
     let job = async |id: Uuid| -> (String, bool, String, String) {
         sqlx::query_as(
@@ -74,10 +77,22 @@ async fn retention_clears_expired_pending_text_and_late_work_fails_safely() {
         )
     };
     let sweeps = async {
-        while e.rec.total() == before {
+        let mut tries = 0;
+        while e.rec.total() < before + 2 {
+            tries += 1;
+            assert!(tries <= 500, "both uploads must reach the provider");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let live = e.only_op(&model).await;
+        let held: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT request_id FROM corpus_ingest_jobs WHERE resource_id = $1 ORDER BY document_id",
+        )
+        .bind(&vec_res)
+        .fetch_all(e.db())
+        .await
+        .unwrap();
+        let [live, live_fail] = held[..] else {
+            panic!("two held jobs: {held:?}")
+        };
         // Billing state, job age, whether the key record remains, and whether the text is cleared.
         // 30 s either side of the window, so a slow run cannot move a row across it.
         let (old, young) = (window + 30.0, window - 30.0);
@@ -119,15 +134,19 @@ async fn retention_clears_expired_pending_text_and_late_work_fails_safely() {
             }
             jobs.push((id, billing, clears));
         }
-        // The dispatched job with a running owner is past every wait too: only its billing keeps it.
+        // The dispatched jobs with running owners are past every wait too: only billing keeps them.
         for sql in [
             "DELETE FROM idempotency_keys WHERE request_id = $1",
             "UPDATE corpus_ingest_jobs SET updated_at = now() - interval '1 day' WHERE request_id = $1",
         ] {
-            sqlx::query(sql).bind(live).execute(e.db()).await.unwrap();
+            for id in [live, live_fail] {
+                sqlx::query(sql).bind(id).execute(e.db()).await.unwrap();
+            }
         }
         resources::prune(&e.kernel).await;
-        assert_eq!(job(live).await, kept("dispatched"));
+        for id in [live, live_fail] {
+            assert_eq!(job(id).await, kept("dispatched"));
+        }
         for (id, billing, clears) in &jobs {
             let want = if *clears { cleared(billing) } else { kept(billing) };
             assert_eq!(job(*id).await, want, "{billing}");
@@ -141,36 +160,51 @@ async fn retention_clears_expired_pending_text_and_late_work_fails_safely() {
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(job(expired).await, cleared("released_no_charge"));
 
-        // The live job's billing closes under its owner and its text goes. The provider then answers.
+        // The live jobs' billing closes under their owners and their text goes. The provider then
+        // answers.
         sqlx::query(
-            "UPDATE paid_operations SET state = 'unresolved', finished_at = now() WHERE request_id = $1",
+            "UPDATE paid_operations SET state = 'unresolved', finished_at = now() WHERE request_id IN ($1, $2)",
         )
         .bind(live)
+        .bind(live_fail)
         .execute(e.db())
         .await
         .unwrap();
         resources::prune(&e.kernel).await;
-        assert_eq!(job(live).await, cleared("unresolved"));
+        for id in [live, live_fail] {
+            assert_eq!(job(id).await, cleared("unresolved"));
+        }
         e.rec.release_hung();
-        live
+        (live, live_fail)
     };
-    let ((s, v), live) = tokio::join!(call, sweeps);
-    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
-    let message = v["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("expired before embedding finished"), "{v}");
-    assert_eq!(
-        job(live).await,
-        cleared("settled"),
-        "reported usage still settles"
-    );
-    assert_eq!(e.rec.total(), before + 1, "nothing is sent again");
+    let (answered, failed, (live, live_fail)) = tokio::join!(answered, failed, sweeps);
+    assert_eq!(job(live).await, cleared("settled"), "reported usage settles");
+    for (label, (s, v)) in [("answered", answered), ("failed", failed)] {
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{label}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("expired before embedding finished"),
+            "{label}: {v}"
+        );
+    }
+    assert_eq!(job(live_fail).await, cleared("unresolved"));
+    let outcomes: Vec<String> =
+        sqlx::query_scalar("SELECT outcome FROM resource_requests WHERE id IN ($1, $2)")
+            .bind(live)
+            .bind(live_fail)
+            .fetch_all(e.db())
+            .await
+            .unwrap();
+    assert_eq!(outcomes, ["unavailable"; 2]);
+    assert_eq!(e.rec.total(), before + 2, "nothing is sent again");
     let stored: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM vec.documents WHERE corpus_id = $1)
-              + (SELECT count(*) FROM vec.ingest_receipts WHERE request_id = $2)
-              + (SELECT count(*) FROM corpus_ingest_jobs WHERE request_id = $2 AND pending_vectors IS NOT NULL)",
+              + (SELECT count(*) FROM vec.ingest_receipts WHERE request_id IN ($2, $3))
+              + (SELECT count(*) FROM corpus_ingest_jobs WHERE request_id IN ($2, $3) AND pending_vectors IS NOT NULL)",
     )
     .bind(&corpus)
     .bind(live)
+    .bind(live_fail)
     .fetch_one(e.db())
     .await
     .unwrap();

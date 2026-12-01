@@ -68,10 +68,12 @@ pub async fn prune(kernel: &Kernel) {
                  LIMIT (SELECT batch FROM p)))",
         ),
         // A `pending` job whose billing is closed (a restart left it `unresolved`, its hold was
-        // released, or an operator reconciled it) never resumes. `reserved` and `dispatched` work
-        // may still be running, whatever its age. The row lock re-reads the job, so a settlement
-        // that just stored its vectors is not undone; one still to come finds the job `failed`,
-        // settles its billing and stores nothing (`ingest::settle`).
+        // released, or an operator reconciled it) never resumes. `dispatched` work may still be
+        // running, whatever its age, and so may `reserved` work until the release above. A hold
+        // that release closed can be cleared in this same sweep: it can no longer dispatch, so
+        // its owner never needs the text. The row lock re-reads the job, so a settlement that just
+        // stored its vectors is not undone; one still to come finds the job `failed`, stores
+        // nothing and answers with the recorded error (`ingest::settle`).
         (
             "corpus_ingest_jobs_interrupted",
             "UPDATE corpus_ingest_jobs
