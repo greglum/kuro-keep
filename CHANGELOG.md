@@ -36,6 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Kubernetes and Helm app pods no longer mount `sql_reader_url`; only the PostgreSQL init script reads it.
 - Opening a subpath-mounted Console without its trailing slash, such as `/platform`, now redirects to `/platform/` and keeps the query string. It previously loaded the page but not its assets.
 - `recovery.sh drill` and `restore` now fail when the backup manifest lists an invalid release. Before, only the releases listed ahead of it were checked and the copy could still be marked ready to promote.
+- MCP `model__*` results now carry the normalized `finish_reason` in `structuredContent`, so a caller can tell an answer cut off by `max_tokens` (`length`) from a complete one (`stop`).
 
 ## [0.4.0] - 2026-11-28
 
