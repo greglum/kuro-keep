@@ -106,8 +106,9 @@ failure removes the copy; `drill` removes it after the checks pass too.
    denies them, and revoke each API key that is revoked or missing there. An app stores
    conversations after the restore only if both the backup and the live database have storage on,
    and it keeps the greater conversation generation of the two, so responses stored before an
-   opt-out stay fenced. A restore with `--grants-as-of-snapshot`, or from a backup older than
-   migration 2020_threads, does not carry the generation: after one, a later restore of a set taken
+   opt-out stay fenced. A restore with `--grants-as-of-snapshot`, from a backup older than
+   migration 2020_threads, or from a backup older than the app does not carry the generation (the
+   last matters when the app ID is created again): after one, a later restore of a set taken
    before it can make responses from before an opt-out readable while storage is on. Native threads have no generation: as on a live server, they are readable
    whenever storage is on.
 4. Remove every session and preview, and hold every resource that does paid work: model resources,
@@ -168,7 +169,8 @@ user-app access, group-app access, app-resource, user-resource, group-resource, 
 group memberships, publisher grants, revoked API keys, operator demotions, disabled apps, resources or connections, apps made protected, connections
 denied private networks, and conversation storage turned off. For an app whose storage the
 backup has on and that was turned off afterwards, turn it off even if it was later turned back on:
-that step fences the restored responses. Turn it on again only after that. Leave an app the backup
+that step fences the restored responses. Leave it off unless the audit log
+shows it was later turned back on. Leave an app the backup
 has off as it is. A demoted operator who is still
 listed in the config's `bootstrap_operators` is made an operator again at the next start, so remove
 them from that list first.
