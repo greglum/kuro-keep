@@ -140,7 +140,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
                     actions: true,
                     hiddenLabel: true,
                     cell: (u) => (
-                      <span class="actions">
+                      <span class="actions actions-nowrap">
                         <button
                           type="button"
                           id={editButtonId(u.id)}
