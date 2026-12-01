@@ -31,6 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Enforced a single server per control database and a shared namespace for model routes and resources. Managed search rechecks access before committing a reservation.
 - `/v1/messages` no longer counts cached input twice: final `input_tokens` is now the uncached part, as in the Anthropic API. Accounting is unchanged.
 - Kept Console focus through pending actions and streaming, associated validation errors with their fields, and isolated fresh browser test runs.
+- A prompt that Gemini blocks for safety or policy now finishes as `content_filter` with its reported usage instead of failing as an upstream error. See [ADAPTERS.md](docs/ADAPTERS.md).
 - Required CI on the tagged commit before publication and documented how to preserve Kubernetes storage during the chart rename.
 - `pull-update.sh` now reads `VERIFY_COSIGN`, `COSIGN_KEY`, and the Cosign identity settings from `site.env` when the environment does not set them. `VERIFY_COSIGN` and `DRY_RUN` must be `0` or `1`; any other value, such as `true`, now stops the update instead of silently skipping verification.
 - Kubernetes and Helm app pods no longer mount `sql_reader_url`; only the PostgreSQL init script reads it.

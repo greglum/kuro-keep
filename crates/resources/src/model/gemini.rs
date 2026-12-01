@@ -9,7 +9,8 @@
 //! The stream has no end marker: each `data:` chunk is a `GenerateContentResponse`, the last
 //! candidate chunk carries `finishReason`, and `usageMetadata` may repeat on every chunk (each
 //! count keeps its largest value, `keep_larger`). A stream that ends cleanly after a normal finish reason gets `Done`; one that
-//! ends without a finish reason stays unresolved. Charge evidence follows `openai.rs`.
+//! ends without a finish reason stays unresolved. A blocked prompt has no candidate, so its
+//! `promptFeedback.blockReason` is the finish reason. Charge evidence follows `openai.rs`.
 
 use std::collections::HashMap;
 
@@ -38,6 +39,11 @@ const NORMAL_FINISH: &[&str] = &[
     "IMAGE_SAFETY",
     "CONTINUATION",
 ];
+
+/// Prompt block reasons that end a stream with no candidates normally: the documented ones that
+/// are also content-filter finish reasons in `NORMAL_FINISH`. `OTHER`, unspecified and unknown
+/// reasons are not a finish.
+const PROMPT_BLOCK: &[&str] = &["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"];
 
 pub struct Gemini {
     pub(super) base: String,
@@ -254,6 +260,12 @@ fn usage(m: &Value, finished: bool) -> Option<ProviderEvent> {
 
 struct Events {
     finished: bool,
+    /// A candidate was seen: only its finish reason ends the stream.
+    candidate: bool,
+    /// A listed prompt block. It is the finish only if the body ends with no candidate seen.
+    block: Option<String>,
+    /// The usage for that finish. A block may report no output count.
+    block_usage: Option<ProviderEvent>,
     usage: Option<ProviderEvent>,
     next_tool: usize,
     call_prefix: String,
@@ -269,21 +281,27 @@ impl Events {
     fn new() -> Self {
         Self {
             finished: false,
+            candidate: false,
+            block: None,
+            block_usage: None,
             usage: None,
             next_tool: 0,
             call_prefix: uuid::Uuid::new_v4().simple().to_string(),
         }
     }
-    /// A later complete usage replaces an earlier one unless it reports fewer output tokens:
-    /// a trailing chunk with a smaller count must not lower what the call is billed.
-    fn keep_larger(&mut self, u: ProviderEvent) {
-        let out = |e: &ProviderEvent| match e {
-            ProviderEvent::Usage { output, .. } => *output,
-            _ => 0,
-        };
-        if self.usage.as_ref().is_none_or(|old| out(&u) >= out(old)) {
-            self.usage = Some(u);
-        }
+}
+
+/// A later complete usage replaces an earlier one unless it reports fewer output tokens:
+/// a trailing chunk with a smaller count must not lower what the call is billed.
+fn keep_larger(kept: &mut Option<ProviderEvent>, u: Option<ProviderEvent>) {
+    let out = |e: &ProviderEvent| match e {
+        ProviderEvent::Usage { output, .. } => *output,
+        _ => 0,
+    };
+    if let Some(u) = u
+        && kept.as_ref().is_none_or(|old| out(&u) >= out(old))
+    {
+        *kept = Some(u);
     }
 }
 
@@ -296,6 +314,8 @@ struct GeminiChunk {
     error: Option<Value>,
     #[serde(default)]
     candidates: Option<Vec<GeminiCandidate>>,
+    #[serde(default, rename = "promptFeedback")]
+    prompt_feedback: Option<Value>,
     #[serde(default, rename = "usageMetadata")]
     usage_metadata: Option<Value>,
 }
@@ -355,6 +375,7 @@ impl Dialect for Events {
         }
         let mut out = Vec::new();
         if let Some(candidate) = chunk.candidates.as_deref().and_then(|cs| cs.first()) {
+            self.candidate = true;
             if let Some(parts) = candidate.content.as_ref().and_then(|c| c.parts.as_deref()) {
                 for p in parts {
                     if p.thought == Some(true) {
@@ -415,6 +436,13 @@ impl Dialect for Events {
                 };
                 out.extend(Native::finish(mapped).map(|n| Ok(ProviderEvent::Native(n))));
             }
+        } else if let Some(reason) = chunk
+            .prompt_feedback
+            .as_ref()
+            .and_then(|f| f["blockReason"].as_str())
+            && PROMPT_BLOCK.contains(&reason)
+        {
+            self.block = Some(reason.to_owned());
         }
         if let Some(usage_meta) = &chunk.usage_metadata {
             let paths = &[
@@ -423,8 +451,9 @@ impl Dialect for Events {
                 "toolUsePromptTokenCount",
             ];
             out.extend(Native::counts(usage_meta, paths).map(|n| Ok(ProviderEvent::Native(n))));
-            if let Some(u) = usage(usage_meta, self.finished) {
-                self.keep_larger(u);
+            keep_larger(&mut self.usage, usage(usage_meta, self.finished));
+            if !self.candidate {
+                keep_larger(&mut self.block_usage, usage(usage_meta, true));
             }
         }
         out
@@ -432,10 +461,15 @@ impl Dialect for Events {
 
     /// The body ended cleanly: a normal finish ends the stream, with the last usage seen.
     fn end(&mut self) -> Vec<Item> {
+        let mut out: Vec<Item> = Vec::new();
         if !self.finished {
-            return Vec::new();
+            let Some(reason) = self.block.take().filter(|_| !self.candidate) else {
+                return out;
+            };
+            out.extend(Native::finish(&reason).map(|n| Ok(ProviderEvent::Native(n))));
+            self.usage = self.block_usage.take();
         }
-        let mut out: Vec<Item> = self.usage.take().into_iter().map(Ok).collect();
+        out.extend(self.usage.take().map(Ok));
         out.push(Ok(ProviderEvent::Done));
         out
     }
