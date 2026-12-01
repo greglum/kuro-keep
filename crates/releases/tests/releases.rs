@@ -5,6 +5,8 @@
 mod support;
 
 use axum::http::StatusCode;
+#[path = "releases/console.rs"]
+mod console;
 #[path = "releases/preview.rs"]
 mod preview;
 

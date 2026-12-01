@@ -282,7 +282,7 @@ async function subpath(t) {
     )
       api.push(`${r.status()} ${u.host} ${u.pathname}`);
   });
-  const deep = `${t.console}/platform/#/operations/audit`;
+  const deep = `${t.console}/platform#/operations/audit`;
   await page.goto(deep, { waitUntil: "networkidle" });
   const signedOut = (await page.locator("main").innerText()).slice(0, 120);
   await page.getByRole("link", { name: "Sign in" }).click();
@@ -301,7 +301,7 @@ async function subpath(t) {
   await page.screenshot({ path: path.join(shots, "ac15-platform-audit.png") });
   await context.close();
   return {
-    deepLink: "/platform/#/operations/audit",
+    deepLink: "/platform#/operations/audit",
     signedOutView: signedOut,
     landedPath: landed.pathname,
     landedHash: landed.hash,
