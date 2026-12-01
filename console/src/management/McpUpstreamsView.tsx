@@ -1,8 +1,9 @@
 /**
- * Upstream MCP records at `#/resources/mcp-upstreams`: list by ID, register, edit and delete. The
- * records cannot be enabled, and the console does not contact an upstream (an operator can ask the
- * discovery route to), so there is no enable action. The console shows whether a bearer reference
- * is set, never the reference or the token.
+ * Upstream MCP records at `#/resources/mcp-upstreams`: list by ID, register, edit, delete, and
+ * discover tools. The records cannot be enabled, so there is no enable action. The console contacts
+ * an upstream only through the discovery route, and only when an operator clicks "Discover tools"
+ * on its row (McpUpstreamDiscovery.tsx). The console shows whether a bearer reference is set, never
+ * the reference or the token.
  */
 import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
@@ -22,6 +23,7 @@ import {
   type UpstreamAuthKind,
   type UpstreamDraft,
 } from './mcpUpstreamBody.ts';
+import { DiscoverButton, DiscoveryResult, DiscoveryStatus, useToolDiscovery } from './McpUpstreamDiscovery.tsx';
 
 const PATH = '/admin/mcp-upstreams';
 const LIST_ID = 's-mcp-upstreams';
@@ -63,6 +65,8 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
   const [created, setCreated] = useState({ n: 0, text: '' });
   // The dialog returns focus to its opener as it closes, so the result is announced after that.
   const afterCloseRef = useRef('');
+  const discovery = useToolDiscovery();
+  const rows = list.status === 'ok' ? list.data.items : [];
 
   const [remove, runRemove, resetRemove] = useAction(
     (u: McpUpstream) => request<{ deleted: boolean; id: string }>(onePath(u.id), { method: 'DELETE' }),
@@ -93,7 +97,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
       title="MCP upstreams"
       intro={
         <p>
-          Records of external MCP servers. Kurokeep contacts one only when an operator asks for its tools through the API, and{' '}
+          Records of external MCP servers. Kurokeep contacts one only when an operator selects Discover tools on its row, and{' '}
           <code>/mcp</code> offers none of them.
         </p>
       }
@@ -102,6 +106,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
       <Section title="Registered" id={LIST_ID} panel={false}>
         <Announce text={notice} />
         {!deleting && <ActionStatus state={remove} pending="Deleting" />}
+        <DiscoveryStatus discovery={discovery} rows={rows} />
         {list.status === 'ok' && list.data.truncated && (
           <p class="notice notice-warn">Only the loaded portion is shown: the console reads at most 10,000 MCP upstreams.</p>
         )}
@@ -153,6 +158,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
                         >
                           Edit<span class="visually-hidden"> {u.id}</span>
                         </button>{' '}
+                        <DiscoverButton u={u} discovery={discovery} />{' '}
                         <button
                           type="button"
                           class="button button-small button-quiet"
@@ -175,6 +181,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
           }
         </Show>
       </Section>
+      <DiscoveryResult discovery={discovery} rows={rows} />
       {editing && (
         <Section title={`Edit ${editing.u.display_name}`} id={EDIT_ID}>
           <UpstreamForm
