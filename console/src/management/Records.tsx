@@ -13,7 +13,7 @@ import {
   type Page as ListPage,
 } from '../lib/api.ts';
 import { billing, count, short } from '../lib/format.ts';
-import { useAction, useLoad, type Load } from '../lib/hooks.ts';
+import { useAction, useLoad } from '../lib/hooks.ts';
 import type { App, RequestRecord, Resource } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
@@ -38,20 +38,7 @@ export function usePaged<T>(path: string, query: Record<string, string | number 
   const cursor = cursors[cursors.length - 1];
   const fullQuery = { ...query, limit: LIMIT, cursor };
   const key = recordsLoaderKey(path, fullQuery);
-  const [rawLoad, reload] = useLoad<{ key: string; page: ListPage<T> }>(key, (signal) =>
-    request<ListPage<T>>(path, { signal, query: fullQuery }).then((r) => ({
-      data: { key, page: r.data },
-      requestId: r.requestId,
-    })),
-  );
-  // Never expose rows or an Older cursor from a prior filter key during the render before
-  // useLoad's passive effect transitions the new key to loading.
-  const load: Load<ListPage<T>> =
-    rawLoad.status === 'ok'
-      ? rawLoad.data.key === key
-        ? { status: 'ok', data: rawLoad.data.page, requestId: rawLoad.requestId }
-        : { status: 'loading' }
-      : rawLoad;
+  const [load, reload] = useLoad(key, (signal) => request<ListPage<T>>(path, { signal, query: fullQuery }));
   const resetPaging = () => setCursors([]);
   const pager = (next: string | null | undefined) => (
     <div class="form-actions pager">
