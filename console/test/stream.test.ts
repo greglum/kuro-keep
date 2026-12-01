@@ -64,6 +64,42 @@ test('streamGenerate joins deltas and reads only a done event as success', async
   assert.deepEqual([failed.phase, failed.error], ['error', { code: 'provider_failed', message: 'Down.' }]);
 });
 
+test('streamGenerate keeps a complete done result when the connection resets afterward', async (t) => {
+  configure({
+    mode: 'app',
+    apiBase: '/_mw/api/v1',
+    basePath: '/',
+    managementOrigin: '',
+    managementBasePath: '/',
+    workbench: null,
+  });
+  t.mock.method(globalThis, 'fetch', async () => {
+    let pulls = 0;
+    const body = new ReadableStream({
+      async pull(c) {
+        pulls += 1;
+        if (pulls === 1) {
+          c.enqueue(new TextEncoder().encode('event: delta\ndata: {"text":"Hi"}\n\nevent: done\ndata: {}\n\n'));
+          return;
+        }
+        // The next read fails after the client has seen done.
+        await new Promise((r) => setTimeout(r, 10));
+        c.error(new TypeError('network connection was reset'));
+      },
+    });
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const phases: string[] = [];
+  const res = await streamGenerate(
+    'm',
+    { messages: [{ role: 'user', content: 'hi' }], max_tokens: 8 },
+    new AbortController().signal,
+    (s) => phases.push(s.phase),
+  );
+  assert.deepEqual([res.phase, res.text], ['done', 'Hi']);
+  assert.ok(!phases.includes('cut_off'));
+});
+
 test('streamGenerate retries once after refreshing CSRF token on csrf_failed', async (t) => {
   configure({
     mode: 'app',

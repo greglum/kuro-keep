@@ -184,7 +184,9 @@ async function streamSse(
     emit({ requestId: res.headers.get('x-mw-request-id') ?? '' });
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = '';
-    const apply = (events: SseEvent[]) => {
+    // Applies events in order and reports whether a terminal event (done or error) arrived.
+    // Events after the first terminal event are ignored.
+    const apply = (events: SseEvent[]): boolean => {
       for (const ev of events) {
         const d = json(ev.data);
         if (ev.event === 'start')
@@ -202,7 +204,9 @@ async function streamSse(
             requestId: str(d['request_id']) || s.requestId,
             error: { code: str(d['code']), message: str(d['message']) || 'The answer stopped with an error.' },
           });
+        if (s.phase === 'done' || s.phase === 'error') return true;
       }
+      return false;
     };
     for (;;) {
       const { value, done } = await reader.read();
@@ -212,7 +216,11 @@ async function streamSse(
       }
       const parsed = parseSse(buffer + value, true);
       buffer = parsed.rest;
-      apply(parsed.events);
+      if (apply(parsed.events)) {
+        // The answer is final. Stop reading so a later connection reset cannot mark it cut off.
+        reader.cancel().catch(() => {});
+        return s;
+      }
     }
     if (s.phase === 'streaming') emit({ phase: 'cut_off' });
   } catch (err) {
