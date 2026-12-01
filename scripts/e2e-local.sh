@@ -11,7 +11,9 @@
 #   --build      with --fresh: rebuild the images first
 #   --stack-dir  directory holding deploy/compose.local.yaml (default: this repository root).
 #                Colima shares only $HOME with containers, so it must live under $HOME.
-#   --only       run a subset (iteration only; full verification runs from --fresh)
+#   --only       run a subset (iteration only; full verification runs from --fresh). The subset
+#                must include each selected check's prerequisites; the run stops before Docker
+#                work and names them if not.
 #   --out        evidence file (default: .local/e2e/e2e-local-<UTC date>.json)
 #
 # Optional inputs in .local/e2e/ (inside the project subdirectory if named): demo-site.tar.gz
@@ -37,6 +39,10 @@ while (($#)); do
   shift
 done
 
+# Validate --only against check prerequisites before any tool or Docker work.
+if [[ -n $only ]]; then
+  python3 "$mw/scripts/e2e/run.py" --check-selection --only "$only" || exit 2
+fi
 if ((fresh)) && [[ -z $project ]]; then
   echo "e2e: --fresh requires --project with a new Compose project name" >&2
   exit 2
