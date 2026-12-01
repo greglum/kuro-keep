@@ -18,7 +18,7 @@ export interface ReconcileBody {
 const text = (f: FormData, name: string) => String(f.get(name) ?? '').trim();
 // Keep converted amounts within the integer range the Console can send exactly as JSON.
 export const MAX_COST_DOLLARS = Math.floor(Number.MAX_SAFE_INTEGER / 1_000_000);
-export const usdToMicros = (dollars: number) => Math.round(dollars * 1_000_000);
+const usdToMicros = (dollars: number) => Math.round(dollars * 1_000_000);
 
 // A decimal as a number input submits it: sign, digits, optional fraction and exponent.
 const DECIMAL = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
@@ -28,7 +28,7 @@ const DECIMAL = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
  * binary floating point. Rounds like `usdToMicros` (half up). Text that is not a plain decimal keeps the
  * `Number` path, so its outcome does not change.
  */
-function typedUsdToMicros(typed: string): number {
+export function typedUsdToMicros(typed: string): number {
   const m = DECIMAL.exec(typed);
   const [, sign = '', whole = '', fraction = '', exponent = '0'] = m ?? [];
   if (!m || whole + fraction === '') return usdToMicros(Number(typed));
@@ -59,7 +59,7 @@ export function budgetBody(f: FormData): Pick<Budget, 'token_limit' | 'cost_limi
   const cost = text(f, 'cost');
   return {
     token_limit: Number(f.get('token_limit')),
-    cost_limit_micros: cost === '' ? null : usdToMicros(Number(cost)),
+    cost_limit_micros: cost === '' ? null : typedUsdToMicros(cost),
     max_concurrent: Number(f.get('max_concurrent')),
   };
 }
