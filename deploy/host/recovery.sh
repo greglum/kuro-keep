@@ -167,6 +167,35 @@ if [[ -z ${KUROKEEP_LOCK_HELD:-${MW_LOCK_HELD:-}} ]]; then
 fi
 held=$ROOT/state/restore-$stamp.held promoted=$ROOT/state/restore-$stamp.promoted
 
+# How long held resources stay off after promote: [limits] idempotency_window_secs plus
+# idempotency_future_skew_secs, read from config/middleware.toml with a TOML parser as the server
+# reads it. The defaults (86400 and 60) apply only to a key that is absent; a file that cannot be
+# read or parsed fails, so reenable refuses rather than waiting the default.
+idempotency_wait() {
+  python3 -I - "$ROOT/config/middleware.toml" <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    sys.exit("recovery: python3 has no tomllib (3.11 or later); cannot read the idempotency window")
+path = sys.argv[1]
+try:
+    with open(path, "rb") as f:
+        limits = tomllib.load(f).get("limits", {})
+except (OSError, tomllib.TOMLDecodeError) as e:
+    sys.exit(f"recovery: cannot parse {path}: {e}")
+if not isinstance(limits, dict):
+    sys.exit(f"recovery: {path}: limits is not a table")
+total = 0
+for key, default in (("idempotency_window_secs", 86400), ("idempotency_future_skew_secs", 60)):
+    value = limits.get(key, default)
+    if type(value) is not int or value < 0:
+        sys.exit(f"recovery: {path}: [limits] {key} must be a whole number of seconds")
+    total += value
+print(total)
+PY
+}
+
 # Reenable: turn the held resources back on in the live database, which after promote is the
 # restored copy. Keys the old server accepted until promote stopped it are missing from the copy and
 # may be retried for the idempotency window plus the future skew after that (accounting.rs), so the
@@ -178,10 +207,9 @@ if [[ $mode == reenable ]]; then
   # A timer left from an earlier restore must not act on a later one.
   copy_of=$(sql -d postgres -c "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = '$RESTORE_DB'")
   [[ $copy_of == "recovery set $stamp" ]] || die "$RESTORE_DB holds ${copy_of:-no set}, not set $stamp"
-  setting() { sed -n "s/^$1 *= *\([0-9_]*\).*/\1/p" "$ROOT/config/middleware.toml" 2>/dev/null | tr -d _ | head -n1; }
-  window=$(setting idempotency_window_secs) skew=$(setting idempotency_future_skew_secs)
+  hold_secs=$(idempotency_wait) || exit 1
   # Reenable SQL is built here from ids checked against the resource id rule, never from raw text.
-  stmt=$(python3 -I - "$held" "$(cat "$promoted")" "$(( ${window:-86400} + ${skew:-60} ))" <<'PY'
+  stmt=$(python3 -I - "$held" "$(cat "$promoted")" "$hold_secs" <<'PY'
 import re, sys
 from datetime import datetime, timedelta, timezone
 held, stopped, wait = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -254,13 +282,9 @@ PY
   printf '%s\n' "$stopped" >"$promoted"
   # Schedule reenable for when that wait ends (plus a minute), so held resources never stay off by
   # oversight. A transient timer does not survive a reboot: then run reenable by hand.
-  setting() { sed -n "s/^$1 *= *\([0-9_]*\).*/\1/p" "$conf" 2>/dev/null | tr -d _ | head -n1; }
-  delay=$(( $(setting idempotency_window_secs || true) + 0 ))
-  (( delay > 0 )) || delay=86400
-  skew=$(( $(setting idempotency_future_skew_secs || true) + 0 ))
-  (( skew > 0 )) || skew=60
-  delay=$(( delay + skew + 60 ))
-  if command -v systemd-run >/dev/null \
+  # The server is already running on the copy, so a config that cannot be read does not stop
+  # promote: no timer is scheduled, and reenable by hand refuses until the config parses.
+  if hold_secs=$(idempotency_wait) && delay=$(( hold_secs + 60 )) && command -v systemd-run >/dev/null \
     && systemd-run --quiet --unit "mw-reenable-$stamp" --on-active="${delay}s" \
       /bin/bash "$HERE/recovery.sh" reenable "$stamp"; then
     log "reenable is scheduled in ${delay}s (systemctl list-timers mw-reenable-$stamp)"
