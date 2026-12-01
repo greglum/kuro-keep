@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks that Kurokeep Markdown documentation names paths, env vars, links, and make targets
-# that exist in this repository.
+# that exist in this repository, that the image toolchains match the repo pins, and that the
+# AGENTS.md migration pointer names the newest migration.
 # Usage: scripts/check-docs.sh [--list]
 set -euo pipefail
 mw="$(cd "$(dirname "$0")/.." && pwd)"
@@ -174,6 +175,26 @@ init_script = "deploy/postgres/initdb/10-roles.sh"
 chart_script = "deploy/helm/kurokeep/files/10-roles.sh"
 with open(os.path.join(mw, init_script), "rb") as init, open(os.path.join(mw, chart_script), "rb") as chart:
     report(chart_script, 1, "parity", init_script, init.read() == chart.read())
+
+def pin(rel, pattern):
+    """The one value `pattern` captures in `rel`, or None when it is not there exactly once."""
+    with open(os.path.join(mw, rel), encoding="utf-8") as fh:
+        found = re.findall(pattern, fh.read(), re.M)
+    return found[0] if len(found) == 1 else None
+
+# CI reads rust-toolchain.toml and console/.nvmrc, so only the image can drift from them.
+VERSION = r"(\d+\.\d+\.\d+)"
+IMAGE = VERSION + r"-(?!alpha|beta|rc)[a-z][a-z0-9.-]*@sha256:[0-9a-f]{64} AS "
+newest = max(e.name for e in os.scandir(os.path.join(mw, "migrations"))
+             if e.is_file() and re.fullmatch(r"2\d{3}_.+\.sql", e.name))
+for rel, kind, actual, expected in (
+    ("deploy/Dockerfile", "rust-pin", pin("deploy/Dockerfile", "^FROM rust:" + IMAGE + "builder$"),
+     pin("rust-toolchain.toml", '^channel = "' + VERSION + '"$')),
+    ("deploy/Dockerfile", "node-pin", pin("deploy/Dockerfile", "^FROM node:" + IMAGE + "console$"),
+     pin("console/.nvmrc", "^" + VERSION + "$")),
+    ("AGENTS.md", "migration", pin("AGENTS.md", r"currently up to `migrations/([^`]+)`"), newest),
+):
+    report(rel, 1, kind, f"{actual} (expected {expected})", actual is not None and actual == expected)
 
 if failures:
     print(f"check-docs: {failures} broken reference(s) in {len(mds)} files")

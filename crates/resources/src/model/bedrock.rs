@@ -1,6 +1,6 @@
 //! Amazon Bedrock adapter: ConverseStream for generation, InvokeModel for Titan Text
 //! Embeddings V2. SDK retries are disabled and timeouts are explicit. Credentials come from the
-//! default chain (the EC2 instance role). Only request construction is exercised in tests.
+//! AWS default chain, including host-vended credentials; see docs/EGRESS.md.
 
 use std::{
     collections::{HashMap, VecDeque},

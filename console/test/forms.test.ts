@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBody, patchBody } from '../src/management/connectionBody.ts';
+import { createUpstreamBody, patchUpstreamBody } from '../src/management/mcpUpstreamBody.ts';
 import { presetById } from '../src/management/connectionPresets.ts';
 import { resourceConfig } from '../src/management/resourceConfig.ts';
 import { modelConfig } from '../src/management/modelConfig.ts';
 import { sqlSettings, emptyOperation } from '../src/management/sqlConfig.ts';
 import { labelRow } from '../src/management/decideContract.ts';
-import { budgetBody, exactDollars, reconcileBody } from '../src/management/accountingBody.ts';
+import { budgetBody, exactDollars, reconcileBody, typedUsdToMicros } from '../src/management/accountingBody.ts';
 import { ingestSuccessMessage, keyForSubmit, shouldClearKeyOnError } from '../src/management/corpusIngest.ts';
 
 const form = (fields: Record<string, string>) => {
@@ -87,6 +88,59 @@ test('connection edit sends only the changed fields', () => {
   assert.deepEqual(patchBody(keyed, spec, form({ ...same, header: 'x-new' }), 'api_key_header'), {
     auth: { kind: 'api_key_header', secret: 'env:MW_CONN_OLD', header: 'x-new' },
   });
+});
+
+test('an MCP upstream sends a bearer reference, never a token, and an edit only what changed', () => {
+  const draft = {
+    id: ' up-a ',
+    display_name: ' A ',
+    endpoint_url: ' https://mcp.example.test/mcp ',
+    kind: 'bearer' as const,
+    secret: ' env:KUROKEEP_CONN_UP ',
+    allow_private_network: false,
+  };
+  assert.deepEqual(createUpstreamBody(draft), {
+    body: {
+      id: 'up-a',
+      display_name: 'A',
+      endpoint_url: 'https://mcp.example.test/mcp',
+      auth: { kind: 'bearer', secret: 'env:KUROKEEP_CONN_UP' },
+      allow_private_network: false,
+    },
+  });
+  for (const secret of ['sk-live-123', '', 'env:DATABASE_URL', 'file:/run/../token']) {
+    const r = createUpstreamBody({ ...draft, secret });
+    assert.ok('problem' in r && r.field === '/auth/secret', secret);
+    assert.ok(secret === '' || !r.problem.includes(secret), 'the typed text is not echoed');
+  }
+  // Auth none drops a reference left in the field.
+  const none = createUpstreamBody({ ...draft, kind: 'none' });
+  assert.deepEqual('body' in none && none.body['auth'], { kind: 'none' });
+
+  const u = {
+    id: 'up-a',
+    display_name: 'A',
+    endpoint_url: 'https://mcp.example.test/mcp',
+    auth: { kind: 'bearer' as const, secret: { ref: 'env:KUROKEEP_CONN_UP', set: true } },
+    allow_private_network: false,
+    enabled: false,
+    updated_at: '2026-11-30T00:00:00Z',
+  };
+  const same = { ...draft, secret: '' };
+  assert.deepEqual(patchUpstreamBody(u, same), { problem: 'Nothing to save: no field changed.', field: '' });
+  // The ID is never sent, and a blank reference keeps the stored one.
+  assert.deepEqual(patchUpstreamBody(u, { ...same, id: 'other', display_name: 'B' }), { body: { display_name: 'B' } });
+  // A stored name with spaces is untouched, so an endpoint edit cannot overwrite another rename.
+  assert.deepEqual(
+    patchUpstreamBody({ ...u, display_name: ' A ' }, { ...same, display_name: ' A ', endpoint_url: 'https://b.example.test/mcp' }),
+    { body: { endpoint_url: 'https://b.example.test/mcp' } },
+  );
+  assert.deepEqual(patchUpstreamBody(u, { ...same, secret: 'file:/run/conn/token' }), {
+    body: { auth: { kind: 'bearer', secret: 'file:/run/conn/token' } },
+  });
+  assert.deepEqual(patchUpstreamBody(u, { ...same, kind: 'none' }), { body: { auth: { kind: 'none' } } });
+  const open = { ...u, auth: { kind: 'none' as const, secret: null } };
+  assert.ok('problem' in patchUpstreamBody(open, same), 'bearer needs a reference when none is stored');
 });
 
 test('resource settings must be an object with a database or store reference', () => {
@@ -204,6 +258,10 @@ test('money forms: a blank cost is no limit or the resource rates, and dollars b
   assert.deepEqual(budgetBody(form({ ...budget, cost: ' ' })), { token_limit: 5000, cost_limit_micros: null, max_concurrent: 2 });
   assert.equal(budgetBody(form({ ...budget, cost: '0' })).cost_limit_micros, 0);
   assert.equal(budgetBody(form({ ...budget, cost: '1.005' })).cost_limit_micros, 1_005_000, 'rounded, not 1004999.9999999999');
+  // The typed digits decide a large amount: binary floating point made this one micro high.
+  assert.equal(budgetBody(form({ ...budget, cost: '8589934592.03' })).cost_limit_micros, 8_589_934_592_030_000);
+  // The per-user allowance form calls the parser directly.
+  assert.equal(typedUsdToMicros('8589934592.03'), 8_589_934_592_030_000);
 
   const filled = form({ reason: ' checked the usage page ', input_tokens: '10', output_tokens: '20', cost: '0.25' });
   assert.deepEqual(reconcileBody('settled', filled), {
@@ -223,6 +281,10 @@ test('money forms: a blank cost is no limit or the resource rates, and dollars b
   const large = reconcileBody('settled', form({ reason: 'r', input_tokens: '1', output_tokens: '2', cost: '8589934592.000001' }));
   assert.equal(large.cost_micros, 8_589_934_592_000_001);
   assert.equal(exactDollars(large.cost_micros!), '$8589934592.000001');
+  // Exponents and signed ties round half up, as Math.round does.
+  for (const [cost, micros] of [['5e-7', 1], ['-5e-7', -0], ['-5.1e-7', -1]] as const) {
+    assert.equal(reconcileBody('settled', form({ reason: 'r', cost })).cost_micros, micros, cost);
+  }
   assert.equal(exactDollars(0), '$0.00');
   assert.equal(exactDollars(12_345), '$0.012345');
   assert.equal(exactDollars(8_589_934_592_000_001), '$8589934592.000001');

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiError, configure, errorFrom, fieldName, kindOf, request, setCsrfToken } from '../src/lib/api.ts';
+import { ApiError, configure, errorFrom, fieldName, kindOf, request, requestAll, setCsrfToken } from '../src/lib/api.ts';
 
 test('kindOf reads the error code first, then the status', () => {
   const cases: [number, string, string][] = [
@@ -91,3 +91,29 @@ for (const scenario of [
     if (calls[2]) assert.deepEqual(calls[2], { url: '/api/v1/admin/apps', token: 'fresh' });
   });
 }
+
+test('requestAll follows continuation cursors and flags truncation at MAX_PAGES', async (t) => {
+  configure({ mode: 'management', apiBase: '/api/v1', basePath: '/', managementOrigin: '', managementBasePath: '/', workbench: null });
+  const urls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    urls.push(url);
+    if (url === '/api/v1/admin/groups?limit=200') {
+      return Response.json({ items: [{ id: 'g-001' }], next_cursor: 'g-200' });
+    }
+    if (url === '/api/v1/admin/groups?limit=200&cursor=g-200') {
+      return Response.json({ items: [{ id: 'g-201' }], next_cursor: null });
+    }
+    const n = urls.length;
+    return Response.json({ items: [{ id: `m-${n}` }], next_cursor: `c-${n}` });
+  });
+
+  const full = await requestAll<{ id: string }>('/admin/groups');
+  assert.deepEqual(full.data, { items: [{ id: 'g-001' }, { id: 'g-201' }], truncated: false });
+  assert.deepEqual(urls, ['/api/v1/admin/groups?limit=200', '/api/v1/admin/groups?limit=200&cursor=g-200']);
+
+  urls.length = 0;
+  const capped = await requestAll<{ id: string }>('/admin/groups/g-201/members');
+  assert.equal(capped.data.truncated, true);
+  assert.equal(capped.data.items.length, 50);
+  assert.equal(urls.length, 50);
+});

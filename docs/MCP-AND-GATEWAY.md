@@ -128,7 +128,7 @@ Prompt templates are exposed via `prompts/list` and `prompts/get` (readable by a
 
 ### Upstream MCP registrations (inert)
 
-Operators can register external Streamable HTTP MCP servers on the management origin. Registrations are inert: managing them makes no DNS lookup and no outbound connection, and `POST /mcp` exposes no upstream tools. Only the discovery action below contacts an upstream. Grants and proxied execution are not implemented yet.
+Operators can register external Streamable HTTP MCP servers on the management origin, under Console -> **Resources -> MCP upstreams** or with the routes below. Registrations are inert: managing them makes no DNS lookup and no outbound connection, and `POST /mcp` exposes no upstream tools. Only the discovery action below, which has no Console button, contacts an upstream. Grants and proxied execution are not implemented yet.
 
 | Route | Purpose |
 | --- | --- |

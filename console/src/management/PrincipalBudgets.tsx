@@ -3,15 +3,15 @@
  * and spending ceilings inside the app's overall monthly allowance and remove them at any time.
  */
 import { useEffect, useState } from 'preact/hooks';
-import { request, type Page as ListPage } from '../lib/api.ts';
+import { request, requestAll, type Page as ListPage } from '../lib/api.ts';
 import { count, dollars, manyIssuers, personLabel } from '../lib/format.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { Principal, PrincipalBudgetRow } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
-import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
+import { ActionStatus, Empty, ErrorNotice, Show, useFieldFeedback } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
-import { MAX_COST_DOLLARS, usdToMicros } from './accountingBody.ts';
+import { MAX_COST_DOLLARS, typedUsdToMicros } from './accountingBody.ts';
 
 const tokensUsed = (r: PrincipalBudgetRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
 
@@ -27,8 +27,8 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
     }
   }, [apps, appId]);
 
-  const [principals] = useLoad('principals-for-budgets', (signal) =>
-    request<ListPage<Principal>>('/admin/principals', { signal, query: { limit: 200 } }),
+  const [principals, reloadPeople] = useLoad('principals-for-budgets', (signal) =>
+    requestAll<Principal>('/admin/principals', { signal }),
   );
 
   const [rows, reload] = useLoad<ListPage<PrincipalBudgetRow>>(
@@ -76,6 +76,10 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
           <p class="small">
             Optional per-person monthly caps enforced inside the app allowance. Users without an override share the app limit.
           </p>
+          {principals.status === 'error' && <ErrorNotice error={principals.error} retry={reloadPeople} />}
+          {principals.status === 'ok' && principals.data.truncated && (
+            <p class="notice notice-warn">Only the loaded portion is shown: the console reads at most 10,000 people.</p>
+          )}
           <form
             class="form"
             onSubmit={(e) => {
@@ -84,7 +88,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
               void saveCap({
                 principalId,
                 token_limit: parsedTokens,
-                cost_limit_micros: parsedUsd == null ? null : usdToMicros(parsedUsd),
+                cost_limit_micros: parsedUsd == null ? null : typedUsdToMicros(costUsd.trim()),
               });
             }}
             onChange={() => {
@@ -105,7 +109,12 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
               </label>
               <label class="field">
                 <span>Person</span>
-                <select value={principalId} onChange={(e) => setPrincipalId(e.currentTarget.value)} required>
+                <select
+                  value={principalId}
+                  onChange={(e) => setPrincipalId(e.currentTarget.value)}
+                  disabled={principals.status !== 'ok'}
+                  required
+                >
                   <option value="">Choose a person</option>
                   {people.map((p) => (
                     <option key={p.id} value={p.id}>
