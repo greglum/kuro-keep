@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBody, patchBody } from '../src/management/connectionBody.ts';
+import { createUpstreamBody, patchUpstreamBody } from '../src/management/mcpUpstreamBody.ts';
 import { presetById } from '../src/management/connectionPresets.ts';
 import { resourceConfig } from '../src/management/resourceConfig.ts';
 import { modelConfig } from '../src/management/modelConfig.ts';
@@ -87,6 +88,59 @@ test('connection edit sends only the changed fields', () => {
   assert.deepEqual(patchBody(keyed, spec, form({ ...same, header: 'x-new' }), 'api_key_header'), {
     auth: { kind: 'api_key_header', secret: 'env:MW_CONN_OLD', header: 'x-new' },
   });
+});
+
+test('an MCP upstream sends a bearer reference, never a token, and an edit only what changed', () => {
+  const draft = {
+    id: ' up-a ',
+    display_name: ' A ',
+    endpoint_url: ' https://mcp.example.test/mcp ',
+    kind: 'bearer' as const,
+    secret: ' env:KUROKEEP_CONN_UP ',
+    allow_private_network: false,
+  };
+  assert.deepEqual(createUpstreamBody(draft), {
+    body: {
+      id: 'up-a',
+      display_name: 'A',
+      endpoint_url: 'https://mcp.example.test/mcp',
+      auth: { kind: 'bearer', secret: 'env:KUROKEEP_CONN_UP' },
+      allow_private_network: false,
+    },
+  });
+  for (const secret of ['sk-live-123', '', 'env:DATABASE_URL', 'file:/run/../token']) {
+    const r = createUpstreamBody({ ...draft, secret });
+    assert.ok('problem' in r && r.field === '/auth/secret', secret);
+    assert.ok(secret === '' || !r.problem.includes(secret), 'the typed text is not echoed');
+  }
+  // Auth none drops a reference left in the field.
+  const none = createUpstreamBody({ ...draft, kind: 'none' });
+  assert.deepEqual('body' in none && none.body['auth'], { kind: 'none' });
+
+  const u = {
+    id: 'up-a',
+    display_name: 'A',
+    endpoint_url: 'https://mcp.example.test/mcp',
+    auth: { kind: 'bearer' as const, secret: { ref: 'env:KUROKEEP_CONN_UP', set: true } },
+    allow_private_network: false,
+    enabled: false,
+    updated_at: '2026-11-30T00:00:00Z',
+  };
+  const same = { ...draft, secret: '' };
+  assert.deepEqual(patchUpstreamBody(u, same), { problem: 'Nothing to save: no field changed.', field: '' });
+  // The ID is never sent, and a blank reference keeps the stored one.
+  assert.deepEqual(patchUpstreamBody(u, { ...same, id: 'other', display_name: 'B' }), { body: { display_name: 'B' } });
+  // A stored name with spaces is untouched, so an endpoint edit cannot overwrite another rename.
+  assert.deepEqual(
+    patchUpstreamBody({ ...u, display_name: ' A ' }, { ...same, display_name: ' A ', endpoint_url: 'https://b.example.test/mcp' }),
+    { body: { endpoint_url: 'https://b.example.test/mcp' } },
+  );
+  assert.deepEqual(patchUpstreamBody(u, { ...same, secret: 'file:/run/conn/token' }), {
+    body: { auth: { kind: 'bearer', secret: 'file:/run/conn/token' } },
+  });
+  assert.deepEqual(patchUpstreamBody(u, { ...same, kind: 'none' }), { body: { auth: { kind: 'none' } } });
+  const open = { ...u, auth: { kind: 'none' as const, secret: null } };
+  assert.ok('problem' in patchUpstreamBody(open, same), 'bearer needs a reference when none is stored');
 });
 
 test('resource settings must be an object with a database or store reference', () => {
