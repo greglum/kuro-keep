@@ -71,6 +71,13 @@ td time {
   align-items: center;
   gap: 0.375rem;
 }
+/* A table with few columns can keep its row actions on one line on a wide screen, taking the width
+   from its free-text columns. Narrower, they may wrap. Wide tables leave this off. */
+@media (min-width: 56rem) {
+  .actions-nowrap {
+    flex-wrap: nowrap;
+  }
+}
 .dim {
   color: var(--muted-foreground);
 }

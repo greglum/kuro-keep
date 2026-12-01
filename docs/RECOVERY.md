@@ -142,7 +142,10 @@ Then:
    reboot: after one, or if `promote` could not schedule it, run it by hand. It refuses before the
    wait in step 4 has passed, when `mw_restore` does not hold that set, and
    unless `promote` finished (the live database is `mw_restore`); it turns the held resources back
-   on and renames the list to `*.held.done`.
+   on and renames the list to `*.held.done`. Both the timer and `reenable` read the wait from
+   `[limits]` in `config/middleware.toml` with a TOML parser (`python3` 3.11 or later on the host).
+   The defaults apply only to a setting that is absent; if the file cannot be parsed, `promote`
+   schedules no timer and `reenable` refuses.
 
 ### Restored grants are the backup's grants
 

@@ -4,10 +4,11 @@
  * delegating active thread viewing and turn streaming to `<ThreadView />`.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { request } from '../lib/api.ts';
+import { nextCursor, request } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { AppResource, ThreadDetail, ThreadSummary } from '../lib/types.ts';
 import { InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
+import { useCursorPager } from '../components/CursorPager.tsx';
 import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { modelChoices, ModelSelect } from './GeneratePanel.tsx';
 import { ThreadView } from './ThreadView.tsx';
@@ -31,8 +32,12 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
     if (deletedNotice?.focus) noticeRef.current?.focus();
   }, [deletedNotice]);
 
-  const [threadsLoad, reloadThreads] = useLoad('workbench-threads', (signal) =>
-    request<{ items: ThreadSummary[]; next_cursor: string | null }>('/threads', { signal, query: { limit: 50 } }),
+  const { cursor, firstPage, resetPaging, pager } = useCursorPager();
+  const [threadsLoad, reloadThreads] = useLoad(`workbench-threads:${cursor ?? ''}`, (signal) =>
+    request<{ items: ThreadSummary[]; next_cursor: string | null }>('/threads', {
+      signal,
+      query: { limit: 50, cursor },
+    }),
   );
 
   const setDraftFor = (tid: string, next: string) => {
@@ -54,6 +59,7 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
       return request<ThreadDetail>('/threads', { method: 'POST', body }).then((r) => {
         setTitle('');
         setSystemPrompt('');
+        resetPaging();
         if (selectionGenRef.current === gen) selectThread(r.data.id);
         return r;
       });
@@ -175,43 +181,50 @@ export function ThreadsPanel({ resources }: { resources: AppResource[] }) {
         </div>
       </div>
       <Show load={threadsLoad} label="Loading threads" retry={reloadThreads} retryFocus="threads-heading">
-        {(page) =>
-          page.items.length === 0 ? (
-            <Empty>
-              <p>No conversation threads yet. Open New thread above to start one.</p>
-            </Empty>
-          ) : (
-            <ul class="rows rows-panel">
-              {page.items.map((t) => (
-                <li key={t.id} data-thread-id={t.id}>
-                  <button
-                    type="button"
-                    class="row-main thread-row-btn"
-                    aria-pressed={selectedId === t.id}
-                    onClick={() => selectThread(selectedId === t.id ? null : t.id)}
-                  >
-                    <span class="row-title">{t.title}</span>
-                    <span class="row-sub">
-                      {t.message_count} {t.message_count === 1 ? 'message' : 'messages'} · updated <Time value={t.updated_at} />
-                    </span>
-                  </button>
-                  <InlineConfirm
-                    label={
-                      <>
-                        Delete<span class="visually-hidden"> thread {t.title}</span>
-                      </>
-                    }
-                    confirm="Delete thread"
-                    busy={deleteState.status === 'pending'}
-                    onConfirm={() => void deleteThread(t)}
-                  >
-                    Permanently deletes this thread and its messages.
-                  </InlineConfirm>
-                </li>
-              ))}
-            </ul>
-          )
-        }
+        {(page) => (
+          <>
+            {page.items.length === 0 ? (
+              <Empty>
+                <p>
+                  {firstPage
+                    ? 'No conversation threads yet. Open New thread above to start one.'
+                    : 'No older threads.'}
+                </p>
+              </Empty>
+            ) : (
+              <ul class="rows rows-panel">
+                {page.items.map((t) => (
+                  <li key={t.id} data-thread-id={t.id}>
+                    <button
+                      type="button"
+                      class="row-main thread-row-btn"
+                      aria-pressed={selectedId === t.id}
+                      onClick={() => selectThread(selectedId === t.id ? null : t.id)}
+                    >
+                      <span class="row-title">{t.title}</span>
+                      <span class="row-sub">
+                        {t.message_count} {t.message_count === 1 ? 'message' : 'messages'} · updated <Time value={t.updated_at} />
+                      </span>
+                    </button>
+                    <InlineConfirm
+                      label={
+                        <>
+                          Delete<span class="visually-hidden"> thread {t.title}</span>
+                        </>
+                      }
+                      confirm="Delete thread"
+                      busy={deleteState.status === 'pending'}
+                      onConfirm={() => void deleteThread(t)}
+                    >
+                      Permanently deletes this thread and its messages.
+                    </InlineConfirm>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {pager(nextCursor(page))}
+          </>
+        )}
       </Show>
 
       {selectedId && (

@@ -58,6 +58,7 @@ check-shell:
 test-probes:
 	bash deploy/host/tests/apply-release-probe.sh
 	bash deploy/host/tests/pull-update-probe.sh
+	bash deploy/host/tests/recovery-reenable-probe.sh
 	bash deploy/host/tests/recovery-fetch-probe.sh
 
 helm-lint:
