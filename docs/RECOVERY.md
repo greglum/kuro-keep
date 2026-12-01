@@ -79,7 +79,10 @@ the live database and artifacts: the database `mw_restore`, and `data/restore/ar
 
 `<stamp>` is the set's UTC directory name, from `aws s3 ls s3://<bucket>/backups/` or
 `ls /srv/middleware/data/backups`. A set the host no longer keeps is copied in from S3 with the
-instance role. PostgreSQL must be running; the middleware server need not be. Every command holds
+instance role: into a temporary directory beside `data/backups/<stamp>`, verified there, then renamed
+into place, so an interrupted download is retried on the next run. A set on the host that fails
+verification (such as the manifest-only directory an interrupted download left before this) is
+moved aside to `data/backups/.<stamp>.unverified.*` and copied in again. PostgreSQL must be running; the middleware server need not be. Every command holds
 `state/promote.lock`; a scheduled `reenable` waits up to 15 minutes for it, the others refuse. `recover`
 releases it between restore and promote: if a backup takes it in between, promote refuses; run
 `recovery.sh promote <stamp>` once the backup ends. `drill` and `restore` refuse to start when `mw_restore` or `data/restore` exists or when the

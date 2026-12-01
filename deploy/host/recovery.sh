@@ -301,8 +301,7 @@ fi
   || die "database $RESTORE_DB exists (a previous restore); drop it first (docs/RECOVERY.md)"
 ! box test -e "$RESTORE_DIR" || die "data/restore exists (a previous restore); remove it first (docs/RECOVERY.md)"
 
-box test -d "$SETS/$stamp" || fetch_set "$stamp"
-box sh -c "$container_cli" sh verify-backup "$SETS/$stamp" >/dev/null || die "set $stamp does not verify"
+ensure_set "$stamp"
 log "set $stamp verified"
 
 trap 'cleanup_copy' EXIT

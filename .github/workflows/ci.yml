@@ -166,6 +166,7 @@ jobs:
       - run: bash deploy/host/tests/apply-release-probe.sh
       - run: bash deploy/host/tests/pull-update-probe.sh
       - run: bash deploy/host/tests/recovery-reenable-probe.sh
+      - run: bash deploy/host/tests/recovery-fetch-probe.sh
 
   compose-helm-audit:
     name: Compose, Helm, and cargo audit
