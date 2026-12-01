@@ -8,7 +8,6 @@ use kernel::{
     audit::{self, Event},
     context::{Operator, RequestCtx},
     id::{check_display_name, id_taken, invalid_id, is_valid_id},
-    page_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,15 +15,9 @@ use sqlx::PgPool;
 
 use super::{RouteStrategy, RouteTarget, begin_shared_id_creation, validate_targets};
 use crate::{
-    admin_resources::{delete_audited, yes},
+    admin_resources::{AppListQuery, delete_audited, yes},
     state::State,
 };
-
-#[derive(Deserialize)]
-pub struct ListQuery {
-    app_id: Option<String>,
-    limit: Option<i64>,
-}
 
 async fn check_model_targets(db: &PgPool, targets: &[RouteTarget]) -> ApiResult<()> {
     validate_targets(targets)?;
@@ -51,14 +44,9 @@ async fn check_model_targets(db: &PgPool, targets: &[RouteTarget]) -> ApiResult<
 pub async fn list(
     AxState(state): AxState<State>,
     _op: Operator,
-    Params(q): Params<ListQuery>,
+    Params(q): Params<AppListQuery>,
 ) -> ApiResult<Json<Value>> {
-    if let Some(app_id) = q.app_id.as_deref()
-        && !is_valid_id(app_id)
-    {
-        return Err(invalid_id());
-    }
-    let limit = page_limit(q.limit);
+    let (app_id, limit) = q.into_parts()?;
     let items: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object(
                 'id', id, 'display_name', display_name, 'app_id', app_id,
@@ -70,7 +58,7 @@ pub async fn list(
           ORDER BY id ASC
           LIMIT $2",
     )
-    .bind(q.app_id)
+    .bind(app_id)
     .bind(limit)
     .fetch_all(&state.kernel.db)
     .await?;

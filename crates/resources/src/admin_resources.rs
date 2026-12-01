@@ -20,6 +20,21 @@ use crate::{
     state::{Client, State},
 };
 
+#[derive(Deserialize)]
+pub(crate) struct AppListQuery {
+    app_id: Option<String>,
+    limit: Option<i64>,
+}
+
+impl AppListQuery {
+    pub(crate) fn into_parts(self) -> ApiResult<(Option<String>, i64)> {
+        if self.app_id.as_deref().is_some_and(|id| !is_valid_id(id)) {
+            return Err(invalid_id());
+        }
+        Ok((self.app_id, page_limit(self.limit)))
+    }
+}
+
 /// A page of resources or connections.
 #[derive(Deserialize)]
 pub struct ListQuery {
