@@ -44,3 +44,103 @@ and TLS entries your external ingress needs.
 
 The kustomization sits in `deploy/` so its ConfigMap generator reads the same
 `deploy/postgres/initdb/10-roles.sh` that Compose mounts.
+
+## Optional: host-vended Bedrock credentials
+
+Use this only when a Bedrock model or Knowledge Base connection needs AWS credentials that a job on
+the node writes to files. The default manifests do not include it, and Kurokeep does not get or
+renew the credentials. Live cluster binding and credential rotation have not been verified.
+
+Follow the numbered steps and warnings in the
+[Helm values example](../helm/kurokeep/examples/bedrock-host-credentials.values.yaml) for the node
+directory and the `config` file. In short:
+
+- Let only root write. Anyone who can write `config`, or replace the directory, can run commands
+  in the container. Use `root:10001`, mode `0750` for `/run/kurokeep-aws` and `0440` for `config`
+  and `bedrock.json`. Scope the credentials to the Bedrock actions and resources you use.
+- Write both files before the Pod starts. Restart the Deployment after changing `config`. After a
+  reboot empties tmpfs, restore the files and restart. Do not delete, recreate or remount the
+  directory while the Pod runs.
+- Rotate early, with more than five minutes left and `Expiration` always set. Write a temporary
+  file in the same directory, set its owner and mode, then rename it over `bedrock.json`.
+
+A cluster administrator first creates a volume and a claim. The shipped namespace enforces Pod
+Security `restricted`, which refuses a hostPath volume in a Pod but allows a claim, so leave the
+namespace labels as they are. This still exposes a node directory, so review it as such. Set the
+affinity value to the node's `kubernetes.io/hostname` label, which can differ from the node name, save this outside the kustomization and apply it with `kubectl apply -f`:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: kurokeep-aws-credentials
+spec:
+  capacity:
+    storage: 1Mi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: middleware
+    name: kurokeep-aws-credentials
+  local:
+    path: /run/kurokeep-aws
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [REPLACE-with-hostname-label]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kurokeep-aws-credentials
+  namespace: middleware
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  volumeName: kurokeep-aws-credentials
+  resources:
+    requests:
+      storage: 1Mi
+```
+
+`nodeAffinity` pins the Pod to that node, so the artifacts volume must be able to attach there too.
+Then add this patch to `deploy/kustomization.yaml`. It changes only the `middleware` container and
+its Pod volumes, not PostgreSQL, the NetworkPolicy or the service account token setting:
+
+```yaml
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: middleware
+      spec:
+        template:
+          spec:
+            containers:
+              - name: middleware
+                env:
+                  - name: AWS_CONFIG_FILE
+                    value: /run/kurokeep-aws/config
+                  - name: AWS_EC2_METADATA_DISABLED
+                    value: "true"
+                volumeMounts:
+                  - name: aws-credentials
+                    mountPath: /run/kurokeep-aws
+                    readOnly: true
+            volumes:
+              - name: aws-credentials
+                persistentVolumeClaim:
+                  claimName: kurokeep-aws-credentials
+                  readOnly: true
+```
+
+Keep both `readOnly: true` lines. Without the one on the claim, the kubelet can apply `fsGroup` to
+the local volume and change the group and modes you set. Check them on the node after the Pod
+starts. Mount the whole directory, never one file or a `subPath`, or renamed files will not reach
+the container. Keep your cluster's block on Pod access to node metadata:
+`AWS_EC2_METADATA_DISABLED` only stops the SDK from trying it.

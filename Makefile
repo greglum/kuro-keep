@@ -9,6 +9,7 @@ VOLTA_BIN := $(HOME)/.volta/bin
 MISE_NODE_BIN := $(HOME)/.local/share/mise/installs/node/$(NODE_VERSION)/bin
 ARGS ?=
 PREVIEW_VALUES := deploy/helm/kurokeep/examples/preview-ingress.values.yaml
+BEDROCK_VALUES := deploy/helm/kurokeep/examples/bedrock-host-credentials.values.yaml
 
 .PHONY: check test test-rust console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint check-kubernetes compose-config audit deny docker-build quickstart demo
 
@@ -88,6 +89,25 @@ helm-lint:
 		echo "preview ingress: $(PREVIEW_VALUES) is missing $$missing" >&2; \
 		echo "Minted previews open on subdomains. See Preview ingress in deploy/helm/kurokeep/README.md." >&2; exit 1; \
 	fi; echo "preview ingress: wildcard route, TLS host and Secret match $$preview_host"
+	@if ! output=$$(helm template kurokeep deploy/helm/kurokeep --show-only templates/deployment.yaml -f "$(BEDROCK_VALUES)" 2>&1); then \
+		echo "$$output" >&2; echo "bedrock credentials: $(BEDROCK_VALUES) did not render" >&2; exit 1; \
+	fi; \
+	plain=$$(tr -d "\"'" <<< "$$output")$$'\n'; \
+	env=$$'\n            - name: AWS_CONFIG_FILE\n              value: /run/kurokeep-aws/config\n            - name: AWS_EC2_METADATA_DISABLED\n              value: true\n'; \
+	mount=$$'\n            - mountPath: /run/kurokeep-aws\n              name: aws-credentials\n              readOnly: true\n      volumes:\n'; \
+	volume=$$'\n        - name: aws-credentials\n          persistentVolumeClaim:\n            claimName: kurokeep-aws-credentials\n            readOnly: true\n'; \
+	missing=""; \
+	if [[ "$$plain" != *"$$env"* ]]; then missing="AWS_CONFIG_FILE under the mount and AWS_EC2_METADATA_DISABLED=true"; \
+	elif [[ "$$plain" != *"$$mount"* ]]; then missing="a read-only directory mount with no subPath"; \
+	elif [[ "$$plain" != *"$$volume"* ]]; then missing="a persistentVolumeClaim volume with readOnly: true"; \
+	elif [[ "$$plain" != *"automountServiceAccountToken: false"* || "$$plain" == *hostPath* ]]; then missing="automountServiceAccountToken: false with no hostPath volume"; fi; \
+	if [[ -n "$$missing" ]]; then \
+		echo "$$output" >&2; echo "bedrock credentials: $(BEDROCK_VALUES) is missing $$missing" >&2; exit 1; \
+	fi; \
+	base=$$(helm template kurokeep deploy/helm/kurokeep --show-only templates/postgres-statefulset.yaml); \
+	with=$$(helm template kurokeep deploy/helm/kurokeep --show-only templates/postgres-statefulset.yaml -f "$(BEDROCK_VALUES)"); \
+	if [[ "$$base" != "$$with" ]]; then echo "bedrock credentials: $(BEDROCK_VALUES) changes PostgreSQL" >&2; exit 1; fi; \
+	echo "bedrock credentials: gateway has the read-only directory mount; PostgreSQL is unchanged"
 
 check-kubernetes: helm-lint
 	kubectl kustomize deploy | kubeconform -strict -summary
@@ -103,6 +123,7 @@ check-kubernetes: helm-lint
 		--set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
 		| kubeconform -strict -summary
 	helm template kurokeep deploy/helm/kurokeep -f "$(PREVIEW_VALUES)" | kubeconform -strict -summary
+	helm template kurokeep deploy/helm/kurokeep -f "$(BEDROCK_VALUES)" | kubeconform -strict -summary
 
 compose-config:
 	ACME_EMAIL=ops@example.test \
