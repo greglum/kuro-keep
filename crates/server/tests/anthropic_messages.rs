@@ -4,7 +4,8 @@ mod anthropic_support;
 mod gp_support;
 
 use anthropic_support::{
-    admin_post, assert_err, hdr, paid_count, parse_sse, post_msg, sample_tools, unix_secs, user_body, x_msg,
+    admin_post, assert_err, cached_usage_model, hdr, paid_count, parse_sse, post_msg, sample_tools,
+    unix_secs, user_body, x_msg,
 };
 use axum::{
     body::{Body, to_bytes},
@@ -263,6 +264,31 @@ async fn anthropic_messages_end_to_end() {
         ("content_block_stop", "message_delta", "message_stop")
     );
     assert_eq!(too_ev[tn - 2].1["delta"]["stop_reason"], "tool_use");
+
+    let cached_model = format!("anth-cached-{tag}");
+    cached_usage_model(&h, &cached_model).await;
+    let (cs, _, cb) = x_msg(&h, user_body(&cached_model, "Cached", false)).await;
+    assert_eq!(cs, StatusCode::OK, "{}", String::from_utf8_lossy(&cb));
+    let (ss, _, sb) = x_msg(&h, user_body(&cached_model, "Cached stream", true)).await;
+    assert_eq!(ss, StatusCode::OK, "{}", String::from_utf8_lossy(&sb));
+    let cached_ev = parse_sse(&String::from_utf8(sb).expect("utf8"));
+    let delta = cached_ev
+        .iter()
+        .find(|(e, _)| e == "message_delta")
+        .expect("delta");
+    let want = json!({ "input_tokens": 100, "output_tokens": 50, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 500 });
+    assert_eq!(
+        [&json_of(&cb)["usage"], &delta.1["usage"]],
+        [&want, &want],
+        "[buffered, streaming]"
+    );
+    let ledger: Vec<i64> =
+        sqlx::query_scalar("SELECT input_tokens FROM paid_operations WHERE resource_id = $1")
+            .bind(&cached_model)
+            .fetch_all(&h.db)
+            .await
+            .expect("ledger");
+    assert_eq!(ledger, [800, 800], "the ledger keeps the total");
 
     // 5. Input and output guardrails (redact & block across JSON and SSE).
     for g in [

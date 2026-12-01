@@ -8,7 +8,11 @@
 -- keeps storing conversations only if it does so on live too, and takes the greater conversation
 -- generation of the two, so an opt-out stays in force and stored responses from before an off/on
 -- cycle stay fenced. An app missing on live stops storing and, if it was storing, moves to a new
--- generation, as an opt-out would. Nothing the live database added is copied: a restore keeps the backup's
+-- generation, as an opt-out would. Each guardrail lock active on live whose app and principal are
+-- in the copy is active there too, to the later of the two expiries when the copy holds one for the
+-- same policy, app and principal. If the copy cannot hold it (a backup from before 2014_guardrails
+-- or from before the lock's policy), this raises an error and changes nothing. Unlocks are not
+-- carried over. Nothing else the live database added is copied: a restore keeps the backup's
 -- grants otherwise. Group, API key and conversation storage reconciliation run only when the
 -- restored copy has those tables or columns (migrations 2018_groups, 0004_api_keys and
 -- 2020_threads), while legacy revocation checks always run. Prints the counts it changed.
@@ -25,6 +29,13 @@ DECLARE
   conns_pub bigint := 0;
   keys_revoked bigint := 0;
   apps_threads bigint := 0;
+  has_locks boolean := to_regclass('guardrail_locks') IS NOT NULL;
+  -- Locks active on live, still unexpired, whose app and principal are in the copy: one per
+  -- (policy, app, principal), the key the server allows one active lock for.
+  live_locks jsonb;
+  locks_unheld text;
+  locks_extended bigint := 0;
+  locks_added bigint := 0;
 BEGIN
   WITH
     a AS (DELETE FROM user_app_access x WHERE NOT EXISTS (SELECT 1 FROM pg_temp.live
@@ -147,8 +158,60 @@ BEGIN
     INTO apps_threads;
   END IF;
 
+  WITH lv AS MATERIALIZED (SELECT k::jsonb AS j FROM pg_temp.live WHERE t = 'guardrail_locks.active'),
+    kept AS (SELECT DISTINCT ON (j ->> 'o', j ->> 'a', j ->> 'p') j FROM lv
+              WHERE (j ->> 'u')::timestamptz > now()
+                AND EXISTS (SELECT 1 FROM apps WHERE id = j ->> 'a')
+                AND EXISTS (SELECT 1 FROM principals WHERE id = (j ->> 'p')::uuid)
+              ORDER BY j ->> 'o', j ->> 'a', j ->> 'p', (j ->> 'u')::timestamptz DESC)
+  SELECT COALESCE(jsonb_agg(j), '[]') INTO live_locks FROM kept;
+
+  EXECUTE format($unheld$
+      SELECT string_agg(format('%%s (policy %%s, app %%s, principal %%s, until %%s)',
+                               j ->> 'id', j ->> 'o', j ->> 'a', j ->> 'p', j ->> 'u'), '; ')
+        FROM jsonb_array_elements($1) j %s
+    $unheld$,
+    CASE WHEN has_locks THEN 'WHERE NOT EXISTS (SELECT 1 FROM guardrail_policies g WHERE g.id = j ->> ''o'')' END)
+    INTO locks_unheld USING live_locks;
+  IF locks_unheld IS NOT NULL THEN
+    RAISE EXCEPTION 'the restored copy cannot hold active guardrail lock(s) from the live database, because the backup is older than %: %',
+      CASE WHEN has_locks THEN 'their policies' ELSE 'guardrails (migration 2014)' END, locks_unheld
+      USING HINT = 'Restore a newer set, or let these callers back in by clearing the locks on the live database first (docs/RECOVERY.md, "Guardrail locks").';
+  END IF;
+
+  IF has_locks THEN
+    EXECUTE $extend$
+      WITH up AS (UPDATE guardrail_locks x
+                     SET locked_until = (j ->> 'u')::timestamptz, reason = j ->> 'why'
+                    FROM jsonb_array_elements($1) j
+                   WHERE x.policy_id = j ->> 'o' AND x.app_id = j ->> 'a'
+                     AND x.principal_id = (j ->> 'p')::uuid
+                     AND x.cleared_at IS NULL AND x.locked_until > now()
+                     AND x.locked_until < (j ->> 'u')::timestamptz
+                  RETURNING 1)
+      SELECT count(*) FROM up
+    $extend$
+    INTO locks_extended USING live_locks;
+    -- The copy may hold the same lock as cleared or expired when live is itself an older restore.
+    EXECUTE $add$
+      WITH ad AS (INSERT INTO guardrail_locks (id, policy_id, app_id, principal_id, reason, locked_until, created_at)
+                  SELECT (j ->> 'id')::uuid, j ->> 'o', j ->> 'a', (j ->> 'p')::uuid, j ->> 'why',
+                         (j ->> 'u')::timestamptz, (j ->> 'n')::timestamptz
+                    FROM jsonb_array_elements($1) j
+                   WHERE NOT EXISTS (SELECT 1 FROM guardrail_locks x
+                           WHERE x.policy_id = j ->> 'o' AND x.app_id = j ->> 'a'
+                             AND x.principal_id = (j ->> 'p')::uuid
+                             AND x.cleared_at IS NULL AND x.locked_until > now())
+                  ON CONFLICT (id) DO UPDATE SET locked_until = EXCLUDED.locked_until,
+                    cleared_at = NULL, cleared_by = NULL
+                  RETURNING 1)
+      SELECT count(*) FROM ad
+    $add$
+    INTO locks_added USING live_locks;
+  END IF;
+
   RETURN format(
-    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled',
+    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled, %s guardrail lock(s) carried over',
     legacy_grants + grp_grants,
     grp_rows,
     demoted_ops,
@@ -158,7 +221,8 @@ BEGIN
     apps_prot,
     conns_pub,
     keys_revoked,
-    apps_threads
+    apps_threads,
+    locks_extended + locks_added
   );
 END;
 $revocations$;

@@ -179,11 +179,12 @@ pub(crate) async fn call_model_tool(
     match collect_guarded_stream(&mut rx, &mut pending, guard).await {
         CollectedOutput::Ok {
             content,
+            finish_reason,
             input_tokens,
             output_tokens,
             ..
         } => {
-            let structured = json!({
+            let mut structured = json!({
                 "request_id": req_id,
                 "model": resource,
                 "content": content,
@@ -192,6 +193,9 @@ pub(crate) async fn call_model_tool(
                     "output_tokens": output_tokens,
                 },
             });
+            if let Some(reason) = finish_reason {
+                structured["finish_reason"] = json!(reason);
+            }
             Ok(tool_result(content, structured, false))
         }
         CollectedOutput::Blocked(msg) => Ok(tool_result(

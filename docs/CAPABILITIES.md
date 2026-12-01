@@ -147,6 +147,7 @@ usage object as sent.
 
 - Generate SSE: the `usage` event adds `native: {finish_reason?, usage?}`; the `done` event adds
   `finish_reason` (normalized) and `native`, when the provider sent any.
+- MCP `model__*`: `structuredContent.finish_reason` (normalized), when the provider sent one.
 - Decide: `usage.native` and a top-level `finish_reason` (normalized).
 - Embed: `usage.native` (`usage` counts only; embeddings have no finish reason).
 - The request record keeps `native_finish_reason` (migration `2004`).

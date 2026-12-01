@@ -170,6 +170,11 @@ pub(super) async fn assert_mcp_protocol(h: &Harness, key_full_id: &str, tok_full
             .unwrap_or("")
             .is_empty()
     );
+    let structured = v["result"]["structuredContent"].as_object().expect("structured");
+    assert!(
+        !structured.contains_key("finish_reason"),
+        "this provider reports no finish reason: {v}"
+    );
 
     // Prompts & sanitized metadata resources over MCP.
     let (ps, pv) = h

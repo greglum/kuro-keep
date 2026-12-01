@@ -96,7 +96,7 @@ sync_revocations() {
 # Restore a verified set into mw_restore and data/restore, carry over revocations, hold paid
 # resources, and check the copy against the manifest. HELD lists the held resources.
 restore_set() {
-  local set=$1 manifest want got missing version
+  local set=$1 manifest want got missing version names releases=()
   manifest=$(box cat -- "$set/recovery-manifest.json")
   sql -d postgres -c "CREATE DATABASE $RESTORE_DB"
   CLEANUP_DB=1
@@ -145,16 +145,19 @@ for app, release in sorted(json.load(sys.stdin)["active"].items()):
   got=$(ctl -d "$RESTORE_DB" -c "SELECT id, coalesce(active_release, '') FROM apps ORDER BY id")
   [[ $got == "$want" ]] || die "restored active releases differ from the manifest"
   # Names are checked against the release id rules, so they cannot become options or paths.
-  mapfile -t want < <(python3 -I -c '
+  # Captured first, so a failure partway never passes the rows before it as the whole list.
+  names=$(python3 -I -c '
 import json, re, sys
 for app, release in json.load(sys.stdin)["releases"]:
     if not (re.fullmatch(r"[a-z][a-z0-9-]{1,39}", app) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", release)):
         sys.exit("manifest lists an invalid release")
-    print(app + "/" + release)' <<<"$manifest")
+    print(app + "/" + release)' <<<"$manifest") || die "cannot read the release list in recovery-manifest.json"
+  # An empty list stays an empty array: a here-string would give mapfile one empty line.
+  [[ -z $names ]] || mapfile -t releases <<<"$names"
   missing=$(box sh -c 'cd "$1/artifacts" && shift && for d; do test -d "$d" || echo "$d"; done' \
-    sh "$RESTORE_DIR" "${want[@]}")
+    sh "$RESTORE_DIR" "${releases[@]}")
   [[ -z $missing ]] || die "restored artifacts lack: $missing"
-  log "checked: migration $version, $(grep -c . <<<"$got") app(s) on their recorded release, ${#want[@]} release(s) present"
+  log "checked: migration $version, $(grep -c . <<<"$got") app(s) on their recorded release, ${#releases[@]} release(s) present"
   # Last, once every check passed: the set the copy holds, which promote requires. It goes with the
   # database, so no claim outlives the copy, and a failed restore never makes one.
   ctl -d "$RESTORE_DB" -c "COMMENT ON DATABASE $RESTORE_DB IS 'recovery set $stamp'"

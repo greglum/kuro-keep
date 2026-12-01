@@ -38,6 +38,8 @@ pub(super) fn map_stop_reason(reason: Option<&'static str>, saw_tool_calls: bool
     }
 }
 
+/// `input_tokens` in is the internal total. Anthropic's wire `input_tokens` is the uncached part,
+/// so clients can add the cache counts to it.
 pub(super) fn anthropic_usage_json(
     input_tokens: i64,
     output_tokens: i64,
@@ -47,7 +49,7 @@ pub(super) fn anthropic_usage_json(
     let output = output_tokens.max(0);
     let clamped = breakdown.clamp_to_totals(input, output);
     let mut usage = json!({
-        "input_tokens": input,
+        "input_tokens": input - clamped.cache_write.unwrap_or(0) - clamped.cache_read.unwrap_or(0),
         "output_tokens": output,
     });
     if let Some(cache_write) = clamped.cache_write {
@@ -456,6 +458,52 @@ pub(super) fn stream_messages_response(p: StreamParams) -> Response {
 mod tests {
     use super::*;
     use crate::model::ToolCallDelta;
+
+    #[test]
+    fn usage_input_tokens_exclude_clamped_cache_counts() {
+        // (total input, cache write, cache read) -> wire usage. OpenAI-compatible and Gemini report
+        // reads only; Anthropic and Bedrock report both; Cohere and the fixture report neither.
+        for (total, cache_write, cache_read, want) in [
+            (
+                800,
+                Some(200),
+                Some(500),
+                json!({"cache_creation_input_tokens":200,"cache_read_input_tokens":500,"input_tokens":100,"output_tokens":5}),
+            ),
+            (
+                200,
+                None,
+                Some(120),
+                json!({"cache_read_input_tokens":120,"input_tokens":80,"output_tokens":5}),
+            ),
+            (42, None, None, json!({"input_tokens":42,"output_tokens":5})),
+            (
+                100,
+                None,
+                Some(500),
+                json!({"cache_read_input_tokens":100,"input_tokens":0,"output_tokens":5}),
+            ),
+            (
+                100,
+                Some(70),
+                Some(50),
+                json!({"cache_creation_input_tokens":70,"cache_read_input_tokens":30,"input_tokens":0,"output_tokens":5}),
+            ),
+            (
+                -1,
+                None,
+                Some(-1),
+                json!({"cache_read_input_tokens":0,"input_tokens":0,"output_tokens":5}),
+            ),
+        ] {
+            let breakdown = TokenBreakdown {
+                cache_read,
+                cache_write,
+                reasoning: None,
+            };
+            assert_eq!(anthropic_usage_json(total, 5, breakdown), want);
+        }
+    }
 
     #[test]
     fn interleaved_tool_deltas_and_repeated_ids_keep_distinct_blocks() {
