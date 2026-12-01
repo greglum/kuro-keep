@@ -93,6 +93,9 @@ pub async fn discover(
     PathArgs(id): PathArgs<String>,
 ) -> ApiResult<Json<Value>> {
     let actor = op.principal.id;
+    // Counted before the closed check and until the owner is, so shutdown's drain cannot pass
+    // between them.
+    let entering = state.tracker.token();
     if state.shutdown.is_cancelled() || state.tracker.is_closed() {
         return Err(ApiError::new(Code::Unavailable));
     }
@@ -114,6 +117,7 @@ pub async fn discover(
         drop(permit);
         let _ = tx.send(out);
     }));
+    drop(entering);
     rx.await.map_err(|_| ApiError::new(Code::Unavailable))?
 }
 
