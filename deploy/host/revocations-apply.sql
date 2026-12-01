@@ -6,9 +6,9 @@
 -- each connection the live database denies it, so a restore never brings back access revoked after
 -- its snapshot. It also revokes each API key the live database does not list as unrevoked. An app
 -- keeps storing conversations only if it does so on live too, and takes the greater conversation
--- generation of the two, so an opt-out stays in force and an off/on cycle never makes older stored
--- conversations readable again. An app missing on live stops storing and moves to a new generation,
--- as an opt-out would. Nothing the live database added is copied: a restore keeps the backup's
+-- generation of the two, so an opt-out stays in force and stored responses from before an off/on
+-- cycle stay fenced. An app missing on live stops storing and, if it was storing, moves to a new
+-- generation, as an opt-out would. Nothing the live database added is copied: a restore keeps the backup's
 -- grants otherwise. Group, API key and conversation storage reconciliation run only when the
 -- restored copy has those tables or columns (migrations 2018_groups, 0004_api_keys and
 -- 2020_threads), while legacy revocation checks always run. Prints the counts it changed.
@@ -135,7 +135,7 @@ BEGIN
         nx AS (SELECT x.id,
                       x.store_threads AND COALESCE(lv.s, false) AS s,
                       GREATEST(x.threads_generation, lv.g,
-                               CASE WHEN x.store_threads AND NOT COALESCE(lv.s, false)
+                               CASE WHEN x.store_threads AND lv.id IS NULL
                                     THEN x.threads_generation + 1 END) AS g
                  FROM apps x LEFT JOIN lv ON lv.id = x.id),
         up AS (UPDATE apps x SET store_threads = nx.s, threads_generation = nx.g FROM nx

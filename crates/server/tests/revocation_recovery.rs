@@ -356,7 +356,8 @@ async fn recovery_revocation_sql_keeps_conversation_storage_opt_outs() {
     // cycled off then on (storing again, at a higher generation).
     sqlx::query(
         "INSERT INTO apps (id, display_name, enabled, store_threads, threads_generation)
-         VALUES ('opted-out', 'o', true, false, 3), ('cycled', 'c', true, true, 5)",
+         VALUES ('opted-out', 'o', true, false, 3), ('cycled', 'c', true, true, 5),
+                ('off-same', 's', true, false, 4)",
     )
     .execute(&db)
     .await
@@ -372,6 +373,10 @@ async fn recovery_revocation_sql_keeps_conversation_storage_opt_outs() {
         .execute(&db)
         .await
         .expect("snapshot opted-out");
+    sqlx::query("UPDATE apps SET store_threads = true WHERE id = 'off-same'")
+        .execute(&db)
+        .await
+        .expect("snapshot off-same");
     sqlx::query("UPDATE apps SET threads_generation = 4 WHERE id = 'cycled'")
         .execute(&db)
         .await
@@ -397,8 +402,20 @@ async fn recovery_revocation_sql_keeps_conversation_storage_opt_outs() {
         vec![
             ("cycled".into(), true, 5),
             ("gone".into(), false, 8),
+            ("off-same".into(), false, 4),
             ("opted-out".into(), false, 3),
         ],
         "a restore must keep live opt-outs and never reuse an older conversation generation"
     );
+
+    // A live database left before 2020_threads by a failed upgrade can still be read.
+    sqlx::query("ALTER TABLE apps DROP COLUMN store_threads, DROP COLUMN threads_generation")
+        .execute(&db)
+        .await
+        .expect("pre-2020 live apps");
+    let inserts: Vec<String> = sqlx::query_scalar(READ_SQL)
+        .fetch_all(&db)
+        .await
+        .expect("revocations-read.sql on a pre-2020 live database");
+    assert!(inserts.iter().all(|row| !row.contains("apps.threads")));
 }

@@ -2,8 +2,9 @@
 -- still exists, per API key still unrevoked, and per principal, app, resource or connection that is
 -- now off or tightened, for revocations-apply.sql to compare a restored copy against. Keys are
 -- listed by what is still active, not by what was revoked, so a key revoked, deleted or missing on
--- live is revoked in the copy. Every app's conversation storage flag and generation are listed too.
--- The live database runs the current release, so it has every table and column read here. Read only.
+-- live is revoked in the copy. Every app's conversation storage flag and generation are listed too,
+-- read through to_jsonb so a live database still before migration 2020_threads (a failed upgrade)
+-- can be read: it lists none, and the copy then stores no conversations. Read only.
 SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   SELECT 'user_app_access' AS t, jsonb_build_object('p', principal_id, 'a', app_id)::text AS k
     FROM user_app_access
@@ -43,6 +44,6 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   UNION ALL SELECT 'apps.protected', id FROM apps WHERE asset_visibility = 'protected'
   UNION ALL SELECT 'connections.public_only', id FROM connections WHERE NOT allow_private_network
   UNION ALL SELECT 'apps.threads',
-         jsonb_build_object('a', id, 's', store_threads, 'g', threads_generation)::text
-    FROM apps
+         jsonb_build_object('a', j -> 'id', 's', j -> 'store_threads', 'g', j -> 'threads_generation')::text
+    FROM (SELECT to_jsonb(apps) AS j FROM apps) a WHERE j ? 'threads_generation'
 ) s;
