@@ -9,11 +9,11 @@
 # Inputs (env overrides site.env keys; legacy KUROGATE_* and MW_* env vars remain accepted):
 #   KUROKEEP_IMAGE_REF             tag or digest ref (site.env: IMAGE_REF)
 #   KUROKEEP_VERIFY_HOST           TLS verify host (site.env: VERIFY_HOST or CONSOLE_HOST)
-#   KUROKEEP_VERIFY_COSIGN         "1" to require Cosign verification before promote
-#   KUROKEEP_COSIGN_KEY            optional static public key for `cosign verify --key`
-#   KUROKEEP_COSIGN_IDENTITY_REGEXP / COSIGN_IDENTITY_REGEXP
-#   KUROKEEP_COSIGN_OIDC_ISSUER / COSIGN_OIDC_ISSUER
-#   KUROKEEP_DRY_RUN               "1" to resolve & verify without invoking apply-release
+#   KUROKEEP_VERIFY_COSIGN         "1" to require Cosign verification before promote (site.env: KUROKEEP_VERIFY_COSIGN or VERIFY_COSIGN)
+#   KUROKEEP_COSIGN_KEY            optional static public key for `cosign verify --key` (site.env: KUROKEEP_COSIGN_KEY or COSIGN_KEY)
+#   KUROKEEP_COSIGN_IDENTITY_REGEXP / COSIGN_IDENTITY_REGEXP (site.env fallback supported)
+#   KUROKEEP_COSIGN_OIDC_ISSUER / COSIGN_OIDC_ISSUER (site.env fallback supported)
+#   KUROKEEP_DRY_RUN               "1" to resolve & verify without invoking apply-release (site.env: KUROKEEP_DRY_RUN or DRY_RUN)
 #   KUROKEEP_ROOT                  host state root (default /srv/middleware)
 #   KUROKEEP_PLATFORM              target os/arch (default host arch)
 #   KUROKEEP_APPLY_RELEASE         override path to apply-release.sh
@@ -104,6 +104,7 @@ fi
 verify_cosign=${KUROKEEP_VERIFY_COSIGN:-${KUROGATE_VERIFY_COSIGN:-$(setting KUROKEEP_VERIFY_COSIGN)}}
 [[ -n $verify_cosign ]] || verify_cosign=$(setting VERIFY_COSIGN)
 verify_cosign=${verify_cosign:-0}
+[[ $verify_cosign == 0 || $verify_cosign == 1 ]] || die "KUROKEEP_VERIFY_COSIGN must be 0 or 1, got: $verify_cosign"
 
 cosign_key=${KUROKEEP_COSIGN_KEY:-${KUROGATE_COSIGN_KEY:-$(setting KUROKEEP_COSIGN_KEY)}}
 [[ -n $cosign_key ]] || cosign_key=$(setting COSIGN_KEY)
@@ -111,6 +112,7 @@ cosign_key=${KUROKEEP_COSIGN_KEY:-${KUROGATE_COSIGN_KEY:-$(setting KUROKEEP_COSI
 dry_run=${KUROKEEP_DRY_RUN:-${KUROGATE_DRY_RUN:-$(setting KUROKEEP_DRY_RUN)}}
 [[ -n $dry_run ]] || dry_run=$(setting DRY_RUN)
 dry_run=${dry_run:-0}
+[[ $dry_run == 0 || $dry_run == 1 ]] || die "KUROKEEP_DRY_RUN must be 0 or 1, got: $dry_run"
 
 if [[ $verify_cosign == 1 ]]; then
   command -v cosign >/dev/null 2>&1 || die "KUROKEEP_VERIFY_COSIGN=1 requires cosign in PATH"

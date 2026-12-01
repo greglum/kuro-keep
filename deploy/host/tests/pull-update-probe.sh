@@ -182,8 +182,26 @@ check "uses site.env issuer fallback" grep -qxF 'cosign-arg:https://issuer.site.
 check "dry-run skips apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
 finish "case 9: env OIDC override and site.env dry-run"
 
+echo "case 10: non-binary VERIFY_COSIGN in site.env fails closed"
+case_ok=1; setup_root 10
+printf 'VERIFY_COSIGN=true\n' >> "$ROOT/site.env"
+run_case 10
+check "exits non-zero" test "$RC" -ne 0
+check "mentions 0 or 1" grep -q "0 or 1" <<<"$OUT"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 10: invalid VERIFY_COSIGN fails closed"
+
+echo "case 11: non-binary DRY_RUN in site.env fails closed"
+case_ok=1; setup_root 11
+printf 'DRY_RUN=true\n' >> "$ROOT/site.env"
+run_case 11
+check "exits non-zero" test "$RC" -ne 0
+check "mentions 0 or 1" grep -q "0 or 1" <<<"$OUT"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 11: invalid DRY_RUN fails closed"
+
 if [[ $failures -eq 0 ]]; then
-  echo "pull-update probe: all 9 cases PASS"
+  echo "pull-update probe: all 11 cases PASS"
 else
   echo "pull-update probe: $failures case(s) FAIL"
   exit 1
