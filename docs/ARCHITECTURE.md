@@ -71,8 +71,8 @@ by polling, so operators should wait for shutdown before starting a replacement.
 
 ## Authorization
 
-`kernel::authz::authorize(tx, principal, app, resource, operation)` checks, in one read with no
-cache: the app and the resource are enabled, the resource kind matches the operation, the app has
+`kernel::authz::authorize(tx, principal, app, resource, operation)` decides in one read with no
+cache (a refusal reads again for its reason): the app and the resource are enabled, the resource kind matches the operation, the app has
 an app-resource grant for the operation, and the principal has app access and an operation grant
 on the resource. Each principal check passes through a direct row or a group row:
 
@@ -83,9 +83,12 @@ on the resource. Each principal check passes through a direct row or a group row
 
 Deleting a direct row or a group grant removes only that path. Access ends on the next call only
 when no other path still grants it. Removing a member from a group through the groups admin route
-ends the access that group gave, on the next call, under the same rule. OIDC group sync removes
-only `source = 'oidc'` memberships, and it runs at sign-in, so an IdP group change takes effect at
-the user's next sign-in. Manual memberships are never removed by sync.
+ends the access that group gave, on the next call, under the same rule.
+
+OIDC group sync runs at sign-in, and only when a groups claim is configured. It adds memberships
+only in groups that already exist here. It removes only `source = 'oidc'` memberships, and removes
+all of those when the claim is absent or not a list. An IdP group change therefore reaches these
+memberships at the user's next sign-in. Sync never removes manual memberships.
 
 It returns a `GrantSnapshot` (ids and current config revision) recorded on the request. Declared
 dependencies grant nothing. Rollback of a release never touches grants.
