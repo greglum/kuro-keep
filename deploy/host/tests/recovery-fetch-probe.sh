@@ -39,7 +39,9 @@ case "$1 $2" in
 esac
 args=()
 for a in "$@"; do args+=("${a//\/var\/lib\/middleware/$PROBE_DATA}"); done
-exec "${args[@]}"
+# Map paths in the output back, as a real container prints its own paths.
+"${args[@]}" | sed "s|$PROBE_DATA|/var/lib/middleware|g"
+exit "${PIPESTATUS[0]}"
 EOF
 
 # aws s3api get-object ... --key <key> ... <outfile>. Fails once for $PROBE_FAIL_ONCE while the
@@ -71,7 +73,8 @@ PATH_PREFIX=$STUBS
 
 setup_root() {
   ROOT=$WORK/root-$1 DATA=$WORK/root-$1/data
-  mkdir -p "$ROOT/state" "$DATA/backups"
+  # No data/backups yet, as on a fresh data volume: the fetch must create it.
+  mkdir -p "$ROOT/state" "$DATA"
   printf 'BACKUP_BUCKET=probe-bucket\nBACKUP_REGION=us-east-1\n' >"$ROOT/site.env"
   FINAL=$DATA/backups/$STAMP CALLS=$WORK/calls-$1
   : >"$CALLS"

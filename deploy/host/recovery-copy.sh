@@ -19,6 +19,14 @@ ensure_set() {
   fetch_set "$stamp"
 }
 
+# Remove the two download directories of an unfinished fetch_set. A fixed handler, so the paths are
+# passed as arguments and never parsed as shell code.
+fetch_cleanup() {
+  [[ -n ${FETCH_COPY:-} ]] && rm -rf -- "$FETCH_COPY"
+  [[ -n ${FETCH_PART:-} ]] && box rm -rf -- "$FETCH_PART"
+  return 0
+}
+
 # Copy a set from S3 into the container. Root never opens files on the data volume (the
 # container owns it): each file lands in a root-only directory and is written in by the container.
 # The set is assembled in a temporary directory beside the final one, verified there, and only then
@@ -31,12 +39,17 @@ fetch_set() {
   setting() { sed -n "s/^$1=//p" "$ROOT/site.env" | tail -n1; }
   bucket=$(setting BACKUP_BUCKET) region=$(setting BACKUP_REGION)
   [[ -n $bucket && -n $region ]] || die "no set $stamp that verifies on the host, and no BACKUP_BUCKET/BACKUP_REGION in site.env"
-  # Temporary directories a killed run left behind for this stamp.
-  box sh -c 'rm -rf -- "$1/.$2.fetch."*' sh "$SETS" "$stamp" || die "cannot clear old downloads of $stamp"
-  part=$(box mktemp -d "$SETS/.$stamp.fetch.XXXXXX") || die "cannot make a download directory in the container"
-  copy=$(mktemp -d "$ROOT/state/restore-download.XXXXXX")
-  # shellcheck disable=SC2064 # expand $copy and $part now
-  trap "rm -rf -- '$copy'; box rm -rf -- '$part' || true" EXIT
+  # A fresh data volume has no backups directory yet. Then clear temporary directories a killed
+  # run left behind for this stamp.
+  box sh -c 'mkdir -p -- "$1" && rm -rf -- "$1/.$2.fetch."*' sh "$SETS" "$stamp" \
+    || die "cannot prepare $SETS for a download of $stamp"
+  FETCH_PART=$(box mktemp -d "$SETS/.$stamp.fetch.XXXXXX") || die "cannot make a download directory in the container"
+  part=$FETCH_PART
+  # The path comes from the container: accept only the shape asked for, before any use.
+  [[ $part =~ ^"$SETS/.$stamp.fetch."[A-Za-z0-9]{6}$ ]] || die "unexpected download directory from the container"
+  FETCH_COPY=$(mktemp -d "$ROOT/state/restore-download.XXXXXX")
+  copy=$FETCH_COPY
+  trap fetch_cleanup EXIT
   for f in recovery-manifest.json control.dump artifacts.tar; do
     aws s3api get-object --region "$region" --bucket "$bucket" --key "backups/$stamp/$f" \
       --checksum-mode ENABLED "$copy/$f" >/dev/null || die "download of backups/$stamp/$f failed"
