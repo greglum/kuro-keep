@@ -61,7 +61,7 @@ run_case() {
   CALLS=$ROOT/calls
   : > "$CALLS"
   set +e
-  OUT=$(env PATH="$STUBS:$PATH" MW_ROOT="$ROOT" MW_COMPOSE="$STUBS/compose" MW_LOCK_HELD=1 \
+  OUT=$(env PATH="$STUBS:$PATH" KUROKEEP_ROOT="$ROOT" KUROKEEP_COMPOSE="$STUBS/compose" KUROKEEP_LOCK_HELD=1 \
     PROBE_CALLS="$CALLS" PROBE_STAMP="$STAMP" bash "$SCRIPT" "$@" 2>&1)
   RC=$?
   set -e
