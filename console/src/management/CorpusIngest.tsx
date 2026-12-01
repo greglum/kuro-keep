@@ -43,12 +43,12 @@ export function CorpusIngest({
 
   // Documents sort by id, so the pager reads Previous and Next. A new corpus starts on page one.
   const { cursor, firstPage, pager } = useCursorPager({
-    scope: `${resourceId}/${activeCorpus}`,
+    scope: JSON.stringify([resourceId, activeCorpus]),
     back: 'Previous',
     forward: 'Next',
   });
   const [docs, reloadDocs] = useLoad(
-    `docs-${resourceId}-${activeCorpus}-${cursor ?? ''}`,
+    `docs-${JSON.stringify([resourceId, activeCorpus, cursor ?? ''])}`,
     (signal) =>
       activeCorpus
         ? request<{ items: CorpusDocument[]; next_cursor: string | null }>(

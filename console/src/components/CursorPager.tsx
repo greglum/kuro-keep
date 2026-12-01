@@ -2,7 +2,7 @@
  * Paging through a cursor-based list: a stack of the cursors that led to the current page,
  * and the buttons that move one page back or forward along it.
  */
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 
 interface PagerOptions {
   /** Paging starts over on page one whenever this value changes (for example, the selected corpus). */
@@ -15,6 +15,8 @@ interface PagerOptions {
 export function useCursorPager({ scope = '', back = 'Newer', forward = 'Older' }: PagerOptions = {}) {
   const [stack, setStack] = useState<{ scope: string; cursors: string[] }>({ scope, cursors: [] });
   const cursors = stack.scope === scope ? stack.cursors : [];
+  // Forget the old scope's pages, so coming back to it also starts on page one.
+  useEffect(() => setStack((s) => (s.scope === scope ? s : { scope, cursors: [] })), [scope]);
   const cursor = cursors[cursors.length - 1];
   const move = (change: (c: string[]) => string[]) =>
     setStack((s) => ({ scope, cursors: change(s.scope === scope ? s.cursors : []) }));
