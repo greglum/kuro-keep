@@ -9,7 +9,8 @@
 //! The stream has no end marker: each `data:` chunk is a `GenerateContentResponse`, the last
 //! candidate chunk carries `finishReason`, and `usageMetadata` may repeat on every chunk (each
 //! count keeps its largest value, `keep_larger`). A stream that ends cleanly after a normal finish reason gets `Done`; one that
-//! ends without a finish reason stays unresolved. Charge evidence follows `openai.rs`.
+//! ends without a finish reason stays unresolved. A blocked prompt has no candidate, so its
+//! `promptFeedback.blockReason` is the finish reason. Charge evidence follows `openai.rs`.
 
 use std::collections::HashMap;
 
@@ -38,6 +39,11 @@ const NORMAL_FINISH: &[&str] = &[
     "IMAGE_SAFETY",
     "CONTINUATION",
 ];
+
+/// Prompt block reasons that end a stream with no candidates normally: the documented ones that
+/// are also content-filter finish reasons in `NORMAL_FINISH`. `OTHER`, unspecified and unknown
+/// reasons are not a finish.
+const PROMPT_BLOCK: &[&str] = &["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"];
 
 pub struct Gemini {
     pub(super) base: String,
@@ -254,6 +260,8 @@ fn usage(m: &Value, finished: bool) -> Option<ProviderEvent> {
 
 struct Events {
     finished: bool,
+    /// A candidate was seen: only its finish reason ends the stream.
+    candidate: bool,
     usage: Option<ProviderEvent>,
     next_tool: usize,
     call_prefix: String,
@@ -269,6 +277,7 @@ impl Events {
     fn new() -> Self {
         Self {
             finished: false,
+            candidate: false,
             usage: None,
             next_tool: 0,
             call_prefix: uuid::Uuid::new_v4().simple().to_string(),
@@ -296,6 +305,8 @@ struct GeminiChunk {
     error: Option<Value>,
     #[serde(default)]
     candidates: Option<Vec<GeminiCandidate>>,
+    #[serde(default, rename = "promptFeedback")]
+    prompt_feedback: Option<Value>,
     #[serde(default, rename = "usageMetadata")]
     usage_metadata: Option<Value>,
 }
@@ -355,6 +366,10 @@ impl Dialect for Events {
         }
         let mut out = Vec::new();
         if let Some(candidate) = chunk.candidates.as_deref().and_then(|cs| cs.first()) {
+            // A candidate after a prompt block replaces it.
+            if !std::mem::replace(&mut self.candidate, true) && std::mem::take(&mut self.finished) {
+                self.usage = None;
+            }
             if let Some(parts) = candidate.content.as_ref().and_then(|c| c.parts.as_deref()) {
                 for p in parts {
                     if p.thought == Some(true) {
@@ -415,6 +430,15 @@ impl Dialect for Events {
                 };
                 out.extend(Native::finish(mapped).map(|n| Ok(ProviderEvent::Native(n))));
             }
+        } else if !self.candidate
+            && let Some(reason) = chunk
+                .prompt_feedback
+                .as_ref()
+                .and_then(|f| f["blockReason"].as_str())
+            && PROMPT_BLOCK.contains(&reason)
+        {
+            self.finished = true;
+            out.extend(Native::finish(reason).map(|n| Ok(ProviderEvent::Native(n))));
         }
         if let Some(usage_meta) = &chunk.usage_metadata {
             let paths = &[

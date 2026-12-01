@@ -50,7 +50,9 @@ reader); usage settles only a stream that ended normally.
   a body that ends cleanly after a `finishReason` of `STOP`, `MAX_TOKENS`, `SAFETY`,
   `RECITATION`, `LANGUAGE`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `IMAGE_SAFETY` or
   `CONTINUATION` ends normally; any other finish reason or an `error` chunk fails, and a body
-  that ends without a finish reason is unresolved. Usage is the `usageMetadata` with both
+  that ends without a finish reason is unresolved. A blocked prompt has no candidates: a
+  `promptFeedback.blockReason` of `SAFETY`, `BLOCKLIST`, `PROHIBITED_CONTENT` or `IMAGE_SAFETY`
+  then ends normally as `content_filter`, and any other block reason is not a finish. Usage is the `usageMetadata` with both
   `promptTokenCount` (plus `toolUsePromptTokenCount`) and `candidatesTokenCount` (plus
   `thoughtsTokenCount`, billed as output) that reports the most output tokens: a later one replaces
 an earlier one unless its output count is smaller; after a finish reason, a missing

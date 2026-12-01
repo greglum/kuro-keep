@@ -54,6 +54,54 @@ fn maps_parts_usage_and_a_clean_end() {
 }
 
 #[test]
+fn a_blocked_prompt_finishes_as_a_content_filter_with_usage() {
+    let run = |lines: &[&str]| -> Vec<_> {
+        let mut d = Events::default();
+        let mut out: Vec<_> = lines.iter().flat_map(|l| d.line(l.as_bytes())).collect();
+        out.extend(d.end());
+        out.into_iter().map(|r| r.expect("ok")).collect()
+    };
+    let finish = |r: &str| Native::event(Some(r), &[]);
+    for reason in ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"] {
+        let block = format!(
+            r#"data: {{"promptFeedback":{{"blockReason":"{reason}"}},"usageMetadata":{{"promptTokenCount":7}}}}"#
+        );
+        assert_eq!(
+            run(&[&block]),
+            vec![
+                finish(reason),
+                ProviderEvent::Usage { input: 7, output: 0 },
+                ProviderEvent::Done
+            ]
+        );
+        assert_eq!(crate::model::native::normalize(reason), "content_filter");
+    }
+    // A blocked prompt without usage ends `Done` with none, so the ledger holds it unresolved.
+    let block = r#"data: {"candidates":[],"promptFeedback":{"blockReason":"SAFETY"}}"#;
+    assert_eq!(run(&[block]), vec![finish("SAFETY"), ProviderEvent::Done]);
+    // Any other block reason, or feedback that blocks nothing, is not a finish.
+    for feedback in [
+        r#"{"blockReason":"OTHER"}"#,
+        r#"{"blockReason":"BLOCK_REASON_UNSPECIFIED"}"#,
+        r#"{"blockReason":"NEW_REASON"}"#,
+        r#"{"blockReason":"STOP"}"#,
+        r#"{"safetyRatings":[]}"#,
+    ] {
+        let line =
+            format!(r#"data: {{"promptFeedback":{feedback},"usageMetadata":{{"promptTokenCount":7}}}}"#);
+        assert!(run(&[&line]).is_empty(), "{feedback}");
+    }
+    // A candidate decides the finish, whichever chunk carries the feedback.
+    let stop = r#"data: {"candidates":[{"finishReason":"STOP"}],"promptFeedback":{"blockReason":"SAFETY"}}"#;
+    assert_eq!(run(&[stop, block]), vec![finish("STOP"), ProviderEvent::Done]);
+    // A truncated candidate still has no finish before or after a block.
+    let text = r#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]}}]}"#;
+    let delta = || ProviderEvent::Delta("x".into());
+    assert_eq!(run(&[text, block]), vec![delta()]);
+    assert_eq!(run(&[block, text]), vec![finish("SAFETY"), delta()]);
+}
+
+#[test]
 fn maps_function_declarations_parallel_order_and_thought_signatures() {
     use crate::model::{Message, ToolCall, ToolDefinition};
     let req = GenerateRequest {
