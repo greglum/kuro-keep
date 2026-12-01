@@ -6,7 +6,6 @@ use kernel::{
     audit::{self, Event},
     context::{Operator, RequestCtx},
     id::{check_display_name, id_taken, invalid_id, is_valid_id},
-    page_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,19 +15,13 @@ use super::{
     template::{PromptVariable, resolve_variables},
 };
 use crate::{
-    admin_resources::{delete_audited, yes},
+    admin_resources::{AppListQuery, delete_audited, yes},
     state::State,
 };
 
 const MAX_DESC_CHARS: usize = 500;
 const MAX_TAGS: usize = 20;
 const MAX_TAG_CHARS: usize = 32;
-
-#[derive(Deserialize)]
-pub struct ListQuery {
-    app_id: Option<String>,
-    limit: Option<i64>,
-}
 
 fn check_description(desc: &str) -> ApiResult<String> {
     let t = desc.trim();
@@ -114,14 +107,9 @@ fn check_revision_fields(
 pub async fn list(
     AxState(state): AxState<State>,
     _op: Operator,
-    Params(q): Params<ListQuery>,
+    Params(q): Params<AppListQuery>,
 ) -> ApiResult<Json<Value>> {
-    if let Some(app_id) = q.app_id.as_deref()
-        && !is_valid_id(app_id)
-    {
-        return Err(invalid_id());
-    }
-    let limit = page_limit(q.limit);
+    let (app_id, limit) = q.into_parts()?;
     let items: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object(
                 'id', p.id, 'display_name', p.display_name, 'description', p.description,
@@ -136,7 +124,7 @@ pub async fn list(
           ORDER BY p.id ASC
           LIMIT $2",
     )
-    .bind(q.app_id)
+    .bind(app_id)
     .bind(limit)
     .fetch_all(&state.kernel.db)
     .await?;

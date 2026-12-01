@@ -20,28 +20,17 @@ use super::{
     runtime::load_policies,
 };
 use crate::{
-    admin_resources::{delete_audited, yes},
+    admin_resources::{AppListQuery, delete_audited, yes},
     state::State,
 };
-
-#[derive(Deserialize)]
-pub struct ListQuery {
-    app_id: Option<String>,
-    limit: Option<i64>,
-}
 
 #[utoipa::path(get, path = "/api/v1/admin/guardrails", tag = "guardrails", responses((status = 200, description = "Guardrail policies", body = serde_json::Value), (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody)))]
 pub async fn list(
     AxState(state): AxState<State>,
     _op: Operator,
-    Params(q): Params<ListQuery>,
+    Params(q): Params<AppListQuery>,
 ) -> ApiResult<Json<Value>> {
-    if let Some(app_id) = q.app_id.as_deref()
-        && !is_valid_id(app_id)
-    {
-        return Err(invalid_id());
-    }
-    let limit = page_limit(q.limit);
+    let (app_id, limit) = q.into_parts()?;
     let items: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object(
                 'id', id, 'display_name', display_name, 'app_id', app_id, 'stage', stage,
@@ -54,7 +43,7 @@ pub async fn list(
           ORDER BY priority ASC, id ASC
           LIMIT $2",
     )
-    .bind(q.app_id)
+    .bind(app_id)
     .bind(limit)
     .fetch_all(&state.kernel.db)
     .await?;
