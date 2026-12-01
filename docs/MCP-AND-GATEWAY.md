@@ -128,7 +128,7 @@ Prompt templates are exposed via `prompts/list` and `prompts/get` (readable by a
 
 ### Upstream MCP registrations (inert)
 
-Operators can register external Streamable HTTP MCP servers on the management origin. Registrations are inert: Kurokeep makes no DNS lookup and no outbound connection for them, and `POST /mcp` exposes no upstream tools. Tool discovery, grants, and proxied execution are not implemented yet.
+Operators can register external Streamable HTTP MCP servers on the management origin. Registrations are inert: managing them makes no DNS lookup and no outbound connection, and `POST /mcp` exposes no upstream tools. Only the discovery action below contacts an upstream. Grants and proxied execution are not implemented yet.
 
 | Route | Purpose |
 | --- | --- |
@@ -136,11 +136,15 @@ Operators can register external Streamable HTTP MCP servers on the management or
 | `POST /api/v1/admin/mcp-upstreams` | Register (`201`): `id`, `display_name`, `endpoint_url`, `auth` (default `none`), `allow_private_network` (default false), `enabled` (false only) |
 | `PATCH /api/v1/admin/mcp-upstreams/{id}` | Change any field except `id`. An empty patch is `422` |
 | `DELETE /api/v1/admin/mcp-upstreams/{id}` | Remove: `200 {"deleted": true, "id": "..."}` |
+| `POST /api/v1/admin/mcp-upstreams/{id}/discover` | List the upstream's tools once: `{id, protocol_version, pages, tools}` |
 
 - **Fail closed**: `enabled: true` is refused with `422 validation_failed` at `/enabled` on `POST` and `PATCH`, and a database check keeps every row disabled.
 - **Auth**: `{kind: none}` or `{kind: bearer, secret}`. Other kinds and any `header` are refused. `secret` is a reference under the connection scope (`env:KUROKEEP_CONN_*` or a file inside `connection_secrets_dir`, see [CONNECTIONS.md](CONNECTIONS.md)) and reads back only as `{ref, set}`.
 - **Endpoint**: follows the model connection rules in [EGRESS.md](EGRESS.md), with at most 2048 bytes and no whitespace or control characters. A change to `endpoint_url`, `auth`, or `allow_private_network` checks all three together.
 - **Audit**: `mcp_upstream.create`, `mcp_upstream.update`, and `mcp_upstream.delete`, including refused attempts. The detail never carries the auth block.
+- **Discovery**: validates the stored row again, reads the credential, then sends `initialize` and `tools/list` to that URL over the pinned client, with no redirects. It offers MCP `2025-11-25` and accepts `2025-06-18` and `2025-03-26`. Nothing is stored, enabled, granted, or exposed. Tool text is untrusted.
+- **Discovery limits**: 10 seconds in total (or `model_timeout_secs` if lower), 1 MiB read, 20 pages, 200 tools; per tool a 128-byte name, 8 KiB description, and 64 KiB schema. Going over a limit, a repeated or invalid cursor, or an answer that repeats the credential fails the whole call with `502`. An event stream must end after its answer.
+- **Discovery audit**: `mcp_upstream.discover_attempt` is recorded before anything is sent, then `mcp_upstream.discover` with counts or a fixed `reason`. Neither carries upstream text.
 
 ---
 

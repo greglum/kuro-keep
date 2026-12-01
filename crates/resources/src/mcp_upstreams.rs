@@ -1,6 +1,7 @@
 //! Upstream MCP server registrations: the stored row, its validation and its operator view.
 //! A registration is inert. Nothing here resolves a name or opens a connection, `/mcp` never
-//! reads the table, and `enabled` stays false (refused here and by the table's check).
+//! reads the table, and `enabled` stays false (refused here and by the table's check). Only the
+//! explicit operator action in `mcp_discovery` contacts an upstream.
 
 use std::path::Path;
 

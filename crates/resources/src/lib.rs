@@ -29,6 +29,7 @@ mod ingest;
 mod ledger;
 mod loader;
 mod mcp;
+mod mcp_discovery;
 mod mcp_upstreams;
 mod metrics;
 mod model;
@@ -160,6 +161,10 @@ fn router(state: state::State) -> Router<Kernel> {
         .route(
             &format!("{admin}/mcp-upstreams/{{id}}"),
             patch(admin_mcp_upstreams::patch).delete(admin_mcp_upstreams::remove),
+        )
+        .route(
+            &format!("{admin}/mcp-upstreams/{{id}}/discover"),
+            post(mcp_discovery::discover),
         )
         .route(
             &format!("{admin}/resources"),

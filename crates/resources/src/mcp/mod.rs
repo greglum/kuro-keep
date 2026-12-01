@@ -23,8 +23,8 @@ use crate::{
     state::State,
 };
 
-const PROTOCOL_VERSION: &str = "2025-03-26";
-const HEADER_PROTOCOL: &str = "mcp-protocol-version";
+pub(crate) const PROTOCOL_VERSION: &str = "2025-03-26";
+pub(crate) const HEADER_PROTOCOL: &str = "mcp-protocol-version";
 
 #[derive(Deserialize)]
 struct RpcRequest {
