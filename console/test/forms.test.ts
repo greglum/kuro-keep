@@ -130,6 +130,11 @@ test('an MCP upstream sends a bearer reference, never a token, and an edit only 
   assert.deepEqual(patchUpstreamBody(u, same), { problem: 'Nothing to save: no field changed.', field: '' });
   // The ID is never sent, and a blank reference keeps the stored one.
   assert.deepEqual(patchUpstreamBody(u, { ...same, id: 'other', display_name: 'B' }), { body: { display_name: 'B' } });
+  // A stored name with spaces is untouched, so an endpoint edit cannot overwrite another rename.
+  assert.deepEqual(
+    patchUpstreamBody({ ...u, display_name: ' A ' }, { ...same, display_name: ' A ', endpoint_url: 'https://b.example.test/mcp' }),
+    { body: { endpoint_url: 'https://b.example.test/mcp' } },
+  );
   assert.deepEqual(patchUpstreamBody(u, { ...same, secret: 'file:/run/conn/token' }), {
     body: { auth: { kind: 'bearer', secret: 'file:/run/conn/token' } },
   });

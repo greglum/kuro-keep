@@ -45,8 +45,14 @@ const NOT_A_REFERENCE: Problem = {
     'Enter a reference, not the token itself: env:KUROKEEP_CONN_<NAME>, or file: and a path inside the server’s connections directory.',
 };
 
-/** The server also refuses `..` in a file path, but without naming the field. */
-const isReference = (secret: string) => SECRET_REF.test(secret) && !secret.includes('..');
+/** File paths may hold spaces. The server also refuses `..` in one, but without naming the field. */
+const isReference = (secret: string) => (SECRET_REF.test(secret) || /^file:\/./.test(secret)) && !secret.includes('..');
+
+/** The text to send, or null when the operator left the stored value as it was. */
+function edited(typed: string, stored: string): string | null {
+  const text = typed.trim();
+  return typed === stored || text === stored ? null : text;
+}
 
 function authBody(kind: UpstreamAuthKind, secret: string): Record<string, unknown> | Problem {
   if (kind === 'none') return { kind };
@@ -69,10 +75,10 @@ export function createUpstreamBody(d: UpstreamDraft): BodyResult {
 
 export function patchUpstreamBody(u: McpUpstream, d: UpstreamDraft): BodyResult {
   const body: Record<string, unknown> = {};
-  const name = d.display_name.trim();
-  if (name !== u.display_name) body['display_name'] = name;
-  const url = d.endpoint_url.trim();
-  if (url !== u.endpoint_url) body['endpoint_url'] = url;
+  const name = edited(d.display_name, u.display_name);
+  if (name !== null) body['display_name'] = name;
+  const url = edited(d.endpoint_url, u.endpoint_url);
+  if (url !== null) body['endpoint_url'] = url;
   const secret = d.secret.trim();
   if (d.kind !== u.auth.kind || (d.kind === 'bearer' && secret !== '')) {
     const auth = authBody(d.kind, secret);

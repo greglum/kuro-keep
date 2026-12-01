@@ -5,8 +5,8 @@
  */
 import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
-import { nextCursor, request, type Page as ListPage } from '../lib/api.ts';
-import { useAction, useLoad, type Load } from '../lib/hooks.ts';
+import { request, requestAll } from '../lib/api.ts';
+import { useAction, useLoad } from '../lib/hooks.ts';
 import { Page, Section } from '../components/Page.tsx';
 import { SubmitButton, Time } from '../components/Controls.tsx';
 import { Dialog } from '../components/Dialog.tsx';
@@ -23,33 +23,11 @@ import {
 } from './mcpUpstreamBody.ts';
 
 const PATH = '/admin/mcp-upstreams';
-const PAGE_SIZE = 50;
 const LIST_ID = 's-mcp-upstreams';
 const EDIT_ID = 's-mcp-upstream-edit';
 const editButtonId = (id: string) => `mcp-upstream-edit-${id}`;
 const onePath = (id: string) => `${PATH}/${encodeURIComponent(id)}`;
 const focusId = (id: string) => document.getElementById(id)?.focus();
-
-/** One page of records, with the cursors that led to it. */
-function useUpstreamPage() {
-  const [cursors, setCursors] = useState<string[]>([]);
-  const cursor = cursors[cursors.length - 1];
-  const [raw, reload] = useLoad(`mcp-upstreams-${cursor ?? ''}`, (signal) =>
-    request<ListPage<McpUpstream>>(PATH, { signal, query: { limit: PAGE_SIZE, cursor } }).then((r) => ({
-      data: { cursor, page: r.data },
-      requestId: r.requestId,
-    })),
-  );
-  // Rows of the page just left never show under the new cursor, so a fast second press of Next
-  // cannot send the old cursor again.
-  const load: Load<ListPage<McpUpstream>> =
-    raw.status !== 'ok'
-      ? raw
-      : raw.data.cursor === cursor
-        ? { status: 'ok', data: raw.data.page, requestId: raw.requestId }
-        : { status: 'loading' };
-  return { load, reload, cursors, setCursors };
-}
 
 function AuthCell({ u }: { u: McpUpstream }) {
   if (u.auth.kind === 'none') return <span class="dim">None</span>;
@@ -61,10 +39,24 @@ function AuthCell({ u }: { u: McpUpstream }) {
   );
 }
 
+interface Editing {
+  n: number;
+  u: McpUpstream;
+}
+
 export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
-  const { load, reload, cursors, setCursors } = useUpstreamPage();
+  const [list, reload] = useLoad('mcp-upstreams', (signal) => requestAll<McpUpstream>(PATH, { signal }));
   const [notice, setNotice] = useState('');
-  const [editing, setEditing] = useState<McpUpstream | null>(null);
+  // Each opening of the editor has its own number, so a save that finishes after its editor was
+  // closed cannot touch the one opened since, even on the same record. The ref is the editor open
+  // right now, set with the state rather than after the next render.
+  const [editing, setEditing] = useState<Editing | null>(null);
+  const editingRef = useRef<Editing | null>(null);
+  const openedRef = useRef(0);
+  const showEditor = (next: Editing | null) => {
+    editingRef.current = next;
+    setEditing(next);
+  };
   const [deleting, setDeleting] = useState<McpUpstream | null>(null);
   // Each create remounts the form empty, so a second submit cannot resend the same ID.
   const [created, setCreated] = useState({ n: 0, text: '' });
@@ -75,7 +67,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
     (u: McpUpstream) => request<{ deleted: boolean; id: string }>(onePath(u.id), { method: 'DELETE' }),
     ({ id }) => {
       const text = `Deleted ${id}.`;
-      setEditing((e) => (e?.id === id ? null : e));
+      if (editingRef.current?.u.id === id) showEditor(null);
       if (deleting?.id === id) {
         afterCloseRef.current = text;
         setDeleting(null);
@@ -90,16 +82,10 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
     if (editing) focusId(EDIT_ID);
   }, [editing]);
 
-  const turn = (next: string[]) => {
-    setNotice('');
-    setCursors(next);
-    focusId(LIST_ID);
-  };
   const cancelEdit = (id: string) => {
-    setEditing(null);
+    showEditor(null);
     focusId(document.getElementById(editButtonId(id)) ? editButtonId(id) : LIST_ID);
   };
-  const next = load.status === 'ok' ? nextCursor(load.data) : null;
 
   return (
     <Page
@@ -115,15 +101,14 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
       <Section title="Registered" id={LIST_ID} panel={false}>
         <Announce text={notice} />
         {!deleting && <ActionStatus state={remove} pending="Deleting" />}
-        <Show load={load} label="Loading MCP upstreams" retry={reload}>
+        {list.status === 'ok' && list.data.truncated && (
+          <p class="notice notice-warn">Only the loaded portion is shown: the console reads at most 10,000 MCP upstreams.</p>
+        )}
+        <Show load={list} label="Loading MCP upstreams" retry={reload}>
           {(page) =>
             page.items.length === 0 ? (
               <Empty>
-                {cursors.length > 0 ? (
-                  <p>No records on this page. Choose Previous to go back.</p>
-                ) : (
-                  <p>No MCP upstreams yet. Register one below.</p>
-                )}
+                <p>No MCP upstreams yet. Register one below.</p>
               </Empty>
             ) : (
               <DataTable
@@ -157,8 +142,12 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
                           onClick={() => {
                             setNotice('');
                             // Already open: keep what is typed there.
-                            if (editing?.id === u.id) focusId(EDIT_ID);
-                            else setEditing(u);
+                            if (editing?.u.id === u.id) {
+                              focusId(EDIT_ID);
+                              return;
+                            }
+                            openedRef.current += 1;
+                            showEditor({ n: openedRef.current, u });
                           }}
                         >
                           Edit<span class="visually-hidden"> {u.id}</span>
@@ -184,33 +173,20 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
             )
           }
         </Show>
-        <div class="form-actions pager">
-          {cursors.length > 0 && (
-            <button type="button" class="button button-small" onClick={() => turn(cursors.slice(0, -1))}>
-              Previous
-            </button>
-          )}
-          {next && (
-            <button type="button" class="button button-small" onClick={() => turn([...cursors, next])}>
-              Next
-            </button>
-          )}
-          <button type="button" class="button button-small button-quiet" onClick={reload}>
-            Refresh
-          </button>
-        </div>
       </Section>
       {editing && (
-        <Section title={`Edit ${editing.display_name}`} id={EDIT_ID}>
+        <Section title={`Edit ${editing.u.display_name}`} id={EDIT_ID}>
           <UpstreamForm
-            key={editing.id}
-            existing={editing}
+            key={editing.n}
+            existing={editing.u}
             onDone={(u) => {
-              setEditing(null);
-              setNotice(`Saved ${u.id}.`);
+              if (editingRef.current?.n === editing.n) {
+                showEditor(null);
+                setNotice(`Saved ${u.id}.`);
+              }
               reload();
             }}
-            onCancel={() => cancelEdit(editing.id)}
+            onCancel={() => cancelEdit(editing.u.id)}
           />
         </Section>
       )}
@@ -264,7 +240,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
   );
 }
 
-const draftOf = (form: HTMLFormElement, kind: UpstreamAuthKind): UpstreamDraft => {
+const draftOf = (form: HTMLFormElement, kind: UpstreamAuthKind, secret: string): UpstreamDraft => {
   const f = new FormData(form);
   const text = (name: string) => String(f.get(name) ?? '');
   return {
@@ -272,7 +248,7 @@ const draftOf = (form: HTMLFormElement, kind: UpstreamAuthKind): UpstreamDraft =
     display_name: text('display_name'),
     endpoint_url: text('endpoint_url'),
     kind,
-    secret: text('secret'),
+    secret,
     allow_private_network: f.get('allow_private_network') === 'on',
   };
 };
@@ -289,6 +265,8 @@ function UpstreamForm({
 }) {
   const formId = useId();
   const [kind, setKind] = useState<UpstreamAuthKind>(existing?.auth.kind ?? 'none');
+  // Held here so it survives a switch to None and back; None never sends it.
+  const [secret, setSecret] = useState('');
   const [problem, setProblem] = useState<Problem | null>(null);
   const [state, run, reset] = useAction(
     (body: Record<string, unknown>) =>
@@ -302,7 +280,7 @@ function UpstreamForm({
 
   const submit = (form: HTMLFormElement) => {
     if (busy) return;
-    const draft = draftOf(form, kind);
+    const draft = draftOf(form, kind, secret);
     const built = existing ? patchUpstreamBody(existing, draft) : createUpstreamBody(draft);
     if ('problem' in built) {
       reset();
@@ -409,6 +387,8 @@ function UpstreamForm({
                 ? fieldProps(secretProblem, `${formId}-secret-problem`, `${formId}-secret-help`)
                 : fields.props(SECRET_FIELD, `${formId}-secret-help`))}
               name="secret"
+              value={secret}
+              onInput={(e) => setSecret(e.currentTarget.value)}
               required={!storedBearer}
               autocomplete="off"
               spellcheck={false}
