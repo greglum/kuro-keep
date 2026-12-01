@@ -25,7 +25,7 @@ RUN cargo build --release --locked -p server -p fixtures \
  && install -D -m 0755 target/release/fixtures /out/fixtures
 
 # --- Fixtures: local OIDC issuer and deterministic model provider. Never deployed. ---
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS fixtures
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS fixtures
 RUN groupadd --system --gid 10001 middleware \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin middleware
 COPY --from=builder /out/fixtures /app/bin/fixtures
@@ -33,7 +33,7 @@ USER 10001:10001
 ENTRYPOINT ["/app/bin/fixtures"]
 
 # --- Runtime ---
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 # No PostgreSQL client: the host runs pg_dump and pg_restore in the postgres container
 # (deploy/host/recovery.sh). The Debian version is pinned: when a point release replaces it, the
 # build fails on purpose and the pin is updated in a reviewed change.
