@@ -182,13 +182,15 @@ function pendingRequests(log, frameHost) {
 async function settle(frame, log, frameHost) {
   await sleep(4000);
   let quiet = 0;
-  for (let i = 0; i < 50 && quiet < 2; i++) {
+  for (let i = 0; i < 50; i++) {
     const imagesDone = await frame.evaluate(() => {
       const imgs = [...document.images];
       for (const img of imgs) img.loading = "eager";
       return imgs.every((img) => img.complete);
     });
     quiet = imagesDone && !pendingRequests(log, frameHost).length ? quiet + 1 : 0;
+    // No sleep after the last look, so nothing can be inserted before the document is judged.
+    if (quiet === 2) return;
     await sleep(200);
   }
 }
@@ -233,6 +235,16 @@ function summarize(log, frameHost) {
   };
 }
 
+/** A stylesheet that never loads also stalls the screenshot, which must not lose the evidence. */
+async function screenshot(page, name) {
+  try {
+    await page.screenshot({ path: path.join(shots, name), timeout: 10000 });
+    return name;
+  } catch (err) {
+    return `failed: ${err.name}`;
+  }
+}
+
 async function preview(t) {
   const out = {};
   // 1. The console's sandboxed iframe, as the operator uses it.
@@ -269,10 +281,7 @@ async function preview(t) {
     }
     out.iframe.consoleStillAt = redact(page.url());
     out.iframe.network = summarize(log, t.preview);
-    await page.screenshot({
-      path: path.join(shots, "ac14-console-iframe.png"),
-      fullPage: false,
-    });
+    out.iframe.screenshot = await screenshot(page, "ac14-console-iframe.png");
     await context.close();
   }
   // 2. A direct top-level visit of a fresh one-time URL (no console cookie).
@@ -282,7 +291,7 @@ async function preview(t) {
     });
     const page = await context.newPage();
     const log = await record(page, context, t.apiOrigins);
-    const resp = await page.goto(t.directUrl);
+    const resp = await page.goto(t.directUrl, { waitUntil: "commit" }); // settle() waits for the rest
     await settle(page.mainFrame(), log, t.preview);
     out.direct = {
       status: resp?.status() ?? null,
@@ -292,7 +301,7 @@ async function preview(t) {
     out.direct.render = summarize(log, t.preview);
     out.direct.probes = await probe(page.mainFrame(), t.apiOrigins);
     out.direct.network = summarize(log, t.preview);
-    await page.screenshot({ path: path.join(shots, "ac14-direct.png") });
+    out.direct.screenshot = await screenshot(page, "ac14-direct.png");
     await context.close();
   }
   return out;
