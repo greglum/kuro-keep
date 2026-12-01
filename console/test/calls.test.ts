@@ -60,3 +60,19 @@ test('readParams applies prefix and returns first error or typed map', () => {
   form.set('a-region', '');
   assert.deepEqual(readParams(form, params, 'a-'), { error: 'region is required.' });
 });
+
+test('readParams keeps an optional bool unset unless the user picks true or false', () => {
+  const params = [
+    { name: 'active', type: 'bool' as const, required: false },
+    { name: 'strict', type: 'bool' as const, required: true },
+  ];
+  const form = new FormData();
+  assert.deepEqual(readParams(form, params, 'b-'), { params: { active: null, strict: false } });
+  form.set('b-active', '');
+  assert.deepEqual(readParams(form, params, 'b-'), { params: { active: null, strict: false } });
+  form.set('b-active', 'true');
+  form.set('b-strict', 'on');
+  assert.deepEqual(readParams(form, params, 'b-'), { params: { active: true, strict: true } });
+  form.set('b-active', 'false');
+  assert.deepEqual(readParams(form, params, 'b-'), { params: { active: false, strict: true } });
+});
