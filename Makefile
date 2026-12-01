@@ -110,9 +110,12 @@ helm-lint:
 	if [[ "$$base" != "$$with" ]]; then echo "bedrock credentials: $(BEDROCK_VALUES) changes PostgreSQL" >&2; exit 1; fi; \
 	echo "bedrock credentials: gateway has the read-only directory mount; PostgreSQL is unchanged"
 
+# One shell with its own pipefail: GNU Make 3.81 (macOS /usr/bin/make) ignores
+# .SHELLFLAGS, so a failed render piped into kubeconform would otherwise pass.
 check-kubernetes: helm-lint
-	kubectl kustomize deploy | kubeconform -strict -summary
-	helm template kurokeep deploy/helm/kurokeep | kubeconform -strict -summary
+	set -euo pipefail; \
+	kubectl kustomize deploy | kubeconform -strict -summary; \
+	helm template kurokeep deploy/helm/kurokeep | kubeconform -strict -summary; \
 	helm template kurokeep deploy/helm/kurokeep \
 		--set ingress.enabled=true \
 		--set ingress.className=nginx \
@@ -122,8 +125,8 @@ check-kubernetes: helm-lint
 		--set postgres.enabled=false \
 		--set networkPolicy.enabled=true \
 		--set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
-		| kubeconform -strict -summary
-	helm template kurokeep deploy/helm/kurokeep -f "$(PREVIEW_VALUES)" | kubeconform -strict -summary
+		| kubeconform -strict -summary; \
+	helm template kurokeep deploy/helm/kurokeep -f "$(PREVIEW_VALUES)" | kubeconform -strict -summary; \
 	helm template kurokeep deploy/helm/kurokeep -f "$(BEDROCK_VALUES)" | kubeconform -strict -summary
 
 compose-config:
