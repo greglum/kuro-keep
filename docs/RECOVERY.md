@@ -103,7 +103,8 @@ failure removes the copy; `drill` removes it after the checks pass too.
    has (user-app, group-app, app-resource, user-resource, group-resource, corpus grants, group
    memberships, and removed groups), turn off each operator flag, app, resource and connection it
    has off, make protected each app it protects, deny private networks to each connection it
-   denies them, and revoke each API key that is revoked or missing there. An app stores
+   denies them, revoke each API key that is revoked or missing there, and keep each guardrail lock
+   active there ([below](#guardrail-locks)). An app stores
    conversations after the restore only if both the backup and the live database have storage on,
    and it keeps the greater conversation generation of the two, so responses stored before an
    opt-out stay fenced. A restore with `--grants-as-of-snapshot`, from a backup older than
@@ -167,13 +168,36 @@ The comparison needs the live database. When it is lost or cannot be read, `dril
 re-apply each revocation made at or after `snapshot_at` by hand from exported audit logs: removed
 user-app access, group-app access, app-resource, user-resource, group-resource, corpus and document grants,
 group memberships, publisher grants, revoked API keys, operator demotions, disabled apps, resources or connections, apps made protected, connections
-denied private networks, and conversation storage turned off. For an app whose storage the
+denied private networks, conversation storage turned off, and guardrail locks ([below](#guardrail-locks)). For an app whose storage the
 backup has on and that was turned off afterwards, turn it off even if it was later turned back on:
 that step fences the restored responses. Leave it off unless the audit log
 shows it was later turned back on. Leave an app the backup
 has off as it is. A demoted operator who is still
 listed in the config's `bootstrap_operators` is made an operator again at the next start, so remove
 them from that list first.
+
+### Guardrail locks
+
+A caller locked by a guardrail on the live database stays locked after a restore, until the live
+lock's own expiry. If the copy has an active lock for the same policy, app and principal, the later
+expiry applies. A lock is skipped when its app or principal is not in the copy.
+
+Unlocks are not carried over. A lock the copy had, from the backup or from an earlier `restore`
+step, stays until its own expiry even if it was cleared on live since. Clear it again in the console
+after promoting.
+
+If the copy has the app and the principal but the backup is older than the lock's policy (or than
+migration 2014_guardrails), the copy cannot hold the lock. `drill`, `restore`, `promote` and
+`recover` then fail and name each such lock. Restore a newer set, or accept that the caller gets
+back in: clear the lock on the live database first, in the console or, when the server is stopped,
+with `UPDATE guardrail_locks SET cleared_at = now() WHERE id = '<lock id>'` there. To keep the
+caller out, first remove their access to the app, direct and through groups; the restore carries
+that over.
+
+With `--grants-as-of-snapshot`, no locks are carried over and there is no command to create one.
+For each `guardrail.lock` audit event at or after `snapshot_at` with no later `guardrail.lock_clear`
+for the same lock, add the event's `lock_minutes`
+to its time. Until that expiry, remove the caller's access to the app, direct and through groups.
 
 ### What a restore cannot recover
 
