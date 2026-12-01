@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../src/lib/api.ts';
-import { asApiError, loadStarted, settle, type Load } from '../src/lib/loadState.ts';
+import { asApiError, loadFor, loadStarted, settle, type Load } from '../src/lib/loadState.ts';
 
 const ok: Load<number> = { status: 'ok', data: 1, requestId: 'r1' };
 const failed: Load<number> = { status: 'error', error: new ApiError(503, 'unavailable', 'Down.', '') };
@@ -10,6 +10,12 @@ test('a reload of the same key keeps the current data; anything else shows loadi
   assert.equal(loadStarted(ok, true), ok);
   assert.deepEqual(loadStarted(ok, false), { status: 'loading' }, 'a new key never shows the old data');
   assert.deepEqual(loadStarted(failed, true), { status: 'loading' }, 'a retry after an error shows loading');
+});
+
+test('a result stored for another key reads as loading, even before the new load starts', () => {
+  assert.equal(loadFor({ key: 'a', load: ok }, 'a'), ok);
+  assert.deepEqual(loadFor({ key: 'a', load: ok }, 'b'), { status: 'loading' });
+  assert.deepEqual(loadFor({ key: 'a', load: failed }, 'b'), { status: 'loading' });
 });
 
 test('settle reports an answer or an error, and nothing once aborted', async () => {

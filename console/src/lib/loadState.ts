@@ -8,6 +8,15 @@ export function asApiError(err: unknown): ApiError {
   return new ApiError(0, 'unavailable', 'Something went wrong while reading the answer. Try again.', '');
 }
 
+/** A load together with the key it was made for. */
+export type KeyedLoad<T> = { key: string; load: Load<T> };
+
+/** What a view asking for `key` may see. A result stored for another key reads as loading, even on
+ *  the render before the new load starts, so one key's rows never show under another. */
+export function loadFor<T>(stored: KeyedLoad<T>, key: string): Load<T> {
+  return stored.key === key ? stored.load : { status: 'loading' };
+}
+
 /** Where a load starts: a reload of the same key keeps the current data, so forms and notices on
  *  the page survive it; a new key, or a reload after an error, shows loading. */
 export function loadStarted<T>(prev: Load<T>, sameKey: boolean): Load<T> {
