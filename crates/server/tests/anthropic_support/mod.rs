@@ -3,10 +3,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
+    Router,
     body::to_bytes,
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, header},
+    routing::post,
 };
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use crate::gp_support::{Harness, json_of};
@@ -99,4 +102,49 @@ pub fn sample_tools() -> Value {
             "input_schema": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }
         }
     ])
+}
+
+/// Register and grant a model backed by a local Anthropic upstream that reports 100 uncached,
+/// 200 cache-write and 500 cache-read input tokens.
+pub async fn cached_usage_model(h: &Harness, id: &str) {
+    const SSE: &str = r#"data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":500,"output_tokens":1}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}}
+
+data: {"type":"message_stop"}
+
+"#;
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(|| async { ([(header::CONTENT_TYPE, "text/event-stream")], SSE) }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, upstream).await });
+
+    let secret = h.kernel.config.connection_secrets_dir.join(format!("{id}-key"));
+    std::fs::write(&secret, "test-secret-key").expect("write secret");
+    admin_post(
+        h,
+        "/api/v1/admin/connections",
+        json!({
+            "id": id, "display_name": id, "protocol": "anthropic", "preset": "anthropic",
+            "base_url": format!("http://{addr}"), "allow_private_network": true,
+            "auth": { "kind": "api_key_header", "secret": format!("file:{}", secret.display()) }
+        }),
+    )
+    .await;
+    admin_post(h, "/api/v1/admin/resources", json!({
+        "id": id, "kind": "model", "display_name": id,
+        "config": { "connection": id, "generate": { "model": "mock" }, "pricing": { "input_micros_per_mtok": 1000, "output_micros_per_mtok": 1000 } }
+    })).await;
+    for grant in [
+        json!({ "type": "app_resource", "app_id": h.app_id, "resource_id": id, "operation": "model.generate" }),
+        json!({ "type": "user_resource", "principal_id": h.user_id, "resource_id": id, "operation": "model.generate" }),
+    ] {
+        let (s, v) = h.admin(Method::POST, "/api/v1/admin/grants", grant).await;
+        assert!(s.is_success(), "{s}: {v}");
+    }
 }
