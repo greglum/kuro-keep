@@ -1,18 +1,16 @@
 /** SQL results as text, for result tables and for the facts given to a model. */
 import type { SqlResult } from './types.ts';
 
-const INEXACT = '[integer too large to show exactly]';
-/** A plain column past this is outside every SQL integer type, so it holds floating point. */
-const MAX_SQL_INT = 2 ** 64;
-
-/** Parsing rounds integers past the safe range, so two different IDs can read the same. */
-const inexact = (v: unknown) => Number.isInteger(v) && !Number.isSafeInteger(v);
+/**
+ * Parsing rounds integers past the safe range, so two different IDs can read the same. A large
+ * floating-point value looks the same here, so it gets the same words.
+ */
+const exact = (v: unknown) =>
+  Number.isInteger(v) && !Number.isSafeInteger(v) ? `about ${(v as number).toPrecision(6)} (too large to show exactly)` : v;
 
 export function formatCell(cell: unknown): string {
   if (cell == null) return '';
-  // Numbers inside JSON have no integer limit, so there every inexact one is marked.
-  if (typeof cell === 'object') return JSON.stringify(cell, (_, v: unknown) => (inexact(v) ? INEXACT : v));
-  return inexact(cell) && Math.abs(Number(cell)) <= MAX_SQL_INT ? INEXACT : String(cell);
+  return typeof cell === 'object' ? JSON.stringify(cell, (_, v: unknown) => exact(v)) : String(exact(cell));
 }
 
 /** Why a result table has no rows. */

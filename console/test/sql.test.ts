@@ -78,8 +78,10 @@ test('SQL results never present a rounded integer or partial facts as complete',
   const [a, b, nested] = JSON.parse('[9007199254740993, 9007199254740992, {"id": 9007199254740993}]') as unknown[];
   for (const cell of [a, b, nested]) assert.doesNotMatch(formatCell(cell), /9007199254740992/);
   assert.equal(formatCell(Number.MAX_SAFE_INTEGER), '9007199254740991');
-  assert.equal(formatCell(1e300), '1e+300', 'a float past every integer type');
-  assert.doesNotMatch(formatCell(JSON.parse('{"id":18446744073709555713}')), /1844674407370955/, 'JSONB has no integer limit');
+  assert.equal(formatCell(1e300), 'about 1.00000e+300 (too large to show exactly)');
+  assert.equal(formatCell(-1e20), 'about -1.00000e+20 (too large to show exactly)');
+  for (const jsonb of ['{"id":18446744073709555713}', '18446744073709555713'])
+    assert.doesNotMatch(formatCell(JSON.parse(jsonb)), /1844674407370955/, 'JSONB has no integer limit');
   assert.equal(formatCell({ n: 1.5 }), '{"n":1.5}');
 
   const facts = (n: number, truncated = false) =>
