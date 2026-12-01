@@ -34,7 +34,8 @@ pub async fn prune(kernel: &Kernel) {
     // just before expiry still finds the original. Both the app clock, which admits keys, and the
     // database clock must pass the cutoff, so neither running ahead prunes a key early. Not
     // `ownerless`, which times an already committed hold. `embedded` ingest jobs with no key also
-    // wait this long since their last update.
+    // wait this long since their last update; `pending` ones wait `ownerless`, because the owner
+    // that created one may still be in its provider call and need the stored text.
     let app_now = time::OffsetDateTime::now_utc();
     let margin = l
         .idempotency_future_skew_secs
@@ -42,10 +43,10 @@ pub async fn prune(kernel: &Kernel) {
         .saturating_add(5) as f64;
     // Every statement binds the same parameters through `p`; each uses what it needs.
     let params = "WITH p AS (SELECT $1::bigint AS batch, $2::int AS days, $3::date AS period,
-            $4::float8 AS margin, $5::timestamptz AS app_now) ";
+            $4::float8 AS margin, $5::timestamptz AS app_now, $6::float8 AS ownerless) ";
     // `ctid = ANY(ARRAY(...))` runs the bounded select once and deletes only its rows (a TID
     // scan); `key IN (subquery)` planned a hash join over a scan of the whole table per batch.
-    let statements: [(&str, &str); 9] = [
+    let statements: [(&str, &str); 10] = [
         (
             "idempotency_keys",
             "DELETE FROM idempotency_keys WHERE ctid = ANY(ARRAY(
@@ -65,6 +66,28 @@ pub async fn prune(kernel: &Kernel) {
                    AND j.updated_at < now() - make_interval(secs => p.margin)
                    AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.request_id = j.request_id)
                  LIMIT (SELECT batch FROM p)))",
+        ),
+        // A `pending` job whose billing is closed (a restart left it `unresolved`, its hold was
+        // released, or an operator reconciled it) never resumes. `reserved` and `dispatched` work
+        // may still be running, whatever its age. The row lock re-reads the job, so a settlement
+        // that just stored its vectors is not undone; one still to come finds the job `failed`,
+        // settles its billing and stores nothing (`ingest::settle`).
+        (
+            "corpus_ingest_jobs_interrupted",
+            "UPDATE corpus_ingest_jobs
+                SET state = 'failed', pending_chunks = NULL, pending_vectors = NULL,
+                    error_code = 'expired',
+                    error_message = 'Idempotency window expired before embedding finished; check Operations ledger before uploading again.',
+                    updated_at = now()
+              WHERE ctid = ANY(ARRAY(
+               SELECT j.ctid FROM corpus_ingest_jobs j
+                 JOIN paid_operations o ON o.request_id = j.request_id, p
+                 WHERE j.state = 'pending'
+                   AND o.state NOT IN ('reserved', 'dispatched')
+                   AND j.updated_at < now() - make_interval(secs => p.ownerless)
+                   AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.request_id = j.request_id)
+                 LIMIT (SELECT batch FROM p)
+                   FOR UPDATE OF j SKIP LOCKED))",
         ),
         (
             "paid_operations",
@@ -148,7 +171,8 @@ pub async fn prune(kernel: &Kernel) {
                 .bind(days)
                 .bind(period)
                 .bind(margin)
-                .bind(app_now);
+                .bind(app_now)
+                .bind(ownerless as f64);
             let r = q.execute(&kernel.db).await;
             match r {
                 Ok(done) => {

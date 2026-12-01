@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Database recovery now revokes each restored API key that is revoked or missing in the live database, so a key revoked after the backup stays revoked. See [RECOVERY.md](docs/RECOVERY.md).
+- Retention now clears the stored document text of an interrupted ingest once its retry window has passed. Billing stays as recorded, and a late provider answer stores nothing. See [RESOURCES-AND-ACCOUNTING.md](docs/RESOURCES-AND-ACCOUNTING.md).
 - Database recovery now keeps an app's conversation-storage opt-out made after the backup, and an off/on cycle no longer makes older stored responses readable again. See [RECOVERY.md](docs/RECOVERY.md).
 - Database recovery now keeps guardrail locks imposed after the backup, to their original expiry, so a locked caller stays locked. It refuses a backup that cannot hold such a lock. See [RECOVERY.md](docs/RECOVERY.md#guardrail-locks).
 - Enforced a single server per control database and a shared namespace for model routes and resources. Managed search rechecks access before committing a reservation.

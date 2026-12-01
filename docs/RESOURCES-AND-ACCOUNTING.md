@@ -125,3 +125,14 @@ When neither applies, it uses the recorded estimate if available. Models with sp
 or reasoning rates require an explicit cost. Entering zero records a zero cost with the reported
 token counts. A no-charge release releases the hold without token counts or a cost.
 
+Document ingestion stores the document's chunks in its job before the provider call. Retention
+clears that text, and marks the job `failed` with error code `expired`, when no retry can finish
+it. All of these must hold: the idempotency record is gone (or there was no key), billing is
+`settled`, `released_no_charge` or `unresolved`, and the job is older than the request and model
+timeouts plus a minute. An `embedded` job that never reached the vector store is cleared once its
+record is gone and it has been idle for the record margin above. A `reserved` or `dispatched` call
+may still be running, so its job is kept at any age; the next restart marks it `unresolved`. Clearing
+changes no billing: an unresolved operation stays `unresolved` until it is reconciled. A provider
+answer that arrives after clearing still settles its usage, but the upload answers `503` with the
+recorded failure and stores no vectors or document. An operator reconciliation changes only the
+billing. The job row itself goes with its paid operation.

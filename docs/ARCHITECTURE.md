@@ -143,7 +143,9 @@ In [RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md).
 - Retention: hourly, in batches of `retention_batch` (row deletes repeat until the backlog is gone
   or 2 minutes pass). Request metadata, audit events (`access::prune`) and rejected upload rows
   older than `retention_days` are deleted, except unresolved operations and idempotency records
-  still inside their window; expired sessions and login flows go too. A release retired more than
+  still inside their window; expired sessions and login flows go too. The text of an interrupted
+  document ingest is cleared once its retry window passes
+  ([RESOURCES-AND-ACCOUNTING.md](RESOURCES-AND-ACCOUNTING.md)). A release retired more than
   `retention_days` ago loses its files and stored manifest, but its row stays and keeps the
   release id claimed. Active, validated and staged releases keep their files.
 - Manifest cache: parsed manifests of servable releases stay in memory up to an estimated
