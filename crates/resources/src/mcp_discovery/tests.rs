@@ -73,7 +73,10 @@ async fn a_hostile_upstream_fails_bounded() {
 fn only_a_whole_answer_to_this_request_is_read() {
     let read = |body: &str| answer::json(body.as_bytes(), 2).err();
     // Surrounding JSON whitespace is allowed; some encoders end with a newline.
-    assert_eq!(read("\r\n {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\t \n"), None);
+    assert_eq!(
+        read("\r\n {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\t \n"),
+        None
+    );
     for bad in [
         r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
         r#"{"jsonrpc":"2.0","id":"2","result":{}}"#,
