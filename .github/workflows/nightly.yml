@@ -1,0 +1,142 @@
+name: Nightly Quality & Security
+
+on:
+  schedule:
+    - cron: '13 7 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  supply-chain-audit:
+    name: Daily Cargo, npm, and Trivy audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: console/.nvmrc
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - run: cargo audit
+      - run: cargo deny check advisories bans licenses sources
+      - run: npm --prefix console audit --audit-level=high
+      - name: Scan repository filesystem with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+  msrv-check:
+    name: Verify declared MSRV compiles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: msrv
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$msrv"
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
+      - run: cargo check --workspace --all-targets --locked
+
+  workspace-hygiene:
+    name: Unused deps and release binary size
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust-toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-machete
+      - name: Check unused Cargo dependencies (advisory)
+        run: |
+          set -euo pipefail
+          {
+            echo "### Cargo unused dependency scan (cargo-machete)"
+            echo ""
+            echo '```'
+            cargo machete --skip-target-dir || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Build release binary and report size
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p server
+          bytes=$(stat -c '%s' target/release/kurokeep)
+          mb=$(awk -v b="$bytes" 'BEGIN {printf "%.2f", b / 1048576}')
+          {
+            echo "### Release binary size"
+            echo ""
+            echo "\`target/release/kurokeep\`: **${mb} MB** (${bytes} bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  e2e-stack:
+    name: Full Compose E2E and axe-core suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space for Compose E2E build
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: console/.nvmrc
+      - name: Install Playwright, axe-core, and Chromium headless shell
+        run: |
+          set -euo pipefail
+          tools_dir="$RUNNER_TEMP/e2e-tools"
+          mkdir -p "$tools_dir"
+          npm --prefix "$tools_dir" install --no-save --no-audit --no-fund \
+            playwright-core@1.65.1 axe-core@4.10.3
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/playwright-e2e"
+          "$tools_dir/node_modules/.bin/playwright-core" install --with-deps --only-shell chromium
+          shells=("$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell)
+          if [[ ${#shells[@]} != 1 || ! -x ${shells[0]} ]]; then
+            echo 'Expected one executable Chromium headless shell' >&2
+            exit 1
+          fi
+          {
+            echo "CHROME_PATH=${shells[0]}"
+            echo "PLAYWRIGHT_CORE=${tools_dir}/node_modules/playwright-core"
+            echo "AXE_CORE=${tools_dir}/node_modules/axe-core"
+          } >> "$GITHUB_ENV"
+      - name: Run full Compose E2E suite
+        run: bash scripts/e2e-local.sh --fresh --build --project kurokeep-ci-e2e
+      - name: Upload E2E evidence and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-evidence
+          path: |
+            .local/e2e
+            .local/e2e-shots
+          if-no-files-found: ignore
+          retention-days: 7
