@@ -11,7 +11,7 @@ import type { Budget, UsageBreakdown, UsageRow } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { SubmitButton } from '../components/Controls.tsx';
+import { FormActions } from '../components/Controls.tsx';
 import { budgetBody, exactDollars, MAX_COST_DOLLARS } from './accountingBody.ts';
 import { tokensUsed } from './overviewSummary.ts';
 import { PrincipalBudgets } from './PrincipalBudgets.tsx';
@@ -324,12 +324,7 @@ function BudgetForm({ row, onDone, onCancel }: { row: UsageRow; onDone: () => vo
         />
       </label>
       <ActionStatus state={state} pending="Saving" />
-      <div class="form-actions">
-        <SubmitButton busy={state.status === 'pending'}>Save allowance</SubmitButton>
-        <button type="button" class="button" onClick={onCancel}>
-          Cancel
-        </button>
-      </div>
+      <FormActions busy={state.status === 'pending'} onCancel={onCancel}>Save allowance</FormActions>
     </form>
   );
 }

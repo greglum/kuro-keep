@@ -7,7 +7,7 @@ import { ApiError, idempotencyKey, nextCursor, request, requestAll } from '../li
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { App, Corpus, CorpusDocument, Resource } from '../lib/types.ts';
 import { ActionStatus, Announce, Show, useFieldFeedback } from '../components/State.tsx';
-import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
+import { FormActions, InlineConfirm } from '../components/Controls.tsx';
 import { useCursorPager } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
 import {
@@ -440,12 +440,7 @@ function IngestForm({
               'app_id', 'visibility', 'corpus', 'document_id', 'title', 'source_ref', 'content', 'chunk_chars', 'overlap_chars',
               ...(mode === 'new' ? ['corpus_title', 'embedding_resource'] : []),
             ]} pending="Embedding and saving" />
-          <div class="form-actions">
-            <SubmitButton busy={state.status === 'pending'}>Ingest document</SubmitButton>
-            <button type="button" class="button" onClick={onCancel}>
-              Cancel
-            </button>
-          </div>
+          <FormActions busy={state.status === 'pending'} onCancel={onCancel}>Ingest document</FormActions>
         </form>
       )}
     </Show>

@@ -3,8 +3,8 @@
  */
 import type { JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { request, requestAll } from '../lib/api.ts';
-import { useAction, useLoad, type ActionState } from '../lib/hooks.ts';
+import { request } from '../lib/api.ts';
+import { useAction, useLoad, useLoadAll, type ActionState } from '../lib/hooks.ts';
 import { asApiError } from '../lib/loadState.ts';
 import type {
   App,
@@ -65,7 +65,7 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
     }
   }, [restoreSeq]);
 
-  const [appsLoad] = useLoad('prompt-apps', (signal) => requestAll<App>('/admin/apps', { signal }));
+  const [appsLoad] = useLoadAll<App>('prompt-apps', '/admin/apps');
   const apps = appsLoad.status === 'ok' ? appsLoad.data.items : [];
 
   const [listLoad, reloadList] = useLoad('prompts-list', (signal) =>

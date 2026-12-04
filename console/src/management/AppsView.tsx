@@ -1,23 +1,12 @@
 import { useRef } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { App, Me } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import {
-  ActionStatus,
-  Empty,
-  ErrorNotice,
-  FieldError,
-  fieldError,
-  fieldFix,
-  fieldProps,
-  useFieldFeedback,
-  Loading,
-  Show,
-} from '../components/State.tsx';
+import { ActionStatus, Empty, ErrorNotice, Loading, Show, useFieldFeedback } from '../components/State.tsx';
 import { ReleasesPanel } from './Releases.tsx';
 import { appPresence } from './releaseStatus.ts';
 
@@ -47,7 +36,7 @@ function PublisherList({ apps }: { apps: string[] }) {
 const visibility = (a: App) => (a.asset_visibility === 'public' ? 'Public' : 'Signed-in users with access');
 
 function AppList() {
-  const [apps, reload] = useLoad('apps', (signal) => requestAll<App>('/admin/apps', { signal }));
+  const [apps, reload] = useLoadAll<App>('apps', '/admin/apps');
   return (
     <Page title="Apps" intro={<p>Each app has its own origin, releases and grants.</p>}>
       <Section title="Registered apps" panel={false}>
@@ -104,7 +93,7 @@ function RegisterApp({ onDone }: { onDone: () => void }) {
       onDone();
     },
   );
-  const fields = useFieldFeedback(state);
+  const fields = useFieldFeedback(state, { id: 'app-new-id-error' });
   return (
     <details class="disclosure" open={state.status === 'error' || undefined}>
       <summary>Register an app</summary>
@@ -130,12 +119,12 @@ function RegisterApp({ onDone }: { onDone: () => void }) {
             pattern="[a-z][a-z0-9\-]{1,39}"
             autocomplete="off"
             spellcheck={false}
-            {...fieldProps(fieldError(state, 'id'), 'app-new-id-error', 'app-new-id-help')}
+            {...fields.props('id', 'app-new-id-help')}
           />
           <small id="app-new-id-help">
             Lowercase letters, digits and hyphens. Must match an app origin in the server config.
           </small>
-          <FieldError id="app-new-id-error" message={fieldError(state, 'id')} fix={fieldFix(state, 'id')} />
+          {fields.error('id')}
         </label>
         <label class="field">
           <span>Name</span>
