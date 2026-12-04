@@ -13,7 +13,9 @@ dev_insecure_cookies = true
 dev_fixture_providers = true
 trusted_proxies = []
 
-bootstrap_operators = [{ issuer = "http://127.0.0.1:19090", subject = "operator-1" }]
+bootstrap_operators = [
+  { issuer = "http://127.0.0.1:19090", subject = "operator-1" },
+]
 
 [oidc]
 issuer = "http://127.0.0.1:19090"

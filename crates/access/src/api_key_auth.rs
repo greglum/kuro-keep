@@ -1,6 +1,9 @@
 //! Virtual API key bearer verification, origin binding, and per-key RPM rate limiting for `/v1/*` and `/mcp`.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{Request, State},
@@ -38,18 +41,18 @@ impl ApiKeyAuthState {
     pub fn new(kernel: Kernel) -> Self {
         Self {
             kernel,
-            buckets: Arc::new(TokenBuckets::new(MAX_KEY_BUCKETS)),
-            auth_fail_audit: Arc::new(TokenBuckets::new(MAX_KEY_BUCKETS)),
+            buckets: Arc::new(TokenBuckets::new(MAX_KEY_BUCKETS, Duration::from_secs(60))),
+            auth_fail_audit: Arc::new(TokenBuckets::new(MAX_KEY_BUCKETS, Duration::from_secs(60))),
         }
     }
 
     fn take_rpm(&self, key_id: Uuid, rpm: i32, now: Instant) -> Result<(), u64> {
-        let cap = f64::from(rpm.max(1));
-        self.buckets.take(key_id, cap, cap / 60.0, now)
+        let cap = rpm.max(1).unsigned_abs();
+        self.buckets.take(key_id, cap, cap, now)
     }
 
     fn allow_fail_audit(&self, key_id: Uuid, now: Instant) -> bool {
-        self.auth_fail_audit.take(key_id, 5.0, 5.0 / 60.0, now).is_ok()
+        self.auth_fail_audit.take(key_id, 5, 5, now).is_ok()
     }
 
     async fn record_auth_failure(&self, row: &KeyRow, prefix: &str, request_id: Uuid, reason: &str) {
@@ -344,24 +347,19 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use super::*;
 
     #[test]
     fn fail_audit_bucket_throttles_burst_and_refills_slowly() {
-        let buckets = TokenBuckets::new(16);
+        let buckets = TokenBuckets::new(16, Duration::from_secs(60));
         let key_id = Uuid::new_v4();
         let t0 = Instant::now();
         for _ in 0..5 {
-            assert!(buckets.take(key_id, 5.0, 5.0 / 60.0, t0).is_ok());
+            assert!(buckets.take(key_id, 5, 5, t0).is_ok());
         }
-        assert!(buckets.take(key_id, 5.0, 5.0 / 60.0, t0).is_err());
-        assert!(
-            buckets
-                .take(key_id, 5.0, 5.0 / 60.0, t0 + Duration::from_secs(13))
-                .is_ok()
-        );
+        assert!(buckets.take(key_id, 5, 5, t0).is_err());
+        assert!(buckets.take(key_id, 5, 5, t0 + Duration::from_secs(13)).is_ok());
     }
 
     #[test]

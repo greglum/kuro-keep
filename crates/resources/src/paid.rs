@@ -1,3 +1,11 @@
+#![deny(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing
+)]
+
 //! Paid admission shared by generate, embed, decide and the query embedding inside vector search.
 //! Order: shutdown and queue gate, disk pressure, key window, the provider route (outside any
 //! transaction: it may wait on DNS and a credential read), then a transaction that authorizes

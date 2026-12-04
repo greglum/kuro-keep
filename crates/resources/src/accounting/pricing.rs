@@ -32,7 +32,7 @@ pub fn text_tokens<'a>(texts: impl IntoIterator<Item = &'a str>) -> i64 {
         match run {
             Some(Run::Letters) => len.div_ceil(4),
             Some(Run::Digits) => len.div_ceil(3),
-            Some(Run::Spaces) => (len - 1).div_ceil(4),
+            Some(Run::Spaces) => len.saturating_sub(1).div_ceil(4),
             Some(Run::Other) | None => 0,
         }
     }
@@ -53,7 +53,7 @@ pub fn text_tokens<'a>(texts: impl IntoIterator<Item = &'a str>) -> i64 {
                 total = total.saturating_add(close(run, len)).saturating_add(1);
                 (run, len) = (None, 0);
             } else if run == Some(class) {
-                len += 1;
+                len = len.saturating_add(1);
             } else {
                 total = total.saturating_add(close(run, len));
                 (run, len) = (Some(class), 1);
@@ -144,21 +144,11 @@ fn response_format_tokens<F: Fn(&str) -> i64>(fmt: Option<&ResponseFormat>, meas
     };
     let wire = match fmt {
         ResponseFormat::JsonObject => serde_json::json!({ "type": "json_object" }).to_string(),
-        ResponseFormat::JsonSchema(rs) => {
-            let mut spec = serde_json::json!({
-                "name": rs.name,
-                "schema": rs.schema,
-                "strict": rs.strict,
-            });
-            if let Some(desc) = &rs.description {
-                spec["description"] = serde_json::json!(desc);
-            }
-            serde_json::json!({
-                "type": "json_schema",
-                "json_schema": spec,
-            })
-            .to_string()
-        }
+        ResponseFormat::JsonSchema(rs) => serde_json::json!({
+            "type": "json_schema",
+            "json_schema": rs,
+        })
+        .to_string(),
     };
     measure(&wire).saturating_add(TOKENS_PER_MESSAGE)
 }
@@ -207,9 +197,15 @@ pub fn reservation_cost_micros(p: &Pricing, input: i64, output: i64) -> i64 {
     let output_rate = p
         .output_micros_per_mtok
         .max(p.reasoning_micros_per_mtok.unwrap_or(0));
-    let micros = i128::from(input.max(0)) * i128::from(input_rate)
-        + i128::from(output.max(0)) * i128::from(output_rate);
-    i64::try_from((micros + 999_999) / 1_000_000).unwrap_or(i64::MAX)
+    rounded_cost(&[(input.max(0), input_rate), (output.max(0), output_rate)])
+}
+
+// Sum at full precision and round once across all token classes.
+fn rounded_cost(classes: &[(i64, i64)]) -> i64 {
+    let micros = classes.iter().fold(0_i128, |sum, &(tokens, rate)| {
+        sum.saturating_add(i128::from(tokens).saturating_mul(i128::from(rate)))
+    });
+    i64::try_from(micros.saturating_add(999_999) / 1_000_000).unwrap_or(i64::MAX)
 }
 
 /// Settled price using provider-reported cache-read, cache-write, and reasoning token subsets.
@@ -221,22 +217,26 @@ pub fn settled_cost_micros(p: &Pricing, input: i64, output: i64, breakdown: Toke
     let clamped = breakdown.clamp_to_totals(input, output);
     let cache_write = clamped.cache_write.unwrap_or(0);
     let cache_read = clamped.cache_read.unwrap_or(0);
-    let uncached_input = input - cache_write - cache_read;
+    let uncached_input = input.saturating_sub(cache_write).saturating_sub(cache_read);
     let reasoning = clamped.reasoning.unwrap_or(0);
-    let standard_output = output - reasoning;
+    let standard_output = output.saturating_sub(reasoning);
 
-    let r_in = i128::from(p.input_micros_per_mtok);
-    let r_out = i128::from(p.output_micros_per_mtok);
-    let r_cache_read = i128::from(p.cache_read_micros_per_mtok.unwrap_or(p.input_micros_per_mtok));
-    let r_cache_write = i128::from(p.cache_write_micros_per_mtok.unwrap_or(p.input_micros_per_mtok));
-    let r_reasoning = i128::from(p.reasoning_micros_per_mtok.unwrap_or(p.output_micros_per_mtok));
-
-    let micros = i128::from(uncached_input) * r_in
-        + i128::from(cache_read) * r_cache_read
-        + i128::from(cache_write) * r_cache_write
-        + i128::from(standard_output) * r_out
-        + i128::from(reasoning) * r_reasoning;
-    i64::try_from((micros + 999_999) / 1_000_000).unwrap_or(i64::MAX)
+    rounded_cost(&[
+        (uncached_input, p.input_micros_per_mtok),
+        (
+            cache_read,
+            p.cache_read_micros_per_mtok.unwrap_or(p.input_micros_per_mtok),
+        ),
+        (
+            cache_write,
+            p.cache_write_micros_per_mtok.unwrap_or(p.input_micros_per_mtok),
+        ),
+        (standard_output, p.output_micros_per_mtok),
+        (
+            reasoning,
+            p.reasoning_micros_per_mtok.unwrap_or(p.output_micros_per_mtok),
+        ),
+    ])
 }
 
 pub fn cost_micros(p: &Pricing, input: i64, output: i64) -> i64 {
@@ -348,7 +348,10 @@ mod tests {
         let named_bound = super::request_input_bound(&with_named);
         assert!(named_est > base_est, "named tool_choice must raise estimate");
         assert!(
-            named_bound >= base_bound + "get_weather".len() as i64 + super::TOKENS_PER_MESSAGE,
+            named_bound
+                >= base_bound
+                    .saturating_add(11)
+                    .saturating_add(super::TOKENS_PER_MESSAGE),
             "named tool_choice must raise unresolved bound"
         );
 
@@ -395,7 +398,7 @@ mod tests {
         // Both tool results resolve "get_weather" from assistant tool_calls so Gemini's repeated
         // functionResponse.name is accounted even when m.tool_name is None.
         assert!(
-            par_bound >= named_bound + 2 * ("get_weather".len() as i64) + "sig1".len() as i64,
+            par_bound >= named_bound.saturating_add(26),
             "parallel tool results and thought signature must be counted in bound"
         );
         let base_bound_before = super::request_input_bound(&parallel_req);
@@ -403,7 +406,7 @@ mod tests {
             response_format: Some(crate::model::ResponseFormat::JsonObject),
             ..parallel_req
         };
-        let delta = super::request_input_bound(&with_json_obj) - base_bound_before;
+        let delta = super::request_input_bound(&with_json_obj).saturating_sub(base_bound_before);
         assert!(
             delta >= r#"{"type":"json_object"}"#.len() as i64,
             "unresolved bound must cover serialized json_object overhead (delta={delta})"

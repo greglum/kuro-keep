@@ -12,17 +12,17 @@ ignore = []
 version = 2
 confidence-threshold = 0.8
 allow = [
-    "Apache-2.0",
-    "MIT",
-    "BSD-3-Clause",
-    "ISC",
-    "Unicode-3.0",
-    "Zlib",
-    "CDLA-Permissive-2.0",
-    "0BSD",
-    "CC0-1.0",
-    "MIT-0",
-    "Unlicense",
+  "Apache-2.0",
+  "MIT",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+  "0BSD",
+  "CC0-1.0",
+  "MIT-0",
+  "Unlicense",
 ]
 
 [bans]

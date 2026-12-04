@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the Rust workspace tests against a throwaway Docker pgvector container.
 # Each test binary receives its own isolated database (mw_<binary>) via CARGO_TARGET_*_RUNNER.
-# Usage: scripts/test-rust.sh [cargo test args...]
+# Usage: scripts/test-rust.sh [--coverage] [cargo test args...]
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -72,6 +72,12 @@ export MW_TEST_DATABASE_BASE="postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:$
 export MW_TEST_DATABASE_URL="postgres://postgres:none@127.0.0.1:1/runner_missing"
 unset POSTGRES_PASSWORD
 
+command=(cargo test)
+if [[ ${1:-} == --coverage ]]; then
+  shift
+  command=(cargo llvm-cov --no-report)
+  export CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_INCREMENTAL=0
+fi
 if (($# > 0)); then
   args=("$@")
 else
@@ -80,5 +86,5 @@ fi
 
 cd "$ROOT"
 status=0
-env "CARGO_TARGET_${triple_env}_RUNNER=$runner" cargo test "${args[@]}" || status=$?
+env "CARGO_TARGET_${triple_env}_RUNNER=$runner" "${command[@]}" "${args[@]}" || status=$?
 exit "$status"

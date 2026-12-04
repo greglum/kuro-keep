@@ -1,19 +1,37 @@
+#![deny(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing
+)]
+
 //! Bounded in-memory per-key token buckets shared by IP sign-in rate limits, API key RPM
 //! limits, and API key TPM limits.
 
-use std::{collections::HashMap, hash::Hash, sync::Mutex, time::Instant};
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy)]
 struct Bucket {
-    tokens: f64,
-    cap: f64,
-    refill_per_sec: f64,
+    // One token is worth one refill period in nanoseconds. Each elapsed nanosecond
+    // earns refill_tokens credits, so even slow rates retain their fractional tokens.
+    credits: u128,
+    capacity: u128,
+    refill_tokens: u32,
     at: Instant,
 }
 
 impl Bucket {
-    fn refilled(&self, now: Instant) -> f64 {
-        (self.tokens + now.duration_since(self.at).as_secs_f64() * self.refill_per_sec).min(self.cap)
+    fn refilled(&self, now: Instant) -> u128 {
+        let elapsed = now.saturating_duration_since(self.at).as_nanos();
+        self.credits
+            .saturating_add(elapsed.saturating_mul(u128::from(self.refill_tokens)))
+            .min(self.capacity)
     }
 }
 
@@ -29,13 +47,16 @@ pub enum BucketErr {
 /// Bounded in-memory per-key token buckets with refilled-first, then least-recently-seen eviction.
 pub struct TokenBuckets<K> {
     max_entries: usize,
+    period_ns: u128,
     map: Mutex<HashMap<K, Bucket>>,
 }
 
 impl<K: Eq + Hash + Copy> TokenBuckets<K> {
-    pub fn new(max_entries: usize) -> Self {
+    pub fn new(max_entries: usize, refill_period: Duration) -> Self {
+        assert!(!refill_period.is_zero(), "refill period must be positive");
         Self {
             max_entries,
+            period_ns: refill_period.as_nanos(),
             map: Mutex::default(),
         }
     }
@@ -55,34 +76,36 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
             .contains_key(key)
     }
 
-    /// Take one token under `(cap, refill_per_sec)` at `now`, returning `Err(retry_after_secs)`
+    /// Take one token under `(cap, refill_tokens)` at `now`, returning `Err(retry_after_secs)`
     /// when empty.
-    pub fn take(&self, key: K, cap: f64, refill_per_sec: f64, now: Instant) -> Result<(), u64> {
-        match self.take_n(key, 1.0, cap, refill_per_sec, now) {
+    pub fn take(&self, key: K, cap: u32, refill_tokens: u32, now: Instant) -> Result<(), u64> {
+        match self.take_n(key, 1, cap, refill_tokens, now) {
             Ok(()) => Ok(()),
             Err(BucketErr::RetryAfter(s)) => Err(s),
             Err(BucketErr::ExceedsCap) => Err(1),
         }
     }
 
-    /// Take `cost` tokens under `(cap, refill_per_sec)` at `now`.
+    /// Take `cost` tokens under `(cap, refill_tokens)` at `now`.
     pub fn take_n(
         &self,
         key: K,
-        cost: f64,
-        cap: f64,
-        refill_per_sec: f64,
+        cost: u64,
+        cap: u32,
+        refill_tokens: u32,
         now: Instant,
     ) -> Result<(), BucketErr> {
-        if cost <= 0.0 {
+        if cost == 0 {
             return Ok(());
         }
-        if cost > cap {
+        if cost > u64::from(cap) {
             return Err(BucketErr::ExceedsCap);
         }
+        let capacity = u128::from(cap).saturating_mul(self.period_ns);
+        let debit = u128::from(cost).saturating_mul(self.period_ns);
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
         if map.len() >= self.max_entries && !map.contains_key(&key) {
-            map.retain(|_, b| b.refilled(now) < b.cap);
+            map.retain(|_, b| b.refilled(now) < b.capacity);
             if map.len() >= self.max_entries
                 && let Some(oldest) = map.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k)
             {
@@ -91,16 +114,19 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
         }
         match map.get_mut(&key) {
             Some(b) => {
-                b.cap = cap;
-                b.refill_per_sec = refill_per_sec;
-                b.tokens = b.refilled(now);
-                b.at = now;
-                if b.tokens >= cost {
-                    b.tokens -= cost;
+                b.capacity = capacity;
+                b.refill_tokens = refill_tokens;
+                b.credits = b.refilled(now);
+                b.at = b.at.max(now);
+                if let Some(remaining) = b.credits.checked_sub(debit) {
+                    b.credits = remaining;
                     Ok(())
-                } else if refill_per_sec > 0.0 {
-                    let wait = ((cost - b.tokens) / refill_per_sec).ceil().max(1.0) as u64;
-                    Err(BucketErr::RetryAfter(wait))
+                } else if refill_tokens > 0 {
+                    let wait_ns = debit
+                        .saturating_sub(b.credits)
+                        .div_ceil(u128::from(refill_tokens));
+                    let seconds = wait_ns.div_ceil(1_000_000_000);
+                    Err(BucketErr::RetryAfter(u64::try_from(seconds).unwrap_or(u64::MAX)))
                 } else {
                     Err(BucketErr::RetryAfter(1))
                 }
@@ -109,9 +135,9 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
                 map.insert(
                     key,
                     Bucket {
-                        tokens: cap - cost,
-                        cap,
-                        refill_per_sec,
+                        credits: capacity.saturating_sub(debit),
+                        capacity,
+                        refill_tokens,
                         at: now,
                     },
                 );
@@ -122,14 +148,15 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
 
     /// Return `amount` tokens to an existing bucket (clamped to its capacity) when a provisional
     /// debit is rolled back before dispatch.
-    pub fn refund(&self, key: K, amount: f64, now: Instant) {
-        if amount <= 0.0 {
+    pub fn refund(&self, key: K, amount: u64, now: Instant) {
+        if amount == 0 {
             return;
         }
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(b) = map.get_mut(&key) {
-            b.tokens = (b.refilled(now) + amount).min(b.cap);
-            b.at = now;
+            let credit = u128::from(amount).saturating_mul(self.period_ns);
+            b.credits = b.refilled(now).saturating_add(credit).min(b.capacity);
+            b.at = b.at.max(now);
         }
     }
 }
@@ -141,23 +168,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_debits_retain_fractional_refills() {
+        let buckets = TokenBuckets::new(1, Duration::from_secs(60));
+        let start = Instant::now();
+        assert_eq!(buckets.take(1, 1, 7, start), Ok(()));
+        let at = |ms| {
+            start
+                .checked_add(Duration::from_millis(ms))
+                .expect("test instant")
+        };
+        assert_eq!(buckets.take(1, 1, 7, at(1_000)), Err(8));
+        assert_eq!(buckets.take(1, 1, 7, at(8_571)), Err(1));
+        assert_eq!(buckets.take(1, 1, 7, at(8_572)), Ok(()));
+    }
+
+    #[test]
     fn take_n_enforces_cap_and_refills() {
-        let buckets = TokenBuckets::new(16);
+        let buckets = TokenBuckets::new(16, Duration::from_secs(60));
         let t0 = Instant::now();
         // Single request larger than bucket capacity fails immediately as ExceedsCap.
         assert_eq!(
-            buckets.take_n(1u32, 601.0, 600.0, 10.0, t0),
+            buckets.take_n(1u32, 601, 600, 600, t0),
             Err(BucketErr::ExceedsCap)
         );
         // Taking 400 leaves 200; next 300 needs 100 tokens -> 10 seconds at 10 tok/sec.
-        assert_eq!(buckets.take_n(1u32, 400.0, 600.0, 10.0, t0), Ok(()));
+        assert_eq!(buckets.take_n(1u32, 400, 600, 600, t0), Ok(()));
         assert_eq!(
-            buckets.take_n(1u32, 300.0, 600.0, 10.0, t0),
+            buckets.take_n(1u32, 300, 600, 600, t0),
             Err(BucketErr::RetryAfter(10))
         );
         // After 10 seconds, 100 tokens refilled -> 300 succeeds.
         assert_eq!(
-            buckets.take_n(1u32, 300.0, 600.0, 10.0, t0 + Duration::from_secs(10)),
+            buckets.take_n(
+                1u32,
+                300,
+                600,
+                600,
+                t0.checked_add(Duration::from_secs(10)).expect("test instant")
+            ),
             Ok(())
         );
     }
