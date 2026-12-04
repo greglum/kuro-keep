@@ -126,9 +126,9 @@ curl https://app.example.test/mcp \
 
 Prompt templates are exposed via `prompts/list` and `prompts/get` (readable by any valid app-bound API key for enabled global or app-scoped prompts), and sanitized resource metadata (`kurokeep://<kind>/<id>` and `kurokeep://corpus/<resource>/<corpus>`, with legacy `kurogate://` reads accepted) via `resources/list` and `resources/read`.
 
-### Upstream MCP registrations (inert)
+### Upstream MCP tools
 
-Operators can register external MCP servers and list their tools: [MCP-UPSTREAMS.md](MCP-UPSTREAMS.md).
+`mcp.call` exposes `upstream__<upstream_id>__<tool_name>` tools from registered upstream MCP servers, once an operator has synced, approved by hash, and granted each tool to the app and to the person or a group: [MCP-UPSTREAMS.md](MCP-UPSTREAMS.md).
 
 ---
 
