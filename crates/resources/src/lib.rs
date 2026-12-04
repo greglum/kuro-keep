@@ -15,6 +15,8 @@ mod admin_resources;
 mod admin_sql;
 mod anthropic_gateway;
 mod app_api;
+#[doc(hidden)]
+pub mod bench_support;
 mod body;
 mod capabilities;
 mod config;
