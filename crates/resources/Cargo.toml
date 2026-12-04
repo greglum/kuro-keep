@@ -61,3 +61,7 @@ aws-smithy-runtime-api = { version = "=1.22.1", default-features = false, featur
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "hot_paths"
+harness = false

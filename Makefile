@@ -11,7 +11,7 @@ ARGS ?=
 PREVIEW_VALUES := deploy/helm/kurokeep/examples/preview-ingress.values.yaml
 BEDROCK_VALUES := deploy/helm/kurokeep/examples/bedrock-host-credentials.values.yaml
 
-.PHONY: check test test-rust console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint check-kubernetes compose-config audit deny docker-build quickstart demo
+.PHONY: check test test-rust bench-micro bench-load console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint check-kubernetes compose-config audit deny docker-build quickstart demo
 
 check: fmt-check clippy test-rust test-console check-docs check-shell
 
@@ -28,6 +28,12 @@ clippy:
 
 test-rust:
 	bash scripts/test-rust.sh $(ARGS)
+
+bench-micro:
+	@cargo bench -p resources --bench hot_paths --locked -- $(ARGS)
+
+bench-load:
+	@bash scripts/bench-load.sh $(ARGS)
 
 console-install:
 	@for dir in "$(FNM_NODE_BIN)" "$(NVM_NODE_BIN)" "$(VOLTA_BIN)" "$(MISE_NODE_BIN)"; do \
