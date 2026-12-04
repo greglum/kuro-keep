@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import type { ApiError } from './api.ts';
+import { requestAll, type ApiError } from './api.ts';
 import { asApiError, loadFor, loadStarted, settle, type KeyedLoad, type Load } from './loadState.ts';
 
 export type { Load };
@@ -25,6 +25,11 @@ export function useLoad<T>(
   }, [key, tick]);
   const reload = useCallback(() => setTick((t) => t + 1), []);
   return [loadFor(stored, key), reload];
+}
+
+/** Load all pages of a list with the same cancellation and reload behavior as useLoad. */
+export function useLoadAll<T>(key: string, path: string) {
+  return useLoad(key, (signal) => requestAll<T>(path, { signal }));
 }
 
 export type ActionState<T> =

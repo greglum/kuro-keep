@@ -7,7 +7,7 @@
 import type { ComponentChildren } from 'preact';
 import { useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import { href, navigate } from '../lib/router.ts';
 import type { Connection, Resource } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
@@ -37,7 +37,7 @@ function KeyRef({ c }: { c: Connection }) {
 }
 
 function ConnectionList({ nav }: { nav: ComponentChildren }) {
-  const [list, reload] = useLoad('connections', (signal) => requestAll<Connection>('/admin/connections', { signal }));
+  const [list, reload] = useLoadAll<Connection>('connections', '/admin/connections');
   return (
     <Page
       title="Connections"

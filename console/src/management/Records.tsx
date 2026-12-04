@@ -8,12 +8,11 @@ import {
   downloadCsv,
   nextCursor,
   request,
-  requestAll,
   type CsvDownloadResult,
   type Page as ListPage,
 } from '../lib/api.ts';
 import { billing, count, short } from '../lib/format.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import type { App, RequestRecord, Resource } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
 import { useCursorPager } from '../components/CursorPager.tsx';
@@ -80,8 +79,8 @@ export function RequestsTable() {
   const [filters, setFilters] = useState<RequestFilters>(EMPTY_REQUEST_FILTERS);
   const [exportDays, setExportDays] = useState<ExportDays>(30);
   const appSelectRef = useRef<HTMLSelectElement | null>(null);
-  const [appsLoad] = useLoad('requests-filter-apps', (signal) => requestAll<App>('/admin/apps', { signal }));
-  const [resLoad] = useLoad('requests-filter-resources', (signal) => requestAll<Resource>('/admin/resources', { signal }));
+  const [appsLoad] = useLoadAll<App>('requests-filter-apps', '/admin/apps');
+  const [resLoad] = useLoadAll<Resource>('requests-filter-resources', '/admin/resources');
   const { load, reload, pager, resetPaging } = usePaged<RequestRecord>(
     '/admin/requests',
     buildRequestsQuery(filters, undefined, LIMIT),

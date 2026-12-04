@@ -1,7 +1,7 @@
 import { useRef, useState } from 'preact/hooks';
-import { downloadCsv, nextCursor, requestAll } from '../lib/api.ts';
+import { downloadCsv, nextCursor } from '../lib/api.ts';
 import { billing, manyIssuers, personLabel, short } from '../lib/format.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { useAction, useLoadAll } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { AuditEvent, Principal } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
@@ -112,7 +112,7 @@ export function AuditTable({ target }: { target: AuditTarget }) {
     '/admin/audit',
     buildAuditQuery(filters, undefined, LIMIT),
   );
-  const [people] = useLoad('audit-people', (signal) => requestAll<Principal>('/admin/principals', { signal }));
+  const [people] = useLoadAll<Principal>('audit-people', '/admin/principals');
   const [notice, setNotice] = useState('');
   const [exportState, runExport] = useAction(async (body: Record<string, string | number>) => {
     const r = await downloadCsv('/admin/audit/export', body, 'kurokeep-audit.csv');

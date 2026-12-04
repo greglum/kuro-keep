@@ -3,8 +3,8 @@
  */
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
-import { request, requestAll } from '../lib/api.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { request } from '../lib/api.ts';
+import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import type { App, ModelRoute, Resource, RouteStrategy } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton, StatusBadge } from '../components/Controls.tsx';
@@ -23,8 +23,8 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
   const [routesLoad, reload] = useLoad('model-routes', (signal) =>
     request<{ items: ModelRoute[] }>('/admin/routes', { signal, query: { limit: 200 } }),
   );
-  const [modelsLoad] = useLoad('route-models', (signal) => requestAll<Resource>('/admin/resources', { signal }));
-  const [appsLoad] = useLoad('route-apps', (signal) => requestAll<App>('/admin/apps', { signal }));
+  const [modelsLoad] = useLoadAll<Resource>('route-models', '/admin/resources');
+  const [appsLoad] = useLoadAll<App>('route-apps', '/admin/apps');
 
   const modelChoices = modelsLoad.status === 'ok' ? modelsLoad.data.items.filter((r) => r.kind === 'model' && r.enabled) : [];
   const apps = appsLoad.status === 'ok' ? appsLoad.data.items : [];

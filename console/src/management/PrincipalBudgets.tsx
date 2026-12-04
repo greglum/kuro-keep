@@ -3,9 +3,9 @@
  * and spending ceilings inside the app's overall monthly allowance and remove them at any time.
  */
 import { useEffect, useState } from 'preact/hooks';
-import { request, requestAll, type Page as ListPage } from '../lib/api.ts';
+import { request, type Page as ListPage } from '../lib/api.ts';
 import { count, dollars, manyIssuers, personLabel } from '../lib/format.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import type { Principal, PrincipalBudgetRow } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { ActionStatus, Empty, ErrorNotice, Show, useFieldFeedback } from '../components/State.tsx';
@@ -27,9 +27,7 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
     }
   }, [apps, appId]);
 
-  const [principals, reloadPeople] = useLoad('principals-for-budgets', (signal) =>
-    requestAll<Principal>('/admin/principals', { signal }),
-  );
+  const [principals, reloadPeople] = useLoadAll<Principal>('principals-for-budgets', '/admin/principals');
 
   const [rows, reload] = useLoad<ListPage<PrincipalBudgetRow>>(
     appId === '' ? 'principal-budgets:empty' : `principal-budgets:app:${appId}`,

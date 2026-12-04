@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -14,8 +15,29 @@ permissions:
   contents: read
 
 jobs:
-  rust:
-    name: Rust fmt, clippy, and tests
+  rust-lint:
+    name: Rust fmt, clippy, and doc links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust-toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check workspace rustdoc intra-doc links
+        env:
+          RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links
+        run: cargo doc --workspace --no-deps --locked
+
+  rust-test:
+    name: Rust workspace and preview tests
     runs-on: ubuntu-latest
     steps:
       - name: Free runner disk space for Rust test targets
@@ -43,10 +65,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: bash scripts/test-rust.sh
         env:
           KUROKEEP_REQUIRE_CHROME: '1'
@@ -64,9 +83,28 @@ jobs:
           cache: npm
           cache-dependency-path: console/package-lock.json
       - run: npm --prefix console ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix console audit --audit-level=high
       - run: npm --prefix console run typecheck
       - run: npm --prefix console run lint
       - run: npm --prefix console run build
+      - name: Enforce Console bundle size budget
+        run: |
+          set -euo pipefail
+          max_kb=1024
+          total_kb=$(du -sk console/dist | awk '{print $1}')
+          {
+            echo "### Console bundle size"
+            echo ""
+            echo "Total \`console/dist\`: **${total_kb} KB** (budget: ${max_kb} KB)"
+            echo ""
+            echo '```'
+            find console/dist -type f -exec ls -lh {} + | awk '{print $5 "\t" $9}' | sort -hr
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if (( total_kb > max_kb )); then
+            echo "Console bundle ${total_kb} KB exceeds ${max_kb} KB budget" >&2
+            exit 1
+          fi
       - run: npm --prefix console test
 
   scripts-and-docs:
@@ -140,9 +178,10 @@ jobs:
               git --git-dir="$tmp_bare/repo.git" cat-file -e "${PR_HEAD_SHA}^{commit}"
               range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
               ;;
-            push)
+            push|workflow_dispatch)
               git --git-dir="$tmp_bare/repo.git" cat-file -e "${PUSH_AFTER_SHA}^{commit}"
-              if [[ -z "$PUSH_BEFORE_SHA" || "$PUSH_BEFORE_SHA" == "0000000000000000000000000000000000000000" ]] \
+              if [[ "$EVENT_NAME" == "workflow_dispatch" ]] \
+                || [[ -z "$PUSH_BEFORE_SHA" || "$PUSH_BEFORE_SHA" == "0000000000000000000000000000000000000000" ]] \
                 || ! git --git-dir="$tmp_bare/repo.git" cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
                 range="${PUSH_AFTER_SHA}"
               else
@@ -163,6 +202,11 @@ jobs:
             "$tmp_bare/repo.git"
       - run: bash scripts/check-docs.sh
       - run: find scripts deploy -type f -name '*.sh' -exec shellcheck -S warning {} +
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: deploy/Dockerfile
+          failure-threshold: error
       - run: bash deploy/host/tests/apply-release-probe.sh
       - run: bash deploy/host/tests/pull-update-probe.sh
       - run: bash deploy/host/tests/recovery-reenable-probe.sh
@@ -257,3 +301,34 @@ jobs:
           docker run --rm --network none --read-only -e KUROKEEP_ENV=production \
             --mount "type=bind,src=$config,dst=/tmp/middleware.toml,readonly" \
             kurokeep:ci check-config --config /tmp/middleware.toml
+      - name: Report Docker image size
+        run: |
+          set -euo pipefail
+          size=$(docker image inspect kurokeep:ci --format '{{.Size}}')
+          size_mb=$(awk -v b="$size" 'BEGIN {printf "%.1f", b / 1048576}')
+          {
+            echo "### Container image size"
+            echo ""
+            echo "\`kurokeep:ci\`: **${size_mb} MB** (${size} bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Scan container image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: kurokeep:ci
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          deny-licenses: GPL-2.0, GPL-3.0, AGPL-3.0, LGPL-2.1, LGPL-3.0

@@ -225,10 +225,10 @@ export function FieldError({ id, message, fix = '' }: { id: string; message: str
   );
 }
 
-/** Give related controls unique error IDs, with an optional existing help description. */
-export function useFieldFeedback(state: ActionState<unknown>) {
+/** Pair controls with inline errors, keeping any IDs supplied by the form. */
+export function useFieldFeedback(state: ActionState<unknown>, ids?: Readonly<Record<string, string>>) {
   const prefix = useId();
-  const errorId = (field: string) => `${prefix}-${encodeURIComponent(field)}`;
+  const errorId = (field: string) => ids?.[field] ?? `${prefix}-${encodeURIComponent(field)}`;
   return {
     props: (field: string, describedBy?: string) => fieldProps(fieldError(state, field), errorId(field), describedBy),
     error: (field: string) => (

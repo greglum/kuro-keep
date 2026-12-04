@@ -8,10 +8,10 @@ import { useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction } from '../lib/hooks.ts';
 import type { AuthKind, Connection } from '../lib/types.ts';
-import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps, useFieldFeedback } from '../components/State.tsx';
+import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
 import { AUTH_LABELS, PRESETS, presetById, presetOf, type PresetId, type PresetSpec } from './connectionPresets.ts';
 import { createBody, patchBody, type Body } from './connectionBody.ts';
-import { SubmitButton } from '../components/Controls.tsx';
+import { FormActions } from '../components/Controls.tsx';
 
 export function ConnectionForm({
   existing,
@@ -54,7 +54,7 @@ export function ConnectionForm({
     void run(body);
   };
 
-  const fields = useFieldFeedback(state);
+  const fields = useFieldFeedback(state, { id: `${formId}-id-error` });
   return (
     <form
       class="form"
@@ -94,12 +94,12 @@ export function ConnectionForm({
               pattern="[a-z][a-z0-9\-]{1,39}"
               autocomplete="off"
               spellcheck={false}
-              {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`, `${formId}-id-help`)}
+              {...fields.props('id', `${formId}-id-help`)}
             />
             <small id={`${formId}-id-help`}>
               Lowercase letters, digits and hyphens. Resources name the connection by this ID.
             </small>
-            <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} fix={fieldFix(state, 'id')} />
+            {fields.error('id')}
           </label>
         </>
       )}
@@ -194,14 +194,9 @@ export function ConnectionForm({
         </p>
       )}
       <ActionStatus state={state} inline={existing ? ['display_name'] : ['id', 'display_name']} pending="Saving" />
-      <div class="form-actions">
-        <SubmitButton busy={state.status === 'pending'}>{existing ? 'Save changes' : 'Add connection'}</SubmitButton>
-        {onCancel && (
-          <button type="button" class="button" onClick={onCancel}>
-            Cancel
-          </button>
-        )}
-      </div>
+      <FormActions busy={state.status === 'pending'} onCancel={onCancel}>
+        {existing ? 'Save changes' : 'Add connection'}
+      </FormActions>
     </form>
   );
 }
