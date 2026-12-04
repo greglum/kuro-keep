@@ -216,6 +216,27 @@ export function SubmitButton({
   );
 }
 
+export function FormActions({
+  busy,
+  onCancel,
+  children,
+}: {
+  busy: boolean;
+  onCancel: (() => void) | undefined;
+  children: ComponentChildren;
+}) {
+  return (
+    <div class="form-actions">
+      <SubmitButton busy={busy}>{children}</SubmitButton>
+      {onCancel && (
+        <button type="button" class="button" onClick={onCancel}>
+          Cancel
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** Ctrl+Enter or Cmd+Enter in a textarea submits its form, as in most chat and query tools, unless
  *  the form is busy (SubmitButton). */
 export function submitOnModEnter(e: KeyboardEvent): void {

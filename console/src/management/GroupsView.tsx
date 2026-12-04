@@ -5,7 +5,7 @@
 import { useState } from 'preact/hooks';
 import { request, requestAll, type AllItems } from '../lib/api.ts';
 import { manyIssuers, personLabel } from '../lib/format.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import { hasControlChar, VALID_ID } from '../lib/validate.ts';
 import type { Group, GroupMember, Operation } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
@@ -30,9 +30,7 @@ export function GroupsView({ options, onGrantChange }: { options: Options; onGra
   const [grantResourceId, setGrantResourceId] = useState(options.resources[0]?.id ?? '');
   const [grantOp, setGrantOp] = useState('');
 
-  const [groups, reloadGroups] = useLoad('groups', (signal) =>
-    requestAll<Group>('/admin/groups', { signal }),
-  );
+  const [groups, reloadGroups] = useLoadAll<Group>('groups', '/admin/groups');
 
   const [members, reloadMembers] = useLoad<AllItems<GroupMember>>(
     selectedId === '' ? 'group-members:empty' : `group-members:id:${selectedId}`,

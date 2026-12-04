@@ -1,10 +1,10 @@
-import { SubmitButton } from '../components/Controls.tsx';
-import { ActionStatus, FieldError, fieldError, fieldFix, fieldProps, useFieldFeedback } from '../components/State.tsx';
+import { FormActions } from '../components/Controls.tsx';
+import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
 import type { ActionState } from '../lib/hooks.ts';
 import type { Resource } from '../lib/types.ts';
 
 export function NewResourceIdentity({ formId, state }: { formId: string; state: ActionState<Resource> }) {
-  const fields = useFieldFeedback(state);
+  const fields = useFieldFeedback(state, { id: `${formId}-id-error` });
   return (
     <div class="form-row">
       <label class="field">
@@ -15,9 +15,9 @@ export function NewResourceIdentity({ formId, state }: { formId: string; state: 
           pattern="[a-z][a-z0-9\-]{1,39}"
           autocomplete="off"
           spellcheck={false}
-          {...fieldProps(fieldError(state, 'id'), `${formId}-id-error`)}
+          {...fields.props('id')}
         />
-        <FieldError id={`${formId}-id-error`} message={fieldError(state, 'id')} fix={fieldFix(state, 'id')} />
+        {fields.error('id')}
       </label>
       <label class="field">
         <span>Name</span>
@@ -47,14 +47,9 @@ export function ResourceFormEnd({
         pending="Saving"
         success={(r) => <p>Saved revision {r.current_revision}.</p>}
       />
-      <div class="form-actions">
-        <SubmitButton busy={state.status === 'pending'}>{revising ? 'Save revision' : createLabel}</SubmitButton>
-        {onCancel && (
-          <button type="button" class="button" onClick={onCancel}>
-            Cancel
-          </button>
-        )}
-      </div>
+      <FormActions busy={state.status === 'pending'} onCancel={onCancel}>
+        {revising ? 'Save revision' : createLabel}
+      </FormActions>
     </>
   );
 }

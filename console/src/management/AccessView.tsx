@@ -5,7 +5,7 @@
  */
 import { useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { App, Principal, Resource } from '../lib/types.ts';
 import { Page, Section, SubNav } from '../components/Page.tsx';
@@ -90,7 +90,7 @@ export function AccessView({ route }: { route: string[] }) {
 }
 
 function People() {
-  const [list, reload] = useLoad('principals', (signal) => requestAll<Principal>('/admin/principals', { signal }));
+  const [list, reload] = useLoadAll<Principal>('principals', '/admin/principals');
   const [state, run] = useAction(
     (id: string, is_operator: boolean) =>
       request<Principal>(`/admin/principals/${encodeURIComponent(id)}`, { method: 'PATCH', body: { is_operator } }),

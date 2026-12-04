@@ -1,8 +1,8 @@
 /**
  * Operations -> Guardrails: policy rules, dry-run evaluation, rolling lockouts, and hit log.
  */
-import { request, requestAll } from '../lib/api.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { request } from '../lib/api.ts';
+import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import type { App, GuardrailHit, GuardrailLock, GuardrailPolicy } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { InlineConfirm, Time, StatusBadge } from '../components/Controls.tsx';
@@ -14,7 +14,7 @@ import { GuardrailPolicyForm } from './GuardrailPolicyForm.tsx';
 import { GuardrailDryRun } from './GuardrailDryRun.tsx';
 
 export function GuardrailsView() {
-  const [appsLoad] = useLoad('guardrail-apps', (signal) => requestAll<App>('/admin/apps', { signal }));
+  const [appsLoad] = useLoadAll<App>('guardrail-apps', '/admin/apps');
   const apps = appsLoad.status === 'ok' ? appsLoad.data.items : [];
 
   const [policiesLoad, reloadPolicies] = useLoad('guardrail-policies', (signal) =>
