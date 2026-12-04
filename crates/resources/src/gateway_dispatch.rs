@@ -3,7 +3,7 @@
 //! caps, output policy loading, capability-filtered failover, and stream initialization across
 //! `/v1/chat/completions`, `/v1/messages`, and `/v1/responses`.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use axum::{http::HeaderMap, response::Response};
 use kernel::{ApiError, ApiResult, Code, api_key::ApiKeyAuth, authz::Operation, context::RequestCtx};
@@ -18,7 +18,6 @@ use crate::{
     guardrails::{
         engine::{EvalStage, PolicySpec},
         prepared::{PendingInputHits, check_duplicate_admitted, prepare_or_recheck_parts},
-        runtime::load_policies,
     },
     model::{Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition},
     openai_gateway::stream::error_from_stream_code,
@@ -85,7 +84,7 @@ pub(crate) enum DispatchResult {
         req_id: Uuid,
         target_model: String,
         route_id: Option<String>,
-        output_policies: Vec<PolicySpec>,
+        output_policies: Arc<[PolicySpec]>,
     },
     Duplicate(Response),
     Refused(ApiError),
@@ -307,6 +306,7 @@ pub(crate) async fn execute(
     let mut pending_hits = match prepare_or_recheck_parts(
         &state.kernel.db,
         &state.metrics,
+        &state.guardrail_cache,
         &ask,
         idem_key.as_ref().zip(expected_hash.as_deref()),
         &mut input.system,
@@ -345,7 +345,12 @@ pub(crate) async fn execute(
         input.response_format.as_ref(),
     );
 
-    let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
+    // Input policies above warmed the cache, so this is an in-memory read of the same snapshot.
+    let output_policies = match state
+        .guardrail_cache
+        .policies(&state.kernel.db, &key.app_id, EvalStage::Output)
+        .await
+    {
         Ok(p) => p,
         Err(e) => return DispatchResult::Refused(e),
     };

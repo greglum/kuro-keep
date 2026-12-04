@@ -145,7 +145,11 @@ pub async fn create(
         ),
     )
     .await?;
-    tx.commit().await?;
+    // ponytail: single-replica exact invalidation on admin commits; add PostgreSQL LISTEN/NOTIFY invalidation in Phase 3 multi-replica HA
+    // A failed commit may still have applied, so invalidate either way.
+    let committed = tx.commit().await;
+    state.guardrail_cache.invalidate();
+    committed?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -242,7 +246,11 @@ pub async fn update(
         ),
     )
     .await?;
-    tx.commit().await?;
+    // ponytail: single-replica exact invalidation on admin commits; add PostgreSQL LISTEN/NOTIFY invalidation in Phase 3 multi-replica HA
+    // A failed commit may still have applied, so invalidate either way.
+    let committed = tx.commit().await;
+    state.guardrail_cache.invalidate();
+    committed?;
     Ok(Json(updated))
 }
 
@@ -255,7 +263,10 @@ pub async fn remove(
 ) -> ApiResult<Json<Value>> {
     let sql = "DELETE FROM guardrail_policies WHERE id = $1";
     let audit = ("guardrail.delete", "guardrail_policy");
-    delete_audited(&state, &ctx, op.principal.id, id, sql, audit).await
+    let deleted = delete_audited(&state, &ctx, op.principal.id, id, sql, audit).await;
+    // ponytail: single-replica exact invalidation on admin commits; add PostgreSQL LISTEN/NOTIFY invalidation in Phase 3 multi-replica HA
+    state.guardrail_cache.invalidate();
+    deleted
 }
 
 #[derive(Deserialize)]

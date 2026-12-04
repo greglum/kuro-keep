@@ -26,7 +26,7 @@ use super::{
 use crate::{
     accounting::{chat_tokens, lookup_duplicate, request_hash},
     capabilities::{self, ProviderOptions},
-    guardrails::{engine::EvalStage, runtime::load_policies},
+    guardrails::engine::EvalStage,
     model::{Message, Role},
     paid::{self, Spec},
     requests::{self, Ask},
@@ -205,7 +205,11 @@ pub async fn turn(
         }
     }
 
-    let output_policies = match load_policies(&state.kernel.db, Some(&app.app_id), EvalStage::Output).await {
+    let output_policies = match state
+        .guardrail_cache
+        .policies(&state.kernel.db, &app.app_id, EvalStage::Output)
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
             return requests::refused(&state.kernel.db, &state.metrics, &ask, e)
@@ -284,6 +288,7 @@ pub async fn turn(
     let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_parts(
         &state.kernel.db,
         &state.metrics,
+        &state.guardrail_cache,
         &ask,
         Some((&key, &expected_hash)),
         &mut branch.system_prompt,

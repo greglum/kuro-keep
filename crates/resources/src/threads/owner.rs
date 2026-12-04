@@ -45,7 +45,7 @@ pub(crate) struct TurnDispatch {
     pub effective_parent_id: Option<Uuid>,
     pub explicit_parent: bool,
     pub redacted_user_content: String,
-    pub policies: Vec<PolicySpec>,
+    pub policies: Arc<[PolicySpec]>,
     pub turn_start_unix_nano: u128,
 }
 
@@ -63,7 +63,7 @@ struct TurnStreamOwner {
     parent_id: Option<Uuid>,
     expected_generation: i64,
     redacted_user_content: String,
-    policies: Vec<PolicySpec>,
+    policies: Arc<[PolicySpec]>,
     stall: Duration,
 }
 
