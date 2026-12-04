@@ -12,7 +12,7 @@ mod fixture;
 mod guards;
 #[allow(dead_code)]
 mod mcp_support;
-#[allow(clippy::duplicate_mod, dead_code)]
+#[allow(clippy::duplicate_mod)]
 #[path = "../../fixtures/src/serve.rs"]
 mod serve;
 
