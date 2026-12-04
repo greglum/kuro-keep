@@ -36,9 +36,10 @@ pub(crate) async fn evaluate_input_with_segments(
     response_format: Option<&mut crate::model::ResponseFormat>,
 ) -> ApiResult<()> {
     let db = &state.kernel.db;
-    let pending = super::prepared::prepare_input_with_format(
+    let pending = super::prepared::prepare_input(
         db,
         &state.metrics,
+        Some(&state.guardrail_cache),
         request_id,
         app_id,
         principal_id,

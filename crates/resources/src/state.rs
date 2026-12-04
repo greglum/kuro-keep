@@ -180,6 +180,8 @@ pub struct Shared {
     pub metrics: Arc<crate::process_metrics::ProcessMetrics>,
     /// Optional OTLP/HTTP JSON GenAI exporter handle scoped to this server instance.
     pub telemetry: Arc<crate::telemetry::Telemetry>,
+    /// Compiled enabled guardrail policies; admin writes invalidate it after commit.
+    pub(crate) guardrail_cache: crate::guardrails::cache::PolicyCache,
 }
 
 pub type State = Arc<Shared>;
@@ -207,6 +209,7 @@ impl Shared {
             mcp_discoveries: Arc::new(Semaphore::new(crate::mcp_discovery::MAX_CONCURRENT)),
             metrics: Arc::new(crate::process_metrics::ProcessMetrics::new()),
             telemetry,
+            guardrail_cache: crate::guardrails::cache::PolicyCache::new(),
             kernel,
         })
     }

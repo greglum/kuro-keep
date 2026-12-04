@@ -15,7 +15,7 @@ use super::engine::{
 use crate::process_metrics::ProcessMetrics;
 
 #[derive(sqlx::FromRow)]
-struct PolicyRow {
+pub(super) struct PolicyRow {
     id: String,
     display_name: String,
     stage: String,
@@ -26,7 +26,7 @@ struct PolicyRow {
 }
 
 impl PolicyRow {
-    fn into_spec(self) -> Option<PolicySpec> {
+    pub(super) fn into_spec(self) -> Option<PolicySpec> {
         Some(PolicySpec::new(
             self.id,
             self.display_name,

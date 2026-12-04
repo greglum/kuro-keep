@@ -30,7 +30,7 @@ pub(crate) struct OutputGuardCtx {
     pub app_id: String,
     pub principal_id: Uuid,
     pub api_key_id: Option<Uuid>,
-    pub policies: Vec<PolicySpec>,
+    pub policies: Arc<[PolicySpec]>,
     pub response_format: Option<ResponseFormat>,
 }
 

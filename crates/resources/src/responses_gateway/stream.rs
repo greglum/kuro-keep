@@ -48,7 +48,7 @@ pub(super) struct StreamParams {
     pub pending: VecDeque<StreamMsg>,
     pub db: PgPool,
     pub metrics: std::sync::Arc<ProcessMetrics>,
-    pub output_policies: Vec<PolicySpec>,
+    pub output_policies: std::sync::Arc<[PolicySpec]>,
     pub response_format: Option<ResponseFormat>,
     pub meta: ResponseMeta,
 }
