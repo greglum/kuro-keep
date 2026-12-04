@@ -1,7 +1,7 @@
 //! Upstream MCP server registrations: the stored row, its validation and its operator view.
-//! A registration is inert. Nothing here resolves a name or opens a connection, `/mcp` never
-//! reads the table, and `enabled` stays false (refused here and by the table's check). Only the
-//! explicit operator action in `mcp_discovery` contacts an upstream.
+//! Nothing here resolves a name or opens a connection. Operator discovery and sync
+//! (`mcp_discovery`) and a granted `tools/call` on an enabled upstream (`mcp::upstream_call`) are
+//! the only exchanges with an upstream.
 
 use std::path::Path;
 
@@ -129,18 +129,6 @@ impl Settings {
 const MAX_ENDPOINT_BYTES: usize = 2048;
 const ENDPOINT_RULE: &str =
     "endpoint_url must be at most 2048 bytes, with no whitespace or control characters";
-
-/// Refuse a body that asks for an enabled upstream: nothing governs upstream execution yet.
-pub fn check_disabled(enabled: Option<bool>) -> Result<(), ApiError> {
-    if enabled == Some(true) {
-        return Err(ApiError::validation(
-            "Upstream MCP execution is not enabled yet; an upstream must be registered disabled.",
-        )
-        .field("/enabled")
-        .fix("Set enabled to false or omit it."));
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {

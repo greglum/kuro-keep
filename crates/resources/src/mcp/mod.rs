@@ -1,9 +1,13 @@
 //! Governed Streamable HTTP MCP server (`POST /mcp`, MCP protocol 2025-03-26).
 //! Authenticates virtual API keys (`ApiKeyAuth`) and exposes only app+user+scope-authorized
-//! tools, prompts, and sanitized resource metadata.
+//! tools, prompts, and sanitized resource metadata, plus approved and granted upstream MCP tools
+//! (`upstream__*`, `upstream_call`).
 
 mod model_tool;
+mod schema_check;
 pub mod tools;
+mod upstream_call;
+mod upstream_tools;
 
 use axum::{
     Json,
@@ -24,6 +28,7 @@ use crate::{
 };
 
 pub(crate) const PROTOCOL_VERSION: &str = "2025-03-26";
+pub(crate) const UPSTREAM_CALLS: usize = upstream_call::MAX_CONCURRENT;
 pub(crate) const HEADER_PROTOCOL: &str = "mcp-protocol-version";
 
 #[derive(Deserialize)]

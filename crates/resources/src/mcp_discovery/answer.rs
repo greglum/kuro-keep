@@ -12,13 +12,20 @@ use crate::model::tools::{MAX_RAW_JSON_DEPTH, check_raw_json_body};
 const MAX_NAME_BYTES: usize = 128;
 pub(super) const MAX_DESCRIPTION_BYTES: usize = 8 << 10;
 const MAX_SCHEMA_BYTES: usize = 64 << 10;
+const MAX_TITLE_BYTES: usize = 1 << 10;
+const MAX_ANNOTATIONS_BYTES: usize = 8 << 10;
 
+/// Every field is serialized, so the credential echo check (`mentions`) covers all of them.
 #[derive(Debug, Serialize)]
-pub(super) struct Tool {
+pub(crate) struct Tool {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
 }
 
 impl Tool {
@@ -33,17 +40,32 @@ impl Tool {
             Value::String(d) if d.len() <= MAX_DESCRIPTION_BYTES && !d.chars().any(hidden) => Some(d.clone()),
             _ => return Err(Failure::Tool),
         };
+        let title = match &raw["title"] {
+            Value::Null => None,
+            Value::String(t) if t.len() <= MAX_TITLE_BYTES && !t.chars().any(hidden) => Some(t.clone()),
+            _ => return Err(Failure::Tool),
+        };
         let input_schema = raw["inputSchema"].clone();
-        let size = serde_json::to_string(&input_schema).map_or(usize::MAX, |s| s.len());
-        if !input_schema.is_object() || size > MAX_SCHEMA_BYTES {
+        if !input_schema.is_object() || size(&input_schema) > MAX_SCHEMA_BYTES {
             return Err(Failure::Tool);
         }
+        let annotations = match &raw["annotations"] {
+            Value::Null => None,
+            a @ Value::Object(_) if size(a) <= MAX_ANNOTATIONS_BYTES => Some(a.clone()),
+            _ => return Err(Failure::Tool),
+        };
         Ok(Self {
             name: name.to_owned(),
+            title,
             description,
             input_schema,
+            annotations,
         })
     }
+}
+
+fn size(v: &Value) -> usize {
+    serde_json::to_string(v).map_or(usize::MAX, |s| s.len())
 }
 
 /// A control character other than the ones that lay out text.
@@ -53,12 +75,12 @@ fn hidden(c: char) -> bool {
 
 /// Whether the tools repeat the bearer credential, which an upstream that echoes its request
 /// would show to an operator who may not read it.
-pub(super) fn mentions(tools: &[Tool], credential: &HeaderValue) -> bool {
+pub(super) fn mentions(answer: &impl Serialize, credential: &HeaderValue) -> bool {
     let Some(secret) = credential.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")) else {
         return true;
     };
     // Compared as JSON text, where both sides are escaped the same way.
-    let (Ok(text), Ok(quoted)) = (serde_json::to_string(tools), serde_json::to_string(secret)) else {
+    let (Ok(text), Ok(quoted)) = (serde_json::to_string(answer), serde_json::to_string(secret)) else {
         return true;
     };
     text.contains(quoted.trim_matches('"'))

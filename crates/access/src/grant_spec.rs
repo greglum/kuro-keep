@@ -34,7 +34,12 @@ pub(crate) enum Grant {
 impl Grant {
     pub(crate) fn parse(s: &GrantSpec) -> Result<Self, String> {
         let op = || {
-            s.operation.as_deref().and_then(Operation::parse).ok_or_else(|| {
+            // `mcp.call` is granted per upstream tool (`/api/v1/admin/mcp-upstreams/{id}/grants`).
+            s.operation
+                .as_deref()
+                .and_then(Operation::parse)
+                .filter(|o| *o != Operation::McpCall)
+                .ok_or_else(|| {
                 "operation must be sql.query, vector.search, search.query, model.generate, model.embed or model.decide"
                     .to_owned()
             })
@@ -285,6 +290,15 @@ mod tests {
                 Some("app-1"),
                 Some("db-1"),
                 Some("bogus.op"),
+            ),
+            // An API key scope, never a resource grant.
+            mk(
+                "app_resource",
+                None,
+                None,
+                Some("app-1"),
+                Some("db-1"),
+                Some("mcp.call"),
             ),
         ];
         for bad in invalid {

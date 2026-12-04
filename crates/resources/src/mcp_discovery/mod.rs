@@ -1,14 +1,16 @@
 //! `POST /api/v1/admin/mcp-upstreams/{id}/discover`: one operator action that asks a registered
 //! upstream MCP server for its tools and answers them. Nothing is stored, enabled, granted or
-//! served by `/mcp`. The row is read and validated again here, because it may have been written
-//! under other rules, and the credential is read only for this exchange (`client`).
+//! served by `/mcp`. `POST .../tools/sync` runs the same exchange and then pins the answer in
+//! `mcp_upstream_tools` (`store`). The row is read and validated again here, because it may have
+//! been written under other rules, and the credential is read only for this exchange (`client`).
 //!
 //! The exchange runs in a tracked task, which stops when the caller has gone and still audits its
 //! outcome. `mcp_upstream.discover_attempt` is committed before anything is sent: an attempt that
 //! cannot be audited is not made. Audit detail holds counts and fixed reasons, never upstream text.
 
 mod answer;
-mod client;
+pub(crate) mod client;
+mod store;
 #[cfg(test)]
 mod tests;
 
@@ -37,7 +39,13 @@ use crate::{
 };
 
 const TARGET: &str = "mcp_upstream";
-const ACTION: &str = "mcp_upstream.discover";
+
+/// What the exchange is for: a read-only preview, or a sync that pins the tools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Discover,
+    Sync,
+}
 
 /// Discoveries running at once in this process; another is refused, not queued. Each holds its
 /// place until its outcome is audited.
@@ -53,7 +61,7 @@ const AUDIT_LIMIT: Duration = Duration::from_secs(5);
 /// nothing the upstream sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Failure {
+pub(crate) enum Failure {
     Credential,
     NotConnected,
     Http,
@@ -92,7 +100,20 @@ pub async fn discover(
     Operator(op): Operator,
     PathArgs(id): PathArgs<String>,
 ) -> ApiResult<Json<Value>> {
-    let actor = op.principal.id;
+    start(state, ctx, op.principal.id, id, Mode::Discover).await
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/mcp-upstreams/{id}/tools/sync", tag = "mcp-upstreams", params(("id" = String, Path)), responses((status = 200, description = "Counts of the tools pinned, changed, removed and unapproved", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Upstream failure, unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+pub async fn sync(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    Operator(op): Operator,
+    PathArgs(id): PathArgs<String>,
+) -> ApiResult<Json<Value>> {
+    start(state, ctx, op.principal.id, id, Mode::Sync).await
+}
+
+async fn start(state: State, ctx: RequestCtx, actor: Uuid, id: String, mode: Mode) -> ApiResult<Json<Value>> {
     // Counted before the closed check and until the owner is, so shutdown's drain cannot pass
     // between them.
     let entering = state.tracker.token();
@@ -107,6 +128,7 @@ pub async fn discover(
         actor,
         request: ctx.id,
         id,
+        mode,
         gone: CancellationToken::new(),
     };
     let _caller = call.gone.clone().drop_guard();
@@ -125,6 +147,7 @@ struct Call {
     actor: Uuid,
     request: Uuid,
     id: String,
+    mode: Mode,
     /// Cancelled when the caller disconnects or its request times out.
     gone: CancellationToken,
 }
@@ -132,6 +155,13 @@ struct Call {
 impl Call {
     fn success<'a>(&'a self, action: &'a str, detail: Value) -> Event<'a> {
         Event::success(self.actor, self.request, action, (TARGET, &self.id), detail)
+    }
+
+    fn action(&self) -> &'static str {
+        match self.mode {
+            Mode::Discover => "mcp_upstream.discover",
+            Mode::Sync => "mcp_upstream.tools_sync",
+        }
     }
 }
 
@@ -148,7 +178,7 @@ async fn own(state: &State, call: &Call) -> ApiResult<Json<Value>> {
     detail["elapsed_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     match result {
         Ok(v) => {
-            let write = audit::record(db, call.success(ACTION, detail));
+            let write = audit::record(db, call.success(call.action(), detail));
             tokio::time::timeout(AUDIT_LIMIT, write)
                 .await
                 .map_err(|_| ApiError::new(Code::Unavailable))??;
@@ -157,9 +187,9 @@ async fn own(state: &State, call: &Call) -> ApiResult<Json<Value>> {
         Err(e) => {
             detail["code"] = json!(e.code.as_str());
             let target = (TARGET, call.id.as_str());
-            let write = audit::refused(db, call.actor, call.request, ACTION, target, detail);
+            let write = audit::refused(db, call.actor, call.request, call.action(), target, detail);
             if tokio::time::timeout(AUDIT_LIMIT, write).await.is_err() {
-                tracing::warn!(action = ACTION, "audit write timed out");
+                tracing::warn!(action = call.action(), "audit write timed out");
             }
             Err(e)
         }
@@ -170,10 +200,24 @@ async fn run(state: &State, call: &Call, detail: &mut Value) -> ApiResult<Value>
     let limit = Duration::from_secs(state.kernel.config.limits.model_timeout_secs.min(MAX_SECS));
     let deadline = Instant::now() + limit;
     let prepared = tokio::time::timeout_at(deadline, prepare(state, call, limit, detail)).await;
-    let upstream = prepared.unwrap_or_else(|_| Err(stop(detail, Code::Unavailable, "timeout")))?;
+    let (upstream, row) = prepared.unwrap_or_else(|_| Err(stop(detail, Code::Unavailable, "timeout")))?;
     let found = upstream.discover(deadline).await.map_err(|f| failed(detail, f))?;
     detail["pages"] = json!(found.pages);
     detail["tools"] = json!(found.tools.len());
+    if call.mode == Mode::Sync {
+        let counts = store::save(&state.kernel.db, &row, &found.tools)
+            .await
+            .map_err(|e| match e.code {
+                Code::Conflict => stop(detail, Code::Conflict, "changed"),
+                _ => e,
+            })?;
+        for (k, v) in counts.as_object().into_iter().flatten() {
+            detail[k] = v.clone();
+        }
+        return Ok(
+            json!({ "id": call.id, "protocol_version": found.revision, "pages": found.pages, "sync": counts }),
+        );
+    }
     Ok(json!({
         "id": call.id,
         "protocol_version": found.revision,
@@ -182,8 +226,14 @@ async fn run(state: &State, call: &Call, detail: &mut Value) -> ApiResult<Value>
     }))
 }
 
-/// Validate and audit the stored row, then read its credential. Sends nothing.
-async fn prepare(state: &State, call: &Call, limit: Duration, detail: &mut Value) -> ApiResult<Upstream> {
+/// Validate and audit the stored row, then read its credential. Sends nothing. Answers the row
+/// too, which a sync stores against only while it still stands.
+async fn prepare(
+    state: &State,
+    call: &Call,
+    limit: Duration,
+    detail: &mut Value,
+) -> ApiResult<(Upstream, Row)> {
     if !is_valid_id(&call.id) {
         return Err(invalid_id());
     }
@@ -210,7 +260,7 @@ async fn prepare(state: &State, call: &Call, limit: Duration, detail: &mut Value
     // The credential may have been replaced for an endpoint saved after the audited one, so it is
     // sent only while the audited row stands. `updated_at` also catches a change made and undone.
     match load(db, &call.id).await? {
-        Some(now) if now.settings() == settings && now.updated_at == row.updated_at => Ok(upstream),
+        Some(now) if now.settings() == settings && now.updated_at == row.updated_at => Ok((upstream, row)),
         _ => Err(stop(detail, Code::Conflict, "changed")),
     }
 }

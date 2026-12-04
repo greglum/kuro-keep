@@ -22,16 +22,21 @@ pub enum Operation {
     ModelEmbed,
     #[serde(rename = "model.decide")]
     ModelDecide,
+    /// Calling an approved upstream MCP tool (`mcp_upstream_tools`). An API key scope only: it is
+    /// never a resource operation, so `authorize` and resource grants refuse it.
+    #[serde(rename = "mcp.call")]
+    McpCall,
 }
 
 impl Operation {
-    pub const ALL: [Operation; 6] = [
+    pub const ALL: [Operation; 7] = [
         Self::SqlQuery,
         Self::VectorSearch,
         Self::SearchQuery,
         Self::ModelGenerate,
         Self::ModelEmbed,
         Self::ModelDecide,
+        Self::McpCall,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -42,6 +47,7 @@ impl Operation {
             Self::ModelGenerate => "model.generate",
             Self::ModelEmbed => "model.embed",
             Self::ModelDecide => "model.decide",
+            Self::McpCall => "mcp.call",
         }
     }
 
@@ -49,9 +55,11 @@ impl Operation {
         Self::ALL.into_iter().find(|o| o.as_str() == s)
     }
 
-    /// Resource kind that can carry this operation.
+    /// Resource kind that can carry this operation. `mcp.call` names a kind no resource has
+    /// (`resources.kind` is checked to `sql`, `vector` or `model`), so it never authorizes one.
     pub fn kind(self) -> &'static str {
         match self {
+            Self::McpCall => "mcp_upstream",
             Self::SqlQuery => "sql",
             Self::VectorSearch | Self::SearchQuery => "vector",
             Self::ModelGenerate | Self::ModelEmbed | Self::ModelDecide => "model",

@@ -158,9 +158,10 @@ fn validate_create(body: &NewApiKey) -> ApiResult<(String, Vec<String>, Option<O
                 | Operation::SqlQuery
                 | Operation::SearchQuery
                 | Operation::VectorSearch
+                | Operation::McpCall
         ) {
             return Err(ApiError::validation(
-                "API keys support model.generate, model.embed, sql.query, search.query, or vector.search scopes",
+                "API keys support model.generate, model.embed, sql.query, search.query, vector.search, or mcp.call scopes",
             )
             .field("/scopes"));
         }

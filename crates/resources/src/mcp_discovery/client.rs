@@ -1,5 +1,5 @@
 //! The Streamable HTTP exchange with one upstream: `initialize`, the `initialized` notification,
-//! then `tools/list` until it gives no cursor. Every request is a `POST` to the registered URL
+//! then `tools/list` until it gives no cursor, or one `tools/call` (`crate::mcp::upstream_call`). Every request is a `POST` to the registered URL
 //! over the egress-pinned provider client (no redirects, retries or proxy). There is no `GET`
 //! stream, no resumption and no legacy HTTP+SSE fallback, whose endpoint the upstream chooses.
 //! The client offers no capabilities, so requests the upstream sends back are not answered.
@@ -36,14 +36,14 @@ pub(super) const MAX_PAGES: usize = 20;
 const MAX_CURSOR_BYTES: usize = 1024;
 
 #[derive(Debug)]
-pub(super) struct Found {
+pub(crate) struct Found {
     pub revision: &'static str,
     pub pages: usize,
     pub tools: Vec<Tool>,
 }
 
 /// One exchange with the endpoint and credential it was connected with.
-pub(super) struct Upstream {
+pub(crate) struct Upstream {
     http: reqwest::Client,
     credential: Option<AuthHeader>,
     url: String,
@@ -81,6 +81,26 @@ impl Upstream {
         tokio::time::timeout_at(deadline, self.exchange())
             .await
             .unwrap_or(Err(Failure::Timeout))
+    }
+
+    /// `initialize`, then one `tools/call`. The result is the upstream's and untrusted; an answer
+    /// that repeats the credential is refused, like a tool list that does.
+    pub async fn call_tool(self, deadline: Instant, name: &str, arguments: Value) -> Result<Value, Failure> {
+        tokio::time::timeout_at(deadline, self.call_once(name, arguments))
+            .await
+            .unwrap_or(Err(Failure::Timeout))
+    }
+
+    async fn call_once(mut self, name: &str, arguments: Value) -> Result<Value, Failure> {
+        self.initialize().await?;
+        let params = json!({ "name": name, "arguments": arguments });
+        let (_, result) = self.call("tools/call", params).await?;
+        if let Some((_, value)) = &self.credential
+            && answer::mentions(&result, value)
+        {
+            return Err(Failure::CredentialEcho);
+        }
+        Ok(result)
     }
 
     async fn exchange(mut self) -> Result<Found, Failure> {

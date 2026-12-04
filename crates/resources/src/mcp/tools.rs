@@ -1,4 +1,5 @@
-//! Governed MCP tool discovery and execution (`sql__*`, `search__*`, `model__*`).
+//! Governed MCP tool discovery and execution (`sql__*`, `search__*`, `model__*`, and upstream
+//! tools as `upstream__*` through `upstream_call`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -197,6 +198,10 @@ pub(crate) async fn list_tools(state: &State, key: &ApiKeyAuth) -> ApiResult<Vec
             _ => {}
         }
     }
+    if key.allows(Operation::McpCall) {
+        let pinned = super::upstream_tools::list(&mut conn, key).await?;
+        tools.extend(pinned.iter().map(super::upstream_tools::Pinned::listed));
+    }
     Ok(tools)
 }
 
@@ -240,6 +245,11 @@ pub(crate) async fn call_tool(
         (
             resource,
             super::model_tool::call_model_tool(state, &inner_ctx, key, resource, args).await,
+        )
+    } else if name.starts_with(super::upstream_tools::PREFIX) {
+        (
+            "mcp_upstream",
+            super::upstream_call::call(state, &inner_ctx, key, name, args).await,
         )
     } else {
         return Err(RpcErr::invalid_params("Unknown MCP tool."));

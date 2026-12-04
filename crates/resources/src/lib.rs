@@ -9,6 +9,8 @@ mod admin_connections;
 mod admin_corpus;
 mod admin_export;
 mod admin_ledger;
+mod admin_mcp_grants;
+mod admin_mcp_tools;
 mod admin_mcp_upstreams;
 mod admin_principal_budgets;
 mod admin_resources;
@@ -165,6 +167,24 @@ fn router(state: state::State) -> Router<Kernel> {
         .route(
             &format!("{admin}/mcp-upstreams/{{id}}/discover"),
             post(mcp_discovery::discover),
+        )
+        .route(
+            &format!("{admin}/mcp-upstreams/{{id}}/tools/sync"),
+            post(mcp_discovery::sync),
+        )
+        .route(
+            &format!("{admin}/mcp-upstreams/{{id}}/tools"),
+            get(admin_mcp_tools::list),
+        )
+        .route(
+            &format!("{admin}/mcp-upstreams/{{id}}/tools/{{tool}}"),
+            patch(admin_mcp_tools::approve),
+        )
+        .route(
+            &format!("{admin}/mcp-upstreams/{{id}}/grants"),
+            get(admin_mcp_grants::list)
+                .post(admin_mcp_grants::grant)
+                .delete(admin_mcp_grants::revoke),
         )
         .route(
             &format!("{admin}/resources"),
