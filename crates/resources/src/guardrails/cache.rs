@@ -9,19 +9,22 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         Arc, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use kernel::ApiResult;
+use kernel::{ApiError, ApiResult, Code};
 use sqlx::PgPool;
 
 use super::{
     engine::{EvalStage, PolicySpec},
     hits::PolicyRow,
 };
+
+const MAX_LOAD_ATTEMPTS: usize = 16;
 
 /// Per-stage lists, indexed by [`slot`].
 type Lists = [Arc<[PolicySpec]>; 2];
@@ -82,6 +85,7 @@ impl Snapshot {
 pub(crate) struct PolicyCache {
     generation: AtomicU64,
     snapshot: RwLock<Option<Arc<Snapshot>>>,
+    load_lock: tokio::sync::Mutex<()>,
     loads: AtomicU64,
 }
 
@@ -93,8 +97,9 @@ impl PolicyCache {
     /// Drop the current snapshot so the next request reloads. Call after every committed (or
     /// possibly committed) write to `guardrail_policies`.
     pub(crate) fn invalidate(&self) {
+        let mut slot = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
         self.generation.fetch_add(1, Ordering::AcqRel);
-        *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = None;
+        *slot = None;
     }
 
     /// Enabled global plus `app_id`-scoped policies for `stage`, in `priority, id` order. Load
@@ -115,36 +120,55 @@ impl PolicyCache {
     }
 
     fn current(&self) -> Option<Arc<Snapshot>> {
-        let generation = self.generation.load(Ordering::Acquire);
         let slot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        let generation = self.generation.load(Ordering::Acquire);
         slot.as_ref().filter(|s| s.generation == generation).cloned()
     }
 
     async fn snapshot(&self, db: &PgPool) -> ApiResult<Arc<Snapshot>> {
+        self.snapshot_with(|generation| async move {
+            let rows: Vec<ScopedRow> = sqlx::query_as(
+                "SELECT id, display_name, app_id, stage, action, enabled, rules, hit_limit
+                   FROM guardrail_policies
+                  WHERE enabled
+                  ORDER BY priority ASC, id ASC",
+            )
+            .fetch_all(db)
+            .await?;
+            self.loads.fetch_add(1, Ordering::AcqRel);
+            let specs = rows
+                .into_iter()
+                .filter_map(|r| Some((r.app_id, r.policy.into_spec()?)))
+                .collect();
+            Ok(Snapshot::build(generation, specs))
+        })
+        .await
+    }
+
+    async fn snapshot_with<F, Fut>(&self, mut load: F) -> ApiResult<Arc<Snapshot>>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: Future<Output = ApiResult<Snapshot>>,
+    {
         if let Some(snap) = self.current() {
             return Ok(snap);
         }
-        let generation = self.generation.load(Ordering::Acquire);
-        let rows: Vec<ScopedRow> = sqlx::query_as(
-            "SELECT id, display_name, app_id, stage, action, enabled, rules, hit_limit
-               FROM guardrail_policies
-              WHERE enabled
-              ORDER BY priority ASC, id ASC",
-        )
-        .fetch_all(db)
-        .await?;
-        self.loads.fetch_add(1, Ordering::AcqRel);
-        let specs = rows
-            .into_iter()
-            .filter_map(|r| Some((r.app_id, r.policy.into_spec()?)))
-            .collect();
-        let snap = Arc::new(Snapshot::build(generation, specs));
-        let mut slot = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
-        // An invalidation since the query started means these rows may predate that commit.
-        if self.generation.load(Ordering::Acquire) == generation {
-            *slot = Some(Arc::clone(&snap));
+        let _loading = self.load_lock.lock().await;
+        for _ in 0..MAX_LOAD_ATTEMPTS {
+            if let Some(snap) = self.current() {
+                return Ok(snap);
+            }
+            let generation = self.generation.load(Ordering::Acquire);
+            let snap = Arc::new(load(generation).await?);
+            let mut slot = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
+            // An invalidation since the query started means these rows may predate that commit;
+            // discard and reload so the caller never observes a stale policy list.
+            if self.generation.load(Ordering::Acquire) == generation {
+                *slot = Some(Arc::clone(&snap));
+                return Ok(snap);
+            }
         }
-        Ok(snap)
+        Err(ApiError::new(Code::Unavailable))
     }
 }
 
