@@ -382,7 +382,7 @@ function UpstreamForm({
         />
         <small id={`${formId}-url-help`}>
           Must be https unless private network addresses are allowed. Bearer auth over http works only for a loopback IP address.
-          No credentials, query or fragment.
+          No credentials, query or fragment.{existing && ' Changing it clears every tool approval; sync and approve again.'}
         </small>
         {fields.error('endpoint_url')}
       </label>

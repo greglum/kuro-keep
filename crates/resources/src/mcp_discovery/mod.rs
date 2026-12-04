@@ -1,8 +1,10 @@
 //! `POST /api/v1/admin/mcp-upstreams/{id}/discover`: one operator action that asks a registered
 //! upstream MCP server for its tools and answers them. Nothing is stored, enabled, granted or
-//! served by `/mcp`. `POST .../tools/sync` runs the same exchange and then pins the answer in
-//! `mcp_upstream_tools` (`store`). The row is read and validated again here, because it may have
-//! been written under other rules, and the credential is read only for this exchange (`client`).
+//! served by `/mcp`. `POST .../sync` runs the same exchange and then pins the answer in
+//! `mcp_upstream_tools` (`store`); it sits beside `discover`, not under `.../tools/{tool}`, so a
+//! tool named `sync` is reached like any other. The row is read and validated again here, because
+//! it may have been written under other rules, and the credential is read only for this exchange
+//! (`client`).
 //!
 //! The exchange runs in a tracked task, which stops when the caller has gone and still audits its
 //! outcome. `mcp_upstream.discover_attempt` is committed before anything is sent: an attempt that
@@ -103,7 +105,7 @@ pub async fn discover(
     start(state, ctx, op.principal.id, id, Mode::Discover).await
 }
 
-#[utoipa::path(post, path = "/api/v1/admin/mcp-upstreams/{id}/tools/sync", tag = "mcp-upstreams", params(("id" = String, Path)), responses((status = 200, description = "Counts of the tools pinned, changed, removed and unapproved", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Upstream failure, unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+#[utoipa::path(post, path = "/api/v1/admin/mcp-upstreams/{id}/sync", tag = "mcp-upstreams", params(("id" = String, Path)), responses((status = 200, description = "Counts of the tools pinned, changed, removed and unapproved", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Upstream failure, unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn sync(
     AxState(state): AxState<State>,
     ctx: RequestCtx,

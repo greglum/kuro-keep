@@ -1,7 +1,7 @@
 //! Recovery revocation SQL (`deploy/host/revocations-{read,apply}.sql`) for upstream MCP servers:
 //! an upstream turned off or denied private networks on live, a tool approval live no longer
 //! holds, and per-tool grants live removed all stay off after a restore. A backup from before
-//! migration 2024 (or 2023) still reconciles.
+//! migration 2024 (or 2023) still reconciles, and so does a live database left there.
 
 use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions, types::Uuid};
 
@@ -190,4 +190,90 @@ async fn mcp_upstream_revocations_apply_to_backups_from_before_2024_and_2023() {
             "{suffix}: {summary}"
         );
     }
+}
+
+#[tokio::test]
+async fn mcp_upstream_revocations_read_a_live_database_left_before_2024_or_2023() {
+    for (suffix, below) in [("live2023", 2024), ("live2022", 2023)] {
+        let live = database(suffix, Some(below)).await;
+        let pid = Uuid::new_v4().to_string();
+        let principal = format!(
+            "INSERT INTO principals (id, issuer, subject, is_operator) VALUES ('{pid}', 'http://localhost:9090', 'sub-rec', false)"
+        );
+        exec(&live, &principal).await;
+        if below == 2024 {
+            let upstream = format!(
+                "INSERT INTO mcp_upstreams (id, display_name, endpoint_url, allow_private_network, created_by)
+                 VALUES ('up-a', 'A', 'http://10.0.0.5/mcp', true, '{pid}')"
+            );
+            exec(&live, &upstream).await;
+        }
+        let rows: Vec<String> = sqlx::query_scalar(READ_SQL)
+            .fetch_all(&live)
+            .await
+            .unwrap_or_else(|e| panic!("revocations-read.sql below {below}: {e}"));
+        assert!(
+            rows.iter()
+                .all(|r| r.starts_with("INSERT INTO pg_temp.live VALUES (") && r.ends_with(");")),
+            "{rows:?}"
+        );
+        let mcp: Vec<&str> = rows
+            .iter()
+            .map(String::as_str)
+            .filter(|r| r.contains("mcp_"))
+            .collect();
+        let want: &[&str] = match below {
+            2024 => &["INSERT INTO pg_temp.live VALUES ('mcp_upstreams.private', 'up-a');"],
+            _ => &[],
+        };
+        assert_eq!(mcp, want, "{suffix}");
+
+        // The restored copy is current, with the upstream on and its tools approved and granted:
+        // live has none of that, so none of it stays.
+        let copy = database(&format!("{suffix}_copy"), None).await;
+        exec(&copy, &PEOPLE.replace("PID", &pid)).await;
+        exec(&copy, &SEED.replace("PID", &pid)).await;
+        let summary = apply(&copy, &rows).await;
+        assert!(summary.contains("1 MCP upstream(s) turned off"), "{summary}");
+        assert!(summary.contains("2 MCP tool approval(s) revoked"), "{summary}");
+        let state: (bool, bool, i64) = sqlx::query_as(
+            "SELECT u.enabled, u.allow_private_network,
+                    (SELECT count(*) FROM mcp_upstream_tools WHERE approved)
+                      + (SELECT count(*) FROM app_mcp_tool_grants) + (SELECT count(*) FROM user_mcp_tool_grants)
+                      + (SELECT count(*) FROM group_mcp_tool_grants)
+               FROM mcp_upstreams u WHERE u.id = 'up-a'",
+        )
+        .fetch_one(&copy)
+        .await
+        .expect("state");
+        assert_eq!(state, (false, below == 2024, 0), "{suffix}");
+    }
+}
+
+/// Text read through the XML path comes back exactly, quotes, markup and all.
+#[tokio::test]
+async fn mcp_upstream_revocations_read_keeps_names_exactly() {
+    let db = database("names", None).await;
+    let pid = Uuid::new_v4().to_string();
+    exec(&db, &PEOPLE.replace("PID", &pid)).await;
+    exec(&db, &SEED.replace("PID", &pid)).await;
+    let name = "a'b&<c>\"é]]>";
+    sqlx::query(
+        "INSERT INTO mcp_upstream_tools (upstream_id, tool_name, input_schema, definition_sha256, approved, approved_sha256)
+         VALUES ('up-a', $1, '{}', 'h3', true, 'h3')",
+    )
+    .bind(name)
+    .execute(&db)
+    .await
+    .expect("odd tool");
+    let want: String = sqlx::query_scalar(
+        "SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', 'mcp_upstream_tools.approved',
+                       jsonb_build_object('u', 'up-a', 't', $1::text, 'h', 'h3')::text)",
+    )
+    .bind(name)
+    .fetch_one(&db)
+    .await
+    .expect("want");
+    let rows: Vec<String> = sqlx::query_scalar(READ_SQL).fetch_all(&db).await.expect("read");
+    assert!(rows.contains(&want), "{want} not in {rows:?}");
 }

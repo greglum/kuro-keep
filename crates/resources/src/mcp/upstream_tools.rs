@@ -1,9 +1,11 @@
 //! Which upstream MCP tools a key may see and call: one statement holds every rule, so `tools/list`
-//! and `tools/call` cannot disagree. A tool qualifies only when its upstream and the key's app are
-//! enabled, it is approved for exactly the definition it has now and the upstream still lists it,
-//! the caller can open the app, and both an app grant and a user or group grant name that tool.
-//! Callers check the `mcp.call` scope first. Served text is the pinned copy, never live upstream
-//! text. A name is matched whole against `upstream__<upstream_id>__<tool_name>`, never split.
+//! and `tools/call` cannot disagree. A tool qualifies only when the key is still unrevoked and
+//! unexpired, its upstream and the key's app are enabled, it is approved for exactly the
+//! definition it has now and the upstream still lists it, the caller can open the app, and both
+//! an app grant and a user or group grant name that tool. Callers check the `mcp.call` scope
+//! first. Served text is the pinned copy, never live upstream text. A name is matched whole
+//! against `upstream__<upstream_id>__<tool_name>`, never split. `tools/list` pages by that name in
+//! byte order: the cursor is the last name of the page before.
 
 use kernel::api_key::ApiKeyAuth;
 use serde_json::{Value, json};
@@ -12,9 +14,10 @@ use sqlx::PgConnection;
 /// The prefix of every upstream tool name on `/mcp`.
 pub(crate) const PREFIX: &str = "upstream__";
 
-/// Tools listed at most: a page of pinned tools from many upstreams.
-// shortcut: one unpaged list, as `tools/list` is here; page it if a key sees more than this.
-const MAX_LISTED: i64 = 1000;
+/// Upstream tools on one `tools/list` page.
+pub(crate) const PAGE: usize = 200;
+/// The longest cursor taken: more than any name this statement can answer.
+const MAX_CURSOR_BYTES: usize = 1024;
 
 /// One callable tool as pinned, with what a call checks again before it sends.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -53,6 +56,8 @@ const AUTHORIZED: &str = r#"
       FROM mcp_upstream_tools t
       JOIN mcp_upstreams u ON u.id = t.upstream_id AND u.enabled
       JOIN apps a ON a.id = $2 AND a.enabled
+      JOIN api_keys k ON k.id = $6 AND k.app_id = a.id AND k.principal_id = $1 AND k.revoked_at IS NULL
+                     AND (k.expires_at IS NULL OR k.expires_at > now())
       JOIN app_mcp_tool_grants ag
         ON ag.app_id = a.id AND ag.upstream_id = t.upstream_id AND ag.tool_name = t.tool_name
      WHERE t.approved AND NOT t.removed_upstream AND t.approved_sha256 = t.definition_sha256
@@ -67,7 +72,8 @@ const AUTHORIZED: &str = r#"
                         WHERE gm.principal_id = $1 AND gg.upstream_id = t.upstream_id
                           AND gg.tool_name = t.tool_name))
        AND ($3::text IS NULL OR 'upstream__' || t.upstream_id || '__' || t.tool_name = $3)
-     ORDER BY t.upstream_id, t.tool_name
+       AND ($5::text IS NULL OR ('upstream__' || t.upstream_id || '__' || t.tool_name) COLLATE "C" > $5)
+     ORDER BY ('upstream__' || t.upstream_id || '__' || t.tool_name) COLLATE "C"
      LIMIT $4
 "#;
 
@@ -75,6 +81,7 @@ async fn authorized(
     conn: &mut PgConnection,
     key: &ApiKeyAuth,
     name: Option<&str>,
+    after: Option<&str>,
     limit: i64,
 ) -> Result<Vec<Pinned>, sqlx::Error> {
     sqlx::query_as(AUTHORIZED)
@@ -82,13 +89,31 @@ async fn authorized(
         .bind(&key.app_id)
         .bind(name)
         .bind(limit)
+        .bind(after)
+        .bind(key.id)
         .fetch_all(conn)
         .await
 }
 
-/// Every upstream tool this key may call now.
-pub(crate) async fn list(conn: &mut PgConnection, key: &ApiKeyAuth) -> Result<Vec<Pinned>, sqlx::Error> {
-    authorized(conn, key, None, MAX_LISTED).await
+/// A cursor `page` can take: a bounded tool name it could have answered.
+pub(crate) fn valid_cursor(cursor: &str) -> bool {
+    cursor.starts_with(PREFIX) && cursor.len() <= MAX_CURSOR_BYTES && !cursor.contains('\0')
+}
+
+/// One page of the upstream tools this key may call now, after `after`, and the cursor of the
+/// next page if there is one.
+pub(crate) async fn page(
+    conn: &mut PgConnection,
+    key: &ApiKeyAuth,
+    after: Option<&str>,
+) -> Result<(Vec<Pinned>, Option<String>), sqlx::Error> {
+    let mut rows = authorized(conn, key, None, after, PAGE as i64 + 1).await?;
+    if rows.len() <= PAGE {
+        return Ok((rows, None));
+    }
+    rows.truncate(PAGE);
+    let next = rows.last().map(Pinned::name);
+    Ok((rows, next))
 }
 
 /// The one tool `name` names for this key, or `None`. Upstream ids hold no `_`, so two rows can
@@ -98,7 +123,7 @@ pub(crate) async fn resolve(
     key: &ApiKeyAuth,
     name: &str,
 ) -> Result<Option<Pinned>, sqlx::Error> {
-    let mut rows = authorized(conn, key, Some(name), 2).await?;
+    let mut rows = authorized(conn, key, Some(name), None, 2).await?;
     Ok(match rows.len() {
         1 => rows.pop(),
         _ => None,

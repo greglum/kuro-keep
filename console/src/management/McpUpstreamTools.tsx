@@ -1,11 +1,12 @@
 /**
  * The tools of one MCP upstream, opened from its row: turn the upstream on or off, sync its tools
- * (`POST .../tools/sync` pins each definition by SHA-256), approve or revoke each pinned tool, and
+ * (`POST .../sync` pins each definition by SHA-256), approve or revoke each pinned tool, and
  * grant a tool to an app, a person, or a group. `/mcp` serves a tool only when the upstream is on,
  * the tool is approved for the hash it has now, and the app and the person (or one of their
  * groups) both hold a grant on it. Approving sends the hash shown, so a definition that changed
- * since the list loaded is refused rather than approved unseen. Tool text comes from the upstream
- * and renders as plain text only.
+ * since the list loaded is refused rather than approved unseen; each row shows the whole definition
+ * that hash covers (`McpToolDefinition`). Tool text comes from the upstream and renders as plain
+ * text only.
  */
 import { useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
@@ -15,12 +16,15 @@ import { SubmitButton } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show } from '../components/State.tsx';
 import type { McpUpstream } from './mcpUpstreamBody.ts';
+import { McpToolDefinition } from './McpToolDefinition.tsx';
 
 /** One row of `GET .../tools`. */
 export interface McpPinnedTool {
   tool_name: string;
   title: string | null;
   description: string;
+  input_schema: unknown;
+  annotations: unknown;
   definition_sha256: string;
   approved: boolean;
   approved_sha256: string | null;
@@ -66,7 +70,7 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
     () => request<McpUpstream>(base, { method: 'PATCH', body: { enabled: !u.enabled } }),
     onChanged,
   );
-  const [sync, runSync] = useAction(() => request<SyncAnswer>(`${base}/tools/sync`, { method: 'POST' }), () => {
+  const [sync, runSync] = useAction(() => request<SyncAnswer>(`${base}/sync`, { method: 'POST' }), () => {
     reloadTools();
     reloadGrants();
   });
@@ -138,6 +142,7 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
               columns={[
                 { label: 'Tool', head: true, wrap: true, cell: (t) => <code>{t.tool_name}</code> },
                 { label: 'Description', wrap: true, cell: (t) => t.description || <span class="dim">None</span> },
+                { label: 'Definition', wrap: true, cell: (t) => <McpToolDefinition t={t} /> },
                 { label: 'State', cell: (t) => <ToolState t={t} /> },
                 {
                   label: 'Hash',

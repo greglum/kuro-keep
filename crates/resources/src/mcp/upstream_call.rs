@@ -1,14 +1,20 @@
 //! `tools/call` of an approved upstream tool (`upstream__<upstream_id>__<tool_name>`), through
 //! three gates:
 //! 1. The `mcp.call` scope, then the one authorization and pinning statement (`upstream_tools`),
-//!    the arguments against the pinned schema, and input guardrails (lock, block or redact). The
+//!    the arguments against the pinned schema (refused whole if it cannot be checked), and input
+//!    guardrails (lock, block or redact). Their hits are kept before anything else can refuse, and
 //!    redacted arguments are checked against the schema again.
-//! 2. A bounded place among concurrent upstream calls, the stored registration validated again,
-//!    the upstream's own credential read (never the caller's key), the authorization and pin
-//!    checked again, then `initialize` and `tools/call` over the pinned client.
-//! 3. Text-only content, output guardrails over the whole result, and a metadata-only record: a
-//!    `resource_requests` row, an `execute_tool` span, process metrics and an audit event, with
-//!    ids, the definition hash, the outcome and the duration, never arguments or results.
+//! 2. A bounded place among concurrent upstream calls and a committed, metadata-only
+//!    `mcp_upstream.call_attempt` audit event (an attempt that cannot be audited is not made).
+//!    Then the stored registration is validated again, the upstream's own credential read (never
+//!    the caller's key), and `initialize` sent. The authorization, the pin and the registration
+//!    are checked once more after `initialize`, right before `tools/call`, so a grant, key or
+//!    approval revoked, or an upstream turned off or changed, while the upstream answered stops
+//!    the call before any argument is sent.
+//! 3. A well-formed result with text-only content, output guardrails over the whole result
+//!    (`upstream_result`), and a metadata-only record: a `resource_requests` row, an
+//!    `execute_tool` span, process metrics and the `mcp_upstream_tool.call` audit event, with ids,
+//!    the definition hash, the outcome and the duration, never arguments or results.
 //!
 //! An unknown name, a missing scope and a tool the key may not call all answer the same
 //! "Unknown MCP tool.", so names cannot be probed. Upstream error text is never passed on.
@@ -23,21 +29,19 @@ use kernel::{
     context::RequestCtx,
 };
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use tokio::time::Instant;
 
 use super::{
     schema_check,
-    tools::{RpcErr, api_err_to_tool_or_rpc, tool_result},
+    tools::{RpcErr, api_err_to_tool_or_rpc},
+    upstream_result::{guard_output, tool_error, upstream_failed},
     upstream_tools::{self, Pinned},
 };
 use crate::{
-    guardrails::{
-        engine::EvalStage,
-        prepared::prepare_input_with_format,
-        runtime::{evaluate_output_parts_with_policies, load_policies},
-    },
+    guardrails::prepared::prepare_input_with_format,
     mcp_discovery::{Failure, client::Upstream},
-    mcp_upstreams::{COLUMNS, Row},
+    mcp_upstreams::{COLUMNS, Row, Settings},
     model::{Message, Role, ToolCall},
     requests::{self, Ask, OpenRow},
     state::State,
@@ -56,15 +60,6 @@ fn unknown() -> RpcErr {
 fn db_down(e: impl std::fmt::Display) -> RpcErr {
     tracing::warn!(error = %e, "MCP upstream tool lookup failed");
     RpcErr::internal("Database temporarily unavailable.")
-}
-
-/// A refusal shown to the caller as a failed tool result with a fixed code.
-fn tool_error(code: &str, message: &str) -> Value {
-    tool_result(
-        message.to_owned(),
-        json!({ "error": { "code": code, "message": message } }),
-        true,
-    )
 }
 
 pub(crate) async fn call(
@@ -122,24 +117,28 @@ pub(crate) async fn call(
         Ok(p) => p,
         Err(e) => return api_err_to_tool_or_rpc(refuse(e).await),
     };
-    let sent = args.to_string();
-    let redacted = messages[0].tool_calls[0].arguments.as_str();
-    if redacted != sent {
-        args = serde_json::from_str(redacted).map_err(|_| RpcErr::internal("Redaction failed."))?;
-        if schema_check::check(&pinned.input_schema.0, &args).is_err() {
-            let e =
-                ApiError::validation("Redacted arguments no longer fit the tool schema.").field("guardrail");
-            return api_err_to_tool_or_rpc(refuse(e).await);
-        }
-    }
+    // The hits count toward a lock even when the redacted arguments are refused below.
     if let Err(e) = pending
         .record(db, &state.metrics, request, app, principal, Some(key.id))
         .await
     {
         return api_err_to_tool_or_rpc(refuse(e).await);
     }
+    let sent = args.to_string();
+    let redacted = messages[0].tool_calls[0].arguments.as_str();
+    if redacted != sent {
+        let fits = serde_json::from_str(redacted)
+            .ok()
+            .filter(|v| schema_check::check(&pinned.input_schema.0, v).is_ok());
+        let Some(v) = fits else {
+            let e =
+                ApiError::validation("Redacted arguments no longer fit the tool schema.").field("guardrail");
+            return api_err_to_tool_or_rpc(refuse(e).await);
+        };
+        args = v;
+    }
 
-    // Gate 2: a place, the registration and pin again, then the exchange.
+    // Gate 2: a place, the attempt on record, then the exchange.
     let Ok(_permit) = state.mcp_upstream_calls.clone().try_acquire_owned() else {
         refuse(ApiError::new(Code::Overloaded)).await;
         return Ok(tool_error(
@@ -147,6 +146,24 @@ pub(crate) async fn call(
             "Too many upstream tool calls are running; retry.",
         ));
     };
+    let target = format!("{}/{}", pinned.upstream_id, pinned.tool_name);
+    let attempt = json!({
+        "upstream_id": pinned.upstream_id,
+        "tool_name": pinned.tool_name,
+        "definition_sha256": pinned.definition_sha256,
+        "app_id": app,
+        "api_key_id": key.id,
+    });
+    let ev = Event::success(
+        principal,
+        ctx.id,
+        "mcp_upstream.call_attempt",
+        (TARGET, &target),
+        attempt,
+    );
+    if let Err(e) = audit::record(db, ev).await {
+        return api_err_to_tool_or_rpc(refuse(e.into()).await);
+    }
     if let Err(e) = start(state, &ask).await {
         return api_err_to_tool_or_rpc(refuse(e).await);
     }
@@ -154,13 +171,7 @@ pub(crate) async fn call(
     let started = Instant::now();
     let (outcome, answer) = match exchange(state, key, name, &pinned, args).await {
         Ok(result) => guard_output(state, ctx, key, result).await,
-        Err(reason) => (
-            "upstream_failed",
-            Ok(tool_error(
-                "upstream_failed",
-                &format!("The upstream tool call failed ({reason})."),
-            )),
-        ),
+        Err(reason) => ("upstream_failed", Ok(upstream_failed(reason))),
     };
     row.finish(outcome).await;
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -171,7 +182,6 @@ pub(crate) async fn call(
         "outcome": outcome,
         "duration_ms": elapsed,
     });
-    let target = format!("{}/{}", pinned.upstream_id, pinned.tool_name);
     let action = "mcp_upstream_tool.call";
     match outcome {
         "ok" => {
@@ -202,9 +212,9 @@ async fn start(state: &State, ask: &Ask<'_>) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Validate the stored registration, read its credential, confirm the tool is still authorized
-/// and pinned to the same definition on the same registration, then send. A fixed reason on
-/// failure, never upstream text.
+/// Validate the stored registration, read its credential, and send `initialize`; then, only if
+/// the key may still call the same pinned definition on the same registration, `tools/call`.
+/// One deadline covers it all. A fixed reason on failure, never upstream text.
 async fn exchange(
     state: &State,
     key: &ApiKeyAuth,
@@ -214,32 +224,60 @@ async fn exchange(
 ) -> Result<Value, &'static str> {
     let limit = Duration::from_secs(state.kernel.config.limits.model_timeout_secs.min(MAX_SECS));
     let deadline = Instant::now() + limit;
-    let db = &state.kernel.db;
     let dir = &state.kernel.config.connection_secrets_dir;
+    let run = async {
+        let settings = registration(state, pinned).await?.settings();
+        settings.validate(dir).await.map_err(|_| "registration")?;
+        let mut upstream = Upstream::new(&settings, dir, limit)
+            .await
+            .map_err(|_| "credential")?;
+        still_allowed(state, key, name, pinned, &settings).await?;
+        upstream.initialize().await.map_err(reason)?;
+        still_allowed(state, key, name, pinned, &settings).await?;
+        upstream.call_tool(&pinned.tool_name, args).await.map_err(reason)
+    };
+    tokio::time::timeout_at(deadline, run)
+        .await
+        .unwrap_or(Err("timeout"))
+}
+
+/// The upstream row as stored now, if it is still the one the tool was pinned under.
+async fn registration(state: &State, pinned: &Pinned) -> Result<Row, &'static str> {
+    let mut conn = state.kernel.db.acquire().await.map_err(|_| "unavailable")?;
+    load(&mut conn, pinned).await
+}
+
+async fn load(conn: &mut PgConnection, pinned: &Pinned) -> Result<Row, &'static str> {
     let sql = format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = $1");
-    let stored: Row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&pinned.upstream_id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|_| "unavailable")?
         .ok_or("changed")?;
-    let settings = stored.settings();
-    settings.validate(dir).await.map_err(|_| "registration")?;
-    let upstream = Upstream::new(&settings, dir, limit)
-        .await
-        .map_err(|_| "credential")?;
-    let mut conn = db.acquire().await.map_err(|_| "unavailable")?;
+    match row.updated_at == pinned.upstream_updated_at {
+        true => Ok(row),
+        false => Err("changed"),
+    }
+}
+
+/// The key, its app access and grants, the upstream being on, and the approval all still hold
+/// for exactly `pinned`, and the registration still has `settings`.
+async fn still_allowed(
+    state: &State,
+    key: &ApiKeyAuth,
+    name: &str,
+    pinned: &Pinned,
+    settings: &Settings,
+) -> Result<(), &'static str> {
+    let mut conn = state.kernel.db.acquire().await.map_err(|_| "unavailable")?;
     let now = upstream_tools::resolve(&mut conn, key, name)
         .await
         .map_err(|_| "unavailable")?;
-    drop(conn);
-    if now.as_ref() != Some(pinned) || stored.updated_at != pinned.upstream_updated_at {
+    if now.as_ref() != Some(pinned) || load(&mut conn, pinned).await?.settings() != *settings {
         return Err("changed");
     }
-    upstream
-        .call_tool(deadline, &pinned.tool_name, args)
-        .await
-        .map_err(reason)
+    Ok(())
 }
 
 fn reason(f: Failure) -> &'static str {
@@ -250,69 +288,4 @@ fn reason(f: Failure) -> &'static str {
         Failure::NotConnected => "not_connected",
         _ => "protocol",
     }
-}
-
-/// Keep text content only, run output guardrails over the whole result, and answer the outcome
-/// to record with what the caller gets.
-async fn guard_output(
-    state: &State,
-    ctx: &RequestCtx,
-    key: &ApiKeyAuth,
-    result: Value,
-) -> (&'static str, Result<Value, RpcErr>) {
-    let content = result["content"].as_array().cloned().unwrap_or_default();
-    let text_only = content
-        .iter()
-        .all(|c| c["type"] == "text" && c["text"].is_string() && c.as_object().is_some_and(|o| o.len() == 2));
-    let structured = &result["structuredContent"];
-    if !text_only || !(structured.is_null() || structured.is_object()) {
-        let msg = "The upstream answered content other than text, which is not passed on.";
-        return ("unsupported_content", Ok(tool_error("unsupported_content", msg)));
-    }
-    let mut kept = json!({ "content": content });
-    if structured.is_object() {
-        kept["structuredContent"] = structured.clone();
-    }
-    let is_error = result["isError"].as_bool().unwrap_or(false);
-    let db = &state.kernel.db;
-    let policies = match load_policies(db, Some(&key.app_id), EvalStage::Output).await {
-        Ok(p) => p,
-        Err(e) => return ("unavailable", api_err_to_tool_or_rpc(e)),
-    };
-    let wrapped = [ToolCall {
-        id: String::new(),
-        name: String::new(),
-        arguments: kept.to_string(),
-        thought_signature: None,
-    }];
-    let checked = evaluate_output_parts_with_policies(
-        db,
-        &state.metrics,
-        ctx.id,
-        &key.app_id,
-        key.principal.id,
-        Some(key.id),
-        &policies,
-        "",
-        &wrapped,
-        None,
-    )
-    .await;
-    let safe = match checked {
-        // A result the guardrails rewrote into something unreadable is not passed on.
-        Ok(Ok((_, calls))) => match calls.first().map(|c| serde_json::from_str::<Value>(&c.arguments)) {
-            Some(Ok(v)) => v,
-            _ => {
-                return (
-                    "content_filter",
-                    Ok(tool_error("content_filter", "Blocked by guardrail policy.")),
-                );
-            }
-        },
-        Ok(Err(msg)) => return ("content_filter", Ok(tool_error("content_filter", &msg))),
-        Err(e) => return ("unavailable", api_err_to_tool_or_rpc(e)),
-    };
-    let mut out = safe;
-    out["isError"] = json!(is_error);
-    (if is_error { "tool_error" } else { "ok" }, Ok(out))
 }

@@ -1,7 +1,8 @@
 //! Operator registry of upstream MCP servers: `GET/POST /api/v1/admin/mcp-upstreams` and
 //! `PATCH/DELETE /api/v1/admin/mcp-upstreams/{id}`. No route here makes a DNS lookup or an
 //! outbound connection. `enabled` lets `/mcp` serve the upstream's approved and granted tools
-//! (`crate::mcp::upstream_tools`); it defaults to false. Every mutation is audited, and
+//! (`crate::mcp::upstream_tools`); it defaults to false. A new `endpoint_url` clears every tool
+//! approval of the upstream in the same transaction. Every mutation is audited, and
 //! audit detail never carries the auth block. Responses show a secret only as `{ref, set}`.
 
 use axum::{Json, extract::State as AxState, http::StatusCode};
@@ -203,6 +204,17 @@ pub async fn patch(
         }
         if current.endpoint_url != row.endpoint_url {
             detail["endpoint_url"] = json!({ "old": current.endpoint_url, "new": row.endpoint_url });
+            // Another endpoint may be another server: no tool keeps an approval made for the old
+            // one, even for a definition with the same hash. Sync and approve again.
+            let cleared = sqlx::query(
+                "UPDATE mcp_upstream_tools SET approved = false, approved_sha256 = NULL, approved_by = NULL,
+                        approved_at = NULL
+                  WHERE upstream_id = $1 AND (approved OR approved_sha256 IS NOT NULL)",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+            detail["unapproved"] = json!(cleared.rows_affected());
         }
         let ev = Event::success(actor, ctx.id, "mcp_upstream.update", (TARGET, &id), detail);
         audit::record(&mut *tx, ev).await?;

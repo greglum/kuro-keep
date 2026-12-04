@@ -169,7 +169,7 @@ fn router(state: state::State) -> Router<Kernel> {
             post(mcp_discovery::discover),
         )
         .route(
-            &format!("{admin}/mcp-upstreams/{{id}}/tools/sync"),
+            &format!("{admin}/mcp-upstreams/{{id}}/sync"),
             post(mcp_discovery::sync),
         )
         .route(

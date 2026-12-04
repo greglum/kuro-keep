@@ -4,9 +4,10 @@
 //! (`upstream__*`, `upstream_call`).
 
 mod model_tool;
-mod schema_check;
+pub(crate) mod schema_check;
 pub mod tools;
 mod upstream_call;
+mod upstream_result;
 mod upstream_tools;
 
 use axum::{
@@ -139,10 +140,18 @@ pub async fn handle(
                 Err(e) => return rpc_err(id, api_to_rpc(e)),
             }
             match method {
-                "tools/list" => match tools::list_tools(&state, &key).await {
-                    Ok(list) => rpc_ok(id, json!({ "tools": list })),
-                    Err(e) => rpc_err(id, api_to_rpc(e)),
-                },
+                "tools/list" => {
+                    let cursor = match req.params.get("cursor") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(c)) => Some(c.as_str()),
+                        Some(_) => return rpc_err(id, RpcErr::invalid_params("Invalid cursor.")),
+                    };
+                    match tools::list_tools(&state, &key, cursor).await {
+                        Ok((list, None)) => rpc_ok(id, json!({ "tools": list })),
+                        Ok((list, Some(next))) => rpc_ok(id, json!({ "tools": list, "nextCursor": next })),
+                        Err(e) => rpc_err(id, api_to_rpc(e)),
+                    }
+                }
                 "tools/call" => {
                     let Some(name) = req.params.get("name").and_then(|v| v.as_str()) else {
                         return rpc_err(id, RpcErr::invalid_params("params.name is required."));

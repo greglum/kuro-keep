@@ -1,6 +1,7 @@
 //! The Streamable HTTP exchange with one upstream: `initialize`, the `initialized` notification,
-//! then `tools/list` until it gives no cursor, or one `tools/call` (`crate::mcp::upstream_call`). Every request is a `POST` to the registered URL
-//! over the egress-pinned provider client (no redirects, retries or proxy). There is no `GET`
+//! then `tools/list` until it gives no cursor, or one `tools/call` once the caller has checked
+//! again that it may still send it (`crate::mcp::upstream_call`). Every request is a `POST` to the
+//! registered URL over the egress-pinned provider client (no redirects, retries or proxy). There is no `GET`
 //! stream, no resumption and no legacy HTTP+SSE fallback, whose endpoint the upstream chooses.
 //! The client offers no capabilities, so requests the upstream sends back are not answered.
 
@@ -83,16 +84,13 @@ impl Upstream {
             .unwrap_or(Err(Failure::Timeout))
     }
 
-    /// `initialize`, then one `tools/call`. The result is the upstream's and untrusted; an answer
+    /// One `tools/call`, sent only after [`Self::initialize`] and the caller's own checks; the
+    /// caller bounds both with one deadline. The result is the upstream's and untrusted; an answer
     /// that repeats the credential is refused, like a tool list that does.
-    pub async fn call_tool(self, deadline: Instant, name: &str, arguments: Value) -> Result<Value, Failure> {
-        tokio::time::timeout_at(deadline, self.call_once(name, arguments))
-            .await
-            .unwrap_or(Err(Failure::Timeout))
-    }
-
-    async fn call_once(mut self, name: &str, arguments: Value) -> Result<Value, Failure> {
-        self.initialize().await?;
+    pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, Failure> {
+        if self.revision.is_none() {
+            return Err(Failure::NotConnected);
+        }
         let params = json!({ "name": name, "arguments": arguments });
         let (_, result) = self.call("tools/call", params).await?;
         if let Some((_, value)) = &self.credential
@@ -118,7 +116,8 @@ impl Upstream {
         })
     }
 
-    async fn initialize(&mut self) -> Result<&'static str, Failure> {
+    /// `initialize` and the `initialized` notification. Sends no tool call.
+    pub async fn initialize(&mut self) -> Result<&'static str, Failure> {
         let params = json!({
             "protocolVersion": REVISION,
             "capabilities": {},

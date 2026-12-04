@@ -1,15 +1,18 @@
 //! Upstream MCP tools on `/mcp`: sync pins each tool by hash, an operator approves that hash, and
 //! a key reaches a tool only with the `mcp.call` scope, app access, an app grant and a user or
 //! group grant on that one tool. Calls send the upstream's credential, never the caller's. The
-//! guardrail, rug-pull and hostile-upstream cases are in `guards`.
-
-#![allow(clippy::unwrap_used)]
+//! guardrail, rug-pull and hostile-upstream cases are in `guards`, the checks around the
+//! upstream handshake in `handshake`, and tool names and paging in `listing`.
 
 #[allow(dead_code)]
 #[path = "../../fixtures/src/mcp.rs"]
 mod fixture;
 #[path = "mcp_upstream_proxy/guards.rs"]
 mod guards;
+#[path = "mcp_upstream_proxy/handshake.rs"]
+mod handshake;
+#[path = "mcp_upstream_proxy/listing.rs"]
+mod listing;
 #[allow(dead_code)]
 mod mcp_support;
 #[allow(clippy::duplicate_mod)]
@@ -49,8 +52,7 @@ async fn register(h: &Harness, id: &str, url: String) {
 }
 
 async fn sync(h: &Harness, id: &str) -> (StatusCode, Value) {
-    h.admin(Method::POST, &format!("{BASE}/{id}/tools/sync"), None)
-        .await
+    h.admin(Method::POST, &format!("{BASE}/{id}/sync"), None).await
 }
 
 /// The pinned tool as the operator sees it.
@@ -145,7 +147,7 @@ async fn finish(h: &Harness, keys: &[&str]) {
 #[tokio::test]
 async fn mcp_upstream_tool_runs_only_when_pinned_approved_and_granted_three_ways() {
     let h = mcp_support::setup().await;
-    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().unwrap())
+    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
         .expect("fixture");
     let id = format!("up-{}-p", tag(&h));
@@ -245,7 +247,7 @@ async fn mcp_upstream_tool_runs_only_when_pinned_approved_and_granted_three_ways
         .bind(&h.app_id)
         .execute(&h.db)
         .await
-        .unwrap();
+        .expect("sql");
     assert_eq!(call(&h, &token, &name, hi.clone()).await["error"]["code"], -32002);
     let back = "INSERT INTO user_app_access (principal_id, app_id) VALUES ($1, $2)";
     sqlx::query(back)
@@ -253,7 +255,7 @@ async fn mcp_upstream_tool_runs_only_when_pinned_approved_and_granted_three_ways
         .bind(&h.app_id)
         .execute(&h.db)
         .await
-        .unwrap();
+        .expect("sql");
     let (s, v) = grant(&h, Method::DELETE, &id, "user", &user, "echo").await;
     assert_eq!((s, &v["changed"]), (StatusCode::OK, &json!(1)), "{v}");
     assert_unknown(&call(&h, &token, &name, hi.clone()).await);
@@ -263,14 +265,14 @@ async fn mcp_upstream_tool_runs_only_when_pinned_approved_and_granted_three_ways
         .bind(&group)
         .execute(&h.db)
         .await
-        .unwrap();
+        .expect("sql");
     let member = "INSERT INTO group_members (group_id, principal_id, source) VALUES ($1, $2, 'manual')";
     sqlx::query(member)
         .bind(&group)
         .bind(h.user_id)
         .execute(&h.db)
         .await
-        .unwrap();
+        .expect("sql");
     assert_eq!(
         grant(&h, Method::POST, &id, "group", &group, "echo").await.0,
         StatusCode::CREATED
@@ -311,7 +313,7 @@ async fn mcp_upstream_tool_runs_only_when_pinned_approved_and_granted_three_ways
     .bind(&h.app_id)
     .fetch_all(&h.db)
     .await
-    .unwrap();
+    .expect("sql");
     let label = format!("mcp:{id}");
     assert_eq!(rows.first(), Some(&(label.clone(), "ok".to_owned())), "{rows:?}");
     assert!(
@@ -324,9 +326,9 @@ async fn mcp_upstream_tool_runs_only_when_pinned_approved_and_granted_three_ways
     .bind(format!("{id}/echo"))
     .fetch_all(&h.db)
     .await
-    .unwrap();
+    .expect("sql");
     assert_eq!(audited.len(), 2, "{audited:?}");
-    let keys: Vec<&String> = audited[0].as_object().unwrap().keys().collect();
+    let keys: Vec<&String> = audited[0].as_object().expect("detail object").keys().collect();
     assert_eq!(
         keys,
         [

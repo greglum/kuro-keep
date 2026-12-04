@@ -120,10 +120,22 @@ pub(super) fn api_err_to_tool_or_rpc(err: ApiError) -> Result<Value, RpcErr> {
     }
 }
 
-/// Enumerate MCP tools visible to `key` under its three-way app/user grants and token scopes.
-pub(crate) async fn list_tools(state: &State, key: &ApiKeyAuth) -> ApiResult<Vec<Value>> {
+/// Enumerate MCP tools visible to `key` under its three-way app/user grants and token scopes: the
+/// governed tools and the first page of upstream tools, or with `cursor` the next upstream page.
+/// Answers the cursor of the page after, if any.
+pub(crate) async fn list_tools(
+    state: &State,
+    key: &ApiKeyAuth,
+    cursor: Option<&str>,
+) -> ApiResult<(Vec<Value>, Option<String>)> {
+    if cursor.is_some_and(|c| !super::upstream_tools::valid_cursor(c)) {
+        return Err(ApiError::validation("Invalid cursor."));
+    }
     let mut conn = state.kernel.db.acquire().await?;
-    let rows = granted_resources(&mut conn, &key.app_id, key.principal.id).await?;
+    let rows = match cursor {
+        None => granted_resources(&mut conn, &key.app_id, key.principal.id).await?,
+        Some(_) => Vec::new(),
+    };
     let max_k = state.kernel.config.limits.vector_max_matches;
     let max_out = state.kernel.config.limits.model_max_output_tokens;
     let mut tools = Vec::new();
@@ -198,11 +210,13 @@ pub(crate) async fn list_tools(state: &State, key: &ApiKeyAuth) -> ApiResult<Vec
             _ => {}
         }
     }
+    let mut next = None;
     if key.allows(Operation::McpCall) {
-        let pinned = super::upstream_tools::list(&mut conn, key).await?;
+        let (pinned, after) = super::upstream_tools::page(&mut conn, key, cursor).await?;
         tools.extend(pinned.iter().map(super::upstream_tools::Pinned::listed));
+        next = after;
     }
-    Ok(tools)
+    Ok((tools, next))
 }
 
 /// Dispatch an MCP `tools/call` through the middleware's governed SQL, search, or model pipeline.

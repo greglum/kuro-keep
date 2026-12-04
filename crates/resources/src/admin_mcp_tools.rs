@@ -1,7 +1,9 @@
 //! Pinned upstream MCP tools (`mcp_upstream_tools`): `GET /api/v1/admin/mcp-upstreams/{id}/tools`
 //! lists what the last sync stored, and `PATCH .../tools/{tool}` approves or revokes one tool. An
 //! approval names the hash the operator reviewed (`expected_sha256`) and holds only while the
-//! stored definition keeps that hash; a sync that changes it clears the approval (`store`).
+//! stored definition keeps that hash; a sync that changes it clears the approval (`store`), and so
+//! does a new endpoint (`admin_mcp_upstreams`). Only a tool whose `inputSchema` can be checked in
+//! full (`mcp::schema_check::validate_schema`) can be approved.
 
 use axum::{Json, extract::State as AxState};
 use kernel::{
@@ -15,7 +17,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
-use crate::{admin_resources::ListQuery, admin_resources::refused, state::State};
+use crate::{
+    admin_resources::{ListQuery, refused},
+    mcp::schema_check::validate_schema,
+    state::State,
+};
 
 const TARGET: &str = "mcp_upstream_tool";
 
@@ -95,15 +101,15 @@ pub async fn approve(
     let result = async {
         let mut tx = db.begin().await?;
         check_upstream(&mut tx, &id).await?;
-        let current: Option<(String, bool)> = sqlx::query_as(
-            "SELECT definition_sha256, removed_upstream FROM mcp_upstream_tools
+        let current: Option<(String, bool, sqlx::types::Json<Value>)> = sqlx::query_as(
+            "SELECT definition_sha256, removed_upstream, input_schema FROM mcp_upstream_tools
               WHERE upstream_id = $1 AND tool_name = $2 FOR UPDATE",
         )
         .bind(&id)
         .bind(&tool)
         .fetch_optional(&mut *tx)
         .await?;
-        let (hash, removed) = current.ok_or_else(|| ApiError::new(Code::NotFound))?;
+        let (hash, removed, schema) = current.ok_or_else(|| ApiError::new(Code::NotFound))?;
         if b.approved {
             let Some(expected) = b.expected_sha256.as_deref() else {
                 return Err(
@@ -123,6 +129,11 @@ pub async fn approve(
                 )
                 .field("/expected_sha256")
                 .fix("Review the current definition, then approve its definition_sha256."));
+            }
+            if let Err(why) = validate_schema(&schema.0) {
+                return Err(ApiError::validation(format!("the tool's input schema cannot be checked: {why}"))
+                    .field("/approved")
+                    .fix("Only a tool whose inputSchema uses the keywords listed in docs/MCP-UPSTREAMS.md can be approved."));
             }
         }
         let sql = format!(

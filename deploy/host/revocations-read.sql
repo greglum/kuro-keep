@@ -7,9 +7,12 @@
 -- be read: it lists none, and the copy then stores no conversations. Each active guardrail lock is
 -- listed in full, for the copy to take over. Upstream MCP servers still enabled or allowed private
 -- networks, tools still approved for their current hash, and per-tool grants are listed by what is
--- still active, so anything turned off or removed on live is off in the copy too. The group, API
--- key, guardrail lock and upstream MCP tool tables must exist (2018_groups, 0004_api_keys,
--- 2014_guardrails, 2024_mcp_upstream_tools). Read only.
+-- still active, so anything turned off or removed on live is off in the copy too. Those tables are
+-- read through query_to_xml only where to_regclass finds them, so a live database left before
+-- 2023_mcp_upstreams or 2024_mcp_upstream_tools by a failed upgrade can be read: it lists none of
+-- their rows (hex inside the XML, so no text is changed), and the copy keeps none of them on. The
+-- group, API key and guardrail lock tables must exist (2018_groups, 0004_api_keys,
+-- 2014_guardrails). Read only, and one statement.
 SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   SELECT 'user_app_access' AS t, jsonb_build_object('p', principal_id, 'a', app_id)::text AS k
     FROM user_app_access
@@ -51,17 +54,30 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   UNION ALL SELECT 'apps.threads',
          jsonb_build_object('a', j -> 'id', 's', j -> 'store_threads', 'g', j -> 'threads_generation')::text
     FROM (SELECT to_jsonb(apps) AS j FROM apps) a WHERE j ? 'threads_generation'
-  UNION ALL SELECT 'mcp_upstreams.on', id FROM mcp_upstreams WHERE enabled
-  UNION ALL SELECT 'mcp_upstreams.private', id FROM mcp_upstreams WHERE allow_private_network
-  UNION ALL SELECT 'mcp_upstream_tools.approved',
-         jsonb_build_object('u', upstream_id, 't', tool_name, 'h', approved_sha256)::text
-    FROM mcp_upstream_tools WHERE approved AND NOT removed_upstream AND approved_sha256 = definition_sha256
-  UNION ALL SELECT 'app_mcp_tool_grants', jsonb_build_object('a', app_id, 'u', upstream_id, 't', tool_name)::text
-    FROM app_mcp_tool_grants
-  UNION ALL SELECT 'user_mcp_tool_grants', jsonb_build_object('p', principal_id, 'u', upstream_id, 't', tool_name)::text
-    FROM user_mcp_tool_grants
-  UNION ALL SELECT 'group_mcp_tool_grants', jsonb_build_object('g', group_id, 'u', upstream_id, 't', tool_name)::text
-    FROM group_mcp_tool_grants
+  UNION ALL SELECT convert_from(decode((xpath('/row/t/text()', r))[1]::text, 'hex'), 'UTF8'),
+                   convert_from(decode((xpath('/row/k/text()', r))[1]::text, 'hex'), 'UTF8')
+    FROM (VALUES
+      ('mcp_upstreams', $q$
+        SELECT 'mcp_upstreams.on' AS t, id AS k FROM mcp_upstreams WHERE enabled
+        UNION ALL SELECT 'mcp_upstreams.private', id FROM mcp_upstreams WHERE allow_private_network
+      $q$),
+      ('mcp_upstream_tools', $q$
+        SELECT 'mcp_upstream_tools.approved' AS t,
+               jsonb_build_object('u', upstream_id, 't', tool_name, 'h', approved_sha256)::text AS k
+          FROM mcp_upstream_tools WHERE approved AND NOT removed_upstream AND approved_sha256 = definition_sha256
+        UNION ALL SELECT 'app_mcp_tool_grants', jsonb_build_object('a', app_id, 'u', upstream_id, 't', tool_name)::text
+          FROM app_mcp_tool_grants
+        UNION ALL SELECT 'user_mcp_tool_grants', jsonb_build_object('p', principal_id, 'u', upstream_id, 't', tool_name)::text
+          FROM user_mcp_tool_grants
+        UNION ALL SELECT 'group_mcp_tool_grants', jsonb_build_object('g', group_id, 'u', upstream_id, 't', tool_name)::text
+          FROM group_mcp_tool_grants
+      $q$)
+    ) AS q (needs, body),
+    unnest(xpath('/table/row', query_to_xml(
+      CASE WHEN to_regclass(q.needs) IS NULL THEN 'SELECT 1 WHERE false'
+           ELSE 'SELECT encode(convert_to(t, ''UTF8''), ''hex'') AS t, encode(convert_to(k, ''UTF8''), ''hex'') AS k
+                   FROM (' || q.body || ') m' END,
+      false, false, ''))) AS r
   -- Active as the server judges it (check_lock in crates/resources/src/guardrails/hits.rs).
   UNION ALL SELECT 'guardrail_locks.active',
          jsonb_build_object('id', id, 'o', policy_id, 'a', app_id, 'p', principal_id, 'why', reason,

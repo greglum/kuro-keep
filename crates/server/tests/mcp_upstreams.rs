@@ -276,7 +276,8 @@ async fn upstream_crud_round_trip_is_paged_redacted_and_audited() {
     let created = json!({ "endpoint_url": PUBLIC_URL, "allow_private_network": false, "enabled": false });
     let moved = json!({
         "fields": ["endpoint_url", "auth"],
-        "endpoint_url": { "old": PUBLIC_URL, "new": new_url }
+        "endpoint_url": { "old": PUBLIC_URL, "new": new_url },
+        "unapproved": 0
     });
     assert_eq!(
         events,

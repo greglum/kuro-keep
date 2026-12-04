@@ -1,7 +1,7 @@
 //! What stands between a caller and a hostile or changing upstream: a changed definition loses
 //! its approval (rug pull), answers that repeat the credential, carry error text or non-text
-//! content are not passed on, guardrails check arguments and results, and an endpoint the egress
-//! rules refuse is never dialed.
+//! content are not passed on, guardrails check arguments and results (their hits count even when
+//! redacted arguments are refused), and an endpoint the egress rules refuse is never dialed.
 
 use std::sync::{
     Arc,
@@ -41,7 +41,7 @@ async fn policy(h: &Harness, id: &str, stage: &str, action: &str, hit_limit: Opt
 #[tokio::test]
 async fn mcp_upstream_changed_definition_and_hostile_answers_are_contained() {
     let h = mcp_support::setup().await;
-    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().unwrap())
+    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
         .expect("fixture");
     let id = format!("up-{}-r", tag(&h));
@@ -77,7 +77,7 @@ async fn mcp_upstream_changed_definition_and_hostile_answers_are_contained() {
     .bind(&id)
     .fetch_one(&h.db)
     .await
-    .unwrap();
+    .expect("sql");
     assert_eq!(audited, 2);
 
     // A credential echo, an upstream error and an image are refused with fixed words only.
@@ -118,7 +118,7 @@ async fn mcp_upstream_changed_definition_and_hostile_answers_are_contained() {
 #[tokio::test]
 async fn mcp_upstream_guardrails_check_arguments_and_results_and_lock_out() {
     let h = mcp_support::setup().await;
-    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().unwrap())
+    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
         .expect("fixture");
     let id = format!("up-{}-g", tag(&h));
@@ -175,12 +175,63 @@ async fn mcp_upstream_guardrails_check_arguments_and_results_and_lock_out() {
         "nothing blocked or locked reached the upstream"
     );
     let locks = "UPDATE guardrail_locks SET cleared_at = now() WHERE app_id = $1";
-    sqlx::query(locks).bind(&h.app_id).execute(&h.db).await.unwrap();
+    sqlx::query(locks)
+        .bind(&h.app_id)
+        .execute(&h.db)
+        .await
+        .expect("sql");
     sqlx::query("DELETE FROM guardrail_policies WHERE app_id = $1")
         .bind(&h.app_id)
         .execute(&h.db)
         .await
-        .unwrap();
+        .expect("sql");
+    finish(&h, &[&key_id]).await;
+}
+
+/// Redaction that makes the arguments too long for the pinned schema refuses the call, and its
+/// hits still count toward the lock.
+#[tokio::test]
+async fn mcp_upstream_hits_count_when_redacted_arguments_no_longer_fit() {
+    let h = mcp_support::setup().await;
+    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("fixture");
+    let id = format!("up-{}-k", tag(&h));
+    register(&h, &id, format!("http://{addr}/tools")).await;
+    assert_eq!(sync(&h, &id).await.0, StatusCode::OK);
+    ready(&h, &id, "echo").await;
+    let (key_id, token) = h.create_key("refit", &["mcp.call"]).await;
+    let echo = format!("upstream__{id}__echo");
+    let inp = format!("fit-{}", tag(&h));
+    let limit = json!({ "max_hits": 2, "window_minutes": 10, "lock_minutes": 10 });
+    policy(&h, &inp, "input", "redact", Some(limit)).await;
+    // 64 characters, the schema's most; `[REDACTED:EMAIL]` is one longer than the address.
+    let text = format!("{} bob@example.com", "x".repeat(48));
+    assert_eq!(text.chars().count(), 64);
+    for _ in 0..2 {
+        let v = call(&h, &token, &echo, json!({ "text": text })).await;
+        assert_tool_error(&v, "validation_failed");
+    }
+    let hits: i64 = sqlx::query_scalar("SELECT count(*) FROM guardrail_hits WHERE policy_id = $1")
+        .bind(&inp)
+        .fetch_one(&h.db)
+        .await
+        .expect("sql");
+    assert_eq!(hits, 2, "both refused calls kept their hits");
+    let v = call(&h, &token, &echo, json!({ "text": "clean" })).await;
+    assert_eq!(v["error"]["code"], -32002, "locked: {v}");
+    assert_eq!(rec.total(), 3, "only the sync reached the upstream");
+    let locks = "UPDATE guardrail_locks SET cleared_at = now() WHERE app_id = $1";
+    sqlx::query(locks)
+        .bind(&h.app_id)
+        .execute(&h.db)
+        .await
+        .expect("sql");
+    sqlx::query("DELETE FROM guardrail_policies WHERE app_id = $1")
+        .bind(&h.app_id)
+        .execute(&h.db)
+        .await
+        .expect("sql");
     finish(&h, &[&key_id]).await;
 }
 
@@ -189,8 +240,8 @@ async fn mcp_upstream_guardrails_check_arguments_and_results_and_lock_out() {
 #[tokio::test]
 async fn mcp_upstream_endpoint_the_egress_rules_refuse_is_never_dialed() {
     let h = mcp_support::setup().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
     let count = Arc::new(AtomicUsize::new(0));
     let accepted = count.clone();
     tokio::spawn(async move {
@@ -206,7 +257,7 @@ async fn mcp_upstream_endpoint_the_egress_rules_refuse_is_never_dialed() {
         .bind(&by_name)
         .execute(&h.db)
         .await
-        .unwrap();
+        .expect("sql");
     sqlx::query(
         "INSERT INTO mcp_upstream_tools (upstream_id, tool_name, input_schema, definition_sha256, approved, approved_sha256)
          VALUES ($1, 'echo', '{\"type\":\"object\"}', 'h', true, 'h')",
@@ -214,7 +265,7 @@ async fn mcp_upstream_endpoint_the_egress_rules_refuse_is_never_dialed() {
     .bind(&id)
     .execute(&h.db)
     .await
-    .unwrap();
+    .expect("sql");
     let user = h.user_id.to_string();
     for (kind, target) in [("app", h.app_id.as_str()), ("user", user.as_str())] {
         assert_eq!(
