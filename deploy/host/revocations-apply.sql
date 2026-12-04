@@ -13,9 +13,12 @@
 -- same policy, app and principal. If the copy cannot hold it (a backup from before 2014_guardrails
 -- or from before the lock's policy), this raises an error and changes nothing. Unlocks are not
 -- carried over. Nothing else the live database added is copied: a restore keeps the backup's
--- grants otherwise. Group, API key and conversation storage reconciliation run only when the
--- restored copy has those tables or columns (migrations 2018_groups, 0004_api_keys and
--- 2020_threads), while legacy revocation checks always run. Prints the counts it changed.
+-- grants otherwise. An upstream MCP server the live database has disabled, denied private networks
+-- or deleted is the same in the copy, a tool approval live does not hold for the same hash is
+-- revoked, and per-tool grants live no longer has are removed. Group, API key, conversation
+-- storage and upstream MCP reconciliation run only when the restored copy has those tables or
+-- columns (migrations 2018_groups, 0004_api_keys, 2020_threads, 2023_mcp_upstreams and
+-- 2024_mcp_upstream_tools), while legacy revocation checks always run. Prints the counts it changed.
 CREATE OR REPLACE FUNCTION pg_temp.apply_revocations() RETURNS text LANGUAGE plpgsql AS $revocations$
 DECLARE
   legacy_grants bigint := 0;
@@ -29,6 +32,9 @@ DECLARE
   conns_pub bigint := 0;
   keys_revoked bigint := 0;
   apps_threads bigint := 0;
+  mcp_grants bigint := 0;
+  mcp_upstreams_off bigint := 0;
+  mcp_tools_off bigint := 0;
   has_locks boolean := to_regclass('guardrail_locks') IS NOT NULL;
   -- Locks active on live, still unexpired, whose app and principal are in the copy: one per
   -- (policy, app, principal), the key the server allows one active lock for.
@@ -135,6 +141,47 @@ BEGIN
     INTO keys_revoked;
   END IF;
 
+  IF to_regclass('mcp_upstreams') IS NOT NULL THEN
+    EXECUTE $mcpu$
+      WITH up AS (UPDATE mcp_upstreams x SET
+                    enabled = enabled AND id IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.on'),
+                    allow_private_network = allow_private_network
+                      AND id IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.private')
+                  WHERE (enabled AND id NOT IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.on'))
+                     OR (allow_private_network
+                         AND id NOT IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.private'))
+                  RETURNING 1)
+      SELECT count(*) FROM up
+    $mcpu$
+    INTO mcp_upstreams_off;
+  END IF;
+
+  IF to_regclass('mcp_upstream_tools') IS NOT NULL THEN
+    EXECUTE $mcpt$
+      WITH
+        tu AS (UPDATE mcp_upstream_tools x SET approved = false
+                WHERE approved AND NOT EXISTS (SELECT 1 FROM pg_temp.live
+                  WHERE t = 'mcp_upstream_tools.approved'
+                    AND k = jsonb_build_object('u', x.upstream_id, 't', x.tool_name, 'h', x.approved_sha256)::text)
+               RETURNING 1),
+        ag AS (DELETE FROM app_mcp_tool_grants x WHERE NOT EXISTS (SELECT 1 FROM pg_temp.live
+                WHERE t = 'app_mcp_tool_grants'
+                  AND k = jsonb_build_object('a', x.app_id, 'u', x.upstream_id, 't', x.tool_name)::text)
+               RETURNING 1),
+        ug AS (DELETE FROM user_mcp_tool_grants x WHERE NOT EXISTS (SELECT 1 FROM pg_temp.live
+                WHERE t = 'user_mcp_tool_grants'
+                  AND k = jsonb_build_object('p', x.principal_id, 'u', x.upstream_id, 't', x.tool_name)::text)
+               RETURNING 1),
+        gg AS (DELETE FROM group_mcp_tool_grants x WHERE NOT EXISTS (SELECT 1 FROM pg_temp.live
+                WHERE t = 'group_mcp_tool_grants'
+                  AND k = jsonb_build_object('g', x.group_id, 'u', x.upstream_id, 't', x.tool_name)::text)
+               RETURNING 1)
+      SELECT (SELECT count(*) FROM tu),
+             (SELECT count(*) FROM ag) + (SELECT count(*) FROM ug) + (SELECT count(*) FROM gg)
+    $mcpt$
+    INTO mcp_tools_off, mcp_grants;
+  END IF;
+
   -- A separate statement from the apps UPDATE above, which already changed these rows.
   IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'apps'::regclass
                AND attname = 'threads_generation' AND NOT attisdropped) THEN
@@ -211,8 +258,8 @@ BEGIN
   END IF;
 
   RETURN format(
-    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled, %s guardrail lock(s) carried over',
-    legacy_grants + grp_grants,
+    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled, %s guardrail lock(s) carried over, %s MCP upstream(s) turned off or kept off private networks, %s MCP tool approval(s) revoked',
+    legacy_grants + grp_grants + mcp_grants,
     grp_rows,
     demoted_ops,
     apps_off,
@@ -222,7 +269,9 @@ BEGIN
     conns_pub,
     keys_revoked,
     apps_threads,
-    locks_extended + locks_added
+    locks_extended + locks_added,
+    mcp_upstreams_off,
+    mcp_tools_off
   );
 END;
 $revocations$;
