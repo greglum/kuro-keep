@@ -25,6 +25,7 @@ export interface McpPinnedTool {
   input_schema_json: string;
   annotations_json: string | null;
   definition_sha256: string;
+  upstream_updated_at: string;
   approved: boolean;
   approved_sha256: string | null;
   drifted: boolean;
@@ -63,7 +64,7 @@ function ToolState({ t }: { t: McpPinnedTool }) {
 
 export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: () => void }) {
   const base = `/admin/mcp-upstreams/${encodeURIComponent(u.id)}`;
-  const [tools, reloadTools] = useLoad(`mcp-tools:${u.id}`, (signal) => requestAll<McpPinnedTool>(`${base}/tools`, { signal }));
+  const [tools, reloadTools] = useLoad(`mcp-tools:${u.id}:${u.updated_at}`, (signal) => requestAll<McpPinnedTool>(`${base}/tools`, { signal }));
   const [grants, reloadGrants] = useLoad(`mcp-grants:${u.id}`, (signal) => request<Grants>(`${base}/grants`, { signal }));
   const [toggle, runToggle] = useAction(
     () => request<McpUpstream>(base, { method: 'PATCH', body: { enabled: !u.enabled } }),
@@ -78,7 +79,7 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
       request<McpPinnedTool>(`${base}/tools/${encodeURIComponent(t.tool_name)}`, {
         method: 'PATCH',
         body: approved
-          ? { approved, expected_sha256: t.definition_sha256, expected_upstream_updated_at: u.updated_at }
+          ? { approved, expected_sha256: t.definition_sha256, expected_upstream_updated_at: t.upstream_updated_at }
           : { approved },
       }),
     reloadTools,
@@ -130,6 +131,11 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
         )}
       />
       <ActionStatus state={approval} pending="Saving approval" />
+      {pinned.some((t) => t.upstream_updated_at !== u.updated_at) && (
+        <button type="button" class="button button-small" onClick={onChanged}>
+          Refresh upstream for approval
+        </button>
+      )}
       <Show load={tools} label="Loading tools" retry={reloadTools}>
         {(page) =>
           page.items.length === 0 ? (
@@ -157,12 +163,14 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
                   cell: (t) => {
                     const next = !t.approved;
                     if (next && t.removed_upstream) return null;
+                    const unavailable =
+                      approval.status === 'pending' || (next && t.upstream_updated_at !== u.updated_at);
                     return (
                       <button
                         type="button"
                         class="button button-small button-quiet"
-                        aria-disabled={approval.status === 'pending' || undefined}
-                        onClick={() => approval.status !== 'pending' && void runApproval(t, next)}
+                        aria-disabled={unavailable || undefined}
+                        onClick={() => !unavailable && void runApproval(t, next)}
                       >
                         {next ? 'Approve' : 'Revoke'}
                         <span class="visually-hidden"> {t.tool_name}</span>

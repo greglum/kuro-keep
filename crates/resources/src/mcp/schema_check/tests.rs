@@ -1,6 +1,10 @@
 use serde_json::{Value, json};
 
-use super::{TOO_MUCH, check, check_within, decimal::Dec, validate_schema};
+use super::{
+    TOO_MUCH, Work, check, check_within,
+    decimal::{Dec, same},
+    validate_schema,
+};
 
 /// A value with its numbers kept exactly as written; `json!` would pass them through `f64` or `u64`.
 fn raw(text: &str) -> Value {
@@ -224,6 +228,10 @@ fn comparisons_count_toward_the_work_cap() {
         Some(TOO_MUCH),
         "each enum value tried is paid for"
     );
+    let object = json!({ "a".repeat(128): 1 });
+    assert_eq!(same(&object, &object, &mut Work(5)), Err(TOO_MUCH.into()));
+    assert_eq!(same(&object, &object, &mut Work(7)), Ok(true));
+
     let bounded = json!({ "type": "integer", "minimum": 0, "maximum": 9 });
     assert_eq!(
         check_within(&bounded, &json!(3), 2).err().as_deref(),

@@ -132,6 +132,7 @@ pub(super) fn same(a: &Value, b: &Value, work: &mut Work) -> Result<bool, String
                 return Ok(false);
             }
             for (k, v) in x {
+                work.spend(1 + k.len() / 64)?;
                 match y.get(k) {
                     Some(w) if same(v, w, work)? => {}
                     _ => return Ok(false),
