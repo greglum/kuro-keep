@@ -7,6 +7,8 @@ use std::cmp::Ordering;
 
 use serde_json::{Number, Value};
 
+use super::{Work, cost};
+
 /// `±0.d1d2… × 10^exp`, with no leading or trailing zero digit. Zero has no digits and is never
 /// negative, so equal values have equal fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,17 +107,38 @@ impl PartialOrd for Dec {
     }
 }
 
-/// JSON equality with numbers compared by value, as JSON Schema `enum` and `const` require.
-pub(crate) fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
+/// JSON equality with numbers compared by value, as JSON Schema `enum` and `const` require. Each
+/// pair of values it visits is paid for from `work` first, as their `cost`.
+pub(super) fn same(a: &Value, b: &Value, work: &mut Work) -> Result<bool, String> {
+    work.spend(cost(a) + cost(b))?;
+    Ok(match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (Dec::of(x), Dec::of(y)) {
             (Some(x), Some(y)) => x == y,
             _ => false,
         },
-        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y)),
+        (Value::Array(x), Value::Array(y)) => {
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (x, y) in x.iter().zip(y) {
+                if !same(x, y, work)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
         (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (k, v) in x {
+                match y.get(k) {
+                    Some(w) if same(v, w, work)? => {}
+                    _ => return Ok(false),
+                }
+            }
+            true
         }
         _ => a == b,
-    }
+    })
 }

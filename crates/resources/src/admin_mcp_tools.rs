@@ -30,6 +30,7 @@ const TARGET: &str = "mcp_upstream_tool";
 pub(crate) const ITEM: &str = "jsonb_build_object(
     'upstream_id', t.upstream_id, 'tool_name', t.tool_name, 'title', t.title,
     'description', t.description, 'input_schema', t.input_schema, 'annotations', t.annotations,
+    'input_schema_json', jsonb_pretty(t.input_schema), 'annotations_json', jsonb_pretty(t.annotations),
     'definition_sha256', t.definition_sha256, 'upstream_updated_at', u.updated_at, 'approved', t.approved,
     'approved_sha256', t.approved_sha256, 'approved_by', t.approved_by, 'approved_at', t.approved_at,
     'drifted', t.approved_sha256 IS NOT NULL AND t.approved_sha256 <> t.definition_sha256,

@@ -22,8 +22,8 @@ export interface McpPinnedTool {
   tool_name: string;
   title: string | null;
   description: string;
-  input_schema: unknown;
-  annotations: unknown;
+  input_schema_json: string;
+  annotations_json: string | null;
   definition_sha256: string;
   approved: boolean;
   approved_sha256: string | null;

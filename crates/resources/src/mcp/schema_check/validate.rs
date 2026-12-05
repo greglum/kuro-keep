@@ -1,17 +1,18 @@
 //! Which pinned `inputSchema`s can be checked at all. A schema may use only the keywords
 //! `schema_check` enforces, plus annotations that assert nothing. Any other keyword (`anyOf`,
 //! `$ref`, `pattern`, `format`, …) would be skipped, so the whole schema is refused instead: at
-//! approval, and again on every call. Each keyword must also have the shape it is checked with.
+//! approval, and again on every call. Each keyword must also have the shape it is checked with. A
+//! declared `$schema` must name a dialect in which those keywords mean what they are checked as.
+//! The values of `enum`, `const` and `required` count toward the size and depth caps too.
 
 use serde_json::Value;
 
 use super::{MAX_DEPTH, MAX_NODES, decimal::Dec, escape};
 
 /// Keywords that describe a schema without constraining a value.
-const ANNOTATIONS: [&str; 10] = [
+const ANNOTATIONS: [&str; 9] = [
     "title",
     "description",
-    "$schema",
     "$id",
     "$comment",
     "default",
@@ -19,6 +20,17 @@ const ANNOTATIONS: [&str; 10] = [
     "readOnly",
     "writeOnly",
     "deprecated",
+];
+
+/// Dialects in which every keyword above means what it is checked as. An empty fragment (`#`)
+/// names the same dialect. Draft-04 and older read `integer`, `required` and bounds differently.
+const DIALECTS: [&str; 6] = [
+    "http://json-schema.org/draft-07/schema",
+    "https://json-schema.org/draft-07/schema",
+    "http://json-schema.org/draft/2019-09/schema",
+    "https://json-schema.org/draft/2019-09/schema",
+    "http://json-schema.org/draft/2020-12/schema",
+    "https://json-schema.org/draft/2020-12/schema",
 ];
 
 const TYPES: [&str; 7] = [
@@ -31,14 +43,18 @@ pub(crate) fn validate_schema(schema: &Value) -> Result<(), String> {
     node(schema, "", 0, &mut budget)
 }
 
-/// The names `type` allows: one known name, or a non-empty array of them.
+/// The names `type` allows: one known name, or a non-empty array of distinct ones (so at most 7).
 pub(super) fn type_names(t: &Value) -> Option<Vec<&str>> {
     fn known(v: &Value) -> Option<&str> {
         v.as_str().filter(|n| TYPES.contains(n))
     }
     match t {
         Value::String(_) => Some(vec![known(t)?]),
-        Value::Array(a) if !a.is_empty() => a.iter().map(known).collect(),
+        Value::Array(a) if !a.is_empty() && a.len() <= TYPES.len() => {
+            let names: Vec<&str> = a.iter().map(known).collect::<Option<_>>()?;
+            let distinct = names.iter().enumerate().all(|(i, n)| !names[..i].contains(n));
+            distinct.then_some(names)
+        }
         _ => None,
     }
 }
@@ -57,11 +73,30 @@ pub(super) fn number(v: &Value) -> Option<Dec> {
     }
 }
 
+fn known_dialect(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|uri| DIALECTS.contains(&uri.strip_suffix('#').unwrap_or(uri)))
+}
+
+/// Count every node of a keyword's value against the schema's own caps.
+fn fits(v: &Value, depth: usize, budget: &mut usize) -> bool {
+    match budget.checked_sub(1) {
+        Some(left) if depth <= MAX_DEPTH => *budget = left,
+        _ => return false,
+    }
+    match v {
+        Value::Array(items) => items.iter().all(|x| fits(x, depth + 1, budget)),
+        Value::Object(fields) => fields.values().all(|x| fits(x, depth + 1, budget)),
+        _ => true,
+    }
+}
+
 fn node(s: &Value, at: &str, depth: usize, budget: &mut usize) -> Result<(), String> {
+    const TOO_BIG: &str = "too deeply nested or too large to check";
     let fail = |at: &str, why: &str| Err(format!("inputSchema{at}: {why}"));
     match budget.checked_sub(1) {
         Some(left) if depth <= MAX_DEPTH => *budget = left,
-        _ => return fail(at, "too deeply nested or too large to check"),
+        _ => return fail(at, TOO_BIG),
     }
     let map = match s {
         Value::Bool(_) => return Ok(()),
@@ -70,8 +105,12 @@ fn node(s: &Value, at: &str, depth: usize, budget: &mut usize) -> Result<(), Str
     };
     for (k, v) in map {
         let here = format!("{at}/{}", escape(k));
+        if matches!(k.as_str(), "required" | "enum" | "const") && !fits(v, depth + 1, budget) {
+            return fail(&here, TOO_BIG);
+        }
         let ok = match k.as_str() {
             "type" => type_names(v).is_some(),
+            "$schema" => known_dialect(v),
             "required" => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
             "enum" => v.is_array(),
             "minLength" | "maxLength" | "minItems" | "maxItems" => count(v).is_some(),
@@ -95,7 +134,11 @@ fn node(s: &Value, at: &str, depth: usize, budget: &mut usize) -> Result<(), Str
             _ => return fail(&here, "this keyword is not supported"),
         };
         if !ok {
-            return fail(&here, "malformed");
+            let why = match k.as_str() {
+                "$schema" => "this dialect is not supported",
+                _ => "malformed",
+            };
+            return fail(&here, why);
         }
     }
     Ok(())

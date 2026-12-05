@@ -3,10 +3,11 @@
  * title, description, input schema, annotations and full SHA-256, which together are what the hash
  * covers. A change to the schema or annotations alone changes the hash, so the operator can see
  * what Approve would accept. Upstream text renders as plain text only.
+ *
+ * The schema and annotations show the server's own JSON text, because the
+ * browser's `JSON.parse` rounds numbers past 2^53 and would show a value the server never stored.
  */
 import type { McpPinnedTool } from './McpUpstreamTools.tsx';
-
-const pretty = (v: unknown) => JSON.stringify(v, null, 2);
 
 export function McpToolDefinition({ t }: { t: McpPinnedTool }) {
   return (
@@ -39,9 +40,13 @@ export function McpToolDefinition({ t }: { t: McpPinnedTool }) {
         )}
       </dl>
       <p class="small">Input schema</p>
-      <pre class="code-block">{pretty(t.input_schema)}</pre>
+      <pre class="code-block">{t.input_schema_json}</pre>
       <p class="small">Annotations</p>
-      {t.annotations == null ? <p class="dim">None</p> : <pre class="code-block">{pretty(t.annotations)}</pre>}
+      {t.annotations_json == null ? (
+        <p class="dim">None</p>
+      ) : (
+        <pre class="code-block">{t.annotations_json}</pre>
+      )}
     </details>
   );
 }

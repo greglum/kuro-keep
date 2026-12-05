@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{check, decimal::Dec, validate_schema};
+use super::{TOO_MUCH, check, check_within, decimal::Dec, validate_schema};
 
 /// A value with its numbers kept exactly as written; `json!` would pass them through `f64` or `u64`.
 fn raw(text: &str) -> Value {
@@ -68,6 +68,13 @@ fn only_schemas_whose_every_keyword_is_checked_pass_validation() {
                                "minLength": 1, "maxLength": 2 } },
     });
     assert_eq!(validate_schema(&annotated), Ok(()));
+    let draft7 = json!({ "properties": { "a": { "$schema": "http://json-schema.org/draft-07/schema#" } } });
+    assert_eq!(validate_schema(&draft7), Ok(()));
+    assert_eq!(
+        validate_schema(&json!({ "$schema": "http://json-schema.org/draft-04/schema#" })),
+        Err("inputSchema/$schema: this dialect is not supported".into()),
+        "a declared dialect that reads the keywords differently is refused"
+    );
     let unsupported = [
         "oneOf",
         "anyOf",
@@ -117,6 +124,10 @@ fn only_schemas_whose_every_keyword_is_checked_pass_validation() {
         json!({ "type": ["string", "strng"] }),
         json!({ "type": [] }),
         json!({ "type": 7 }),
+        json!({ "type": ["string", "string"] }),
+        json!({ "$schema": 1 }),
+        json!({ "$schema": "https://example.com/my-dialect" }),
+        json!({ "items": { "$schema": "http://json-schema.org/draft-03/schema#" } }),
         json!({ "items": [{ "type": "string" }] }),
         json!({ "minLength": -1 }),
         json!({ "maxItems": 1.5 }),
@@ -201,4 +212,21 @@ fn every_argument_node_counts_even_where_the_schema_allows_anything() {
     }
     let shallow = (0..30).fold(json!(1), |v, _| json!({ "a": v }));
     assert_eq!(check(&json!(true), &shallow), Ok(()));
+}
+
+#[test]
+fn comparisons_count_toward_the_work_cap() {
+    let schema = json!({ "type": "array", "items": { "enum": [[1, 2], [1, 3], "a"] } });
+    let args = json!([[1, 3], "a"]);
+    assert_eq!(check(&schema, &args), Ok(()));
+    assert_eq!(
+        check_within(&schema, &args, 8).err().as_deref(),
+        Some(TOO_MUCH),
+        "each enum value tried is paid for"
+    );
+    let bounded = json!({ "type": "integer", "minimum": 0, "maximum": 9 });
+    assert_eq!(
+        check_within(&bounded, &json!(3), 2).err().as_deref(),
+        Some(TOO_MUCH)
+    );
 }

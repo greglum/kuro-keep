@@ -52,7 +52,7 @@ async fn mcp_upstream_sync_named_tool_malformed_results_and_unchecked_schemas() 
     );
 
     // A schema with a keyword that is not checked cannot be approved...
-    let unchecked = r#"{"type":"object","properties":{"kind":{"type":"string","pattern":"^a"}}}"#;
+    let unchecked = r#"{"type":"object","properties":{"kind":{"type":"string","pattern":"^a"},"count":{"minimum":9007199254740993}}}"#;
     sqlx::query(
         "UPDATE mcp_upstream_tools SET input_schema = $2::jsonb, definition_sha256 = 'h2'
           WHERE upstream_id = $1 AND tool_name = 'malformed'",
@@ -63,6 +63,12 @@ async fn mcp_upstream_sync_named_tool_malformed_results_and_unchecked_schemas() 
     .await
     .expect("sql");
     let current = tool(&h, &id, "malformed").await;
+    assert!(
+        current["input_schema_json"]
+            .as_str()
+            .is_some_and(|schema| schema.contains("9007199254740993")),
+        "{current}"
+    );
     let body = json!({
         "approved": true, "expected_sha256": "h2",
         "expected_upstream_updated_at": current["upstream_updated_at"]

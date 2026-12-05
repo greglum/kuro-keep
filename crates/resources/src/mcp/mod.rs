@@ -24,6 +24,7 @@ use tools::RpcErr;
 
 use crate::{
     app_api::{decode_revision, granted_resources},
+    model::tools::{MAX_RAW_JSON_DEPTH, check_raw_json_body},
     prompts, search,
     state::State,
 };
@@ -40,6 +41,13 @@ struct RpcRequest {
     method: String,
     #[serde(default)]
     params: Value,
+}
+
+/// The request, if the body is one. Depth and reserved `$serde_json::` keys are refused before
+/// `serde_json` reads it, as on the other JSON gateways.
+fn parse_request(body: &[u8]) -> Option<RpcRequest> {
+    let raw = check_raw_json_body(body, MAX_RAW_JSON_DEPTH).ok()?;
+    serde_json::from_str(raw).ok()
 }
 
 fn rpc_ok(id: Value, result: Value) -> Response {
@@ -83,9 +91,9 @@ pub async fn handle(
     key: ApiKeyAuth,
     body: Bytes,
 ) -> Response {
-    let req: RpcRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(_) => {
+    let req = match parse_request(&body) {
+        Some(r) => r,
+        None => {
             return rpc_err(
                 Value::Null,
                 RpcErr {

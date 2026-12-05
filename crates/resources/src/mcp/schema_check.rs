@@ -2,9 +2,10 @@
 //! before anything is sent. It covers the JSON Schema keywords tools use to shape their input:
 //! `type`, `required`, `properties`, `additionalProperties`, `enum`, `const`, `minLength`,
 //! `maxLength`, `minimum`, `maximum`, `items`, `minItems` and `maxItems`. A schema with any other
-//! keyword that asserts something is refused whole (`validate`), so nothing it says is skipped.
-//! Numbers compare exactly as written (`decimal`). Every part of the arguments counts toward the
-//! depth and size caps, also where the schema allows anything.
+//! keyword that asserts something, or a declared dialect that reads them differently, is refused
+//! whole (`validate`), so nothing it says is skipped. Numbers compare exactly as written
+//! (`decimal`). Every part of the arguments counts toward the depth and size caps, also where the
+//! schema allows anything, and the comparisons made per argument count toward a work cap.
 
 mod decimal;
 #[cfg(test)]
@@ -19,13 +20,40 @@ use validate::{count, number, type_names};
 
 const MAX_DEPTH: usize = 32;
 const MAX_NODES: usize = 20_000;
+/// Units of comparison work per call: one per value visited, plus one per 64 bytes of text read.
+const MAX_WORK: usize = 1_000_000;
+const TOO_MUCH: &str = "arguments: too much to check against the tool schema";
 
 /// `Err` names the first failing place as a JSON pointer, with a fixed reason.
 pub(crate) fn check(schema: &Value, args: &Value) -> Result<(), String> {
+    check_within(schema, args, MAX_WORK)
+}
+
+fn check_within(schema: &Value, args: &Value, work: usize) -> Result<(), String> {
     validate_schema(schema).map_err(|why| format!("the tool schema cannot be checked ({why})"))?;
     let mut budget = MAX_NODES;
     measure(args, 0, &mut budget)?;
-    walk(schema, args, "")
+    walk(schema, args, "", &mut Work(work))
+}
+
+/// What is left of the comparison work one call may do.
+struct Work(usize);
+
+impl Work {
+    fn spend(&mut self, units: usize) -> Result<(), String> {
+        self.0 = self.0.checked_sub(units).ok_or(TOO_MUCH)?;
+        Ok(())
+    }
+}
+
+/// The work of reading one value once: its text for a string or a number, else one unit.
+fn cost(v: &Value) -> usize {
+    let text = match v {
+        Value::String(s) => s.len(),
+        Value::Number(n) => n.as_str().len(),
+        _ => 0,
+    };
+    1 + text / 64
 }
 
 /// Count every node of the arguments, whatever the schema says about them.
@@ -41,8 +69,10 @@ fn measure(v: &Value, depth: usize, budget: &mut usize) -> Result<(), String> {
     }
 }
 
-fn walk(schema: &Value, v: &Value, at: &str) -> Result<(), String> {
+fn walk(schema: &Value, v: &Value, at: &str, work: &mut Work) -> Result<(), String> {
     let fail = |why: &str| Err(format!("arguments{at}: {why}"));
+    // Its place was spelled out to get here, so that text is paid for too.
+    work.spend(cost(v) + at.len() / 64)?;
     let s = match schema {
         Value::Bool(true) => return Ok(()),
         Value::Bool(false) => return fail("not allowed"),
@@ -61,21 +91,30 @@ fn walk(schema: &Value, v: &Value, at: &str) -> Result<(), String> {
         let Value::Array(options) = e else {
             return fail("the tool schema is malformed");
         };
-        if !options.iter().any(|o| same(o, v)) {
+        let mut found = false;
+        for o in options {
+            if same(o, v, work)? {
+                found = true;
+                break;
+            }
+        }
+        if !found {
             return fail("must be one of the allowed values");
         }
     }
-    if s.get("const").is_some_and(|c| !same(c, v)) {
+    if let Some(c) = s.get("const")
+        && !same(c, v, work)?
+    {
         return fail("must be the fixed value");
     }
     let checked = match v {
         Value::String(text) => {
             let n = Dec::count(text.chars().count());
-            lengths(s, ("minLength", "maxLength"), &n, ("too short", "too long"))
+            lengths(s, ("minLength", "maxLength"), &n, ("too short", "too long"), work)
         }
         Value::Number(num) => match Dec::of(num) {
-            Some(n) => bound(s, "minimum", number, |m| n >= *m, "too small")
-                .and_then(|()| bound(s, "maximum", number, |m| n <= *m, "too large")),
+            Some(n) => bound(s, "minimum", number, |m| n >= *m, "too small", work)
+                .and_then(|()| bound(s, "maximum", number, |m| n <= *m, "too large", work)),
             None => Err("not a number that can be checked".into()),
         },
         Value::Array(items) => {
@@ -86,16 +125,17 @@ fn walk(schema: &Value, v: &Value, at: &str) -> Result<(), String> {
                 ("minItems", "maxItems"),
                 &n,
                 ("too few items", "too many items"),
+                work,
             )
             .and_then(|()| match s.get("items") {
                 None => Ok(()),
                 Some(item) => items
                     .iter()
                     .enumerate()
-                    .try_for_each(|(i, x)| walk(item, x, &format!("{at}/{i}"))),
+                    .try_for_each(|(i, x)| walk(item, x, &format!("{at}/{i}"), work)),
             })
         }
-        Value::Object(fields) => object(s, fields, at),
+        Value::Object(fields) => object(s, fields, at, work),
         Value::Null | Value::Bool(_) => Ok(()),
     };
     checked.map_err(|why| match why.starts_with("arguments") {
@@ -104,7 +144,12 @@ fn walk(schema: &Value, v: &Value, at: &str) -> Result<(), String> {
     })
 }
 
-fn object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str) -> Result<(), String> {
+fn object(
+    s: &Map<String, Value>,
+    fields: &Map<String, Value>,
+    at: &str,
+    work: &mut Work,
+) -> Result<(), String> {
     let empty = Map::new();
     let props = match s.get("properties") {
         None => &empty,
@@ -115,6 +160,7 @@ fn object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str) -> Resu
         None => {}
         Some(Value::Array(names)) => {
             for name in names {
+                work.spend(cost(name))?;
                 let name = name.as_str().ok_or("the tool schema is malformed")?;
                 if !fields.contains_key(name) {
                     return Err(format!("arguments{at}/{}: required", escape(name)));
@@ -127,10 +173,10 @@ fn object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str) -> Resu
     for (k, x) in fields {
         let here = format!("{at}/{}", escape(k));
         match props.get(k) {
-            Some(p) => walk(p, x, &here)?,
+            Some(p) => walk(p, x, &here, work)?,
             None => match extra {
                 Value::Bool(false) => return Err(format!("arguments{here}: not an allowed field")),
-                other => walk(other, x, &here)?,
+                other => walk(other, x, &here, work)?,
             },
         }
     }
@@ -138,23 +184,34 @@ fn object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str) -> Resu
 }
 
 /// A lower and an upper count, for a length or a number of items.
-fn lengths(s: &Map<String, Value>, keys: (&str, &str), n: &Dec, why: (&str, &str)) -> Result<(), String> {
-    bound(s, keys.0, count, |m| n >= m, why.0).and_then(|()| bound(s, keys.1, count, |m| n <= m, why.1))
+fn lengths(
+    s: &Map<String, Value>,
+    keys: (&str, &str),
+    n: &Dec,
+    why: (&str, &str),
+    work: &mut Work,
+) -> Result<(), String> {
+    bound(s, keys.0, count, |m| n >= m, why.0, work)
+        .and_then(|()| bound(s, keys.1, count, |m| n <= m, why.1, work))
 }
 
-/// Check one keyword, if the schema has it, read with `read`.
+/// Check one keyword, if the schema has it, read with `read`. Reading it is paid for each time.
 fn bound(
     s: &Map<String, Value>,
     key: &str,
     read: fn(&Value) -> Option<Dec>,
     ok: impl Fn(&Dec) -> bool,
     why: &str,
+    work: &mut Work,
 ) -> Result<(), String> {
-    match s.get(key).map(read) {
-        None => Ok(()),
-        Some(Some(m)) if ok(&m) => Ok(()),
-        Some(Some(_)) => Err(why.into()),
-        Some(None) => Err("the tool schema is malformed".into()),
+    let Some(m) = s.get(key) else {
+        return Ok(());
+    };
+    work.spend(cost(m))?;
+    match read(m) {
+        Some(m) if ok(&m) => Ok(()),
+        Some(_) => Err(why.into()),
+        None => Err("the tool schema is malformed".into()),
     }
 }
 
