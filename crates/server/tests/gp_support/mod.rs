@@ -41,8 +41,10 @@ pub struct Harness {
 
 pub async fn setup() -> Harness {
     let server_url = std::env::var("MW_TEST_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.into());
+    let test_id = Uuid::new_v4().simple().to_string();
+    let tag = &test_id[..10];
     // Startup recovery closes open operations across the entire control database.
-    let url = kernel::test_db::create_isolated_database(&server_url).await;
+    let url = kernel::test_db::create_isolated_database(&server_url, &format!("mw_gp_{test_id}")).await;
     let db = PgPoolOptions::new()
         .max_connections(8)
         .connect(&url)
@@ -50,7 +52,6 @@ pub async fn setup() -> Harness {
         .expect("db");
     kernel::MIGRATOR.run(&db).await.expect("migrations");
 
-    let tag = &Uuid::new_v4().simple().to_string()[..10];
     let dir = std::env::temp_dir().join(format!("kg-gp-test-{tag}"));
     let artifacts_dir = dir.join("artifacts");
     let staging_dir = dir.join("staging");

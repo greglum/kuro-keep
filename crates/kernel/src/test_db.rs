@@ -3,10 +3,10 @@
 
 use sqlx::{Connection, PgConnection};
 
-/// Create a fresh database on the same test server for one harness instance.
-pub async fn create_isolated_database(server_url: &str) -> String {
-    let mut url = url::Url::parse(server_url).expect("test database URL");
-    url.set_path(&format!("/mw_harness_{}", uuid::Uuid::new_v4().simple()));
+/// Create a per-harness database on the same disposable PostgreSQL server.
+pub async fn create_isolated_database(url: &str, name: &str) -> String {
+    let mut url = url::Url::parse(url).expect("test database URL");
+    url.set_path(name);
     create_database(url.as_str(), false).await;
     url.into()
 }
