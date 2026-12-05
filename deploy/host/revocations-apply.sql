@@ -14,8 +14,9 @@
 -- or from before the lock's policy), this raises an error and changes nothing. Unlocks are not
 -- carried over. Nothing else the live database added is copied: a restore keeps the backup's
 -- grants otherwise. An upstream MCP server the live database has disabled, denied private networks
--- or deleted is the same in the copy, a tool approval live does not hold for the same hash is
--- revoked, and per-tool grants live no longer has are removed. Group, API key, conversation
+-- or deleted is the same in the copy. A retired endpoint loses enabled and private-network access.
+-- A tool approval needs the same endpoint and definition hash on live. Per-tool grants live no
+-- longer has are removed. Group, API key, conversation
 -- storage and upstream MCP reconciliation run only when the restored copy has those tables or
 -- columns (migrations 2018_groups, 0004_api_keys, 2020_threads, 2023_mcp_upstreams and
 -- 2024_mcp_upstream_tools), while legacy revocation checks always run. Prints the counts it changed.
@@ -143,14 +144,24 @@ BEGIN
 
   IF to_regclass('mcp_upstreams') IS NOT NULL THEN
     EXECUTE $mcpu$
-      WITH up AS (UPDATE mcp_upstreams x SET
-                    enabled = enabled AND id IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.on'),
-                    allow_private_network = allow_private_network
-                      AND id IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.private')
-                  WHERE (enabled AND id NOT IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.on'))
-                     OR (allow_private_network
-                         AND id NOT IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.private'))
-                  RETURNING 1)
+      WITH matching AS (
+        SELECT x.id FROM mcp_upstreams x
+          JOIN pg_temp.live l ON l.t = 'mcp_upstreams.endpoint'
+            AND l.k = jsonb_build_object('u', x.id,
+                        'e', encode(sha256(convert_to(x.endpoint_url, 'UTF8')), 'hex'))::text
+      ), next AS (
+        SELECT x.id,
+               x.enabled AND m.id IS NOT NULL
+                 AND x.id IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.on') AS enabled,
+               x.allow_private_network AND m.id IS NOT NULL
+                 AND x.id IN (SELECT k FROM pg_temp.live WHERE t = 'mcp_upstreams.private') AS private
+          FROM mcp_upstreams x LEFT JOIN matching m ON m.id = x.id
+      ), up AS (
+        UPDATE mcp_upstreams x SET enabled = n.enabled, allow_private_network = n.private
+          FROM next n WHERE x.id = n.id
+            AND (x.enabled, x.allow_private_network) IS DISTINCT FROM (n.enabled, n.private)
+          RETURNING 1
+      )
       SELECT count(*) FROM up
     $mcpu$
     INTO mcp_upstreams_off;
@@ -160,9 +171,14 @@ BEGIN
     EXECUTE $mcpt$
       WITH
         tu AS (UPDATE mcp_upstream_tools x SET approved = false
-                WHERE approved AND NOT EXISTS (SELECT 1 FROM pg_temp.live
-                  WHERE t = 'mcp_upstream_tools.approved'
-                    AND k = jsonb_build_object('u', x.upstream_id, 't', x.tool_name, 'h', x.approved_sha256)::text)
+                FROM mcp_upstreams u
+                WHERE x.upstream_id = u.id AND x.approved AND NOT EXISTS (
+                  SELECT 1 FROM pg_temp.live a, pg_temp.live e
+                    WHERE a.t = 'mcp_upstream_tools.approved'
+                      AND a.k = jsonb_build_object('u', x.upstream_id, 't', x.tool_name, 'h', x.approved_sha256)::text
+                      AND e.t = 'mcp_upstreams.endpoint'
+                      AND e.k = jsonb_build_object('u', u.id,
+                                  'e', encode(sha256(convert_to(u.endpoint_url, 'UTF8')), 'hex'))::text)
                RETURNING 1),
         ag AS (DELETE FROM app_mcp_tool_grants x WHERE NOT EXISTS (SELECT 1 FROM pg_temp.live
                 WHERE t = 'app_mcp_tool_grants'

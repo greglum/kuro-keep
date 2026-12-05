@@ -43,7 +43,12 @@ async fn mcp_upstream_new_endpoint_clears_every_tool_approval() {
         call(&h, &token, &name, hi.clone()).await["result"]["isError"],
         false
     );
-    let hash = tool(&h, &id, "echo").await["definition_sha256"].clone();
+    let old_tool = tool(&h, &id, "echo").await;
+    let hash = &old_tool["definition_sha256"];
+    let stale = json!({
+        "approved": true, "expected_sha256": hash,
+        "expected_upstream_updated_at": old_tool["upstream_updated_at"]
+    });
 
     // The same definitions behind another endpoint: approvals do not carry over.
     let moved = json!({ "endpoint_url": format!("http://{new}/tools") });
@@ -72,8 +77,7 @@ async fn mcp_upstream_new_endpoint_clears_every_tool_approval() {
     assert_unknown(&call(&h, &token, &name, hi.clone()).await);
     // The stored definition came from the old endpoint, so it cannot be approved before a sync.
     assert_eq!(now["removed_upstream"], true, "{now}");
-    let early = json!({ "approved": true, "expected_sha256": hash });
-    let (s, v) = set_approval(&h, &id, "echo", early).await;
+    let (s, v) = set_approval(&h, &id, "echo", stale.clone()).await;
     assert_eq!(
         (s, &v["error"]["field"]),
         (StatusCode::UNPROCESSABLE_ENTITY, &json!("/approved")),
@@ -82,7 +86,13 @@ async fn mcp_upstream_new_endpoint_clears_every_tool_approval() {
     // A sync alone does not approve again, though the hash is the same.
     let (s, v) = sync(&h, &id).await;
     assert_eq!((s, &v["sync"]["changed"]), (StatusCode::OK, &json!(0)), "{v}");
-    assert_eq!(tool(&h, &id, "echo").await["definition_sha256"], hash);
+    assert_eq!(&tool(&h, &id, "echo").await["definition_sha256"], hash);
+    let (s, v) = set_approval(&h, &id, "echo", stale).await;
+    assert_eq!(
+        (s, &v["error"]["field"]),
+        (StatusCode::CONFLICT, &json!("/expected_upstream_updated_at")),
+        "{v}"
+    );
     assert_unknown(&call(&h, &token, &name, hi.clone()).await);
     assert_eq!(seen(&rec, "/tools", "tools/call"), 0);
     approve(&h, &id, "echo").await;

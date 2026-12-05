@@ -62,7 +62,11 @@ async fn mcp_upstream_sync_named_tool_malformed_results_and_unchecked_schemas() 
     .execute(&h.db)
     .await
     .expect("sql");
-    let body = json!({ "approved": true, "expected_sha256": "h2" });
+    let current = tool(&h, &id, "malformed").await;
+    let body = json!({
+        "approved": true, "expected_sha256": "h2",
+        "expected_upstream_updated_at": current["upstream_updated_at"]
+    });
     let (s, v) = set_approval(&h, &id, "malformed", body).await;
     assert_eq!(
         (s, &v["error"]["code"], &v["error"]["field"]),

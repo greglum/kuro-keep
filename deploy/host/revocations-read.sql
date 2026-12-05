@@ -7,7 +7,8 @@
 -- be read: it lists none, and the copy then stores no conversations. Each active guardrail lock is
 -- listed in full, for the copy to take over. Upstream MCP servers still enabled or allowed private
 -- networks, tools still approved for their current hash, and per-tool grants are listed by what is
--- still active, so anything turned off or removed on live is off in the copy too. Those tables are
+-- still active, so anything turned off or removed on live is off in the copy too. Endpoint hashes
+-- let the copy reject a retired endpoint without copying its URL. Those tables are
 -- read through query_to_xml only where to_regclass finds them, so a live database left before
 -- 2023_mcp_upstreams or 2024_mcp_upstream_tools by a failed upgrade can be read: it lists none of
 -- their rows (hex inside the XML, so no text is changed), and the copy keeps none of them on. The
@@ -60,6 +61,9 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
       ('mcp_upstreams', $q$
         SELECT 'mcp_upstreams.on' AS t, id AS k FROM mcp_upstreams WHERE enabled
         UNION ALL SELECT 'mcp_upstreams.private', id FROM mcp_upstreams WHERE allow_private_network
+        UNION ALL SELECT 'mcp_upstreams.endpoint',
+               jsonb_build_object('u', id, 'e', encode(sha256(convert_to(endpoint_url, 'UTF8')), 'hex'))::text
+          FROM mcp_upstreams
       $q$),
       ('mcp_upstream_tools', $q$
         SELECT 'mcp_upstream_tools.approved' AS t,

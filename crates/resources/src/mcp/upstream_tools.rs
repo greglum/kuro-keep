@@ -9,7 +9,9 @@
 
 use kernel::api_key::ApiKeyAuth;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
+
+use crate::mcp_upstreams::Settings;
 
 /// The prefix of every upstream tool name on `/mcp`.
 pub(crate) const PREFIX: &str = "upstream__";
@@ -73,6 +75,7 @@ const AUTHORIZED: &str = r#"
                           AND gg.tool_name = t.tool_name))
        AND ($3::text IS NULL OR 'upstream__' || t.upstream_id || '__' || t.tool_name = $3)
        AND ($5::text IS NULL OR ('upstream__' || t.upstream_id || '__' || t.tool_name) COLLATE "C" > $5)
+       AND ($7::text IS NULL OR (u.endpoint_url, u.auth, u.allow_private_network) = ($7, $8, $9))
      ORDER BY ('upstream__' || t.upstream_id || '__' || t.tool_name) COLLATE "C"
      LIMIT $4
 "#;
@@ -83,6 +86,7 @@ async fn authorized(
     name: Option<&str>,
     after: Option<&str>,
     limit: i64,
+    settings: Option<&Settings>,
 ) -> Result<Vec<Pinned>, sqlx::Error> {
     sqlx::query_as(AUTHORIZED)
         .bind(key.principal.id)
@@ -91,6 +95,9 @@ async fn authorized(
         .bind(limit)
         .bind(after)
         .bind(key.id)
+        .bind(settings.map(|s| s.endpoint_url.as_str()))
+        .bind(settings.map(|s| Json(&s.auth)))
+        .bind(settings.map(|s| s.allow_private_network))
         .fetch_all(conn)
         .await
 }
@@ -107,7 +114,7 @@ pub(crate) async fn page(
     key: &ApiKeyAuth,
     after: Option<&str>,
 ) -> Result<(Vec<Pinned>, Option<String>), sqlx::Error> {
-    let mut rows = authorized(conn, key, None, after, PAGE as i64 + 1).await?;
+    let mut rows = authorized(conn, key, None, after, PAGE as i64 + 1, None).await?;
     if rows.len() <= PAGE {
         return Ok((rows, None));
     }
@@ -117,13 +124,14 @@ pub(crate) async fn page(
 }
 
 /// The one tool `name` names for this key, or `None`. Upstream ids hold no `_`, so two rows can
-/// never share a name; a second match is still refused rather than guessed between.
+/// never share a name. An optional registration match is part of the same authorization snapshot.
 pub(crate) async fn resolve(
     conn: &mut PgConnection,
     key: &ApiKeyAuth,
     name: &str,
+    settings: Option<&Settings>,
 ) -> Result<Option<Pinned>, sqlx::Error> {
-    let mut rows = authorized(conn, key, Some(name), None, 2).await?;
+    let mut rows = authorized(conn, key, Some(name), None, 2, settings).await?;
     Ok(match rows.len() {
         1 => rows.pop(),
         _ => None,

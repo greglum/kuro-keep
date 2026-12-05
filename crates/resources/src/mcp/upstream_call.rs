@@ -75,7 +75,7 @@ pub(crate) async fn call(
     let db = &state.kernel.db;
     let pinned = {
         let mut conn = db.acquire().await.map_err(db_down)?;
-        upstream_tools::resolve(&mut conn, key, name)
+        upstream_tools::resolve(&mut conn, key, name, None)
             .await
             .map_err(db_down)?
     }
@@ -271,10 +271,10 @@ async fn still_allowed(
     settings: &Settings,
 ) -> Result<(), &'static str> {
     let mut conn = state.kernel.db.acquire().await.map_err(|_| "unavailable")?;
-    let now = upstream_tools::resolve(&mut conn, key, name)
+    let now = upstream_tools::resolve(&mut conn, key, name, Some(settings))
         .await
         .map_err(|_| "unavailable")?;
-    if now.as_ref() != Some(pinned) || load(&mut conn, pinned).await?.settings() != *settings {
+    if now.as_ref() != Some(pinned) {
         return Err("changed");
     }
     Ok(())

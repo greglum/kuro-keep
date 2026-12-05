@@ -74,8 +74,11 @@ async fn set_approval(h: &Harness, id: &str, name: &str, body: Value) -> (Status
 
 /// Approve the definition the tool has now.
 async fn approve(h: &Harness, id: &str, name: &str) {
-    let hash = tool(h, id, name).await["definition_sha256"].clone();
-    let body = json!({ "approved": true, "expected_sha256": hash });
+    let current = tool(h, id, name).await;
+    let body = json!({
+        "approved": true, "expected_sha256": current["definition_sha256"],
+        "expected_upstream_updated_at": current["upstream_updated_at"]
+    });
     let (s, v) = set_approval(h, id, name, body).await;
     assert_eq!((s, &v["approved"]), (StatusCode::OK, &json!(true)), "{v}");
 }

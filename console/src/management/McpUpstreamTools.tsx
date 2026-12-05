@@ -3,8 +3,7 @@
  * (`POST .../sync` pins each definition by SHA-256), approve or revoke each pinned tool, and
  * grant a tool to an app, a person, or a group. `/mcp` serves a tool only when the upstream is on,
  * the tool is approved for the hash it has now, and the app and the person (or one of their
- * groups) both hold a grant on it. Approving sends the hash shown, so a definition that changed
- * since the list loaded is refused rather than approved unseen; each row shows the whole definition
+ * groups) both hold a grant on it. Approving sends the hash and registration revision shown; each row shows the whole definition
  * that hash covers (`McpToolDefinition`). Tool text comes from the upstream and renders as plain
  * text only.
  */
@@ -78,7 +77,9 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
     (t: McpPinnedTool, approved: boolean) =>
       request<McpPinnedTool>(`${base}/tools/${encodeURIComponent(t.tool_name)}`, {
         method: 'PATCH',
-        body: approved ? { approved, expected_sha256: t.definition_sha256 } : { approved },
+        body: approved
+          ? { approved, expected_sha256: t.definition_sha256, expected_upstream_updated_at: u.updated_at }
+          : { approved },
       }),
     reloadTools,
   );
@@ -92,6 +93,7 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
 
   return (
     <Section title={`Tools of ${u.display_name}`}>
+      <p class="small">{u.endpoint_url}</p>
       <p class="small">
         {u.enabled ? 'On: ' : 'Off: '}
         {u.enabled

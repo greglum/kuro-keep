@@ -154,6 +154,27 @@ async fn mcp_upstream_revocations_made_on_live_survive_a_restore() {
     .await;
     let summary = apply(&db, &live).await;
     assert!(summary.contains("1 MCP tool approval(s) revoked"), "{summary}");
+
+    // A registration that moved to another endpoint has its own approvals, even for equal hashes.
+    exec(
+        &db,
+        "UPDATE mcp_upstreams SET endpoint_url = 'https://replacement.example/mcp',
+                                  enabled = true, allow_private_network = true;
+         UPDATE mcp_upstream_tools SET approved = true",
+    )
+    .await;
+    let live: Vec<String> = sqlx::query_scalar(READ_SQL).fetch_all(&db).await.expect("read");
+    exec(&db, "TRUNCATE mcp_upstreams CASCADE").await;
+    exec(&db, &SEED.replace("PID", &pid)).await;
+    let summary = apply(&db, &live).await;
+    assert!(summary.contains("1 MCP upstream(s) turned off"), "{summary}");
+    assert!(summary.contains("2 MCP tool approval(s) revoked"), "{summary}");
+    let state: (bool, bool) =
+        sqlx::query_as("SELECT enabled, allow_private_network FROM mcp_upstreams WHERE id = 'up-a'")
+            .fetch_one(&db)
+            .await
+            .expect("restored upstream state");
+    assert_eq!(state, (false, false));
 }
 
 #[tokio::test]
@@ -222,11 +243,13 @@ async fn mcp_upstream_revocations_read_a_live_database_left_before_2024_or_2023(
             .map(String::as_str)
             .filter(|r| r.contains("mcp_"))
             .collect();
-        let want: &[&str] = match below {
-            2024 => &["INSERT INTO pg_temp.live VALUES ('mcp_upstreams.private', 'up-a');"],
-            _ => &[],
-        };
-        assert_eq!(mcp, want, "{suffix}");
+        if below == 2024 {
+            assert_eq!(mcp.len(), 2, "{mcp:?}");
+            assert!(mcp.contains(&"INSERT INTO pg_temp.live VALUES ('mcp_upstreams.private', 'up-a');"));
+            assert!(mcp.iter().any(|row| row.contains("'mcp_upstreams.endpoint'")));
+        } else {
+            assert!(mcp.is_empty(), "{mcp:?}");
+        }
 
         // The restored copy is current, with the upstream on and its tools approved and granted:
         // live has none of that, so none of it stays.

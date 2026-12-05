@@ -1,6 +1,6 @@
 //! Pinned upstream MCP tools (`mcp_upstream_tools`): `GET /api/v1/admin/mcp-upstreams/{id}/tools`
 //! lists what the last sync stored, and `PATCH .../tools/{tool}` approves or revokes one tool. An
-//! approval names the hash the operator reviewed (`expected_sha256`) and holds only while the
+//! approval names the hash and registration revision the operator reviewed and holds while the
 //! stored definition keeps that hash; a sync that changes it clears the approval (`store`), and so
 //! does a new endpoint (`admin_mcp_upstreams`). Only a tool whose `inputSchema` can be checked in
 //! full (`mcp::schema_check::validate_schema`) can be approved.
@@ -30,7 +30,7 @@ const TARGET: &str = "mcp_upstream_tool";
 pub(crate) const ITEM: &str = "jsonb_build_object(
     'upstream_id', t.upstream_id, 'tool_name', t.tool_name, 'title', t.title,
     'description', t.description, 'input_schema', t.input_schema, 'annotations', t.annotations,
-    'definition_sha256', t.definition_sha256, 'approved', t.approved,
+    'definition_sha256', t.definition_sha256, 'upstream_updated_at', u.updated_at, 'approved', t.approved,
     'approved_sha256', t.approved_sha256, 'approved_by', t.approved_by, 'approved_at', t.approved_at,
     'drifted', t.approved_sha256 IS NOT NULL AND t.approved_sha256 <> t.definition_sha256,
     'removed_upstream', t.removed_upstream, 'last_discovered_at', t.last_discovered_at)";
@@ -59,6 +59,7 @@ pub async fn list(
     let limit = page_limit(q.limit);
     let sql = format!(
         "SELECT t.tool_name, {ITEM} FROM mcp_upstream_tools t
+          JOIN mcp_upstreams u ON u.id = t.upstream_id
           WHERE t.upstream_id = $1 AND ($2::text IS NULL OR t.tool_name > $2)
           ORDER BY t.tool_name LIMIT $3"
     );
@@ -81,9 +82,11 @@ pub struct ApproveBody {
     approved: bool,
     /// The `definition_sha256` the operator reviewed. Required to approve.
     expected_sha256: Option<String>,
+    /// The reviewed registration's `updated_at`. Required to approve.
+    expected_upstream_updated_at: Option<String>,
 }
 
-#[utoipa::path(patch, path = "/api/v1/admin/mcp-upstreams/{id}/tools/{tool}", tag = "mcp-upstreams", params(("id" = String, Path), ("tool" = String, Path, description = "The tool name, percent-encoded")), request_body = serde_json::Value, responses((status = 200, description = "The tool after the change", body = serde_json::Value), (status = 409, description = "The definition no longer has `expected_sha256`", body = kernel::openapi::ErrorBody), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+#[utoipa::path(patch, path = "/api/v1/admin/mcp-upstreams/{id}/tools/{tool}", tag = "mcp-upstreams", params(("id" = String, Path), ("tool" = String, Path, description = "The tool name, percent-encoded")), request_body = serde_json::Value, responses((status = 200, description = "The tool after the change", body = serde_json::Value), (status = 409, description = "The definition or registration changed", body = kernel::openapi::ErrorBody), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn approve(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -100,7 +103,16 @@ pub async fn approve(
     let target = format!("{id}/{tool}");
     let result = async {
         let mut tx = db.begin().await?;
-        check_upstream(&mut tx, &id).await?;
+        if !is_valid_id(&id) {
+            return Err(invalid_id());
+        }
+        let revision: Option<sqlx::types::Json<String>> = sqlx::query_scalar(
+            "SELECT to_jsonb(updated_at) FROM mcp_upstreams WHERE id = $1 FOR SHARE",
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let revision = revision.ok_or_else(|| ApiError::new(Code::NotFound))?;
         let current: Option<(String, bool, sqlx::types::Json<Value>)> = sqlx::query_as(
             "SELECT definition_sha256, removed_upstream, input_schema FROM mcp_upstream_tools
               WHERE upstream_id = $1 AND tool_name = $2 FOR UPDATE",
@@ -130,6 +142,15 @@ pub async fn approve(
                 .field("/expected_sha256")
                 .fix("Review the current definition, then approve its definition_sha256."));
             }
+            let Some(expected_revision) = b.expected_upstream_updated_at.as_deref() else {
+                return Err(ApiError::validation("approving a tool needs the registration revision you reviewed")
+                    .field("/expected_upstream_updated_at"));
+            };
+            if expected_revision != revision.0 {
+                return Err(ApiError::with_message(Code::Conflict, "The upstream registration changed since it was reviewed.")
+                    .field("/expected_upstream_updated_at")
+                    .fix("Reload the upstream registration and review the tool before approving it."));
+            }
             if let Err(why) = validate_schema(&schema.0) {
                 return Err(ApiError::validation(format!("the tool's input schema cannot be checked: {why}"))
                     .field("/approved")
@@ -141,7 +162,9 @@ pub async fn approve(
                     approved_sha256 = CASE WHEN $3 THEN definition_sha256 ELSE approved_sha256 END,
                     approved_by = CASE WHEN $3 THEN $4 ELSE approved_by END,
                     approved_at = CASE WHEN $3 THEN now() ELSE approved_at END
-              WHERE upstream_id = $1 AND tool_name = $2 RETURNING {ITEM}"
+              FROM mcp_upstreams u
+              WHERE t.upstream_id = $1 AND u.id = t.upstream_id AND t.tool_name = $2
+              RETURNING {ITEM}"
         );
         let item: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(&id)
