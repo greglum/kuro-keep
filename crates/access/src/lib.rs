@@ -49,8 +49,9 @@ pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
         .map_err(|e| format!("cannot apply bootstrap operators: {e}"))?;
     let limits = &kernel.config.limits;
     let login_starts = ratelimit::RateLimiter::new(
-        f64::from(limits.login_starts_burst),
-        1.0 / kernel::config::LOGIN_START_REFILL_SECS as f64,
+        limits.login_starts_burst,
+        1,
+        std::time::Duration::from_secs(kernel::config::LOGIN_START_REFILL_SECS),
     );
     let state = AccessState {
         kernel,

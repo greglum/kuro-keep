@@ -24,7 +24,9 @@ connection_secrets_dir = "/etc/middleware/connections"
 # Only the Caddy container (compose.yaml, network `edge`) may set X-Forwarded-For/Proto.
 trusted_proxies = ["192.168.240.2/32"]
 
-bootstrap_operators = [{ issuer = "https://issuer.example.test", subject = "REPLACE-with-operator-subject" }]
+bootstrap_operators = [
+  { issuer = "https://issuer.example.test", subject = "REPLACE-with-operator-subject" },
+]
 
 [oidc]
 issuer = "https://issuer.example.test"
@@ -34,8 +36,8 @@ client_secret = "file:/run/secrets/oidc_client_secret"
 [limits]
 # Anonymous static bytes per calendar month before app origins answer 503. Keep it at or below
 # your monthly transfer budget; the host egress quota is the outer bound.
-public_egress_budget_bytes = 37580963840   # 35 GiB, under the host egress quota (40 GiB)
-min_free_disk_bytes = 2147483648           # 2 GiB
+public_egress_budget_bytes = 37580963840 # 35 GiB, under the host egress quota (40 GiB)
+min_free_disk_bytes = 2147483648         # 2 GiB
 # Model spend across every app per calendar month (UTC), in micro-dollars, checked at
 # reservation. Off when absent; set this ceiling whenever priced model connections are enabled.
 # model_monthly_cost_micros = 5000000      # $5

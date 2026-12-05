@@ -23,7 +23,7 @@ const MAX_KEY_TPM_BUCKETS: usize = 10_000;
 pub struct TpmDebit {
     state: State,
     key_id: Uuid,
-    cost: f64,
+    cost: u64,
     committed: bool,
 }
 
@@ -204,7 +204,7 @@ impl Shared {
             tracker: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             stall: l.stream_stall,
-            key_tpm: TokenBuckets::new(MAX_KEY_TPM_BUCKETS),
+            key_tpm: TokenBuckets::new(MAX_KEY_TPM_BUCKETS, std::time::Duration::from_secs(60)),
             writer_slots: Arc::new(Semaphore::new(writer_slots)),
             mcp_discoveries: Arc::new(Semaphore::new(crate::mcp_discovery::MAX_CONCURRENT)),
             mcp_upstream_calls: Arc::new(Semaphore::new(crate::mcp::UPSTREAM_CALLS)),
@@ -222,13 +222,13 @@ impl Shared {
         tpm: i32,
         est_tokens: i64,
     ) -> ApiResult<Option<TpmDebit>> {
-        let cap = f64::from(tpm.max(1));
-        let cost = est_tokens.max(0) as f64;
+        let cap = tpm.max(1).unsigned_abs();
+        let cost = est_tokens.max(0).unsigned_abs();
         match self
             .key_tpm
-            .take_n(key_id, cost, cap, cap / 60.0, std::time::Instant::now())
+            .take_n(key_id, cost, cap, cap, std::time::Instant::now())
         {
-            Ok(()) => Ok((cost > 0.0).then(|| TpmDebit {
+            Ok(()) => Ok((cost > 0).then(|| TpmDebit {
                 state: self.clone(),
                 key_id,
                 cost,

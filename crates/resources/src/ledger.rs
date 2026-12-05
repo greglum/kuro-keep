@@ -1,3 +1,11 @@
+#![deny(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing
+)]
+
 //! Paid-operation state machine, guarded in SQL so each transition happens at most once:
 //! `reserved -> dispatched -> settled | released_no_charge | unresolved`.
 //! The owner task that dispatched an operation may still settle it once with provider-reported

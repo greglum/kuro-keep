@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/kernel", "crates/access", "crates/releases", "crates/resources", "crates/server", "crates/fixtures"]
+members = [
+  "crates/kernel",
+  "crates/access",
+  "crates/releases",
+  "crates/resources",
+  "crates/server",
+  "crates/fixtures",
+]
 
 [workspace.package]
 version = "0.5.0"
@@ -18,11 +25,27 @@ access = { path = "crates/access" }
 releases = { path = "crates/releases" }
 resources = { path = "crates/resources" }
 axum = { version = "0.8.9", features = ["macros"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal", "fs", "time", "sync", "process"] }
+tokio = { version = "1.54.1", features = [
+  "macros",
+  "rt-multi-thread",
+  "signal",
+  "fs",
+  "time",
+  "sync",
+  "process",
+] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["limit", "timeout"] }
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "json", "uuid", "time"] }
+sqlx = { version = "0.9.0", default-features = false, features = [
+  "runtime-tokio",
+  "postgres",
+  "macros",
+  "migrate",
+  "json",
+  "uuid",
+  "time",
+] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
@@ -39,8 +62,13 @@ ipnet = { version = "2", features = ["serde"] }
 futures = "0.3.34"
 url = "2.5.8"
 regex-lite = "=0.1.9"
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2"] }
-jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
+reqwest = { version = "=0.13.5", default-features = false, features = [
+  "rustls",
+  "http2",
+] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = [
+  "aws_lc_rs",
+] }
 aws-lc-rs = "1.19.0"
 rustix = "1.1.5"
 # OpenAPI documents generated from route annotations (docs/HTTP-ROUTES.md).

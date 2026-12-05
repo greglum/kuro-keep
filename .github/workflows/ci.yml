@@ -15,6 +15,84 @@ permissions:
   contents: read
 
 jobs:
+  invariants:
+    name: Repository invariants, spelling, and TOML
+    runs-on: ubuntu-latest
+    outputs:
+      migration-base: ${{ steps.upgrade.outputs.base }}
+      pgvector: ${{ steps.upgrade.outputs.pgvector }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check invariants and identify migration upgrades
+        id: upgrade
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            # Checkout uses GitHub's test merge, whose base can be newer than the event payload.
+            [[ $(git rev-parse HEAD^2) == "$PR_HEAD_SHA" ]]
+            BASE_SHA=$(git rev-parse HEAD^1)
+          elif [[ -z $BASE_SHA || $BASE_SHA == 0000000000000000000000000000000000000000 ]]; then
+            BASE_SHA=$(git merge-base HEAD origin/main)
+          fi
+          bash scripts/check-invariants.sh "$BASE_SHA"
+          added=$(git diff --no-renames --diff-filter=A --name-only "$BASE_SHA" HEAD -- migrations/)
+          if [[ -n $added ]]; then
+            image=$(sed -n 's/^ *image: *\(pgvector\/pgvector:[^ ]*@sha256:[0-9a-f]\{64\}\) *$/\1/p' deploy/compose.yaml)
+            [[ -n $image ]]
+            echo "pgvector=$image" >> "$GITHUB_OUTPUT"
+            echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: typos@1.52.2,taplo@0.10.0
+      - run: typos --hidden
+      - run: taplo fmt --check
+
+  migration-upgrade:
+    name: Upgrade database from base migrations
+    needs: invariants
+    if: needs.invariants.outputs.migration-base != ''
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: ${{ needs.invariants.outputs.pgvector }}
+        env:
+          POSTGRES_PASSWORD: migration-test
+        ports:
+          - 5432/tcp
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned migration tools
+        run: |
+          set -euo pipefail
+          cargo install sqlx-cli --version '=0.9.0' --locked --no-default-features --features postgres
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            https://github.com/sbdchd/squawk/releases/download/v2.74.0/squawk-linux-x64 -o "$RUNNER_TEMP/squawk"
+          echo "62e2df12169cfdc77bb5f151261cdce419db9b72c49816d6fbcc421314bf1083  $RUNNER_TEMP/squawk" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/squawk"
+      - name: Apply base then candidate migrations and lint additions
+        env:
+          BASE_SHA: ${{ needs.invariants.outputs.migration-base }}
+          DATABASE_URL: postgres://postgres:migration-test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+        run: |
+          set -euo pipefail
+          base_dir=$(mktemp -d)
+          git archive "$BASE_SHA" migrations | tar -x -C "$base_dir"
+          sqlx migrate run --source "$base_dir/migrations"
+          sqlx migrate run --source migrations
+          git diff --no-renames --diff-filter=A --name-only -z "$BASE_SHA" HEAD -- migrations/ \
+            | xargs -0 -r "$RUNNER_TEMP/squawk" --assume-in-transaction
+
   rust-lint:
     name: Rust fmt, clippy, and doc links
     runs-on: ubuntu-latest

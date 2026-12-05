@@ -1,3 +1,11 @@
+#![deny(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing
+)]
+
 //! Admission accounting: idempotency keys, budget enforcement and the reservation transaction.
 //!
 //! Estimator and pricing math live in [`pricing`]. Estimates are holds, not invoices; settlement
@@ -245,7 +253,7 @@ pub async fn reserve(conn: &mut PgConnection, r: Reserve<'_>, kernel: &Kernel) -
         }
         (_, Some(p)) => Some(reservation_cost_micros(
             &p,
-            r.est_tokens - r.est_output,
+            r.est_tokens.saturating_sub(r.est_output),
             r.est_output,
         )),
         (None, None) => None,

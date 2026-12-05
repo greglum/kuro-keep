@@ -4,7 +4,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use kernel::{ApiError, ApiResult, Code, context::RequestCtx, ratelimit::TokenBuckets};
@@ -12,15 +12,15 @@ use kernel::{ApiError, ApiResult, Code, context::RequestCtx, ratelimit::TokenBuc
 const MAX_CLIENTS: usize = 10_000;
 
 pub(crate) struct RateLimiter {
-    burst: f64,
-    refill_per_sec: f64,
+    burst: u32,
+    refill_tokens: u32,
     buckets: TokenBuckets<IpAddr>,
 }
 
 /// All sign-in routes: a burst of 10, then one per second.
 impl Default for RateLimiter {
     fn default() -> Self {
-        Self::new(10.0, 1.0)
+        Self::new(10, 1, Duration::from_secs(1))
     }
 }
 
@@ -35,11 +35,11 @@ fn client_key(ip: IpAddr) -> IpAddr {
 }
 
 impl RateLimiter {
-    pub fn new(burst: f64, refill_per_sec: f64) -> Self {
+    pub fn new(burst: u32, refill_tokens: u32, period: Duration) -> Self {
         Self {
             burst,
-            refill_per_sec,
-            buckets: TokenBuckets::new(MAX_CLIENTS),
+            refill_tokens,
+            buckets: TokenBuckets::new(MAX_CLIENTS, period),
         }
     }
 
@@ -58,9 +58,7 @@ impl RateLimiter {
     }
 
     fn take(&self, ip: IpAddr, now: Instant) -> bool {
-        self.buckets
-            .take(ip, self.burst, self.refill_per_sec, now)
-            .is_ok()
+        self.buckets.take(ip, self.burst, self.refill_tokens, now).is_ok()
     }
 }
 
@@ -73,7 +71,7 @@ mod tests {
     #[test]
     fn a_full_map_evicts_the_least_recently_seen_client() {
         // No refill, so the retain pass frees nothing and only eviction makes room.
-        let limiter = RateLimiter::new(1.0, 0.0);
+        let limiter = RateLimiter::new(1, 0, Duration::from_secs(1));
         let start = Instant::now();
         for i in 0..MAX_CLIENTS as u32 {
             let ip = IpAddr::V4(Ipv4Addr::from(i + 1));

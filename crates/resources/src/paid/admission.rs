@@ -73,7 +73,8 @@ async fn reserve_with(
             d.max_tokens(state.kernel.config.limits.model_max_output_tokens),
             // The system instruction is one more message; the schema goes out with it.
             spec.input_tokens
-                .saturating_add(text_tokens([d.system_prompt().as_str()]) + TOKENS_PER_MESSAGE)
+                .saturating_add(text_tokens([d.system_prompt().as_str()]))
+                .saturating_add(TOKENS_PER_MESSAGE)
                 .saturating_add(text_tokens([d.response_schema().schema.to_string().as_str()])),
         ),
         (Operation::ModelDecide, None) => return Err(ApiError::new(Code::UnsupportedCapability)),
@@ -122,7 +123,9 @@ async fn reserve_with(
                     model: model.clone(),
                     provider: route.provider,
                     request_hash: hash,
-                    deadline: Instant::now() + model_timeout(&state.kernel, model),
+                    deadline: Instant::now()
+                        .checked_add(model_timeout(&state.kernel, model))
+                        .ok_or_else(|| ApiError::new(Code::Internal))?,
                     _queue: queue,
                 })),
                 tpm_debit,
