@@ -205,7 +205,8 @@ pub async fn patch(
         if current.endpoint_url != row.endpoint_url {
             detail["endpoint_url"] = json!({ "old": current.endpoint_url, "new": row.endpoint_url });
             // Another endpoint may be another server: no tool keeps an approval made for the old
-            // one, even for a definition with the same hash. Sync and approve again.
+            // one, even for a definition with the same hash, and no stored definition can be
+            // approved until a sync reads it from the new endpoint.
             let cleared = sqlx::query(
                 "UPDATE mcp_upstream_tools SET approved = false, approved_sha256 = NULL, approved_by = NULL,
                         approved_at = NULL
@@ -214,6 +215,10 @@ pub async fn patch(
             .bind(&id)
             .execute(&mut *tx)
             .await?;
+            sqlx::query("UPDATE mcp_upstream_tools SET removed_upstream = true WHERE upstream_id = $1")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
             detail["unapproved"] = json!(cleared.rows_affected());
         }
         let ev = Event::success(actor, ctx.id, "mcp_upstream.update", (TARGET, &id), detail);

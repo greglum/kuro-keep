@@ -70,6 +70,15 @@ async fn mcp_upstream_new_endpoint_clears_every_tool_approval() {
     assert_eq!(detail["unapproved"], 1, "{detail}");
     assert!(listed(&h, &token).await.is_empty());
     assert_unknown(&call(&h, &token, &name, hi.clone()).await);
+    // The stored definition came from the old endpoint, so it cannot be approved before a sync.
+    assert_eq!(now["removed_upstream"], true, "{now}");
+    let early = json!({ "approved": true, "expected_sha256": hash });
+    let (s, v) = set_approval(&h, &id, "echo", early).await;
+    assert_eq!(
+        (s, &v["error"]["field"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("/approved")),
+        "{v}"
+    );
     // A sync alone does not approve again, though the hash is the same.
     let (s, v) = sync(&h, &id).await;
     assert_eq!((s, &v["sync"]["changed"]), (StatusCode::OK, &json!(0)), "{v}");

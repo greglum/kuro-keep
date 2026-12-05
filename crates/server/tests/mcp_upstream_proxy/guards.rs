@@ -94,16 +94,22 @@ async fn mcp_upstream_changed_definition_and_hostile_answers_are_contained() {
     }
     assert!(rec.all().iter().filter(|s| s.method == "tools/call").count() >= 4);
 
-    // A tool the upstream stops listing is marked removed, unapproved, and cannot be approved.
-    let moved = json!({ "endpoint_url": format!("http://{addr}/pages") });
-    assert_eq!(
-        h.admin(Method::PATCH, &format!("{BASE}/{id}"), Some(moved))
-            .await
-            .0,
-        StatusCode::OK
-    );
+    // A tool the upstream stops listing is marked removed, unapproved, and cannot be approved. The
+    // endpoint moves in SQL so the approvals stand until sync itself finds the tools gone (a PATCH
+    // would already clear them: see `mcp_upstream_new_endpoint_clears_every_tool_approval`).
+    sqlx::query("UPDATE mcp_upstreams SET endpoint_url = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(format!("http://{addr}/pages"))
+        .execute(&h.db)
+        .await
+        .expect("sql");
     let (_, v) = sync(&h, &id).await;
-    assert_eq!(v["sync"]["removed"], 6, "{v}");
+    // Six tools disappear; the three still approved at this point lose their approval.
+    assert_eq!(
+        (&v["sync"]["removed"], &v["sync"]["unapproved"]),
+        (&json!(6), &json!(3)),
+        "{v}"
+    );
     let gone = tool(&h, &id, "leak").await;
     assert_eq!(
         (&gone["removed_upstream"], &gone["approved"]),
