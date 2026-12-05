@@ -32,10 +32,8 @@ use crate::{
     capabilities::{self, ProviderOptions},
     config::ResourceConfig,
     guardrails::{
-        engine::EvalStage,
         output::{OutputGuardCtx, guard_stream},
         prepared::{check_duplicate_admitted, prepare_or_recheck_parts},
-        runtime::load_policies,
     },
     model::{GenerateRequest, Message, Role, StreamMsg, tools::ToolParams},
     paid::{self, Spec, Ticket},
@@ -276,7 +274,7 @@ struct AdmittedGenerate {
     paid: paid::Paid,
     parsed: GenerateBody,
     admitted: requests::Admitted,
-    output_policies: Vec<crate::guardrails::engine::PolicySpec>,
+    output_policies: std::sync::Arc<[crate::guardrails::engine::PolicySpec]>,
 }
 
 enum AdmitOutcome {
@@ -357,6 +355,7 @@ async fn admit(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
     let pending_hits = match prepare_or_recheck_parts(
         &state.kernel.db,
         &state.metrics,
+        &state.guardrail_cache,
         ask,
         Some((&key, &expected_hash)),
         &mut parsed.system,
@@ -371,7 +370,7 @@ async fn admit(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         Err(dup) => return Ok(AdmitOutcome::Duplicate(dup)),
     };
     check_input_chars(&parsed, limits.model_max_input_chars)?;
-    let output_policies = load_policies(&state.kernel.db, Some(ask.app), EvalStage::Output).await?;
+    let output_policies = pending_hits.output_policies.clone();
     let spec = Spec {
         resource: ask.resource,
         op: Operation::ModelGenerate,

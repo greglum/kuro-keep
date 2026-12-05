@@ -15,7 +15,7 @@ use super::engine::{
 use crate::process_metrics::ProcessMetrics;
 
 #[derive(sqlx::FromRow)]
-struct PolicyRow {
+pub(super) struct PolicyRow {
     id: String,
     display_name: String,
     stage: String,
@@ -26,16 +26,26 @@ struct PolicyRow {
 }
 
 impl PolicyRow {
-    fn into_spec(self) -> Option<PolicySpec> {
-        Some(PolicySpec::new(
+    pub(super) fn into_spec(self) -> ApiResult<PolicySpec> {
+        let stage = GuardrailStage::parse(&self.stage)
+            .ok_or_else(|| ApiError::internal("invalid stored guardrail stage"))?;
+        let action = GuardrailAction::parse(&self.action)
+            .ok_or_else(|| ApiError::internal("invalid stored guardrail action"))?;
+        let spec = PolicySpec::new(
             self.id,
             self.display_name,
-            GuardrailStage::parse(&self.stage)?,
-            GuardrailAction::parse(&self.action)?,
+            stage,
+            action,
             self.enabled,
             self.rules.0,
             self.hit_limit.map(|h| h.0),
-        ))
+        );
+        if spec.rules.iter().enumerate().any(|(idx, rule)| {
+            matches!(rule, GuardrailRule::Regex { .. }) && spec.compiled_regex(idx).is_none()
+        }) {
+            return Err(ApiError::internal("invalid stored guardrail regex"));
+        }
+        Ok(spec)
     }
 }
 
@@ -83,7 +93,7 @@ pub(crate) async fn load_policies(
     .bind(stage.as_str())
     .fetch_all(db)
     .await?;
-    Ok(rows.into_iter().filter_map(PolicyRow::into_spec).collect())
+    rows.into_iter().map(PolicyRow::into_spec).collect()
 }
 
 /// Aggregate hits by `(policy_id, rule_kind, action)`, summing `match_count` so one

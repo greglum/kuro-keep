@@ -104,7 +104,7 @@ pub(super) struct StreamParams {
     pub app_id: String,
     pub principal_id: Uuid,
     pub api_key_id: Option<Uuid>,
-    pub output_policies: Vec<PolicySpec>,
+    pub output_policies: std::sync::Arc<[PolicySpec]>,
     pub response_format: Option<ResponseFormat>,
     pub route_id: Option<String>,
     pub target_model: String,

@@ -2,6 +2,7 @@
 //! prompt-injection blocking, metadata-only hit tracking, and rolling user/app lockouts.
 
 pub mod admin;
+pub(crate) mod cache;
 pub mod engine;
 mod hits;
 pub(crate) mod output;

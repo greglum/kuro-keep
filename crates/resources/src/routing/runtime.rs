@@ -1,11 +1,8 @@
 //! Runtime resolution and weighted/failover ordering for model routing aliases.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use kernel::{
-    ApiResult, Code,
-    authz::{Operation, authorize},
-};
+use kernel::{ApiResult, authz::Operation};
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
@@ -72,29 +69,17 @@ pub(crate) async fn resolve_authorized_candidates(
         ),
     };
 
+    let ids: Vec<&str> = raw_targets.iter().map(|t| t.resource_id.as_str()).collect();
+    let revisions = authorized_revisions(db, principal_id, app_id, &ids, Operation::ModelGenerate).await?;
     let mut authorized = Vec::with_capacity(raw_targets.len());
     let mut primary_revision = None;
-    {
-        let mut conn = db.acquire().await?;
-        for t in raw_targets {
-            match authorize(
-                &mut conn,
-                principal_id,
-                app_id,
-                &t.resource_id,
-                Operation::ModelGenerate,
-            )
-            .await
-            {
-                Ok(snap) => {
-                    if route_id.is_none() && primary_revision.is_none() {
-                        primary_revision = Some(snap.resource_revision);
-                    }
-                    authorized.push(t);
-                }
-                Err(e) if e.code == Code::Forbidden => {}
-                Err(e) => return Err(e),
+    // Keep the route's own order (and any repeats); `ANY` returns neither.
+    for t in raw_targets {
+        if let Some(&rev) = revisions.get(&t.resource_id) {
+            if route_id.is_none() && primary_revision.is_none() {
+                primary_revision = Some(rev);
             }
+            authorized.push(t);
         }
     }
     if authorized.is_empty() {
@@ -115,6 +100,46 @@ pub(crate) async fn resolve_authorized_candidates(
         primary_revision,
         targets: ordered,
     })
+}
+
+/// Current revision of each of `ids` that `principal_id` may use for `op` through `app_id`, in one
+/// statement. Empty when the app is disabled or the caller lacks app access. The rule mirrors
+/// `kernel::authz::authorize` (enabled app with user or group app access, enabled resource of the
+/// operation's kind, app grant, and user or group grant); keep them in step. Admission still
+/// re-authorizes the chosen target inside its reservation transaction.
+async fn authorized_revisions(
+    db: &PgPool,
+    principal_id: Uuid,
+    app_id: &str,
+    ids: &[&str],
+    op: Operation,
+) -> ApiResult<HashMap<String, i32>> {
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        r#"
+        SELECT r.id, r.current_revision
+          FROM resources r
+          JOIN apps a ON a.id = $2 AND a.enabled
+          JOIN app_resource_grants ag ON ag.app_id = a.id AND ag.resource_id = r.id AND ag.operation = $4
+         WHERE r.id = ANY($3) AND r.enabled AND r.kind = $5
+           AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.app_id = a.id AND ua.principal_id = $1)
+                OR EXISTS (SELECT 1 FROM group_members gm
+                             JOIN group_app_access ga ON ga.group_id = gm.group_id
+                            WHERE gm.principal_id = $1 AND ga.app_id = a.id))
+           AND (EXISTS (SELECT 1 FROM user_resource_grants ug
+                         WHERE ug.principal_id = $1 AND ug.resource_id = r.id AND ug.operation = $4)
+                OR EXISTS (SELECT 1 FROM group_members gm
+                             JOIN group_resource_grants gg ON gg.group_id = gm.group_id
+                            WHERE gm.principal_id = $1 AND gg.resource_id = r.id AND gg.operation = $4))
+        "#,
+    )
+    .bind(principal_id)
+    .bind(app_id)
+    .bind(ids)
+    .bind(op.as_str())
+    .bind(op.kind())
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 fn order_weighted(targets: &[RouteTarget], roll: u64) -> Vec<String> {
@@ -177,6 +202,10 @@ pub(crate) async fn list_authorized_routes(
     }
     Ok(items)
 }
+
+#[cfg(test)]
+#[path = "authz_parity_tests.rs"]
+mod authz_parity_tests;
 
 #[cfg(test)]
 mod tests {

@@ -355,9 +355,10 @@ pub async fn embeddings(
             }
         }
     }
-    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts(
+    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts_cached(
         &state.kernel.db,
         &state.metrics,
+        &state.guardrail_cache,
         &ask,
         idem_key.as_ref().zip(expected_hash.as_deref()),
         &mut inputs,

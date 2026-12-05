@@ -3,7 +3,7 @@
 //! caps, output policy loading, capability-filtered failover, and stream initialization across
 //! `/v1/chat/completions`, `/v1/messages`, and `/v1/responses`.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use axum::{http::HeaderMap, response::Response};
 use kernel::{ApiError, ApiResult, Code, api_key::ApiKeyAuth, authz::Operation, context::RequestCtx};
@@ -16,9 +16,8 @@ use crate::{
     capabilities::{self, ProviderOptions},
     generate,
     guardrails::{
-        engine::{EvalStage, PolicySpec},
+        engine::PolicySpec,
         prepared::{PendingInputHits, check_duplicate_admitted, prepare_or_recheck_parts},
-        runtime::load_policies,
     },
     model::{Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition},
     openai_gateway::stream::error_from_stream_code,
@@ -85,7 +84,7 @@ pub(crate) enum DispatchResult {
         req_id: Uuid,
         target_model: String,
         route_id: Option<String>,
-        output_policies: Vec<PolicySpec>,
+        output_policies: Arc<[PolicySpec]>,
     },
     Duplicate(Response),
     Refused(ApiError),
@@ -304,9 +303,10 @@ pub(crate) async fn execute(
         }
     }
 
-    let mut pending_hits = match prepare_or_recheck_parts(
+    let pending = match prepare_or_recheck_parts(
         &state.kernel.db,
         &state.metrics,
+        &state.guardrail_cache,
         &ask,
         idem_key.as_ref().zip(expected_hash.as_deref()),
         &mut input.system,
@@ -317,7 +317,7 @@ pub(crate) async fn execute(
     )
     .await
     {
-        Ok(Ok(p)) => Some(p),
+        Ok(Ok(p)) => p,
         Ok(Err(dup)) => return DispatchResult::Duplicate(dup),
         Err(e) => return DispatchResult::Refused(refuse(e).await),
     };
@@ -345,10 +345,8 @@ pub(crate) async fn execute(
         input.response_format.as_ref(),
     );
 
-    let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
-        Ok(p) => p,
-        Err(e) => return DispatchResult::Refused(e),
-    };
+    let output_policies = Arc::clone(&pending.output_policies);
+    let mut pending_hits = Some(pending);
 
     let mut last_err: Option<ApiError> = None;
     let mut failover_from: Option<Uuid> = None;
