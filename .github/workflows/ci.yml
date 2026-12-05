@@ -86,7 +86,7 @@ jobs:
           sqlx migrate run --source "$base_dir/migrations"
           sqlx migrate run --source migrations
           git diff --no-renames --diff-filter=A --name-only -z "$BASE_SHA" HEAD -- migrations/ \
-            | xargs -0 -r "$RUNNER_TEMP/squawk"
+            | xargs -0 -r "$RUNNER_TEMP/squawk" --assume-in-transaction
 
   rust-lint:
     name: Rust fmt, clippy, and doc links

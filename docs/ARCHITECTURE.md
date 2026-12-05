@@ -97,6 +97,9 @@ Operations: `sql.query`, `search.query`, `vector.search`, `model.generate`, `mod
 (a typed decision on a model resource's generation endpoint; [DECISIONS.md](DECISIONS.md)).
 Migrations live in `migrations/` and are embedded at compile time; `crates/kernel/build.rs`
 rebuilds the kernel when a migration file changes.
+CI applies the base migrations, upgrades to the candidate schema, and lints new files with
+Squawk in transaction mode. Set local lock and statement timeouts before DDL. If an individual
+statement needs a lint exception, explain why next to the statement and suppress only that rule.
 
 ## Errors
 
