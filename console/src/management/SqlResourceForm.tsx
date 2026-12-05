@@ -6,10 +6,8 @@
  * server resolves; the console never sees the secret, and a blank field keeps the current one.
  */
 import { useState } from 'preact/hooks';
-import { request } from '../lib/api.ts';
-import { useAction } from '../lib/hooks.ts';
 import { credentialsOf, type Resource } from '../lib/types.ts';
-import { NewResourceIdentity, ResourceFormEnd } from './ResourceFormParts.tsx';
+import { NewResourceIdentity, ResourceFormEnd, useResourceSave } from './ResourceFormParts.tsx';
 import type { ParamField } from '../app/SqlPanel.tsx';
 import { ENGINES, ENGINE_IDS, draftOf, sqlSettings, type Engine, type SqlDraft } from './sqlConfig.ts';
 import { SqlOperationsEditor } from './SqlOperationsEditor.tsx';
@@ -46,13 +44,7 @@ export function SqlResourceForm({
   const [dbRef, setDbRef] = useState('');
   const [problem, setProblem] = useState('');
   const [tryKey, setTryKey] = useState<string | undefined>(undefined);
-  const [state, run] = useAction(
-    (body: Record<string, unknown>) => {
-      const path = existing ? `/admin/resources/${encodeURIComponent(existing.id)}/revisions` : '/admin/resources';
-      return request<Resource>(path, { method: 'POST', body });
-    },
-    (r) => onDone(r.current_revision),
-  );
+  const [state, save] = useResourceSave(existing, onDone);
 
   const set = (patch: Partial<SqlDraft>) => setDraft((d) => ({ ...d, ...patch }));
   const info = ENGINES[draft.engine];
@@ -71,11 +63,11 @@ export function SqlResourceForm({
           const b = build();
           if ('problem' in b) return setProblem(b.problem);
           setProblem('');
-          void run(
-            existing
-              ? { config: b.config, expected_revision: existing.current_revision }
-              : { id: f.get('id'), kind: 'sql', display_name: f.get('display_name'), config: b.config },
-          );
+          void save(b.config, {
+            kind: 'sql',
+            id: String(f.get('id') ?? ''),
+            display_name: String(f.get('display_name') ?? ''),
+          });
         }}
       >
         {!existing && <NewResourceIdentity formId={formId} state={state} />}
