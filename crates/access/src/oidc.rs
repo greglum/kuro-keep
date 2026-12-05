@@ -99,7 +99,7 @@ impl Oidc {
         };
         // No proxy from the environment: sign-in traffic, the client secret included, goes
         // straight to the configured issuer. Its address is operator configuration, so the
-        // connection egress resolver (`resources::egress::Pinned`) does not apply.
+        // connection egress resolver (`kurokeep_egress::Pinned`) does not apply.
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))

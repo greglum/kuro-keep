@@ -2,7 +2,7 @@
 
 Part of the middleware contract (`ARCHITECTURE.md`, "Resources and accounting"). Code:
 `crates/resources/src/connection/` (`secrets.rs` for credential scope), `admin_connections.rs`,
-`egress.rs`, `model/` (`openai.rs`, `anthropic.rs`, `gemini.rs`, `gemini_embed.rs`, `cohere.rs`,
+`crates/egress/src/lib.rs`, `model/` (`openai.rs`, `anthropic.rs`, `gemini.rs`, `gemini_embed.rs`, `cohere.rs`,
 `bedrock.rs`, `sse.rs`, `auth.rs`); migrations `2001_connections.sql` and `2002_connection_protocols.sql` (2005 to 2007 redefine its
 protocol check for search).
 

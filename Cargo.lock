@@ -1551,6 +1551,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kurokeep-egress"
+version = "0.5.0"
+dependencies = [
+ "reqwest",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2041,6 +2050,7 @@ dependencies = [
  "base64 0.23.1",
  "futures",
  "kernel",
+ "kurokeep-egress",
  "rand",
  "regex-lite",
  "reqwest",

@@ -24,7 +24,7 @@ mod capabilities;
 mod config;
 mod connection;
 mod decide;
-mod egress;
+use kurokeep_egress as egress;
 mod embed;
 mod gateway_dispatch;
 mod generate;

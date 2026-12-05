@@ -1,6 +1,6 @@
 # Security-critical and schema-sensitive paths require owner review.
 /crates/kernel/src/authz.rs @greglum
-/crates/resources/src/egress.rs @greglum
+/crates/egress/ @greglum
 /crates/resources/src/ledger.rs @greglum
 /crates/resources/src/accounting/ @greglum
 /migrations/ @greglum
