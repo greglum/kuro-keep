@@ -1,9 +1,9 @@
 /**
  * Upstream MCP records at `#/resources/mcp-upstreams`: list by ID, register, edit, delete, and
- * discover tools. The records cannot be enabled, so there is no enable action. The console contacts
- * an upstream only through the discovery route, and only when an operator clicks "Discover tools"
- * on its row (McpUpstreamDiscovery.tsx). The console shows whether a bearer reference is set, never
- * the reference or the token.
+ * discover tools. "Tools" on a row opens McpUpstreamTools.tsx, which turns the upstream on or off,
+ * syncs and approves its tools, and grants them. The console contacts an upstream only when an
+ * operator clicks "Discover tools" (McpUpstreamDiscovery.tsx) or "Sync tools". The console shows
+ * whether a bearer reference is set, never the reference or the token.
  */
 import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
@@ -24,6 +24,7 @@ import {
   type UpstreamDraft,
 } from './mcpUpstreamBody.ts';
 import { DiscoverButton, DiscoveryResult, DiscoveryStatus, useToolDiscovery } from './McpUpstreamDiscovery.tsx';
+import { McpUpstreamTools } from './McpUpstreamTools.tsx';
 
 const PATH = '/admin/mcp-upstreams';
 const LIST_ID = 's-mcp-upstreams';
@@ -67,6 +68,8 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
   const afterCloseRef = useRef('');
   const discovery = useToolDiscovery();
   const rows = list.status === 'ok' ? list.data.items : [];
+  const [toolsId, setToolsId] = useState<string | null>(null);
+  const toolsOf = rows.find((u) => u.id === toolsId);
 
   const [remove, runRemove, resetRemove] = useAction(
     (u: McpUpstream) => request<{ deleted: boolean; id: string }>(onePath(u.id), { method: 'DELETE' }),
@@ -97,8 +100,8 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
       title="MCP upstreams"
       intro={
         <p>
-          Records of external MCP servers. Kurokeep contacts one only when an operator selects Discover tools on its row, and{' '}
-          <code>/mcp</code> offers none of them.
+          External MCP servers. Kurokeep contacts one only when an operator discovers or syncs its tools, or when a key with
+          the <code>mcp.call</code> scope calls a tool on <code>/mcp</code> that is on, approved, and granted.
         </p>
       }
     >
@@ -134,6 +137,11 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
                   { label: 'Endpoint', wrap: true, cell: (u) => <code>{u.endpoint_url}</code> },
                   { label: 'Auth', cell: (u) => <AuthCell u={u} /> },
                   { label: 'Network', cell: (u) => (u.allow_private_network ? 'Private allowed' : 'Public https only') },
+                  {
+                    label: 'Status',
+                    cell: (u) =>
+                      u.enabled ? <span class="badge badge-ok">On</span> : <span class="badge badge-off">Off</span>,
+                  },
                   { label: 'Updated', cell: (u) => <Time value={u.updated_at} /> },
                   {
                     label: 'Actions',
@@ -162,6 +170,14 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
                         <button
                           type="button"
                           class="button button-small button-quiet"
+                          aria-expanded={toolsId === u.id}
+                          onClick={() => setToolsId(toolsId === u.id ? null : u.id)}
+                        >
+                          Tools<span class="visually-hidden"> {u.id}</span>
+                        </button>{' '}
+                        <button
+                          type="button"
+                          class="button button-small button-quiet"
                           aria-disabled={remove.status === 'pending' || undefined}
                           onClick={() => {
                             if (remove.status === 'pending') return;
@@ -182,6 +198,7 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
         </Show>
       </Section>
       <DiscoveryResult discovery={discovery} rows={rows} />
+      {toolsOf && <McpUpstreamTools key={toolsOf.id} u={toolsOf} onChanged={reload} />}
       {editing && (
         <Section title={`Edit ${editing.u.display_name}`} id={EDIT_ID}>
           <UpstreamForm
@@ -365,7 +382,7 @@ function UpstreamForm({
         />
         <small id={`${formId}-url-help`}>
           Must be https unless private network addresses are allowed. Bearer auth over http works only for a loopback IP address.
-          No credentials, query or fragment.
+          No credentials, query or fragment.{existing && ' Changing it clears every tool approval; sync and approve again.'}
         </small>
         {fields.error('endpoint_url')}
       </label>

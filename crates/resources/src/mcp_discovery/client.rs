@@ -1,6 +1,7 @@
 //! The Streamable HTTP exchange with one upstream: `initialize`, the `initialized` notification,
-//! then `tools/list` until it gives no cursor. Every request is a `POST` to the registered URL
-//! over the egress-pinned provider client (no redirects, retries or proxy). There is no `GET`
+//! then `tools/list` until it gives no cursor, or one `tools/call` once the caller has checked
+//! again that it may still send it (`crate::mcp::upstream_call`). Every request is a `POST` to the
+//! registered URL over the egress-pinned provider client (no redirects, retries or proxy). There is no `GET`
 //! stream, no resumption and no legacy HTTP+SSE fallback, whose endpoint the upstream chooses.
 //! The client offers no capabilities, so requests the upstream sends back are not answered.
 
@@ -36,14 +37,14 @@ pub(super) const MAX_PAGES: usize = 20;
 const MAX_CURSOR_BYTES: usize = 1024;
 
 #[derive(Debug)]
-pub(super) struct Found {
+pub(crate) struct Found {
     pub revision: &'static str,
     pub pages: usize,
     pub tools: Vec<Tool>,
 }
 
 /// One exchange with the endpoint and credential it was connected with.
-pub(super) struct Upstream {
+pub(crate) struct Upstream {
     http: reqwest::Client,
     credential: Option<AuthHeader>,
     url: String,
@@ -83,6 +84,23 @@ impl Upstream {
             .unwrap_or(Err(Failure::Timeout))
     }
 
+    /// One `tools/call`, sent only after [`Self::initialize`] and the caller's own checks; the
+    /// caller bounds both with one deadline. The result is the upstream's and untrusted; an answer
+    /// that repeats the credential is refused, like a tool list that does.
+    pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, Failure> {
+        if self.revision.is_none() {
+            return Err(Failure::NotConnected);
+        }
+        let params = json!({ "name": name, "arguments": arguments });
+        let (_, result) = self.call("tools/call", params).await?;
+        if let Some((_, value)) = &self.credential
+            && answer::mentions(&result, value)
+        {
+            return Err(Failure::CredentialEcho);
+        }
+        Ok(result)
+    }
+
     async fn exchange(mut self) -> Result<Found, Failure> {
         let revision = self.initialize().await?;
         let (pages, tools) = self.list().await?;
@@ -98,7 +116,8 @@ impl Upstream {
         })
     }
 
-    async fn initialize(&mut self) -> Result<&'static str, Failure> {
+    /// `initialize` and the `initialized` notification. Sends no tool call.
+    pub async fn initialize(&mut self) -> Result<&'static str, Failure> {
         let params = json!({
             "protocolVersion": REVISION,
             "capabilities": {},

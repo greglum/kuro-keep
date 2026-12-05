@@ -1,6 +1,7 @@
 /**
  * An upstream MCP record as the server lists it, and what its form sends: the create body, or for
- * an edit only the fields that changed. A record is inert, so no body carries `enabled`. A bearer
+ * an edit only the fields that changed. No form body carries `enabled`: the tools panel turns an
+ * upstream on or off (McpUpstreamTools.tsx). A bearer
  * secret is always a reference; text that is not one is refused here and never leaves the browser.
  */
 import type { CredentialView } from '../lib/types.ts';

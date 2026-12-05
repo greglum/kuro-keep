@@ -3,6 +3,14 @@
 
 use sqlx::{Connection, PgConnection};
 
+/// Create a per-harness database on the same disposable PostgreSQL server.
+pub async fn create_isolated_database(url: &str, name: &str) -> String {
+    let mut url = url::Url::parse(url).expect("test database URL");
+    url.set_path(name);
+    create_database(url.as_str(), false).await;
+    url.into()
+}
+
 /// Create the database named by `url` through the server's `postgres` database, dropping it
 /// first when `recreate`. The name must be a plain identifier. A database-name conflict is
 /// accepted in either mode. Other `CREATE DATABASE` errors cause a panic with the original error.

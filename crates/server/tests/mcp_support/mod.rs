@@ -1,4 +1,4 @@
-//! Shared setup and request helpers for `mcp_and_routing` integration tests.
+//! Shared setup and request helpers for MCP integration tests.
 
 #![allow(clippy::unwrap_used)]
 
@@ -47,8 +47,11 @@ fn reader_db_url(admin_url: &str, role: &str, pw: &str) -> String {
 }
 
 pub async fn setup() -> Harness {
-    let url = std::env::var("MW_TEST_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.into());
-    kernel::test_db::create_database(&url, false).await;
+    let base = std::env::var("MW_TEST_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.into());
+    let test_id = Uuid::new_v4().simple().to_string();
+    let tag = &test_id[..10];
+    // Startup recovery reconciles the whole database, including requests started by sibling tests.
+    let url = kernel::test_db::create_isolated_database(&base, &format!("mw_mcp_{test_id}")).await;
     let db = PgPoolOptions::new()
         .max_connections(8)
         .connect(&url)
@@ -56,7 +59,6 @@ pub async fn setup() -> Harness {
         .expect("connect test db");
     kernel::MIGRATOR.run(&db).await.expect("migrations");
 
-    let tag = &Uuid::new_v4().simple().to_string()[..10];
     let dir = std::env::temp_dir().join(format!("kg-mcp-test-{tag}"));
     let artifacts_dir = dir.join("artifacts");
     let staging_dir = dir.join("staging");
@@ -72,10 +74,6 @@ pub async fn setup() -> Harness {
     let reader_role = format!("kg_mcp_reader_{tag}");
     let reader_pw = "McpReaderPw123";
     let mut seed = db.begin().await.expect("begin SQL fixture setup");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('mcp_test_fixture'), 1)")
-        .execute(&mut *seed)
-        .await
-        .expect("lock shared SQL fixture schema");
     for stmt in [
         "CREATE SCHEMA IF NOT EXISTS mcp_facts".to_owned(),
         "CREATE TABLE IF NOT EXISTS mcp_facts.items (id int PRIMARY KEY, region text NOT NULL, total int NOT NULL)".to_owned(),

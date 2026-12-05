@@ -103,10 +103,13 @@ failure removes the copy; `drill` removes it after the checks pass too.
    has (user-app, group-app, app-resource, user-resource, group-resource, corpus grants, group
    memberships, and removed groups), turn off each operator flag, app, resource and connection it
    has off, make protected each app it protects, deny private networks to each connection it
-   denies them, revoke each API key that is revoked or missing there, and keep each guardrail lock
-   active there ([below](#guardrail-locks)). An app stores
-   conversations after the restore only if both the backup and the live database have storage on,
-   and it keeps the greater conversation generation of the two, so responses stored before an
+   denies them, revoke each API key that is revoked or missing there, turn off or keep public each
+   upstream MCP server it has off or public, and turn off a restored upstream whose endpoint
+   differs from live. Revoke MCP tool approvals unless the endpoint and hash still match and
+   remove grants live no longer holds. Keep each guardrail lock active there
+   ([below](#guardrail-locks)). An app stores conversations after the restore only if both the
+   backup and the live database have storage on. It keeps the greater conversation generation
+   of the two, so responses stored before an
    opt-out stay fenced. A restore with `--grants-as-of-snapshot`, from a backup older than
    migration 2020_threads, or from a backup older than the app does not carry the generation (the
    last matters when the app ID is created again): after one, a later restore of a set taken

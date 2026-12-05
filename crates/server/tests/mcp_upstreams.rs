@@ -1,7 +1,8 @@
 //! Operator CRUD of upstream MCP registrations (`/api/v1/admin/mcp-upstreams`): redaction, audit,
-//! egress and secret scope checks, and proof that a registration is inert (no outbound
-//! connection, no change to `/mcp`). The operator-only check is `admin_operator_wiring`'s. The one
-//! action that contacts an upstream is tested in `discovery`.
+//! egress and secret scope checks, and proof that registering makes no outbound connection and
+//! changes nothing on `/mcp` without synced, approved and granted tools. The operator-only check
+//! is `admin_operator_wiring`'s. Discovery is tested in `discovery`, sync and calls in
+//! `mcp_upstream_proxy`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -275,7 +276,8 @@ async fn upstream_crud_round_trip_is_paged_redacted_and_audited() {
     let created = json!({ "endpoint_url": PUBLIC_URL, "allow_private_network": false, "enabled": false });
     let moved = json!({
         "fields": ["endpoint_url", "auth"],
-        "endpoint_url": { "old": PUBLIC_URL, "new": new_url }
+        "endpoint_url": { "old": PUBLIC_URL, "new": new_url },
+        "unapproved": 0
     });
     assert_eq!(
         events,
@@ -294,7 +296,7 @@ async fn upstream_crud_round_trip_is_paged_redacted_and_audited() {
 }
 
 #[tokio::test]
-async fn enabling_bad_auth_and_unsafe_endpoints_fail_closed() {
+async fn bad_auth_and_unsafe_endpoints_fail_closed() {
     let h = mcp_support::setup().await;
     let id = format!("up-{}-s", tag(&h));
     let secret = "env:KUROKEEP_CONN_MCP_UPSTREAM_TEST_UNSET";
@@ -306,10 +308,6 @@ async fn enabling_bad_auth_and_unsafe_endpoints_fail_closed() {
         })
     };
     let none = || json!({ "kind": "none" });
-
-    let mut enabled = body(PUBLIC_URL, none(), false);
-    enabled["enabled"] = json!(true);
-    assert_invalid(create(&h, enabled).await, "/enabled");
 
     let (host_ref, outside) = ("env:DATABASE_URL", "file:/etc/hosts");
     for (auth, field) in [
@@ -360,7 +358,6 @@ async fn enabling_bad_auth_and_unsafe_endpoints_fail_closed() {
         patch(&h, &id, json!({ "endpoint_url": "http://169.254.169.254/" })).await,
         "/endpoint_url",
     );
-    assert_invalid(patch(&h, &id, json!({ "enabled": true })).await, "/enabled");
     let unscoped = json!({ "endpoint_url": PUBLIC_URL, "auth": { "kind": "bearer", "secret": host_ref } });
     assert_invalid(patch(&h, &id, unscoped).await, "/auth/secret");
     let unchanged: bool = sqlx::query_scalar(
@@ -374,17 +371,9 @@ async fn enabling_bad_auth_and_unsafe_endpoints_fail_closed() {
     .expect("stored row");
     assert!(unchanged, "refused patches change nothing");
 
-    // Writes past the API cannot enable a row either.
-    let forced = sqlx::query("UPDATE mcp_upstreams SET enabled = true WHERE id = $1")
-        .bind(&id)
-        .execute(&h.db)
-        .await
-        .expect_err("the table check keeps rows disabled");
-    let code = forced
-        .as_database_error()
-        .and_then(|e| e.code())
-        .map(|c| c.into_owned());
-    assert_eq!(code.as_deref(), Some("23514"));
+    // Enabling is allowed now: the table check that kept rows disabled is gone.
+    let (s, v) = patch(&h, &id, json!({ "enabled": true })).await;
+    assert_eq!((s, &v["enabled"]), (StatusCode::OK, &json!(true)), "{v}");
 
     assert_eq!(delete(&h, &id).await.0, StatusCode::OK);
     cleanup(&h).await;

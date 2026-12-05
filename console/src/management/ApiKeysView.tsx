@@ -42,6 +42,7 @@ const MCP_SCOPES = new Set([
   'sql.query',
   'search.query',
   'vector.search',
+  'mcp.call',
 ]);
 
 function buildQuickstartSnippets(origin: string, token: string, scopes: string[]) {
@@ -100,6 +101,7 @@ export function ApiKeysView({ options }: { options: Options }) {
   const [sqlQuery, setSqlQuery] = useState(false);
   const [searchQuery, setSearchQuery] = useState(false);
   const [vectorSearch, setVectorSearch] = useState(false);
+  const [mcpCall, setMcpCall] = useState(false);
   const [rpm, setRpm] = useState('');
   const [tpm, setTpm] = useState('');
   const [monthlyUsd, setMonthlyUsd] = useState('');
@@ -117,6 +119,7 @@ export function ApiKeysView({ options }: { options: Options }) {
     sqlQuery,
     searchQuery,
     vectorSearch,
+    mcpCall,
     rpm,
     tpm,
     monthlyUsd,
@@ -237,6 +240,10 @@ export function ApiKeysView({ options }: { options: Options }) {
                   onChange={(e) => setVectorSearch(e.currentTarget.checked)}
                 />
                 <span>vector.search</span>
+              </label>
+              <label class="check">
+                <input type="checkbox" checked={mcpCall} onChange={(e) => setMcpCall(e.currentTarget.checked)} />
+                <span>mcp.call</span>
               </label>
             </div>
             {fields.error('scopes')}

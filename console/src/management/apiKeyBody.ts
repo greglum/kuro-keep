@@ -13,6 +13,8 @@ export interface ApiKeyDraft {
   sqlQuery?: boolean;
   searchQuery?: boolean;
   vectorSearch?: boolean;
+  /** `mcp.call`: approved and granted upstream MCP tools on `/mcp`. */
+  mcpCall?: boolean;
   rpm: string;
   tpm?: string;
   monthlyUsd: string;
@@ -35,6 +37,7 @@ export function buildApiKeyBody(
   if (draft.sqlQuery) scopes.push('sql.query');
   if (draft.searchQuery) scopes.push('search.query');
   if (draft.vectorSearch) scopes.push('vector.search');
+  if (draft.mcpCall) scopes.push('mcp.call');
   if (scopes.length === 0) return { ok: false, error: 'Select at least one scope.' };
 
   const body: Record<string, unknown> = {

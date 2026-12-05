@@ -1,9 +1,14 @@
 //! Governed Streamable HTTP MCP server (`POST /mcp`, MCP protocol 2025-03-26).
 //! Authenticates virtual API keys (`ApiKeyAuth`) and exposes only app+user+scope-authorized
-//! tools, prompts, and sanitized resource metadata.
+//! tools, prompts, and sanitized resource metadata, plus approved and granted upstream MCP tools
+//! (`upstream__*`, `upstream_call`).
 
 mod model_tool;
+pub(crate) mod schema_check;
 pub mod tools;
+mod upstream_call;
+mod upstream_result;
+mod upstream_tools;
 
 use axum::{
     Json,
@@ -19,11 +24,13 @@ use tools::RpcErr;
 
 use crate::{
     app_api::{decode_revision, granted_resources},
+    model::tools::{MAX_RAW_JSON_DEPTH, check_raw_json_body},
     prompts, search,
     state::State,
 };
 
 pub(crate) const PROTOCOL_VERSION: &str = "2025-03-26";
+pub(crate) const UPSTREAM_CALLS: usize = upstream_call::MAX_CONCURRENT;
 pub(crate) const HEADER_PROTOCOL: &str = "mcp-protocol-version";
 
 #[derive(Deserialize)]
@@ -34,6 +41,13 @@ struct RpcRequest {
     method: String,
     #[serde(default)]
     params: Value,
+}
+
+/// The request, if the body is one. Depth and reserved `$serde_json::` keys are refused before
+/// `serde_json` reads it, as on the other JSON gateways.
+fn parse_request(body: &[u8]) -> Option<RpcRequest> {
+    let raw = check_raw_json_body(body, MAX_RAW_JSON_DEPTH).ok()?;
+    serde_json::from_str(raw).ok()
 }
 
 fn rpc_ok(id: Value, result: Value) -> Response {
@@ -77,9 +91,9 @@ pub async fn handle(
     key: ApiKeyAuth,
     body: Bytes,
 ) -> Response {
-    let req: RpcRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(_) => {
+    let req = match parse_request(&body) {
+        Some(r) => r,
+        None => {
             return rpc_err(
                 Value::Null,
                 RpcErr {
@@ -134,10 +148,18 @@ pub async fn handle(
                 Err(e) => return rpc_err(id, api_to_rpc(e)),
             }
             match method {
-                "tools/list" => match tools::list_tools(&state, &key).await {
-                    Ok(list) => rpc_ok(id, json!({ "tools": list })),
-                    Err(e) => rpc_err(id, api_to_rpc(e)),
-                },
+                "tools/list" => {
+                    let cursor = match req.params.get("cursor") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(c)) => Some(c.as_str()),
+                        Some(_) => return rpc_err(id, RpcErr::invalid_params("Invalid cursor.")),
+                    };
+                    match tools::list_tools(&state, &key, cursor).await {
+                        Ok((list, None)) => rpc_ok(id, json!({ "tools": list })),
+                        Ok((list, Some(next))) => rpc_ok(id, json!({ "tools": list, "nextCursor": next })),
+                        Err(e) => rpc_err(id, api_to_rpc(e)),
+                    }
+                }
                 "tools/call" => {
                     let Some(name) = req.params.get("name").and_then(|v| v.as_str()) else {
                         return rpc_err(id, RpcErr::invalid_params("params.name is required."));

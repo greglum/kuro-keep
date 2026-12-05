@@ -1,6 +1,8 @@
 //! Operator registry of upstream MCP servers: `GET/POST /api/v1/admin/mcp-upstreams` and
-//! `PATCH/DELETE /api/v1/admin/mcp-upstreams/{id}`. Registrations are inert (`mcp_upstreams`):
-//! no route here makes a DNS lookup or an outbound connection. Every mutation is audited, and
+//! `PATCH/DELETE /api/v1/admin/mcp-upstreams/{id}`. No route here makes a DNS lookup or an
+//! outbound connection. `enabled` lets `/mcp` serve the upstream's approved and granted tools
+//! (`crate::mcp::upstream_tools`); it defaults to false. A new `endpoint_url` clears every tool
+//! approval of the upstream in the same transaction. Every mutation is audited, and
 //! audit detail never carries the auth block. Responses show a secret only as `{ref, set}`.
 
 use axum::{Json, extract::State as AxState, http::StatusCode};
@@ -17,7 +19,7 @@ use serde_json::{Value, json};
 use crate::{
     admin_resources::{ListQuery, delete_audited, refused},
     connection::Auth,
-    mcp_upstreams::{COLUMNS, Row, Settings, check_disabled},
+    mcp_upstreams::{COLUMNS, Row, Settings},
     state::State,
 };
 
@@ -49,7 +51,6 @@ pub async fn list(
     Ok(Json(json!({ "items": items, "next_cursor": next })))
 }
 
-/// `enabled` may only be false.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateBody {
@@ -64,7 +65,7 @@ pub struct CreateBody {
     enabled: bool,
 }
 
-#[utoipa::path(post, path = "/api/v1/admin/mcp-upstreams", tag = "mcp-upstreams", request_body = serde_json::Value, responses((status = 201, description = "The disabled upstream MCP registration", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+#[utoipa::path(post, path = "/api/v1/admin/mcp-upstreams", tag = "mcp-upstreams", request_body = serde_json::Value, responses((status = 201, description = "The upstream MCP registration", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn create(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -79,7 +80,6 @@ pub async fn create(
             return Err(invalid_id());
         }
         check_display_name(&b.display_name)?;
-        check_disabled(Some(b.enabled))?;
         let s = Settings {
             endpoint_url: b.endpoint_url.clone(),
             auth: b.auth.clone(),
@@ -89,7 +89,7 @@ pub async fn create(
         let mut tx = db.begin().await?;
         let sql = format!(
             "INSERT INTO mcp_upstreams (id, display_name, endpoint_url, auth, allow_private_network, enabled, created_by)
-             VALUES ($1, $2, $3, $4, $5, false, $6)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (id) DO NOTHING RETURNING {COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -98,6 +98,7 @@ pub async fn create(
             .bind(&s.endpoint_url)
             .bind(sqlx::types::Json(&s.auth))
             .bind(s.allow_private_network)
+            .bind(b.enabled)
             .bind(actor)
             .fetch_optional(&mut *tx)
             .await?
@@ -119,7 +120,7 @@ pub async fn create(
     }
 }
 
-/// Omitted fields keep their values. `enabled` may only be false. An empty patch is refused.
+/// Omitted fields keep their values. An empty patch is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchBody {
@@ -145,7 +146,7 @@ impl PatchBody {
     }
 }
 
-#[utoipa::path(patch, path = "/api/v1/admin/mcp-upstreams/{id}", tag = "mcp-upstreams", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The disabled upstream MCP registration", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+#[utoipa::path(patch, path = "/api/v1/admin/mcp-upstreams/{id}", tag = "mcp-upstreams", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "The upstream MCP registration", body = serde_json::Value), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
 pub async fn patch(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
@@ -164,7 +165,6 @@ pub async fn patch(
         if changed.is_empty() {
             return Err(ApiError::validation("a patch must change at least one field"));
         }
-        check_disabled(b.enabled)?;
         if let Some(name) = &b.display_name {
             check_display_name(name)?;
         }
@@ -186,7 +186,7 @@ pub async fn patch(
         }
         let sql = format!(
             "UPDATE mcp_upstreams SET display_name = $2, endpoint_url = $3, auth = $4, allow_private_network = $5,
-                    updated_at = now()
+                    enabled = $6, updated_at = now()
               WHERE id = $1 RETURNING {COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -195,11 +195,31 @@ pub async fn patch(
             .bind(&s.endpoint_url)
             .bind(sqlx::types::Json(&s.auth))
             .bind(s.allow_private_network)
+            .bind(b.enabled.unwrap_or(current.enabled))
             .fetch_one(&mut *tx)
             .await?;
         let mut detail = json!({ "fields": changed });
+        if current.enabled != row.enabled {
+            detail["enabled"] = json!(row.enabled);
+        }
         if current.endpoint_url != row.endpoint_url {
             detail["endpoint_url"] = json!({ "old": current.endpoint_url, "new": row.endpoint_url });
+            // Another endpoint may be another server: no tool keeps an approval made for the old
+            // one, even for a definition with the same hash, and no stored definition can be
+            // approved until a sync reads it from the new endpoint.
+            let cleared = sqlx::query(
+                "UPDATE mcp_upstream_tools SET approved = false, approved_sha256 = NULL, approved_by = NULL,
+                        approved_at = NULL
+                  WHERE upstream_id = $1 AND (approved OR approved_sha256 IS NOT NULL)",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE mcp_upstream_tools SET removed_upstream = true WHERE upstream_id = $1")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            detail["unapproved"] = json!(cleared.rows_affected());
         }
         let ev = Event::success(actor, ctx.id, "mcp_upstream.update", (TARGET, &id), detail);
         audit::record(&mut *tx, ev).await?;
