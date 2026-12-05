@@ -60,16 +60,41 @@ async fn guardrails_and_prompts_end_to_end() {
     assert_eq!(pre_hits, 0, "evaluate dry-run must not persist hits");
 
     // 2. Input PII redaction scrubs before upstream model call; Recorder proves zero raw PII upstream.
-    let (cs, cb) = h
-        .chat(json!({
-            "model": h.model_id,
-            "messages": [{ "role": "user", "content": "Customer SSN 123-45-6789 card 4532 0151 1283 0366" }]
-        }))
-        .await;
+    let pii_chat = json!({
+        "model": h.model_id,
+        "messages": [{ "role": "user", "content": "Customer SSN 123-45-6789 card 4532 0151 1283 0366" }]
+    });
+    let (cs, cb) = h.chat(pii_chat.clone()).await;
     assert_eq!(cs, StatusCode::OK, "pii chat: {}", String::from_utf8_lossy(&cb));
     let upstream_dump = serde_json::to_string(&h.rec.prompts()).expect("prompts json");
     assert!(upstream_dump.contains("[REDACTED:SSN]") && upstream_dump.contains("[REDACTED:CREDIT_CARD]"));
     assert!(!upstream_dump.contains("123-45-6789") && !upstream_dump.contains("4532 0151 1283 0366"));
+
+    let tighten = "UPDATE guardrail_policies SET action = 'block' WHERE id = 'pii-redact'";
+    let mut tx = h.db.begin().await.expect("begin policy update");
+    sqlx::query(tighten)
+        .execute(&mut *tx)
+        .await
+        .expect("tighten in transaction");
+    tx.rollback().await.expect("roll back policy update");
+    let (after_rollback, _) = h.chat(pii_chat.clone()).await;
+    assert_eq!(after_rollback, StatusCode::OK);
+
+    sqlx::query(tighten)
+        .execute(&h.db)
+        .await
+        .expect("commit direct policy update");
+    let (after_commit, blocked) = h.chat(pii_chat).await;
+    assert_eq!(after_commit, StatusCode::BAD_REQUEST);
+    assert_eq!(json_of(&blocked)["error"]["code"], "content_filter");
+    let (restored, _) = h
+        .admin(
+            Method::PATCH,
+            "/api/v1/admin/guardrails/pii-redact",
+            json!({ "action": "redact" }),
+        )
+        .await;
+    assert_eq!(restored, StatusCode::OK);
 
     // 3. Input block with hit_limit (2 hits) charges 0 paid ops, locks caller on hit 2, and clears cleanly.
     let (bs, bv) = h.admin(Method::POST, "/api/v1/admin/guardrails", json!({

@@ -132,9 +132,10 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
     if let Some(ctx_text) = &parsed.context {
         texts.push(ctx_text.clone());
     }
-    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts(
+    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts_cached(
         &state.kernel.db,
         &state.metrics,
+        &state.guardrail_cache,
         ask,
         Some((&key, &expected_hash)),
         &mut texts,

@@ -20,9 +20,22 @@ use super::{
     runtime::load_policies,
 };
 use crate::{
-    admin_resources::{AppListQuery, delete_audited, yes},
+    admin_resources::{AppListQuery, yes},
     state::State,
 };
+
+/// Let a policy commit finish if the HTTP handler is canceled.
+pub(super) async fn commit_policy_write(
+    state: &State,
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+) -> ApiResult<()> {
+    state
+        .tracker
+        .spawn(tx.commit())
+        .await
+        .map_err(|_| ApiError::new(Code::Unavailable))?
+        .map_err(ApiError::from)
+}
 
 #[utoipa::path(get, path = "/api/v1/admin/guardrails", tag = "guardrails", responses((status = 200, description = "Guardrail policies", body = serde_json::Value), (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody)))]
 pub async fn list(
@@ -145,7 +158,7 @@ pub async fn create(
         ),
     )
     .await?;
-    tx.commit().await?;
+    commit_policy_write(&state, tx).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -242,7 +255,7 @@ pub async fn update(
         ),
     )
     .await?;
-    tx.commit().await?;
+    commit_policy_write(&state, tx).await?;
     Ok(Json(updated))
 }
 
@@ -253,9 +266,30 @@ pub async fn remove(
     Operator(op): Operator,
     PathArgs(id): PathArgs<String>,
 ) -> ApiResult<Json<Value>> {
-    let sql = "DELETE FROM guardrail_policies WHERE id = $1";
-    let audit = ("guardrail.delete", "guardrail_policy");
-    delete_audited(&state, &ctx, op.principal.id, id, sql, audit).await
+    if !is_valid_id(&id) {
+        return Err(invalid_id());
+    }
+    let mut tx = state.kernel.db.begin().await?;
+    let done = sqlx::query("DELETE FROM guardrail_policies WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::new(Code::NotFound));
+    }
+    audit::record(
+        &mut *tx,
+        Event::success(
+            op.principal.id,
+            ctx.id,
+            "guardrail.delete",
+            ("guardrail_policy", id.as_str()),
+            json!({}),
+        ),
+    )
+    .await?;
+    commit_policy_write(&state, tx).await?;
+    Ok(Json(json!({ "deleted": true, "id": id })))
 }
 
 #[derive(Deserialize)]

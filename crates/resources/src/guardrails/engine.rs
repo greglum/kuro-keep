@@ -1,5 +1,7 @@
 //! Pure guardrail rules engine using linear-time `regex-lite` patterns and Luhn checks.
 
+use std::{ops::Deref, sync::Arc};
+
 use kernel::{ApiError, ApiResult};
 use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
@@ -164,7 +166,10 @@ pub struct HitLimit {
 }
 
 #[derive(Debug, Clone)]
-pub struct PolicySpec {
+pub struct PolicySpec(Arc<CompiledPolicy>);
+
+#[derive(Debug)]
+pub struct CompiledPolicy {
     pub id: String,
     pub display_name: String,
     pub stage: GuardrailStage,
@@ -173,6 +178,14 @@ pub struct PolicySpec {
     pub rules: Vec<GuardrailRule>,
     pub hit_limit: Option<HitLimit>,
     compiled_regexes: Vec<Option<Regex>>,
+}
+
+impl Deref for PolicySpec {
+    type Target = CompiledPolicy;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl PolicySpec {
@@ -192,7 +205,7 @@ impl PolicySpec {
                 _ => None,
             })
             .collect();
-        Self {
+        Self(Arc::new(CompiledPolicy {
             id,
             display_name,
             stage,
@@ -201,7 +214,7 @@ impl PolicySpec {
             rules,
             hit_limit,
             compiled_regexes,
-        }
+        }))
     }
 
     pub(super) fn compiled_regex(&self, idx: usize) -> Option<&Regex> {

@@ -4,12 +4,15 @@
 //! idempotency keys on `guardrail_lock` races, and commits non-blocking hits only once a caller
 //! wins the unique paid reservation.
 
+use std::sync::Arc;
+
 use axum::response::Response;
 use kernel::{ApiError, ApiResult, Code};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
+    cache::{AppPolicies, PolicyCache},
     engine::{EvalStage, MAX_EVAL_BYTES, PolicySpec, RuleHit},
     hits::{
         HitContext, check_lock, load_policies, record_hit_metrics, record_hits_and_enforce_locks,
@@ -27,7 +30,8 @@ use crate::{
 
 /// Deferred non-blocking guardrail hits recorded only once an idempotent caller wins reservation.
 pub(crate) struct PendingInputHits {
-    policies: Vec<PolicySpec>,
+    policies: Arc<[PolicySpec]>,
+    pub output_policies: Arc<[PolicySpec]>,
     hits: Vec<RuleHit>,
 }
 
@@ -115,10 +119,13 @@ pub(crate) async fn check_duplicate_admitted(
     ))
 }
 
+/// Check lockouts first (locks outlive policy edits, so this runs even with no enabled policy),
+/// then load input policies from `cache`, or straight from `db` for pool-only callers.
 #[allow(clippy::too_many_arguments)]
 async fn prepare_locked(
     db: &PgPool,
     metrics: &ProcessMetrics,
+    cache: Option<&PolicyCache>,
     request_id: Uuid,
     app_id: &str,
     principal_id: Uuid,
@@ -138,15 +145,23 @@ async fn prepare_locked(
         }
         Err(e) => return Err(e),
     }
-    let policies = load_policies(db, Some(app_id), EvalStage::Input).await?;
-    if policies.is_empty() {
-        return Ok(Ok(PendingInputHits {
-            policies,
-            hits: Vec::new(),
-        }));
-    }
-    let (hits, blocked_msg) = eval(&policies);
-    let pending = PendingInputHits { policies, hits };
+    let AppPolicies { input, output } = match cache {
+        Some(cache) => cache.for_app(db, app_id).await?,
+        None => AppPolicies {
+            input: load_policies(db, Some(app_id), EvalStage::Input).await?.into(),
+            output: Arc::default(),
+        },
+    };
+    let (hits, blocked_msg) = if input.is_empty() {
+        (Vec::new(), None)
+    } else {
+        eval(&input)
+    };
+    let pending = PendingInputHits {
+        policies: input,
+        output_policies: output,
+        hits,
+    };
     if let Some(reason) = blocked_msg {
         pending
             .record(db, metrics, request_id, app_id, principal_id, api_key_id)
@@ -156,6 +171,7 @@ async fn prepare_locked(
     Ok(Ok(pending))
 }
 
+/// Pool-only form of [`prepare_or_recheck_texts_cached`]; reads input policies from `db`.
 pub(crate) async fn prepare_or_recheck_texts(
     db: &PgPool,
     metrics: &ProcessMetrics,
@@ -163,9 +179,32 @@ pub(crate) async fn prepare_or_recheck_texts(
     idem: Option<(&IdemKey, &str)>,
     texts: &mut [String],
 ) -> ApiResult<Result<PendingInputHits, Response>> {
+    prepare_texts(db, metrics, None, ask, idem, texts).await
+}
+
+pub(crate) async fn prepare_or_recheck_texts_cached(
+    db: &PgPool,
+    metrics: &ProcessMetrics,
+    cache: &PolicyCache,
+    ask: &Ask<'_>,
+    idem: Option<(&IdemKey, &str)>,
+    texts: &mut [String],
+) -> ApiResult<Result<PendingInputHits, Response>> {
+    prepare_texts(db, metrics, Some(cache), ask, idem, texts).await
+}
+
+async fn prepare_texts(
+    db: &PgPool,
+    metrics: &ProcessMetrics,
+    cache: Option<&PolicyCache>,
+    ask: &Ask<'_>,
+    idem: Option<(&IdemKey, &str)>,
+    texts: &mut [String],
+) -> ApiResult<Result<PendingInputHits, Response>> {
     prepare_locked(
         db,
         metrics,
+        cache,
         ask.ctx.id,
         ask.app,
         ask.principal,
@@ -176,6 +215,7 @@ pub(crate) async fn prepare_or_recheck_texts(
     .await
 }
 
+/// Pool-only input preparation for callers without `State` (`/mcp` model tool).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_input_with_format(
     db: &PgPool,
@@ -190,9 +230,42 @@ pub(crate) async fn prepare_input_with_format(
     tools: &mut [ToolDefinition],
     response_format: Option<&mut ResponseFormat>,
 ) -> ApiResult<PendingInputHits> {
+    prepare_input(
+        db,
+        metrics,
+        None,
+        request_id,
+        app_id,
+        principal_id,
+        api_key_id,
+        system,
+        system_segments,
+        messages,
+        tools,
+        response_format,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_input(
+    db: &PgPool,
+    metrics: &ProcessMetrics,
+    cache: Option<&PolicyCache>,
+    request_id: Uuid,
+    app_id: &str,
+    principal_id: Uuid,
+    api_key_id: Option<Uuid>,
+    system: &mut Option<String>,
+    system_segments: &mut [String],
+    messages: &mut [Message],
+    tools: &mut [ToolDefinition],
+    response_format: Option<&mut ResponseFormat>,
+) -> ApiResult<PendingInputHits> {
     match prepare_locked(
         db,
         metrics,
+        cache,
         request_id,
         app_id,
         principal_id,
@@ -224,6 +297,7 @@ pub(crate) async fn prepare_input_with_format(
 pub(crate) async fn prepare_or_recheck_parts(
     db: &PgPool,
     metrics: &ProcessMetrics,
+    cache: &PolicyCache,
     ask: &Ask<'_>,
     idem: Option<(&IdemKey, &str)>,
     system: &mut Option<String>,
@@ -235,6 +309,7 @@ pub(crate) async fn prepare_or_recheck_parts(
     prepare_locked(
         db,
         metrics,
+        Some(cache),
         ask.ctx.id,
         ask.app,
         ask.principal,

@@ -142,7 +142,9 @@ Then:
    both files back and starts the old server again. It then schedules step 8 with `systemd-run`
    for when the wait in step 4 ends (`systemctl list-timers 'mw-reenable-*'`). Startup applies any newer
    migrations, closes uploads that were mid-flight, and marks every paid operation that was
-   `reserved` or `dispatched` as `unresolved`. A later `promote.sh` run with `--config` replaces
+   `reserved` or `dispatched` as `unresolved`. The restart also clears the in-memory guardrail
+   policy cache. The copy keeps the policy generation from its backup, or the startup
+   migration initializes it for older backups. A later `promote.sh` run with `--config` replaces
    `config/middleware.toml`, so that config must carry the restore directories too, or the server
    would read the old artifacts against the restored database.
 7. Reconcile each `unresolved` operation in the console against the provider's own usage records,
