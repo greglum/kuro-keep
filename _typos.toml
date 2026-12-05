@@ -3,7 +3,12 @@ extend-exclude = [".git"]
 
 [default]
 # W3C trace parent ID, Unicode range endpoint, and the SQL Server test credential.
-extend-ignore-re = ["00f067aa0ba902b7", "02BA", "0nly"]
+extend-ignore-re = [
+  "00f067aa0ba902b7",
+  "02BA",
+  "0nly",
+  '"type": \["string", "strng"\]', # Deliberately invalid MCP schema test value.
+]
 
 [default.extend-identifiers]
 ANDed = "ANDed"
