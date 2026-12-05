@@ -5,6 +5,7 @@ members = [
   "crates/access",
   "crates/releases",
   "crates/resources",
+  "crates/egress",
   "crates/server",
   "crates/fixtures",
 ]
@@ -24,6 +25,7 @@ kernel = { path = "crates/kernel" }
 access = { path = "crates/access" }
 releases = { path = "crates/releases" }
 resources = { path = "crates/resources" }
+kurokeep-egress = { path = "crates/egress" }
 axum = { version = "0.8.9", features = ["macros"] }
 tokio = { version = "1.54.1", features = [
   "macros",

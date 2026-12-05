@@ -6,7 +6,7 @@ Canonical instructions for AI coding agents and contributors working in this rep
 
 1. **Zero unsafe Rust**: `unsafe_code = "forbid"` is workspace policy. Never add `unsafe` blocks or suppress Clippy denies (`unwrap_used`, `todo`, `dbg_macro`).
 2. **Fail-closed authorization**: Every HTTP route and resource call must pass origin resolution, session/CSRF or bearer API key checks, and capability authorization (`crates/kernel/src/authz.rs`).
-3. **Accounting and SSRF safety**: Paid model and managed search calls reserve microdollars idempotently with startup/shutdown reconciliation. Outbound connections check private-network allowlists before dialing (`crates/resources/src/egress.rs`).
+3. **Accounting and SSRF safety**: Paid model and managed search calls reserve microdollars idempotently with startup/shutdown reconciliation. Outbound connections check private-network allowlists before dialing (`crates/egress/src/lib.rs`).
 4. **No leaked secrets or mocks in prod**: Secrets use `file:` or `env:`. Test/dev doubles live strictly in `crates/fixtures` and never compile into production routes.
 5. **Preserve public contracts and migrations**: Check `docs/ARCHITECTURE.md`, `docs/HTTP-ROUTES.md`, `docs/HTTP-ROUTES-APP.md`, and `docs/RESOURCES-AND-ACCOUNTING.md` before changing routes, errors, or tables. Never rewrite existing SQL migrations under `migrations/`; append numbered files (`0xxx` kernel, `1xxx` access/releases, `2xxx` resources; currently up to `migrations/2025_guardrail_policy_generation.sql`).
 6. **Keep modules small and cross-stack parity intact**: Keep hand-written source files focused and under 20,000 bytes (5,000 tokens). Keep Console parity constants synced with Rust assertions (`console/src/management/connectionPresets.ts` and `console/src/management/decideContract.ts` against `crates/resources/src/decide/console_parity.rs`).
@@ -18,6 +18,7 @@ Canonical instructions for AI coding agents and contributors working in this rep
 | Kernel & Authz | `crates/kernel/` | Config, DB pool, origins, CSRF/extractors, audit, `crates/kernel/src/authz.rs` |
 | Identity & Keys | `crates/access/` | OIDC + PKCE sessions, roles, groups, `crates/access/src/api_key_auth.rs` |
 | App Hosting | `crates/releases/` | Upload limits (`crates/releases/src/upload.rs`), CAS activation, serving, egress |
+| Outbound Network Policy | `crates/egress/` | Endpoint validation, address policy, and DNS pinning |
 | AI, Data & MCP | `crates/resources/` | Providers, `crates/resources/src/guardrails/`, `crates/resources/src/sql/statement.rs`, search, ledger, `/v1/*`, `/mcp`, `threads`, `ingest` |
 | Server Binary | `crates/server/` | Router, shutdown, health/readiness, CLI (`crates/server/src/main.rs`) |
 | Test Fixtures | `crates/fixtures/` | Synthetic OIDC issuer and deterministic provider/vector doubles |

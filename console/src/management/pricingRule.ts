@@ -1,6 +1,6 @@
 /**
  * When a model resource needs pricing, as the server decides on save
- * (crates/resources/src/connection/mod.rs, `pricing_exempt`, and egress.rs, `private_only`).
+ * (crates/resources/src/connection/mod.rs, `pricing_exempt`, and crates/egress/src/lib.rs, `private_only`).
  * Only an `openai_compatible` connection that allows private networks, sends no key and reaches
  * only private addresses may serve unpriced models. The console reads an IP literal itself; it
  * cannot resolve a hostname, so for a name the server decides when the revision is saved.

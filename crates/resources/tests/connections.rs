@@ -42,7 +42,7 @@ async fn connections_validate_redact_and_audit() {
         format!("A connection with ID {id} already exists.")
     );
 
-    // The URL, auth and preset rules are unit-tested (egress.rs, connection/settings/tests.rs);
+    // The URL, auth and preset rules are unit-tested (crates/egress/src/tests.rs, connection/settings/tests.rs);
     // these rows check the admin route applies them.
     let refused = [
         // a private address needs the flag

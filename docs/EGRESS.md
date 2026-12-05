@@ -21,7 +21,7 @@ connections still cannot reach it. On the production host the metadata guard blo
 ([OPERATIONS.md](OPERATIONS.md)), so Bedrock there needs
 [host-vended credentials](#host-vended-aws-credentials).
 Redis also refuses an IP host not written as a plain literal (`127.0.0.1.`, `0x7f.1`), which
-would pass the address check and then be resolved as a name. Code: `crates/resources/src/egress.rs`
+would pass the address check and then be resolved as a name. Code: `crates/egress/src/lib.rs`
 (model connections) and `crates/resources/src/sql/host.rs` (SQL databases).
 
 ## Model connections

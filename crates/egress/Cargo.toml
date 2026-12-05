@@ -1,0 +1,18 @@
+[package]
+name = "kurokeep-egress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+readme.workspace = true
+publish.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+tokio = { workspace = true, features = ["net"] }
+url.workspace = true
+
+[lints]
+workspace = true
