@@ -40,8 +40,9 @@ pub struct Harness {
 }
 
 pub async fn setup() -> Harness {
-    let url = std::env::var("MW_TEST_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.into());
-    kernel::test_db::create_database(&url, false).await;
+    let server_url = std::env::var("MW_TEST_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.into());
+    // Startup recovery closes open operations across the entire control database.
+    let url = kernel::test_db::create_isolated_database(&server_url).await;
     let db = PgPoolOptions::new()
         .max_connections(8)
         .connect(&url)

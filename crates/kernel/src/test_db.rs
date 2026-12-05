@@ -3,6 +3,14 @@
 
 use sqlx::{Connection, PgConnection};
 
+/// Create a fresh database on the same test server for one harness instance.
+pub async fn create_isolated_database(server_url: &str) -> String {
+    let mut url = url::Url::parse(server_url).expect("test database URL");
+    url.set_path(&format!("/mw_harness_{}", uuid::Uuid::new_v4().simple()));
+    create_database(url.as_str(), false).await;
+    url.into()
+}
+
 /// Create the database named by `url` through the server's `postgres` database, dropping it
 /// first when `recreate`. The name must be a plain identifier. A database-name conflict is
 /// accepted in either mode. Other `CREATE DATABASE` errors cause a panic with the original error.
