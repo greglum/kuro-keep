@@ -35,111 +35,93 @@ struct RouteRow {
 /// retaining only targets authorized for `(principal_id, app_id, ModelGenerate)` BEFORE
 /// applying weighted primary selection so ungranted targets never skew weights or trigger
 /// input guardrails.
+/// The grant rule mirrors `kernel::authz::authorize`. Admission still re-authorizes the chosen
+/// target inside its reservation transaction.
 pub(crate) async fn resolve_authorized_candidates(
     db: &PgPool,
     app_id: &str,
     principal_id: Uuid,
     requested: &str,
 ) -> ApiResult<CandidatePlan> {
-    let row: Option<(String, Json<Vec<RouteTarget>>)> = sqlx::query_as(
-        "SELECT strategy, targets
-           FROM model_routes
-          WHERE id = $1
-            AND enabled
-            AND (app_id IS NULL OR app_id = $2)",
-    )
-    .bind(requested)
-    .bind(app_id)
-    .fetch_optional(db)
-    .await?;
-
-    let (route_id, strategy, raw_targets) = match row {
-        Some((strategy_str, Json(targets))) if !targets.is_empty() => (
-            Some(requested.to_owned()),
-            RouteStrategy::parse(&strategy_str).unwrap_or(RouteStrategy::Failover),
-            targets,
-        ),
-        _ => (
-            None,
-            RouteStrategy::Failover,
-            vec![RouteTarget {
-                resource_id: requested.to_owned(),
-                weight: 100,
-            }],
-        ),
-    };
-
-    let ids: Vec<&str> = raw_targets.iter().map(|t| t.resource_id.as_str()).collect();
-    let revisions = authorized_revisions(db, principal_id, app_id, &ids, Operation::ModelGenerate).await?;
-    let mut authorized = Vec::with_capacity(raw_targets.len());
-    let mut primary_revision = None;
-    // Keep the route's own order (and any repeats); `ANY` returns neither.
-    for t in raw_targets {
-        if let Some(&rev) = revisions.get(&t.resource_id) {
-            if route_id.is_none() && primary_revision.is_none() {
-                primary_revision = Some(rev);
-            }
-            authorized.push(t);
-        }
-    }
-    if authorized.is_empty() {
-        return Ok(CandidatePlan {
-            route_id,
-            primary_revision: None,
-            targets: Vec::new(),
-        });
-    }
-
-    let ordered = match strategy {
-        RouteStrategy::Failover => authorized.into_iter().map(|t| t.resource_id).collect(),
-        RouteStrategy::Weighted => order_weighted(&authorized, rand::random::<u64>()),
-    };
-
-    Ok(CandidatePlan {
-        route_id,
-        primary_revision,
-        targets: ordered,
-    })
-}
-
-/// Current revision of each of `ids` that `principal_id` may use for `op` through `app_id`, in one
-/// statement. Empty when the app is disabled or the caller lacks app access. The rule mirrors
-/// `kernel::authz::authorize` (enabled app with user or group app access, enabled resource of the
-/// operation's kind, app grant, and user or group grant); keep them in step. Admission still
-/// re-authorizes the chosen target inside its reservation transaction.
-async fn authorized_revisions(
-    db: &PgPool,
-    principal_id: Uuid,
-    app_id: &str,
-    ids: &[&str],
-    op: Operation,
-) -> ApiResult<HashMap<String, i32>> {
-    let rows: Vec<(String, i32)> = sqlx::query_as(
+    type ResolutionRow = (
+        Option<String>,
+        Option<Json<Vec<RouteTarget>>>,
+        Json<HashMap<String, i32>>,
+    );
+    let op = Operation::ModelGenerate;
+    let (strategy, targets, Json(revisions)): ResolutionRow = sqlx::query_as(
         r#"
-        SELECT r.id, r.current_revision
-          FROM resources r
-          JOIN apps a ON a.id = $2 AND a.enabled
-          JOIN app_resource_grants ag ON ag.app_id = a.id AND ag.resource_id = r.id AND ag.operation = $4
-         WHERE r.id = ANY($3) AND r.enabled AND r.kind = $5
-           AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.app_id = a.id AND ua.principal_id = $1)
-                OR EXISTS (SELECT 1 FROM group_members gm
-                             JOIN group_app_access ga ON ga.group_id = gm.group_id
-                            WHERE gm.principal_id = $1 AND ga.app_id = a.id))
-           AND (EXISTS (SELECT 1 FROM user_resource_grants ug
-                         WHERE ug.principal_id = $1 AND ug.resource_id = r.id AND ug.operation = $4)
-                OR EXISTS (SELECT 1 FROM group_members gm
-                             JOIN group_resource_grants gg ON gg.group_id = gm.group_id
-                            WHERE gm.principal_id = $1 AND gg.resource_id = r.id AND gg.operation = $4))
+        WITH route AS (
+            SELECT strategy, targets
+              FROM model_routes
+             WHERE id = $3
+               AND enabled
+               AND (app_id IS NULL OR app_id = $2)
+               AND CASE WHEN jsonb_typeof(targets) = 'array'
+                        THEN jsonb_array_length(targets) > 0 ELSE false END
+        ),
+        candidates AS (
+            SELECT DISTINCT elem->>'resource_id' AS resource_id
+              FROM route, jsonb_array_elements(route.targets) AS elem
+             WHERE elem->>'resource_id' IS NOT NULL
+            UNION
+            SELECT $3 WHERE NOT EXISTS (SELECT 1 FROM route)
+        ),
+        auth_revs AS (
+            SELECT r.id, r.current_revision
+              FROM candidates c
+              JOIN resources r ON r.id = c.resource_id
+              JOIN apps a ON a.id = $2 AND a.enabled
+              JOIN app_resource_grants ag ON ag.app_id = a.id AND ag.resource_id = r.id AND ag.operation = $4
+             WHERE r.enabled AND r.kind = $5
+               AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.app_id = a.id AND ua.principal_id = $1)
+                    OR EXISTS (SELECT 1 FROM group_members gm
+                                 JOIN group_app_access ga ON ga.group_id = gm.group_id
+                                WHERE gm.principal_id = $1 AND ga.app_id = a.id))
+               AND (EXISTS (SELECT 1 FROM user_resource_grants ug
+                             WHERE ug.principal_id = $1 AND ug.resource_id = r.id AND ug.operation = $4)
+                    OR EXISTS (SELECT 1 FROM group_members gm
+                                 JOIN group_resource_grants gg ON gg.group_id = gm.group_id
+                                WHERE gm.principal_id = $1 AND gg.resource_id = r.id AND gg.operation = $4))
+        )
+        SELECT (SELECT strategy FROM route),
+               (SELECT targets FROM route),
+               COALESCE((SELECT jsonb_object_agg(id, current_revision) FROM auth_revs), '{}'::jsonb)
         "#,
     )
     .bind(principal_id)
     .bind(app_id)
-    .bind(ids)
+    .bind(requested)
     .bind(op.as_str())
     .bind(op.kind())
-    .fetch_all(db)
+    .fetch_one(db)
     .await?;
-    Ok(rows.into_iter().collect())
+
+    let Some(Json(mut targets)) = targets else {
+        let primary_revision = revisions.get(requested).copied();
+        return Ok(CandidatePlan {
+            route_id: None,
+            primary_revision,
+            targets: primary_revision
+                .map(|_| requested.to_owned())
+                .into_iter()
+                .collect(),
+        });
+    };
+
+    // Filter the original list so route order and repeats still count in primary selection.
+    targets.retain(|t| revisions.contains_key(&t.resource_id));
+    let strategy = strategy.as_deref().and_then(RouteStrategy::parse);
+    let targets = if strategy == Some(RouteStrategy::Weighted) && !targets.is_empty() {
+        order_weighted(&targets, rand::random::<u64>())
+    } else {
+        targets.into_iter().map(|t| t.resource_id).collect()
+    };
+    Ok(CandidatePlan {
+        route_id: Some(requested.to_owned()),
+        primary_revision: None,
+        targets,
+    })
 }
 
 fn order_weighted(targets: &[RouteTarget], roll: u64) -> Vec<String> {

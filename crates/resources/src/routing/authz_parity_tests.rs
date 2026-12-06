@@ -1,13 +1,14 @@
 //! Real-Postgres parity check: the batched candidate query must accept exactly the targets that
 //! `kernel::authz::authorize` accepts, with the same revision, across every grant shape.
 
-use std::collections::BTreeMap;
-
-use kernel::authz::{Operation, authorize};
+use kernel::{
+    Code,
+    authz::{Operation, authorize},
+};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
-use super::{authorized_revisions, resolve_authorized_candidates};
+use super::resolve_authorized_candidates;
 
 async fn pool() -> PgPool {
     let url = std::env::var("MW_TEST_DATABASE_URL")
@@ -23,7 +24,7 @@ async fn pool() -> PgPool {
 }
 
 #[tokio::test]
-async fn batched_candidates_match_kernel_authorize() {
+async fn resolved_candidates_match_kernel_authorize() {
     let db = pool().await;
     let t = format!("pa{}", &Uuid::now_v7().simple().to_string()[20..]);
     let p = Uuid::now_v7();
@@ -53,46 +54,66 @@ async fn batched_candidates_match_kernel_authorize() {
             SELECT '{p}', r, '{gen_op}' FROM unnest(ARRAY['{t}-ok', '{t}-dis', '{t}-sql', '{t}-noapp']) r;
           INSERT INTO user_resource_grants (principal_id, resource_id, operation) VALUES ('{p}', '{t}-embed', 'model.embed');
           INSERT INTO group_resource_grants (group_id, resource_id, operation) VALUES ('{t}-grp', '{t}-grp', '{gen_op}');
-          INSERT INTO model_routes (id, display_name, app_id, strategy, targets) VALUES
-            ('{t}-route', 'R', '{t}-a', 'failover',
-             '[{{"resource_id": "{t}-grp"}}, {{"resource_id": "{t}-nouser"}}, {{"resource_id": "{t}-ok"}}]');"#
+          INSERT INTO model_routes (id, display_name, app_id, strategy, enabled, targets) VALUES
+            ('{t}-route', 'Scoped', '{t}-a', 'failover', true,
+             '[{{"resource_id": "{t}-grp"}}, {{"resource_id": "{t}-nouser"}}, {{"resource_id": "{t}-ok"}}]'),
+            ('{t}-all-route', 'All', NULL, 'failover', true,
+             '[{{"resource_id": "{t}-grp"}}, {{"resource_id": "{t}-dis"}}, {{"resource_id": "{t}-sql"}},
+               {{"resource_id": "{t}-noapp"}}, {{"resource_id": "{t}-nouser"}}, {{"resource_id": "{t}-embed"}},
+               {{"resource_id": "{t}-missing"}}, {{"resource_id": "{t}-ok"}}]'),
+            ('{t}-off-route', 'Off', NULL, 'failover', false, '[{{"resource_id": "{t}-ok"}}]'),
+            ('{t}-empty-route', 'Empty', NULL, 'failover', true, '[]'::jsonb),
+            ('{t}-dup-route', 'Duplicate', NULL, 'failover', true,
+             '[{{"resource_id": "{t}-ok"}}, {{"resource_id": "{t}-ok"}}]');"#
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
         .execute(&db)
         .await
         .expect("seed");
 
-    let ids: Vec<String> = ["ok", "grp", "dis", "sql", "noapp", "nouser", "embed", "missing"]
-        .iter()
-        .map(|s| format!("{t}-{s}"))
-        .collect();
-    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let ids = ["grp", "dis", "sql", "noapp", "nouser", "embed", "missing", "ok"]
+        .map(|suffix| format!("{t}-{suffix}"));
+    let all_route = format!("{t}-all-route");
     let mut conn = db.acquire().await.expect("conn");
-    for app in ["a", "g", "off", "none"].map(|a| format!("{t}-{a}")) {
-        let batch: BTreeMap<String, i32> =
-            authorized_revisions(&db, p, &app, &id_refs, Operation::ModelGenerate)
-                .await
-                .expect("batch")
-                .into_iter()
-                .collect();
-        let mut single = BTreeMap::new();
+    for suffix in ["a", "g", "off", "none"] {
+        let app = format!("{t}-{suffix}");
+        let mut authorized = Vec::new();
         for id in &ids {
-            if let Ok(snap) = authorize(&mut conn, p, &app, id, Operation::ModelGenerate).await {
-                single.insert(id.clone(), snap.resource_revision);
-            }
+            let revision = match authorize(&mut conn, p, &app, id, Operation::ModelGenerate).await {
+                Ok(snap) => {
+                    authorized.push((id.clone(), snap.resource_revision));
+                    Some(snap.resource_revision)
+                }
+                Err(err) => {
+                    assert_eq!(err.code, Code::Forbidden, "authorize {id} in {app}");
+                    None
+                }
+            };
+            let plan = resolve_authorized_candidates(&db, &app, p, id)
+                .await
+                .expect("direct lookup");
+            let targets: Vec<_> = revision.map(|_| id.clone()).into_iter().collect();
+            assert_eq!(plan.route_id, None, "direct lookup for {id} in {app}");
+            assert_eq!(plan.primary_revision, revision, "revision for {id} in {app}");
+            assert_eq!(plan.targets, targets, "targets for {id} in {app}");
         }
-        assert_eq!(batch, single, "parity for app {app}");
-        let expected: BTreeMap<String, i32> = if app.ends_with("-a") || app.ends_with("-g") {
-            [(format!("{t}-ok"), 3), (format!("{t}-grp"), 1)].into()
+        let expected = if matches!(suffix, "a" | "g") {
+            vec![(format!("{t}-grp"), 1), (format!("{t}-ok"), 3)]
         } else {
-            BTreeMap::new()
+            Vec::new()
         };
-        assert_eq!(batch, expected, "authorized set for app {app}");
+        assert_eq!(authorized, expected, "authorized set for app {app}");
+
+        let plan = resolve_authorized_candidates(&db, &app, p, &all_route)
+            .await
+            .expect("global route");
+        let targets: Vec<_> = authorized.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(plan.route_id.as_deref(), Some(all_route.as_str()));
+        assert_eq!(plan.primary_revision, None);
+        assert_eq!(plan.targets, targets, "ordered route targets for {app}");
     }
     drop(conn);
 
-    // A route keeps its own target order and drops ungranted targets; a direct id carries its
-    // revision for idempotency hashing.
     let app = format!("{t}-a");
     let route = format!("{t}-route");
     let plan = resolve_authorized_candidates(&db, &app, p, &route)
@@ -101,12 +122,21 @@ async fn batched_candidates_match_kernel_authorize() {
     assert_eq!(plan.route_id.as_deref(), Some(route.as_str()));
     assert_eq!(plan.targets, vec![format!("{t}-grp"), format!("{t}-ok")]);
     assert_eq!(plan.primary_revision, None);
-    let direct = resolve_authorized_candidates(&db, &app, p, &format!("{t}-ok"))
+
+    for (id, app) in [("route", "g"), ("off-route", "a"), ("empty-route", "a")] {
+        let plan = resolve_authorized_candidates(&db, &format!("{t}-{app}"), p, &format!("{t}-{id}"))
+            .await
+            .expect("fallback to direct lookup");
+        assert_eq!(plan.route_id, None, "fallback for {id} in {app}");
+        assert_eq!(plan.primary_revision, None);
+        assert!(plan.targets.is_empty());
+    }
+
+    let dup_route = format!("{t}-dup-route");
+    let plan = resolve_authorized_candidates(&db, &app, p, &dup_route)
         .await
-        .expect("direct");
-    assert_eq!((direct.route_id, direct.primary_revision), (None, Some(3)));
-    let denied = resolve_authorized_candidates(&db, &format!("{t}-none"), p, &format!("{t}-ok"))
-        .await
-        .expect("no access");
-    assert!(denied.targets.is_empty() && denied.primary_revision.is_none());
+        .expect("duplicate targets");
+    assert_eq!(plan.route_id.as_deref(), Some(dup_route.as_str()));
+    assert_eq!(plan.primary_revision, None);
+    assert_eq!(plan.targets, vec![format!("{t}-ok"), format!("{t}-ok")]);
 }
