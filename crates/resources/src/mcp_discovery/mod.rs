@@ -1,5 +1,5 @@
 //! `POST /api/v1/admin/mcp-upstreams/{id}/discover`: one operator action that asks a registered
-//! upstream MCP server for its tools and answers them. Nothing is stored, enabled, granted or
+//! upstream MCP server, modern or legacy (`negotiate`), for its tools and answers them. Nothing is stored, enabled, granted or
 //! served by `/mcp`. `POST .../sync` runs the same exchange and then pins the answer in
 //! `mcp_upstream_tools` (`store`); it sits beside `discover`, not under `.../tools/{tool}`, so a
 //! tool named `sync` is reached like any other. The row is read and validated again here, because
@@ -12,6 +12,7 @@
 
 mod answer;
 pub(crate) mod client;
+mod negotiate;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -70,6 +71,10 @@ pub(crate) enum Failure {
     Unreadable,
     Malformed,
     Revision,
+    /// A modern upstream refused the request's headers or capabilities: no fallback.
+    Negotiation,
+    /// A result that is not `complete`, such as an interim `input_required`.
+    Incomplete,
     RpcError,
     Cursor,
     Limit,

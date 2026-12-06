@@ -226,7 +226,7 @@ async fn mcp_upstream_hits_count_when_redacted_arguments_no_longer_fit() {
     assert_eq!(hits, 2, "both refused calls kept their hits");
     let v = call(&h, &token, &echo, json!({ "text": "clean" })).await;
     assert_eq!(v["error"]["code"], -32002, "locked: {v}");
-    assert_eq!(rec.total(), 3, "only the sync reached the upstream");
+    assert_eq!(rec.total(), 4, "only the sync reached the upstream");
     let locks = "UPDATE guardrail_locks SET cleared_at = now() WHERE app_id = $1";
     sqlx::query(locks)
         .bind(&h.app_id)

@@ -55,61 +55,81 @@ async fn stored(h: &Harness, id: &str) -> Value {
         .expect("stored row")
 }
 
+/// A legacy upstream that answers the `server/discover` probe `400` (`pages`), a modern one, and
+/// one that answers it `200` with `-32601` (`kurokeep`, like Kurokeep's own `/mcp`).
 #[tokio::test]
 async fn discovery_answers_both_pages_and_changes_nothing() {
     let h = mcp_support::setup().await;
     let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().unwrap())
         .await
         .expect("fixture");
-    let id = format!("up-{}-d", tag(&h));
-    let url = format!("http://{addr}/pages");
-    register(&h, &id, url.clone()).await;
     let (key_id, token) = h.create_key("discovery", &["model.generate", "sql.query"]).await;
     let list_tools = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
     let (_, _, mcp_before) = h.mcp(&h.app_host, &token, list_tools.clone()).await;
-    let before = stored(&h, &id).await;
-
-    let (s, v) = discover(&h, &id).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
     let schema = json!({ "type": "object", "properties": {} });
-    assert_eq!(
-        v,
-        json!({
-            "id": id, "protocol_version": "2025-11-25", "pages": 2,
-            "tools": [
-                { "name": "alpha", "description": "First", "input_schema": schema },
-                { "name": "beta", "description": "Second", "input_schema": schema },
-            ]
-        })
-    );
-    let seen = rec.all();
-    let methods: Vec<&str> = seen.iter().map(|s| s.method.as_str()).collect();
-    let expected = [
-        "initialize",
-        "notifications/initialized",
-        "tools/list",
-        "tools/list",
-    ];
-    assert_eq!(methods, expected);
-    let bearer = format!("Bearer {SECRET_VALUE}");
-    assert!(
-        seen.iter()
-            .all(|s| s.authorization.as_deref() == Some(bearer.as_str())),
-        "the stored credential is sent"
-    );
-    let attempt = json!({ "endpoint_url": url, "allow_private_network": true });
-    assert_eq!(
-        outcomes(&h, &id).await,
-        vec![
-            json!(["mcp_upstream.discover_attempt", "success", attempt]),
-            json!(["mcp_upstream.discover", "success", { "pages": 2, "tools": 2 }]),
-        ]
-    );
+    let alpha = json!({ "name": "alpha", "description": "First", "input_schema": schema });
+    let beta = json!({ "name": "beta", "description": "Second", "input_schema": schema });
+    let handshake = ["server/discover", "initialize", "notifications/initialized"];
+    for (n, (case, revision, tools, sent)) in [
+        (
+            "pages",
+            "2025-11-25",
+            vec![alpha.clone(), beta.clone()],
+            [&handshake[..], &["tools/list", "tools/list"]].concat(),
+        ),
+        (
+            "modern",
+            "2026-07-28",
+            vec![alpha.clone(), beta.clone()],
+            vec!["server/discover", "tools/list", "tools/list"],
+        ),
+        (
+            "kurokeep",
+            "2025-11-25",
+            vec![alpha.clone()],
+            [&handshake[..], &["tools/list"]].concat(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("up-{}-d{n}", tag(&h));
+        let url = format!("http://{addr}/{case}");
+        register(&h, &id, url.clone()).await;
+        let before = stored(&h, &id).await;
+        let total = rec.total();
 
-    assert_eq!(stored(&h, &id).await, before, "discovery stores nothing");
+        let (s, v) = discover(&h, &id).await;
+        assert_eq!(s, StatusCode::OK, "{case} {v}");
+        let pages = sent.iter().filter(|m| **m == "tools/list").count();
+        assert_eq!(
+            v,
+            json!({ "id": id, "protocol_version": revision, "pages": pages, "tools": tools }),
+            "{case}"
+        );
+        let seen = rec.all().split_off(total);
+        let methods: Vec<&str> = seen.iter().map(|s| s.method.as_str()).collect();
+        assert_eq!(methods, sent, "{case}: nothing else contacts the upstream");
+        let bearer = format!("Bearer {SECRET_VALUE}");
+        assert!(
+            seen.iter()
+                .all(|s| s.authorization.as_deref() == Some(bearer.as_str())),
+            "the stored credential is sent"
+        );
+        let attempt = json!({ "endpoint_url": url, "allow_private_network": true });
+        let found = json!({ "pages": pages, "tools": tools.len() });
+        assert_eq!(
+            outcomes(&h, &id).await,
+            vec![
+                json!(["mcp_upstream.discover_attempt", "success", attempt]),
+                json!(["mcp_upstream.discover", "success", found]),
+            ],
+            "{case}"
+        );
+        assert_eq!(stored(&h, &id).await, before, "{case}: discovery stores nothing");
+    }
     let (_, _, mcp_after) = h.mcp(&h.app_host, &token, list_tools).await;
     assert_eq!(mcp_after, mcp_before, "discovery exposes nothing");
-    assert_eq!(rec.total(), 4, "nothing else contacts the upstream");
     let revoke = format!("/api/v1/admin/api-keys/{key_id}/revoke");
     let (s, v) = h.admin(Method::POST, &revoke, Some(json!({}))).await;
     assert!(s.is_success(), "revoke key: {s} {v}");
@@ -202,6 +222,9 @@ async fn upstream_failures_leak_no_secret_or_payload() {
         .expect("fixture");
     for (n, (case, reason)) in [
         ("redirect", "http"),
+        ("denied", "http"),
+        ("version", "revision"),
+        ("mismatch", "negotiation"),
         ("oversize", "unreadable"),
         ("cycle", "cursor"),
         ("rpc-error", "rpc_error"),
