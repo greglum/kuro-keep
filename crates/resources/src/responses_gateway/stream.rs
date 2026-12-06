@@ -94,8 +94,8 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
         completed_msgs: Vec::new(),
         tool_items: Vec::new(),
         early_invalid_signatures: HashSet::new(),
-        input_tokens: 0,
-        output_tokens: 0,
+        input_tokens: None,
+        output_tokens: None,
         breakdown: TokenBreakdown::default(),
         finished: false,
     };
@@ -199,8 +199,8 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                     breakdown,
                     ..
                 } => {
-                    st.input_tokens = input_tokens.unwrap_or(0);
-                    st.output_tokens = output_tokens.unwrap_or(0);
+                    st.input_tokens = input_tokens;
+                    st.output_tokens = output_tokens;
                     st.breakdown = breakdown;
                 }
                 GuardedEvent::Done { finish_reason, .. } => {
@@ -232,7 +232,10 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                     }
                     let output_items = Value::Array(collect_ordered_outputs(&st));
                     let (status, incomplete_details) = completion_status(finish_reason);
-                    let usage = responses_usage_json(st.input_tokens, st.output_tokens, st.breakdown);
+                    let usage = match (st.input_tokens, st.output_tokens) {
+                        (Some(i), Some(o)) => Some(responses_usage_json(i, o, st.breakdown)),
+                        _ => None,
+                    };
                     let Some(meta) = st.meta.take() else {
                         push_failed(&mut st, "server_error", "Missing response state.");
                         continue;
@@ -240,7 +243,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                     let resp_json = meta.to_json(
                         status,
                         output_items.clone(),
-                        Some(usage.clone()),
+                        usage.clone(),
                         incomplete_details.clone(),
                         None,
                     );
@@ -251,7 +254,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                             status,
                             finish_reason,
                             output_items,
-                            usage,
+                            usage.unwrap_or(Value::Null),
                             incomplete_details,
                         )
                         .await
@@ -348,8 +351,8 @@ mod tests {
             completed_msgs: Vec::new(),
             tool_items: Vec::new(),
             early_invalid_signatures: HashSet::new(),
-            input_tokens: 0,
-            output_tokens: 0,
+            input_tokens: None,
+            output_tokens: None,
             breakdown: TokenBreakdown::default(),
             finished: false,
         };

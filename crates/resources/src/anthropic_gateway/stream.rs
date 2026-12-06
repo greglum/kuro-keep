@@ -418,8 +418,12 @@ pub(super) fn stream_messages_response(p: StreamParams) -> Response {
                     breakdown,
                     ..
                 } => {
-                    st.input_tokens = input_tokens.unwrap_or(0);
-                    st.output_tokens = output_tokens.unwrap_or(0);
+                    if let Some(i) = input_tokens {
+                        st.input_tokens = i;
+                    }
+                    if let Some(o) = output_tokens {
+                        st.output_tokens = o;
+                    }
                     st.breakdown = breakdown;
                 }
                 GuardedEvent::Done { finish_reason, .. } => st.push_done(finish_reason),

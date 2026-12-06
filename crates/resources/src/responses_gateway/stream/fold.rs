@@ -54,8 +54,8 @@ pub(super) struct StreamFold {
     pub(super) completed_msgs: Vec<MessageItem>,
     pub(super) tool_items: Vec<Option<StreamToolItem>>,
     pub(super) early_invalid_signatures: HashSet<usize>,
-    pub(super) input_tokens: i64,
-    pub(super) output_tokens: i64,
+    pub(super) input_tokens: Option<i64>,
+    pub(super) output_tokens: Option<i64>,
     pub(super) breakdown: TokenBreakdown,
     pub(super) finished: bool,
 }

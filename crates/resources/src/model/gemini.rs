@@ -7,10 +7,11 @@
 //! and the output cap is `generationConfig.maxOutputTokens`. Embeddings are in `gemini_embed`.
 //!
 //! The stream has no end marker: each `data:` chunk is a `GenerateContentResponse`, the last
-//! candidate chunk carries `finishReason`, and `usageMetadata` may repeat on every chunk (each
-//! count keeps its largest value, `keep_larger`). A stream that ends cleanly after a normal finish reason gets `Done`; one that
-//! ends without a finish reason stays unresolved. A blocked prompt has no candidate, so its
-//! `promptFeedback.blockReason` is the finish reason. Charge evidence follows `openai.rs`.
+//! candidate chunk carries `finishReason`, and `usageMetadata` may repeat on every chunk. The
+//! winning usage snapshot keeps its native counts. A clean stream with a normal finish reason
+//! gets `Done`. A stream without a finish reason stays unresolved. A blocked prompt has no
+//! candidate, so its `promptFeedback.blockReason` is the finish reason. Charge evidence follows
+//! `openai.rs`.
 
 use std::collections::HashMap;
 
@@ -258,6 +259,11 @@ fn usage(m: &Value, finished: bool) -> Option<ProviderEvent> {
     })
 }
 
+struct UsageSnapshot {
+    usage: ProviderEvent,
+    native: Option<Native>,
+}
+
 struct Events {
     finished: bool,
     /// A candidate was seen: only its finish reason ends the stream.
@@ -265,8 +271,8 @@ struct Events {
     /// A listed prompt block. It is the finish only if the body ends with no candidate seen.
     block: Option<String>,
     /// The usage for that finish. A block may report no output count.
-    block_usage: Option<ProviderEvent>,
-    usage: Option<ProviderEvent>,
+    block_usage: Option<UsageSnapshot>,
+    usage: Option<UsageSnapshot>,
     next_tool: usize,
     call_prefix: String,
 }
@@ -285,17 +291,16 @@ impl Events {
     }
 }
 
-/// A later complete usage replaces an earlier one unless it reports fewer output tokens:
-/// a trailing chunk with a smaller count must not lower what the call is billed.
-fn keep_larger(kept: &mut Option<ProviderEvent>, u: Option<ProviderEvent>) {
-    let out = |e: &ProviderEvent| match e {
-        ProviderEvent::Usage { output, .. } => *output,
-        _ => 0,
+/// Prefer more output tokens, then more input tokens, along with that chunk's native counts.
+fn keep_larger(kept: &mut Option<UsageSnapshot>, next: Option<UsageSnapshot>) {
+    let key = |s: &UsageSnapshot| match s.usage {
+        ProviderEvent::Usage { input, output } => (output, input),
+        _ => (0, 0),
     };
-    if let Some(u) = u
-        && kept.as_ref().is_none_or(|old| out(&u) >= out(old))
+    if let Some(next) = next
+        && kept.as_ref().is_none_or(|old| key(&next) >= key(old))
     {
-        *kept = Some(u);
+        *kept = Some(next);
     }
 }
 
@@ -439,21 +444,32 @@ impl Dialect for Events {
             self.block = Some(reason.to_owned());
         }
         if let Some(usage_meta) = &chunk.usage_metadata {
-            let paths = &[
-                "cachedContentTokenCount",
-                "thoughtsTokenCount",
-                "toolUsePromptTokenCount",
-            ];
-            out.extend(Native::counts(usage_meta, paths).map(|n| Ok(ProviderEvent::Native(n))));
-            keep_larger(&mut self.usage, usage(usage_meta, self.finished));
+            let native = Native::counts(
+                usage_meta,
+                &[
+                    "cachedContentTokenCount",
+                    "thoughtsTokenCount",
+                    "toolUsePromptTokenCount",
+                ],
+            );
+            keep_larger(
+                &mut self.usage,
+                usage(usage_meta, self.finished).map(|usage| UsageSnapshot {
+                    usage,
+                    native: native.clone(),
+                }),
+            );
             if !self.candidate {
-                keep_larger(&mut self.block_usage, usage(usage_meta, true));
+                keep_larger(
+                    &mut self.block_usage,
+                    usage(usage_meta, true).map(|usage| UsageSnapshot { usage, native }),
+                );
             }
         }
         out
     }
 
-    /// The body ended cleanly: a normal finish ends the stream, with the last usage seen.
+    /// The body ended cleanly: a normal finish ends the stream with the winning usage.
     fn end(&mut self) -> Vec<Item> {
         let mut out: Vec<Item> = Vec::new();
         if !self.finished {
@@ -463,7 +479,10 @@ impl Dialect for Events {
             out.extend(Native::finish(&reason).map(|n| Ok(ProviderEvent::Native(n))));
             self.usage = self.block_usage.take();
         }
-        out.extend(self.usage.take().map(Ok));
+        if let Some(snap) = self.usage.take() {
+            out.extend(snap.native.map(|n| Ok(ProviderEvent::Native(n))));
+            out.push(Ok(snap.usage));
+        }
         out.push(Ok(ProviderEvent::Done));
         out
     }

@@ -108,8 +108,8 @@ struct StreamFold {
     role_sent: bool,
     saw_tool_calls: bool,
     finished: bool,
-    input_tokens: i64,
-    output_tokens: i64,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
     breakdown: TokenBreakdown,
 }
 
@@ -161,7 +161,10 @@ fn push_finish(st: &mut StreamFold, reason: &'static str, with_usage: bool) {
                     "created": st.created,
                     "model": st.model,
                     "choices": [],
-                    "usage": openai_usage_json(st.input_tokens, st.output_tokens, st.breakdown),
+                    "usage": match (st.input_tokens, st.output_tokens) {
+                        (Some(i), Some(o)) => openai_usage_json(i, o, st.breakdown),
+                        _ => serde_json::Value::Null,
+                    },
                 })
                 .to_string(),
             ),
@@ -210,8 +213,8 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
         role_sent: false,
         saw_tool_calls: false,
         finished: false,
-        input_tokens: 0,
-        output_tokens: 0,
+        input_tokens: None,
+        output_tokens: None,
         breakdown: TokenBreakdown::default(),
     };
     let stream = futures::stream::unfold(init, |mut st| async move {
@@ -267,8 +270,8 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
                     breakdown,
                     ..
                 } => {
-                    st.input_tokens = input_tokens.unwrap_or(0);
-                    st.output_tokens = output_tokens.unwrap_or(0);
+                    st.input_tokens = input_tokens;
+                    st.output_tokens = output_tokens;
                     st.breakdown = breakdown;
                 }
                 GuardedEvent::Done { finish_reason, .. } => {

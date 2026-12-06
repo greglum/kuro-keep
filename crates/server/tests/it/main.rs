@@ -31,3 +31,4 @@ mod routing_capabilities_and_authz;
 mod structured_outputs;
 mod tool_calling;
 mod usage_quotas;
+mod usage_unreported;

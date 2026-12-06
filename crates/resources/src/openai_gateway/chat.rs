@@ -213,6 +213,10 @@ async fn collect_json_response(
             } else {
                 map_finish_reason(finish_reason)
             };
+            let usage = match (input_tokens, output_tokens) {
+                (Some(i), Some(o)) => Some(openai_usage_json(i, o, breakdown)),
+                _ => None,
+            };
             let mut resp = Json(json!({
                 "id": cmpl_id,
                 "object": "chat.completion",
@@ -223,7 +227,7 @@ async fn collect_json_response(
                     "message": message,
                     "finish_reason": mapped_finish,
                 }],
-                "usage": openai_usage_json(input_tokens, output_tokens, breakdown),
+                "usage": usage,
             }))
             .into_response();
             attach_routing_headers(&mut resp, route_id, target_model);

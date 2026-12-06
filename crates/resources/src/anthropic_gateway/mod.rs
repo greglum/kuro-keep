@@ -249,7 +249,7 @@ async fn collect_json_response(
                 "content": blocks,
                 "stop_reason": stop_reason,
                 "stop_sequence": Value::Null,
-                "usage": anthropic_usage_json(input_tokens, output_tokens, breakdown),
+                "usage": anthropic_usage_json(input_tokens.unwrap_or(0), output_tokens.unwrap_or(0), breakdown),
             }))
             .into_response();
             attach_routing_headers(&mut resp, route_id, target_model);
