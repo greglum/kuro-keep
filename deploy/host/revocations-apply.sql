@@ -312,7 +312,8 @@ BEGIN
     INTO locks_added USING live_locks;
   END IF;
 
-  RETURN format(
+  -- The warning goes first, so the summary stays the last line.
+  RETURN CASE WHEN no_operator THEN E'WARNING: no enabled operator is left in the restored copy. After promoting, run the bootstrap-operator CLI for one; it also enables that principal (docs/RECOVERY.md, "No enabled operator").\n' ELSE '' END || format(
     'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s principal(s) disabled, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled, %s guardrail lock(s) carried over, %s MCP upstream(s) turned off or kept off private networks, %s MCP tool approval(s) revoked',
     legacy_grants + grp_grants + mcp_grants,
     grp_rows,
@@ -328,7 +329,7 @@ BEGIN
     locks_extended + locks_added,
     mcp_upstreams_off,
     mcp_tools_off
-  ) || CASE WHEN no_operator THEN E'\nWARNING: no enabled operator is left in the restored copy. After promoting, run the bootstrap-operator CLI for one; it also enables that principal (docs/RECOVERY.md, "No enabled operator").' ELSE '' END;
+  );
 END;
 $revocations$;
 SELECT pg_temp.apply_revocations();

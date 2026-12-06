@@ -198,7 +198,9 @@ When live has disabled any principal, whether or not the copy has it, `drill`, `
 disable it again: enable it on the live database first, in the console or, when the server is
 stopped, with `UPDATE principals SET disabled_at = NULL WHERE id = '<principal id>'` there, then
 disable it again in the console after promoting. That update writes no `principal.enable` audit
-event, so record the principal ID and the time.
+event, so record the principal ID and the time. A principal the copy lacks has no row to disable
+until it signs in again: remove it from the config's `bootstrap_operators` first, so it does not
+come back as an operator, and disable it after its first sign-in.
 
 ### No enabled operator
 
