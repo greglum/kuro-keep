@@ -11,27 +11,12 @@ use serde_json::Value;
 
 use crate::model::cache::{CacheBreakpoints, MAX_BREAKPOINTS};
 
-/// Check one optional `cache_control` value: `{"type": "ephemeral"}` with an optional `ttl` of
-/// `"5m"` or `"1h"`. `null` means none, as in Anthropic's API. `pointer` names the field for
-/// errors.
-pub(super) fn parse(raw: Option<&Value>, pointer: impl FnOnce() -> String) -> ApiResult<bool> {
-    let Some(raw) = raw.filter(|v| !v.is_null()) else {
-        return Ok(false);
-    };
-    let ok = raw.as_object().is_some_and(|o| {
-        o.get("type").and_then(Value::as_str) == Some("ephemeral")
-            && o.keys().all(|k| k == "type" || k == "ttl")
-            && o.get("ttl")
-                .is_none_or(|t| matches!(t.as_str(), Some("5m" | "1h")))
-    });
-    if ok {
-        Ok(true)
-    } else {
-        Err(ApiError::validation(
-            "cache_control must be {\"type\": \"ephemeral\"} with an optional ttl of \"5m\" or \"1h\".",
-        )
-        .field(pointer()))
-    }
+/// Whether one optional `cache_control` value sets a breakpoint: an object whose `type` is
+/// `"ephemeral"`. Anything else (null, another type, an unknown shape) sets none, as before
+/// breakpoints were forwarded, so a client that sends a newer form is never refused. Other
+/// keys, including `ttl`, are not forwarded (see `model::cache`).
+pub(super) fn parse(raw: Option<&Value>) -> bool {
+    raw.and_then(|v| v.get("type")).and_then(Value::as_str) == Some("ephemeral")
 }
 
 /// Breakpoints in normalized units. System entries are segment indexes until the gateway turns

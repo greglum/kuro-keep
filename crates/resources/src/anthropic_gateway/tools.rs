@@ -53,7 +53,7 @@ pub(super) fn parse_tools_and_choice(
                 );
             }
             let pointer = || format!("/tools/{i}/cache_control");
-            if cache::parse(t.cache_control.as_ref(), pointer)? {
+            if cache::parse(t.cache_control.as_ref()) {
                 plan.tool(i, &pointer())?;
             }
             tools.push(ToolDefinition {

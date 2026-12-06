@@ -124,7 +124,7 @@ fn a_mark_on_an_earlier_block_lands_on_its_message() {
 }
 
 #[test]
-fn refuses_bad_values_and_a_fifth_breakpoint() {
+fn limits_breakpoints_and_ignores_unknown_shapes() {
     let marked =
         |text: &str| json!({ "type": "text", "text": text, "cache_control": { "type": "ephemeral" } });
     let five = json!({
@@ -135,20 +135,30 @@ fn refuses_bad_values_and_a_fifth_breakpoint() {
     let err = parse(five).err().expect("five breakpoints");
     assert_eq!(err.field.as_deref(), Some("/messages/0/content/0/cache_control"));
 
-    for bad in [
-        json!({ "type": "persistent" }),
-        json!({ "type": "ephemeral", "ttl": "2h" }),
-        json!("ephemeral"),
+    // Shapes the gateway does not know set no breakpoint, as before breakpoints were forwarded;
+    // known extra keys pass with the breakpoint and are not forwarded.
+    for (value, kept) in [
+        (json!({ "type": "persistent" }), false),
+        (json!("ephemeral"), false),
+        (json!({ "type": "ephemeral", "ttl": "1h", "scope": "x" }), true),
     ] {
         let body = json!({
             "model": "claude-test", "max_tokens": 16,
-            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "x", "cache_control": bad }] }],
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "x", "cache_control": value }] }],
         });
-        let err = parse(body).err().expect("bad value");
-        assert_eq!(
-            err.field.as_deref(),
-            Some("/messages/0/content/0/cache_control"),
-            "{bad}"
-        );
+        let p = parse(body).expect("accepted");
+        assert_eq!(p.cache.message(0), kept, "{value}");
     }
+
+    // Top-level `cache_control` (automatic caching) marks the last message.
+    let auto = json!({
+        "model": "claude-test", "max_tokens": 16, "cache_control": { "type": "ephemeral" },
+        "messages": [{ "role": "user", "content": "a" }, { "role": "assistant", "content": "b" }],
+    });
+    let b = wire(parse(auto).expect("valid"));
+    assert_eq!(b["messages"][0]["content"], "a");
+    assert_eq!(
+        b["messages"][1]["content"],
+        json!([{ "type": "text", "text": "b", "cache_control": { "type": "ephemeral" } }])
+    );
 }

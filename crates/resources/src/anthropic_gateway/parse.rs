@@ -56,6 +56,9 @@ struct MessagesBody {
     stream: bool,
     #[serde(default, alias = "kurogate")]
     kurokeep: Option<KurokeepExt>,
+    /// Automatic caching: a breakpoint on the last message.
+    #[serde(default)]
+    cache_control: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -167,7 +170,7 @@ fn parse_user_blocks(
     let mut text_mark: Option<String> = None;
     for (i, b) in blocks.into_iter().enumerate() {
         let mark_pointer = || format!("{pointer}/{i}/cache_control");
-        let marked = cache::parse(b.cache_control.as_ref(), mark_pointer)?;
+        let marked = cache::parse(b.cache_control.as_ref());
         match b.kind.as_str() {
             "text" => {
                 let Some(text) = b.text else {
@@ -201,7 +204,6 @@ fn parse_user_blocks(
                         parts,
                         "Only text blocks are supported inside tool_result content.",
                         "messages",
-                        &format!("{pointer}/{i}/content"),
                     )?,
                 };
                 let canonical_name = pairing.on_tool(&tool_use_id, None)?;
@@ -255,7 +257,7 @@ fn parse_assistant_blocks(
     let mut mark: Option<String> = None;
     for (i, b) in blocks.into_iter().enumerate() {
         let mark_pointer = || format!("{pointer}/{i}/cache_control");
-        if cache::parse(b.cache_control.as_ref(), mark_pointer)? {
+        if cache::parse(b.cache_control.as_ref()) {
             mark = Some(mark_pointer());
         }
         match b.kind.as_str() {
@@ -427,6 +429,11 @@ fn parse_body(
         }
     }
     pairing.finish()?;
+    if let Some(last) = messages.len().checked_sub(1)
+        && cache::parse(raw.cache_control.as_ref())
+    {
+        plan.message(last, "/cache_control")?;
+    }
 
     if messages.is_empty() || messages.len() > limits.model_max_items {
         return Err(ApiError::validation(format!(

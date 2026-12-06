@@ -37,17 +37,14 @@ pub(super) fn extract_text_blocks(
     blocks: Vec<RawTextBlock>,
     unsupported_msg: &str,
     err_field: &'static str,
-    pointer: &str,
 ) -> ApiResult<(String, bool)> {
     let mut out = String::new();
     let mut marked = false;
-    for (i, b) in blocks.into_iter().enumerate() {
+    for b in blocks {
         if b.kind != "text" {
             return Err(ApiError::validation(unsupported_msg).field(err_field));
         }
-        marked |= cache::parse(b.cache_control.as_ref(), || {
-            format!("{pointer}/{i}/cache_control")
-        })?;
+        marked |= cache::parse(b.cache_control.as_ref());
         let Some(text) = b.text else {
             return Err(ApiError::validation("Text block requires a text field.").field(err_field));
         };
@@ -81,7 +78,7 @@ pub(super) fn parse_system(
             return Err(ApiError::validation("Only text system blocks are supported.").field("system"));
         }
         let pointer = || format!("/system/{i}/cache_control");
-        let marked = cache::parse(b.cache_control.as_ref(), pointer)?;
+        let marked = cache::parse(b.cache_control.as_ref());
         let Some(text) = b.text else {
             return Err(ApiError::validation("Text block requires a text field.").field("system"));
         };
