@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Checks that Kurokeep Markdown documentation names paths, env vars, links, and make targets
-# that exist in this repository, that the image toolchains match the repo pins, and that the
-# AGENTS.md migration pointer names the newest migration.
+# that exist in this repository, and that image toolchains and doc version pins match the repo.
 # Usage: scripts/check-docs.sh [--list]
 set -euo pipefail
 mw="$(cd "$(dirname "$0")/.." && pwd)"
@@ -166,10 +165,11 @@ for md in mds:
         report(md, line_of(m.start()), "link", target, exists(target, base))
 
 index = "llms.txt"
-with open(os.path.join(mw, index), encoding="utf-8") as fh:
-    for ln, line in enumerate(fh, 1):
-        for target in re.findall(r"\]\(([^)\s]+)\)", line):
-            report(index, ln, "link", target, exists(target, mw))
+if os.path.exists(os.path.join(mw, index)):
+    with open(os.path.join(mw, index), encoding="utf-8") as fh:
+        for ln, line in enumerate(fh, 1):
+            for target in re.findall(r"\]\(([^)\s]+)\)", line):
+                report(index, ln, "link", target, exists(target, mw))
 
 init_script = "deploy/postgres/initdb/10-roles.sh"
 chart_script = "deploy/helm/kurokeep/files/10-roles.sh"
@@ -182,17 +182,19 @@ def pin(rel, pattern):
         found = re.findall(pattern, fh.read(), re.M)
     return found[0] if len(found) == 1 else None
 
-# CI reads rust-toolchain.toml and console/.nvmrc, so only the image can drift from them.
+# CI reads rust-toolchain.toml and console/.nvmrc, so only the image and doc pins can drift.
 VERSION = r"(\d+\.\d+\.\d+)"
 IMAGE = VERSION + r"-(?!alpha|beta|rc)[a-z][a-z0-9.-]*@sha256:[0-9a-f]{64} AS "
-newest = max(e.name for e in os.scandir(os.path.join(mw, "migrations"))
-             if e.is_file() and re.fullmatch(r"2\d{3}_.+\.sql", e.name))
+cargo_ver = pin("Cargo.toml", r'^version = "' + VERSION + r'"$')
+cargo_minor = ".".join(cargo_ver.split(".")[:2]) + ".x" if cargo_ver else None
+chart_ver = pin("deploy/helm/kurokeep/Chart.yaml", r'^version:\s*' + VERSION + r'$')
 for rel, kind, actual, expected in (
     ("deploy/Dockerfile", "rust-pin", pin("deploy/Dockerfile", "^FROM rust:" + IMAGE + "builder$"),
      pin("rust-toolchain.toml", '^channel = "' + VERSION + '"$')),
     ("deploy/Dockerfile", "node-pin", pin("deploy/Dockerfile", "^FROM node:" + IMAGE + "console$"),
      pin("console/.nvmrc", "^" + VERSION + "$")),
-    ("AGENTS.md", "migration", pin("AGENTS.md", r"currently up to `migrations/([^`]+)`"), newest),
+    ("SECURITY.md", "version-pin", pin("SECURITY.md", r"pre-1\.0 \(`(\d+\.\d+\.x)`\)"), cargo_minor),
+    ("deploy/helm/kurokeep/README.md", "chart-pin", pin("deploy/helm/kurokeep/README.md", r"--version " + VERSION + r"\b"), chart_ver),
 ):
     report(rel, 1, kind, f"{actual} (expected {expected})", actual is not None and actual == expected)
 

@@ -8,7 +8,7 @@ Do not open a public GitHub issue or pull request for an undisclosed vulnerabili
 
 ## Supported versions
 
-Kurokeep is currently pre-1.0 (`0.4.x`). Security fixes target `main` and the latest tagged release.
+Kurokeep is currently pre-1.0 (`0.5.x`). Security fixes target `main` and the latest tagged release.
 
 ## Architectural security boundaries
 
