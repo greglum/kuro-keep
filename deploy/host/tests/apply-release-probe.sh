@@ -47,8 +47,10 @@ case $1 in
     case $args in
       *RepoDigests*) echo "[\"$img\"]" ;;
       *Architecture*) echo "${PROBE_ARCH:-linux/arm64}" ;;
-      *io.kurokeep.schema*|*io.kurogate.schema*|*io.middleware.schema*)
-        if [[ $img == "$PROBE_NEW_IMAGE" ]]; then echo "$PROBE_NEW_SCHEMA"; else echo 7; fi ;;
+      *io.kurokeep.schema*)
+        if [[ $img == "$PROBE_NEW_IMAGE" ]]; then echo "$PROBE_NEW_SCHEMA"; else echo '<no value>'; fi ;;
+      *io.middleware.schema*)
+        if [[ $img == "$PROBE_NEW_IMAGE" ]]; then echo '<no value>'; else echo 7; fi ;;
     esac ;;
   create) echo probe-cid ;;
   cp) cp -R "$PROBE_RELEASE_SRC/." "${*: -1}" ;;
@@ -81,7 +83,7 @@ make_release() { # $1 = dir, $2 = label
   echo "services: {} # $2" > "$1/compose.yaml"
   echo "# Caddyfile $2" > "$1/caddy/Caddyfile"
   cat > "$1/host/backup.sh" <<'EOF'
-echo "backup.sh MW_LOCK_HELD=${MW_LOCK_HELD:-}" >> "$PROBE_CALLS"
+echo "backup.sh $0 MW_LOCK_HELD=${MW_LOCK_HELD:-}" >> "$PROBE_CALLS"
 [[ -z ${PROBE_FAIL_BACKUP:-} ]] || exit 1
 echo "backup: s3://probe-bucket/set-1 verified and uploaded"
 EOF
@@ -182,7 +184,7 @@ case_ok=1; setup_root 3
 run_case 3 PROBE_NEW_SCHEMA=8 PROBE_READYZ=503
 echo "  exit=$RC current -> $(basename "$(readlink "$ROOT/current")")"
 check "exit 1" test "$RC" -eq 1
-check "backup.sh ran under the held lock" has_call "backup.sh MW_LOCK_HELD=1"
+check "running release backup ran under the held lock" has_call "backup.sh $ROOT/current/host/backup.sh MW_LOCK_HELD=1"
 check "middleware and caddy stopped" has_call "stop middleware caddy"
 check "no restart of the old image (1 full up only)" ups_with_recreate 1
 check ".env moved to .env.failed" test ! -e "$ROOT/.env" -a -f "$ROOT/.env.failed"
@@ -221,5 +223,27 @@ check "nothing pulled" no_call "pull"
 check "config, site.env, .env, current, state unchanged" test "$(snapshot)" == "$before"
 finish "case 5: other registry"
 
-if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 5 cases PASS"
+# --- Case 6: retired KUROGATE_* env var fails closed -----------------------------------------------
+echo "case 6: retired KUROGATE_CONFIG_B64 env var"
+case_ok=1; setup_root 6; before=$(snapshot)
+KUROGATE_CONFIG_B64=invalid run_case 6
+echo "  exit=$RC"
+check "exit non-zero" test "$RC" -ne 0
+check "mentions retired env var" grep -q "retired environment variable KUROGATE_CONFIG_B64" <<<"$OUT"
+check "nothing pulled" no_call "pull"
+check "config, site.env, .env, current, state unchanged" test "$(snapshot)" == "$before"
+finish "case 6: retired KUROGATE_CONFIG_B64 env var"
+
+# --- Case 7: retired setting with whitespace in staged site.env ----------------------------------
+echo "case 7: retired setting with whitespace before equals"
+case_ok=1; setup_root 7; before=$(snapshot)
+run_case 7 MW_SITE_ENV_B64="$(printf 'SITE=new\n  export KUROGATE_VERIFY_COSIGN \t=1\n' | base64)"
+check "exit non-zero" test "$RC" -ne 0
+check "names retired site.env setting" grep -q "retired site.env setting KUROGATE_VERIFY_COSIGN" <<<"$OUT"
+check "staged *.next discarded" no_next_files
+check "no compose command ran" no_call "compose"
+check "config, site.env, .env, current, state unchanged" test "$(snapshot)" == "$before"
+finish "case 7: retired setting with whitespace before equals"
+
+if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 7 cases PASS"
 else echo "apply-release probe: $failures case(s) FAIL"; exit 1; fi

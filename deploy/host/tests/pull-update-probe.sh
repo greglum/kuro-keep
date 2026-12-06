@@ -69,11 +69,13 @@ run_case() {
   : > "$CALLS"
   set +e
   OUT=$(env \
-    -u KUROKEEP_VERIFY_COSIGN -u KUROGATE_VERIFY_COSIGN \
-    -u KUROKEEP_COSIGN_KEY -u KUROGATE_COSIGN_KEY \
-    -u KUROKEEP_COSIGN_IDENTITY_REGEXP -u KUROGATE_COSIGN_IDENTITY_REGEXP -u COSIGN_IDENTITY_REGEXP \
-    -u KUROKEEP_COSIGN_OIDC_ISSUER -u KUROGATE_COSIGN_OIDC_ISSUER -u COSIGN_OIDC_ISSUER \
-    -u KUROKEEP_DRY_RUN -u KUROGATE_DRY_RUN \
+    -u KUROKEEP_VERIFY_COSIGN \
+    -u KUROKEEP_COSIGN_KEY \
+    -u KUROKEEP_COSIGN_IDENTITY_REGEXP -u COSIGN_IDENTITY_REGEXP \
+    -u KUROKEEP_COSIGN_OIDC_ISSUER -u COSIGN_OIDC_ISSUER \
+    -u KUROKEEP_DRY_RUN \
+    -u KUROGATE_VERIFY_COSIGN \
+    -u KUROGATE_DRY_RUN \
     PATH="$STUBS:$PATH" MW_ROOT="$ROOT" MW_APPLY_RELEASE="$WORK/stub-apply.sh" \
     PROBE_CALLS="$CALLS" PROBE_REPO="$REPO" PROBE_RESOLVED_DIGEST="$NEW_DIGEST" \
     "$@" bash "$SCRIPT" 2>&1)
@@ -200,8 +202,42 @@ check "mentions 0 or 1" grep -q "0 or 1" <<<"$OUT"
 check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
 finish "case 11: invalid DRY_RUN fails closed"
 
+echo "case 12: retired KUROGATE_VERIFY_COSIGN in env fails closed"
+case_ok=1; setup_root 12
+run_case 12 env KUROGATE_VERIFY_COSIGN=1
+check "exits non-zero" test "$RC" -ne 0
+check "mentions retired KUROGATE_VERIFY_COSIGN" grep -q "retired environment variable KUROGATE_VERIFY_COSIGN" <<<"$OUT"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 12: retired KUROGATE_VERIFY_COSIGN in env fails closed"
+
+echo "case 13: retired KUROGATE_VERIFY_COSIGN in site.env fails closed"
+case_ok=1; setup_root 13
+printf 'KUROGATE_VERIFY_COSIGN=1\n' >> "$ROOT/site.env"
+run_case 13
+check "exits non-zero" test "$RC" -ne 0
+check "mentions retired site.env KUROGATE_VERIFY_COSIGN" grep -q "retired site.env setting KUROGATE_VERIFY_COSIGN" <<<"$OUT"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 13: retired KUROGATE_VERIFY_COSIGN in site.env fails closed"
+
+echo "case 14: retired KUROGATE_DRY_RUN in env fails closed"
+case_ok=1; setup_root 14
+run_case 14 env KUROGATE_DRY_RUN=1
+check "exits non-zero" test "$RC" -ne 0
+check "mentions retired KUROGATE_DRY_RUN" grep -q "retired environment variable KUROGATE_DRY_RUN" <<<"$OUT"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 14: retired KUROGATE_DRY_RUN in env fails closed"
+
+echo "case 15: retired setting with space before equals fails closed"
+case_ok=1; setup_root 15
+printf '  export KUROGATE_VERIFY_COSIGN =1\n' >> "$ROOT/site.env"
+run_case 15
+check "exits non-zero" test "$RC" -ne 0
+check "names the retired site.env setting" grep -q "retired site.env setting KUROGATE_VERIFY_COSIGN" <<<"$OUT"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 15: retired setting with space before equals fails closed"
+
 if [[ $failures -eq 0 ]]; then
-  echo "pull-update probe: all 11 cases PASS"
+  echo "pull-update probe: all 15 cases PASS"
 else
   echo "pull-update probe: $failures case(s) FAIL"
   exit 1

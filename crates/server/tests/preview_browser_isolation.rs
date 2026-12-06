@@ -364,8 +364,7 @@ const NODE_DRIVER: &str = include_str!("preview_browser/driver.mjs");
 
 #[tokio::test]
 async fn chromium_topology1_and_topology2_sibling_isolation() {
-    let require_chrome = std::env::var_os("KUROKEEP_REQUIRE_CHROME").is_some()
-        || std::env::var_os("KUROGATE_REQUIRE_CHROME").is_some();
+    let require_chrome = std::env::var_os("KUROKEEP_REQUIRE_CHROME").is_some();
     let Some(chrome_path) = std::env::var_os("CHROME_PATH").filter(|v| !v.is_empty()) else {
         if require_chrome {
             panic!("KUROKEEP_REQUIRE_CHROME is set but CHROME_PATH is unset");
@@ -378,12 +377,8 @@ async fn chromium_topology1_and_topology2_sibling_isolation() {
         "CHROME_PATH does not exist: {chrome_path:?}"
     );
 
-    let url = env_var_chain(&[
-        "MW_TEST_DATABASE_URL",
-        "KUROKEEP_TEST_DATABASE_URL",
-        "KUROGATE_TEST_DATABASE_URL",
-    ])
-    .unwrap_or_else(|| "postgres://postgres:dev@127.0.0.1:55432/mw_preview_browser_isolation".into());
+    let url = env_var_chain(&["MW_TEST_DATABASE_URL", "KUROKEEP_TEST_DATABASE_URL"])
+        .unwrap_or_else(|| "postgres://postgres:dev@127.0.0.1:55432/mw_preview_browser_isolation".into());
     create_database(&url, true).await;
     let db = PgPool::connect(&url).await.expect("connect test db");
     kernel::MIGRATOR.run(&db).await.expect("migrate test db");

@@ -117,7 +117,6 @@ jobs:
           labels: |
             ${{ steps.meta.outputs.labels }}
             io.kurokeep.schema=${{ needs.validate.outputs.schema }}
-            io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
             OCI_REVISION=${{ github.sha }}
@@ -155,7 +154,6 @@ jobs:
           labels: |
             ${{ steps.meta.outputs.labels }}
             io.kurokeep.schema=${{ needs.validate.outputs.schema }}
-            io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
             OCI_REVISION=${{ github.sha }}
@@ -203,7 +201,6 @@ jobs:
           labels: |
             ${{ steps.meta.outputs.labels }}
             io.kurokeep.schema=${{ needs.validate.outputs.schema }}
-            io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
             OCI_REVISION=${{ github.sha }}
@@ -253,7 +250,6 @@ jobs:
           labels: |
             ${{ steps.meta.outputs.labels }}
             io.kurokeep.schema=${{ needs.validate.outputs.schema }}
-            io.kurogate.schema=${{ needs.validate.outputs.schema }}
             io.middleware.schema=${{ needs.validate.outputs.schema }}
           build-args: |
             OCI_REVISION=${{ github.sha }}
