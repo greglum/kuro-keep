@@ -19,7 +19,6 @@
 //! cache-write rate, and Anthropic bills 1 hour writes higher, so a `ttl` of `"1h"` is sent as
 //! the default 5 minute cache.
 
-use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::Pricing;
@@ -32,7 +31,7 @@ pub fn control_json() -> Value {
     json!({ "type": "ephemeral" })
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CacheBreakpoints {
     /// Byte offsets in `GenerateRequest::system` where a cached system block ends, ascending.
     pub system: Vec<usize>,
@@ -43,10 +42,6 @@ pub struct CacheBreakpoints {
 }
 
 impl CacheBreakpoints {
-    pub fn is_empty(&self) -> bool {
-        self.system.is_empty() && self.tools.is_empty() && self.messages.is_empty()
-    }
-
     pub fn tool(&self, index: usize) -> bool {
         self.tools.contains(&index)
     }

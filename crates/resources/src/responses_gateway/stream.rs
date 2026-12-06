@@ -4,16 +4,9 @@
 use std::{
     collections::{HashSet, VecDeque},
     convert::Infallible,
-    time::Duration,
 };
 
-use axum::{
-    http::HeaderValue,
-    response::{
-        IntoResponse, Response,
-        sse::{KeepAlive, Sse},
-    },
-};
+use axum::{http::HeaderValue, response::Response};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -295,12 +288,9 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
         }
     });
 
-    let mut resp = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response();
-    let h = resp.headers_mut();
-    h.insert("cache-control", HeaderValue::from_static("no-store"));
-    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    let mut resp = crate::sse::response(stream);
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
     attach_routing_headers(&mut resp, route_id.as_deref(), &target_model);
     resp
 }

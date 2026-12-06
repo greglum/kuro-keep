@@ -271,12 +271,6 @@ struct Events {
     call_prefix: String,
 }
 
-impl Default for Events {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Events {
     fn new() -> Self {
         Self {
