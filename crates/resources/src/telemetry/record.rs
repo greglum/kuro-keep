@@ -165,7 +165,7 @@ impl Telemetry {
         );
     }
 
-    /// Extract `ModelObservation` from a [`crate::paid::Ticket`] and [`BillingCommit`], then record it.
+    /// Extract `ModelObservation` from a `crate::paid::Ticket` and [`BillingCommit`], then record it.
     #[allow(clippy::too_many_arguments)]
     pub fn record_ticket_outcome(
         &self,

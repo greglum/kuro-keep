@@ -130,7 +130,7 @@ pub fn release_tag(response: &mut Response, app: &str, release: &str) {
 /// separate preview origin so subresources arrive as `Sec-Fetch-Site: same-origin` alongside the
 /// partitioned `HttpOnly` preview cookie. Cross-origin framing is restricted by `frame-ancestors`,
 /// `connect-src 'none'` blocks script requests, and service-worker scripts are refused
-/// ([`crate::preview`]), so the origin gains no API and no persistent control.
+/// (`crate::preview`), so the origin gains no API and no persistent control.
 ///
 /// `cross-origin-resource-policy` is `"cross-origin"` only when `!top_level &&
 /// cross_origin_resource`; all other preview responses get `"same-origin"`.

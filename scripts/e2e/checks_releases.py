@@ -16,6 +16,7 @@ from stack import (
     DOCKER,
     FIXTURE,
     MW,
+    NODE,
     NPM,
     WORK,
     WORKBENCH,
@@ -41,8 +42,6 @@ APP_HEADER_POLICY = {
     "permissions-policy": "camera=(), microphone=(), geolocation=()",
 }
 DEMO_SITE_RELEASE = "1.0.0-test1"
-NODE_VERSION = (MW / "console/.nvmrc").read_text().strip()
-NODE_BIN = Path.home() / f".local/share/fnm/node-versions/v{NODE_VERSION}/installation/bin"
 OPS = [
     ("facts-sql", "sql.query"),
     ("docs-vector", "vector.search"),
@@ -117,7 +116,14 @@ def _pack(dist: Path, app: str, release: str, spec: dict) -> Path:
 
 def _build_console(release: str) -> Path:
     out = WORK / f"dist-workbench-{release}"
-    env = {**os.environ, "CONSOLE_RELEASE_BASE": f"/_r/{release}/", "PATH": f"{NODE_BIN}:{os.environ['PATH']}"}
+    expect(
+        (MW / "console/node_modules/.bin/tsc").exists(),
+        "console build: console/node_modules is missing; run `npm --prefix console ci` first",
+    )
+    env = {**os.environ, "CONSOLE_RELEASE_BASE": f"/_r/{release}/"}
+    # Build with the same node that run.py resolved (scripts/e2e-local.sh pins it to console/.nvmrc).
+    if Path(NODE).is_absolute():
+        env["PATH"] = f"{Path(NODE).parent}{os.pathsep}{os.environ['PATH']}"
     env.pop("NODE_USE_SYSTEM_CA", None)
     p = subprocess.run(  # noqa: S603 - fixed local tools and paths
         [NPM, "run", "build", "--", "--outDir", str(out), "--emptyOutDir"],

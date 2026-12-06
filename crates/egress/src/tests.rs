@@ -111,6 +111,7 @@ fn an_exempt_client_refuses_public_addresses() {
 async fn only_private_literals_and_names_are_private_only() {
     for url in [
         "http://127.0.0.1:11434/v1",
+        "https://127.0.0.1:11434/v1",
         "http://10.1.2.3/v1",
         "http://[::1]:8080/",
         "http://localhost:9/v1",
@@ -122,6 +123,7 @@ async fn only_private_literals_and_names_are_private_only() {
         "http://[2606:4700::1111]/",
         "http://169.254.169.254/",
         "http://mw-catalog-test.invalid/v1",
+        "ftp://127.0.0.1/",
         "not a url",
     ] {
         assert!(!private_only(url).await, "{url}");
@@ -131,7 +133,9 @@ async fn only_private_literals_and_names_are_private_only() {
 #[test]
 fn urls_need_https_and_a_permitted_literal() {
     assert!(check_url("https://api.example.com/v1", false, false).is_ok());
-    assert!(check_url("http://api.example.com/v1", false, false).is_err());
+    let err = check_url("http://api.example.com/v1", false, false)
+        .expect_err("plain http needs allow_private_network");
+    assert!(err.to_string().contains("allow_private_network"), "{err}");
     assert!(check_url("http://127.0.0.1:11434/v1", true, false).is_ok());
     assert!(check_url("https://127.0.0.1/v1", false, false).is_err());
     assert!(check_url("https://[::1]/v1", false, false).is_err());
@@ -140,7 +144,8 @@ fn urls_need_https_and_a_permitted_literal() {
     assert!(check_url("https://user:pw@api.example.com/", false, false).is_err());
     assert!(check_url("https://user@api.example.com/", false, false).is_err());
     assert!(check_url("https://api.example.com/v1?x=1", false, false).is_err());
-    assert!(check_url("ftp://api.example.com/", true, false).is_err());
+    let err = check_url("ftp://api.example.com/", true, false).expect_err("ftp is refused");
+    assert!(err.to_string().contains("http or https"), "{err}");
 }
 
 #[test]

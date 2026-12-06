@@ -62,7 +62,7 @@ fi
 [[ -d $PLAYWRIGHT_CORE ]] || { echo "e2e tool: PLAYWRIGHT_CORE directory not found: $PLAYWRIGHT_CORE" >&2; exit 2; }
 [[ -d $AXE_CORE ]] || { echo "e2e tool: AXE_CORE directory not found: $AXE_CORE" >&2; exit 2; }
 [[ -x $CHROME_PATH ]] || { echo "e2e tool: CHROME_PATH executable not found: $CHROME_PATH" >&2; exit 2; }
-node_version=$(<"$mw/console/.nvmrc")
+node_version=$(tr -d '[:space:]' < "$mw/console/.nvmrc")
 for dir in \
   "$HOME/.local/share/fnm/node-versions/v$node_version/installation/bin" \
   "$HOME/.nvm/versions/node/v$node_version/bin" \
@@ -71,8 +71,19 @@ for dir in \
   [[ -d $dir ]] && export PATH=$dir:$PATH
 done
 unset NODE_USE_SYSTEM_CA
-command -v node >/dev/null 2>&1 || { echo "e2e tool: node not found" >&2; exit 2; }
+command -v node >/dev/null 2>&1 || { echo "e2e tool: node v$node_version (console/.nvmrc) not found" >&2; exit 2; }
+node_found=$(node --version)
+if [[ $node_found != "v$node_version" ]]; then
+  echo "e2e tool: node $node_found found, but console/.nvmrc needs v$node_version" >&2
+  exit 2
+fi
+command -v npm >/dev/null 2>&1 || { echo "e2e tool: npm not found" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "e2e tool: python3 not found" >&2; exit 2; }
+# The Workbench release check builds the console, so install its locked dependencies first
+# (same freshness check as the Makefile).
+if [[ ! -f "$mw/console/node_modules/.package-lock.json" || "$mw/console/package-lock.json" -nt "$mw/console/node_modules/.package-lock.json" ]]; then
+  npm --prefix "$mw/console" ci --ignore-scripts --no-audit --no-fund
+fi
 echo "e2e tools: node $(node --version), python3 $(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
 
 work=$mw/.local/e2e${project:+/$project}
