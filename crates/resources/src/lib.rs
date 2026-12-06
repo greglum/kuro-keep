@@ -175,6 +175,10 @@ fn router(state: state::State) -> Router<Kernel> {
             post(mcp_discovery::sync),
         )
         .route(
+            &format!("{admin}/mcp-upstreams/{{id}}/approve-tools"),
+            post(admin_mcp_tools::approve_many),
+        )
+        .route(
             &format!("{admin}/mcp-upstreams/{{id}}/tools"),
             get(admin_mcp_tools::list),
         )
