@@ -37,9 +37,7 @@ pub(crate) async fn evaluate_input_with_segments(
 ) -> ApiResult<()> {
     let db = &state.kernel.db;
     let pending = super::prepared::prepare_input(
-        db,
-        &state.metrics,
-        Some(&state.guardrail_cache),
+        state,
         request_id,
         app_id,
         principal_id,

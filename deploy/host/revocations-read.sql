@@ -88,7 +88,7 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
            ELSE 'SELECT encode(convert_to(t, ''UTF8''), ''hex'') AS t, encode(convert_to(k, ''UTF8''), ''hex'') AS k
                    FROM (' || q.body || ') m' END,
       false, false, ''))) AS r
-  -- Active as the server judges it (check_lock in crates/resources/src/guardrails/hits.rs).
+  -- Active as the server judges it (check_lock_and_generation in crates/resources/src/guardrails/hits.rs).
   UNION ALL SELECT 'guardrail_locks.active',
          jsonb_build_object('id', l.id, 'o', l.policy_id, 'a', l.app_id, 'p', l.principal_id,
                             'i', pr.issuer, 's', pr.subject, 'why', l.reason,

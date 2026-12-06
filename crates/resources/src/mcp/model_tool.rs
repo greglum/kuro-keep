@@ -11,10 +11,8 @@ use crate::{
     accounting::chat_tokens,
     capabilities, generate,
     guardrails::{
-        engine::EvalStage,
         output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
-        prepared::prepare_input_with_format,
-        runtime::load_policies,
+        prepared::prepare_input,
     },
     model::{Message, Role},
     paid::{self, Spec},
@@ -85,9 +83,8 @@ pub(crate) async fn call_model_tool(
         tracing::warn!(error = %e, "MCP hash serialization failed");
         RpcErr::internal("Internal request preparation error.")
     })?;
-    let pending_hits = match prepare_input_with_format(
-        &state.kernel.db,
-        &state.metrics,
+    let pending_hits = match prepare_input(
+        state,
         ctx.id,
         &key.app_id,
         key.principal.id,
@@ -117,10 +114,6 @@ pub(crate) async fn call_model_tool(
         return api_err_to_tool_or_rpc(requests::refused(&state.kernel.db, &state.metrics, &ask, err).await);
     }
 
-    let output_policies = match load_policies(&state.kernel.db, Some(&key.app_id), EvalStage::Output).await {
-        Ok(p) => p,
-        Err(e) => return api_err_to_tool_or_rpc(e),
-    };
     let spec = Spec {
         resource,
         op: Operation::ModelGenerate,
@@ -173,7 +166,7 @@ pub(crate) async fn call_model_tool(
         app_id: &key.app_id,
         principal_id: key.principal.id,
         api_key_id: Some(key.id),
-        policies: &output_policies,
+        policies: &pending_hits.output_policies,
         response_format: None,
     };
     match collect_guarded_stream(&mut rx, &mut pending, guard).await {

@@ -51,16 +51,24 @@ impl PolicyCache {
         Self::default()
     }
 
-    /// Enabled global and app policies in priority and ID order. Read errors refuse the request.
+    #[cfg(test)]
     pub(crate) async fn for_app(&self, db: &PgPool, app_id: &str) -> ApiResult<AppPolicies> {
         let generation: i64 =
             sqlx::query_scalar("SELECT generation FROM guardrail_policy_generation WHERE id = 1")
                 .fetch_optional(db)
                 .await?
                 .ok_or_else(|| ApiError::new(Code::Unavailable))?;
-        if let Ok(version) = self.version(generation)
-            && let Some(policies) = version.apps.get(app_id)
-        {
+        self.for_app_at(db, app_id, generation).await
+    }
+
+    /// Enabled global and app policies in priority and ID order. Read errors refuse the request.
+    pub(crate) async fn for_app_at(
+        &self,
+        db: &PgPool,
+        app_id: &str,
+        generation: i64,
+    ) -> ApiResult<AppPolicies> {
+        if let Some(policies) = self.version(generation)?.apps.get(app_id) {
             return Ok(policies.clone());
         }
 

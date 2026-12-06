@@ -24,7 +24,7 @@
 //! An unknown name, a missing scope and a tool the key may not call all answer the same
 //! "Unknown MCP tool.", so names cannot be probed. Upstream error text is never passed on.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use kernel::{
     ApiError, Code,
@@ -44,7 +44,7 @@ use super::{
     upstream_tools::{self, Pinned},
 };
 use crate::{
-    guardrails::prepared::prepare_input_with_format,
+    guardrails::prepared::prepare_input,
     mcp::MODERN_VERSION,
     mcp_discovery::{
         Failure,
@@ -108,9 +108,8 @@ pub(crate) async fn call(
     });
     let mut messages = [message];
     let (request, app, principal) = (ctx.id, key.app_id.as_str(), key.principal.id);
-    let pending = match prepare_input_with_format(
-        db,
-        &state.metrics,
+    let pending = match prepare_input(
+        state,
         request,
         app,
         principal,
@@ -126,6 +125,7 @@ pub(crate) async fn call(
         Ok(p) => p,
         Err(e) => return api_err_to_tool_or_rpc(refuse(e).await),
     };
+    let output_policies = Arc::clone(&pending.output_policies);
     // The hits count toward a lock even when the redacted arguments are refused below.
     if let Err(e) = pending
         .record(db, &state.metrics, request, app, principal, Some(key.id))
@@ -179,7 +179,7 @@ pub(crate) async fn call(
     let row = OpenRow::new(state, ctx.id);
     let started = Instant::now();
     let (outcome, answer) = match exchange(state, key, name, &pinned, args).await {
-        Ok(result) => guard_output(state, ctx, key, result).await,
+        Ok(result) => guard_output(state, ctx, key, &output_policies, result).await,
         Err(reason) => ("upstream_failed", Ok(upstream_failed(reason))),
     };
     row.finish(outcome).await;

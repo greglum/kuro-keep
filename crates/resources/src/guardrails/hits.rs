@@ -57,23 +57,26 @@ pub(crate) struct HitContext<'a> {
     pub stage: EvalStage,
 }
 
-pub(crate) async fn check_lock(db: &PgPool, principal_id: Uuid, app_id: &str) -> ApiResult<()> {
-    let reason: Option<String> = sqlx::query_scalar(
-        "SELECT reason
-           FROM guardrail_locks
-          WHERE principal_id = $1 AND app_id = $2
-            AND cleared_at IS NULL AND locked_until > now()
-          ORDER BY locked_until DESC
-          LIMIT 1",
+pub(super) async fn check_lock_and_generation(
+    db: &PgPool,
+    principal_id: Uuid,
+    app_id: &str,
+) -> ApiResult<i64> {
+    let (generation, lock_reason): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT generation FROM guardrail_policy_generation WHERE id = 1) AS generation,
+                (SELECT reason FROM guardrail_locks
+                  WHERE principal_id = $1 AND app_id = $2
+                    AND cleared_at IS NULL AND locked_until > now()
+                  ORDER BY locked_until DESC LIMIT 1) AS lock_reason",
     )
     .bind(principal_id)
     .bind(app_id)
-    .fetch_optional(db)
+    .fetch_one(db)
     .await?;
-    if let Some(reason) = reason {
+    if let Some(reason) = lock_reason {
         return Err(ApiError::with_message(Code::Forbidden, reason).field("guardrail_lock"));
     }
-    Ok(())
+    generation.ok_or_else(|| ApiError::new(Code::Unavailable))
 }
 
 pub(crate) async fn load_policies(
@@ -143,28 +146,39 @@ pub(crate) async fn record_hits_and_enforce_locks_in(
     }
     let policy_map: HashMap<&str, &PolicySpec> = policies.iter().map(|p| (p.id.as_str(), p)).collect();
     let mut touched_policies = HashSet::new();
+    let mut ids = Vec::with_capacity(aggregated.len());
+    let mut policy_ids = Vec::with_capacity(aggregated.len());
+    let mut rule_kinds = Vec::with_capacity(aggregated.len());
+    let mut actions = Vec::with_capacity(aggregated.len());
+    let mut match_counts = Vec::with_capacity(aggregated.len());
 
     for hit in &aggregated {
-        let count = i32::try_from(hit.match_count).unwrap_or(i32::MAX).max(1);
-        sqlx::query(
-            "INSERT INTO guardrail_hits
-                (id, policy_id, request_id, app_id, principal_id, api_key_id, stage, rule_kind, action, match_count)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(Uuid::now_v7())
-        .bind(&hit.policy_id)
-        .bind(Some(hctx.request_id))
-        .bind(hctx.app_id)
-        .bind(hctx.principal_id)
-        .bind(hctx.api_key_id)
-        .bind(hctx.stage.as_str())
-        .bind(&hit.rule_kind)
-        .bind(hit.action.as_str())
-        .bind(count)
-        .execute(&mut *tx)
-        .await?;
+        ids.push(Uuid::now_v7());
+        policy_ids.push(hit.policy_id.as_str());
+        rule_kinds.push(hit.rule_kind.as_str());
+        actions.push(hit.action.as_str());
+        match_counts.push(i32::try_from(hit.match_count).unwrap_or(i32::MAX).max(1));
         touched_policies.insert(hit.policy_id.as_str());
     }
+    sqlx::query(
+        "INSERT INTO guardrail_hits
+            (id, policy_id, request_id, app_id, principal_id, api_key_id, stage, rule_kind, action, match_count)
+         SELECT u.id, u.policy_id, $1, $2, $3, $4, $5, u.rule_kind, u.action, u.match_count
+           FROM UNNEST($6::uuid[], $7::text[], $8::text[], $9::text[], $10::int4[])
+                AS u(id, policy_id, rule_kind, action, match_count)",
+    )
+    .bind(hctx.request_id)
+    .bind(hctx.app_id)
+    .bind(hctx.principal_id)
+    .bind(hctx.api_key_id)
+    .bind(hctx.stage.as_str())
+    .bind(&ids)
+    .bind(&policy_ids)
+    .bind(&rule_kinds)
+    .bind(&actions)
+    .bind(&match_counts)
+    .execute(&mut *tx)
+    .await?;
 
     let mut ordered_policies: Vec<&str> = touched_policies.into_iter().collect();
     ordered_policies.sort_unstable();

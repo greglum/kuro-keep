@@ -252,9 +252,10 @@ async fn embed(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
     {
         return Ok(dup);
     }
-    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts(
+    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_texts_cached(
         &state.kernel.db,
         &state.metrics,
+        &state.guardrail_cache,
         ask,
         Some((&key, &expected_hash)),
         &mut parsed.inputs,

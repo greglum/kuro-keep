@@ -276,28 +276,21 @@ async fn stale_cold_load_cannot_replace_a_newer_generation() {
 #[tokio::test]
 async fn queued_cold_load_reads_the_new_generation() {
     let db = pool().await;
-    let cache = Arc::new(PolicyCache::new());
+    let cache = PolicyCache::new();
     insert(&db, "policy", None, "input", 1, true).await;
+    let generation = sqlx::query_scalar("SELECT generation FROM guardrail_policy_generation WHERE id = 1")
+        .fetch_one(&db)
+        .await
+        .expect("initial generation");
     let held = cache.load_lock.lock().await;
-    let waiting = {
-        let (cache, db) = (Arc::clone(&cache), db.clone());
-        tokio::spawn(async move {
-            tokio::join!(
-                cache.policies(&db, "app", EvalStage::Input),
-                cache.load_missing(&db, "app"),
-            )
-        })
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if cache.version.lock().expect("cache version").generation > 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("waiter observed its generation");
+    let first = cache.for_app_at(&db, "app", generation);
+    let second = cache.for_app_at(&db, "app", generation);
+    tokio::pin!(first, second);
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+    }
 
     sqlx::query("UPDATE guardrail_policies SET action = 'block' WHERE id = 'policy'")
         .execute(&db)
@@ -310,12 +303,28 @@ async fn queued_cold_load_reads_the_new_generation() {
     drop(cache.version(generation).expect("observe newer generation"));
     drop(held);
 
-    let (first, second) = waiting.await.expect("waiters");
+    let (first, second) = tokio::join!(first, second);
     let first = first.expect("first policies");
     let second = second.expect("second policies");
-    assert_eq!(first[0].action, GuardrailAction::Block);
-    assert!(Arc::ptr_eq(&first, &second.input));
+    assert_eq!(first.input[0].action, GuardrailAction::Block);
+    assert!(Arc::ptr_eq(&first.input, &second.input));
     assert_eq!(cache.loads(), 1, "waiters share the refreshed snapshot");
+}
+
+#[tokio::test]
+async fn warm_cache_refuses_a_regressed_generation() {
+    let db = pool().await;
+    let cache = PolicyCache::new();
+    insert(&db, "policy", None, "input", 1, true).await;
+    cache.for_app(&db, "app").await.expect("warm cache");
+
+    sqlx::query("UPDATE guardrail_policy_generation SET generation = generation - 1 WHERE id = 1")
+        .execute(&db)
+        .await
+        .expect("regress generation");
+    let err = cache.for_app(&db, "app").await.expect_err("regressed generation");
+    assert_eq!(err.code, Code::Unavailable);
+    assert_eq!(cache.loads(), 1, "regression must fail before a policy read");
 }
 
 #[tokio::test]
