@@ -110,9 +110,10 @@ pub(super) enum Called {
 /// that carries this request's id, names [`MODERN`] in `data.requested`, and lists a revision
 /// of `legacy` among the first 32 entries (`MAX_SUPPORTED`) of `data.supported`, read the same by
 /// any parser ([`unambiguous`]). Every other answer is a failure and is never sent again: a
-/// `200` error, `-32601` and `-32602` included, since it may come from a tool that ran; any
-/// event stream, which may hold a result beside the refusal; a `400` that holds a result or
-/// another error; a `-32022` that is not ours or names another version; and any `404`.
+/// `200` error, `-32601` and `-32602` included, since it may come from a tool that ran; a
+/// refusal sent as an event stream, which may hold a result beside it; a `400` that holds a
+/// result or another error; a `-32022` that is not ours or names another version; and any `404`.
+/// A complete `200` result is accepted as JSON or as an event stream.
 pub(super) fn called(
     status: u16,
     media: Option<&str>,

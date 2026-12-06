@@ -137,6 +137,7 @@ Individual targets:
 
 - `make fmt` formats Rust workspace code (`make fmt-check` verifies)
 - `make clippy` checks strict workspace lints with warnings denied
+- `make check-rustdoc` builds workspace rustdoc and fails on broken intra-doc links, as CI does
 - `make test-rust` runs Rust workspace tests against an isolated throwaway `pgvector` container (supports `ARGS="-p <crate> <filter>"`)
 - `make test-console` runs console `typecheck`, `lint`, `build`, and `test`
 - `make check-docs` validates paths, env vars, links, and `Makefile` targets across all Markdown docs
