@@ -29,9 +29,10 @@ pub(crate) fn definition_sha256(
     sha256_hex(canonical.to_string())
 }
 
-/// Store `tools` as the upstream's whole list and answer the counts. `409` if the registration
-/// changed since it was read.
-pub(super) async fn save(db: &PgPool, row: &Row, tools: &[Tool]) -> ApiResult<Value> {
+/// Store `tools` as the upstream's whole list, and `revision` as the hint of what it speaks, and
+/// answer the counts. `409` if the registration changed since it was read. The hint write leaves
+/// `updated_at` alone, so it never moves the fence an operator's patch sets.
+pub(super) async fn save(db: &PgPool, row: &Row, revision: &str, tools: &[Tool]) -> ApiResult<Value> {
     let mut tx = db.begin().await?;
     let unchanged: Option<bool> =
         sqlx::query_scalar("SELECT to_jsonb(updated_at) = $2 FROM mcp_upstreams WHERE id = $1 FOR UPDATE")
@@ -42,6 +43,11 @@ pub(super) async fn save(db: &PgPool, row: &Row, tools: &[Tool]) -> ApiResult<Va
     if unchanged != Some(true) {
         return Err(ApiError::new(Code::Conflict));
     }
+    sqlx::query("UPDATE mcp_upstreams SET negotiated_protocol_version = $2 WHERE id = $1")
+        .bind(&row.id)
+        .bind(revision)
+        .execute(&mut *tx)
+        .await?;
     let (mut added, mut changed, mut unapproved) = (0, 0, 0);
     let mut names = Vec::with_capacity(tools.len());
     for t in tools {

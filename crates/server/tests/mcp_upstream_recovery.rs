@@ -1,12 +1,21 @@
 //! Recovery revocation SQL (`deploy/host/revocations-{read,apply}.sql`) for upstream MCP servers:
 //! an upstream turned off or denied private networks on live, a tool approval live no longer
 //! holds, and per-tool grants live removed all stay off after a restore. A backup from before
-//! migration 2024 (or 2023) still reconciles, and so does a live database left there.
+//! migration 2024 (or 2023) still reconciles, and so does a live database left there. Every
+//! restore also forgets the upstreams' revision hints (`deploy/host/recovery-copy.sh`, step 4).
 
 use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions, types::Uuid};
 
 const READ_SQL: &str = include_str!("../../../deploy/host/revocations-read.sql");
 const APPLY_SQL: &str = include_str!("../../../deploy/host/revocations-apply.sql");
+const RESTORE_SH: &str = include_str!("../../../deploy/host/recovery-copy.sh");
+
+/// Run the restore's step-4 block that forgets revision hints, exactly as the script ships it.
+async fn forget_hints(db: &PgPool) {
+    let start = RESTORE_SH.find("DO $hints$").expect("hint block");
+    let end = RESTORE_SH[start..].find("END $hints$;").expect("hint block end") + start;
+    exec(db, &RESTORE_SH[start..end + "END $hints$;".len()]).await;
+}
 
 async fn database(suffix: &str, below: Option<i64>) -> PgPool {
     let base = std::env::var("MW_TEST_DATABASE_URL")
@@ -125,9 +134,31 @@ async fn mcp_upstream_revocations_made_on_live_survive_a_restore() {
     exec(&db, "TRUNCATE mcp_upstreams CASCADE").await;
     exec(&db, &SEED.replace("PID", &pid)).await;
 
+    exec(
+        &db,
+        "UPDATE mcp_upstreams SET negotiated_protocol_version = '2026-07-28'",
+    )
+    .await;
+    let fence: String = sqlx::query_scalar("SELECT updated_at::text FROM mcp_upstreams WHERE id = 'up-a'")
+        .fetch_one(&db)
+        .await
+        .expect("fence");
+
     let summary = apply(&db, &live).await;
     assert!(summary.contains("1 MCP upstream(s) turned off"), "{summary}");
     assert!(summary.contains("1 MCP tool approval(s) revoked"), "{summary}");
+    forget_hints(&db).await;
+    let (hint, after): (Option<String>, String) = sqlx::query_as(
+        "SELECT negotiated_protocol_version, updated_at::text FROM mcp_upstreams WHERE id = 'up-a'",
+    )
+    .fetch_one(&db)
+    .await
+    .expect("hint");
+    assert_eq!(
+        (hint, after),
+        (None, fence),
+        "a restore forgets the hint and keeps the fence"
+    );
     let state: (bool, bool, Vec<String>, i64) = sqlx::query_as(
         "SELECT u.enabled, u.allow_private_network,
                 (SELECT array_agg(tool_name ORDER BY tool_name) FROM mcp_upstream_tools WHERE approved),
@@ -205,6 +236,8 @@ async fn mcp_upstream_revocations_apply_to_backups_from_before_2024_and_2023() {
             .await;
         }
         let summary = apply(&copy, &rows).await;
+        // A copy from before the hint column (or table) restores without one.
+        forget_hints(&copy).await;
         let off = if below == 2024 { "1" } else { "0" };
         assert!(
             summary.contains(&format!("{off} MCP upstream(s) turned off")),

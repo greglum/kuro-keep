@@ -118,6 +118,14 @@ restore_set() {
   HELD=$(ctl -d "$RESTORE_DB" <<'SQL'
 DELETE FROM sessions; DELETE FROM login_flows;
 DELETE FROM preview_tokens; DELETE FROM preview_access;
+-- Forget each upstream MCP server's revision hint (migration 2027): the upstream may have changed
+-- since the backup. A copy from before 2027 has no hints.
+DO $hints$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('mcp_upstreams')
+               AND attname = 'negotiated_protocol_version' AND NOT attisdropped) THEN
+    UPDATE mcp_upstreams SET negotiated_protocol_version = NULL WHERE negotiated_protocol_version IS NOT NULL;
+  END IF;
+END $hints$;
 WITH held AS (
   UPDATE resources r SET enabled = false
    WHERE r.enabled

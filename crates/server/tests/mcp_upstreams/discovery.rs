@@ -1,5 +1,6 @@
 //! `POST /api/v1/admin/mcp-upstreams/{id}/discover`: the answer, the refusals that must reach no
-//! upstream, and what a hostile upstream can put into an error body or an audit row.
+//! upstream, and what a hostile upstream can put into an error body or an audit row. `.../sync`
+//! also saves the revision hint, only for a whole list and the registration it was read from.
 
 // `mcp_support` compiles the same scaffolding; the double needs it beside itself.
 #[allow(dead_code)]
@@ -45,6 +46,10 @@ async fn outcomes(h: &Harness, id: &str) -> Vec<Value> {
         }
     }
     rows
+}
+
+async fn sync(h: &Harness, id: &str) -> (StatusCode, Value) {
+    h.admin(Method::POST, &format!("{BASE}/{id}/sync"), None).await
 }
 
 async fn stored(h: &Harness, id: &str) -> Value {
@@ -97,6 +102,11 @@ async fn discovery_answers_both_pages_and_changes_nothing() {
         let url = format!("http://{addr}/{case}");
         register(&h, &id, url.clone()).await;
         let before = stored(&h, &id).await;
+        assert_eq!(
+            before["negotiated_protocol_version"],
+            Value::Null,
+            "{case}: a new row is unknown"
+        );
         let total = rec.total();
 
         let (s, v) = discover(&h, &id).await;
@@ -127,6 +137,40 @@ async fn discovery_answers_both_pages_and_changes_nothing() {
             "{case}"
         );
         assert_eq!(stored(&h, &id).await, before, "{case}: discovery stores nothing");
+
+        // A sync saves the revision without moving the approval fence.
+        let (s, v) = sync(&h, &id).await;
+        assert_eq!(
+            (s, &v["protocol_version"]),
+            (StatusCode::OK, &json!(revision)),
+            "{case} {v}"
+        );
+        let synced = stored(&h, &id).await;
+        assert_eq!(synced["negotiated_protocol_version"], revision, "{case}");
+        assert_eq!(synced["updated_at"], before["updated_at"], "{case}");
+    }
+    // A name or `enabled` patch keeps the hint; a new credential or endpoint makes it unknown.
+    let id = format!("up-{}-d0", tag(&h));
+    let hint = |v: Value| v["negotiated_protocol_version"].clone();
+    // `None` syncs again.
+    for (body, want) in [
+        (
+            Some(json!({ "display_name": "Renamed", "enabled": true })),
+            json!("2025-11-25"),
+        ),
+        (Some(json!({ "auth": { "kind": "none" } })), Value::Null),
+        (None, json!("2025-11-25")),
+        (
+            Some(json!({ "endpoint_url": format!("http://{addr}/modern") })),
+            Value::Null,
+        ),
+    ] {
+        let (s, v) = match &body {
+            Some(b) => patch(&h, &id, b.clone()).await,
+            None => sync(&h, &id).await,
+        };
+        assert_eq!(s, StatusCode::OK, "{body:?} {v}");
+        assert_eq!(hint(stored(&h, &id).await), want, "{body:?}");
     }
     let (_, _, mcp_after) = h.mcp(&h.app_host, &token, list_tools).await;
     assert_eq!(mcp_after, mcp_before, "discovery exposes nothing");
@@ -254,6 +298,19 @@ async fn upstream_failures_leak_no_secret_or_payload() {
             seen.last().is_some_and(|s| s.path == format!("/{case}")),
             "{case} reached"
         );
+        // A sync that fails, even after a good first page (`cycle`), saves no tool and no hint.
+        assert_eq!(sync(&h, &id).await.0, StatusCode::BAD_GATEWAY, "{case}");
+        let tools: i64 = sqlx::query_scalar("SELECT count(*) FROM mcp_upstream_tools WHERE upstream_id = $1")
+            .bind(&id)
+            .fetch_one(&h.db)
+            .await
+            .expect("tools");
+        assert_eq!(tools, 0, "{case}");
+        assert_eq!(
+            stored(&h, &id).await["negotiated_protocol_version"],
+            Value::Null,
+            "{case}"
+        );
     }
     assert!(
         rec.all().iter().all(|s| s.path != "/pages"),
@@ -302,6 +359,33 @@ async fn a_row_changed_after_the_attempt_is_audited_sends_nothing() {
         .execute(&h.db)
         .await
         .expect("drop trigger");
+
+    // An endpoint edit made while a sync waits on the upstream's handshake wins: the sync saves
+    // no tool and no hint against the changed registration.
+    let id = format!("up-{}-h", tag(&h));
+    register(&h, &id, format!("http://{addr}/hold")).await;
+    let edit = async {
+        while !rec
+            .all()
+            .iter()
+            .any(|s| s.path == "/hold" && s.method == "initialize")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let moved = json!({ "endpoint_url": format!("http://{addr}/pages") });
+        assert_eq!(patch(&h, &id, moved).await.0, StatusCode::OK);
+        fixture::release(&rec);
+    };
+    let (synced, ()) = tokio::join!(sync(&h, &id), edit);
+    assert_refused(synced, StatusCode::CONFLICT, "conflict", None);
+    let row = stored(&h, &id).await;
+    assert_eq!(row["negotiated_protocol_version"], Value::Null);
+    let tools: i64 = sqlx::query_scalar("SELECT count(*) FROM mcp_upstream_tools WHERE upstream_id = $1")
+        .bind(&id)
+        .fetch_one(&h.db)
+        .await
+        .expect("tools");
+    assert_eq!(tools, 0);
     cleanup(&h).await;
 }
 
