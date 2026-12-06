@@ -14,7 +14,7 @@ export const MAX_DEPTH = 8;
 export const MAX_PROPERTIES = 64;
 
 /** Characters as the server counts them (Unicode scalar values, not UTF-16 units). */
-export const chars = (s: string) => [...s].length;
+const chars = (s: string) => [...s].length;
 
 export type OutputKind = DecideOutput['kind'];
 

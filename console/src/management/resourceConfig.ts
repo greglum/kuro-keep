@@ -61,10 +61,11 @@ export function withDatabaseRef(config: Record<string, unknown>, typed: string, 
 
 export interface ResourceInput {
   configText: string;
-  /** Set when a search resource uses a store connection: the chosen ID ('' for none) and its protocol. */
+  /**
+   * Set when a search resource uses a store connection: the chosen ID ('' for none) and its protocol.
+   * Null means pgvector, which needs a database reference.
+   */
   store: { connection: string; protocol: string | undefined } | null;
-  /** The resource keeps its data in a database it needs a reference to. */
-  needsDb: boolean;
   databaseUrl: string;
   currentRef: string | undefined;
   /** Optional pgvector writer credential reference for runtime ingestion. */
@@ -95,7 +96,7 @@ export function resourceConfig(input: ResourceInput): { config: Record<string, u
       return {
         problem: 'Set micros_per_query to a whole number from 0 to 1000000: the reviewed price of one query in millionths of a dollar.',
       };
-  } else if (input.needsDb) {
+  } else {
     const problem = withDatabaseRef(cfg, input.databaseUrl, input.currentRef);
     if (problem) return { problem };
     const writer = (input.writerDatabaseUrl ?? '').trim();

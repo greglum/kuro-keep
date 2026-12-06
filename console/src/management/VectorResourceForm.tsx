@@ -80,7 +80,6 @@ export function VectorResourceForm({
     const built = resourceConfig({
       configText: String(f.get('config') || '{}'),
       store: usesStore ? { connection: String(f.get('connection') ?? ''), protocol } : null,
-      needsDb: !usesStore,
       databaseUrl: String(f.get('database_url') ?? ''),
       currentRef: current?.ref,
       writerDatabaseUrl: String(f.get('writer_database_url') ?? ''),

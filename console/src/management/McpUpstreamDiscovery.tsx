@@ -18,7 +18,7 @@ const sameRecord = (a: McpUpstream, b: McpUpstream | null) => b?.id === a.id && 
 /** Whether the discovery's record is still in the loaded list as it was when asked. */
 const current = (target: McpUpstream | null, rows: readonly McpUpstream[]) => rows.some((u) => sameRecord(u, target));
 
-export interface ToolDiscovery {
+interface ToolDiscovery {
   state: ActionState<McpToolDiscovery>;
   /** The record the current or last discovery was for. */
   target: McpUpstream | null;
