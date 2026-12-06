@@ -1,7 +1,8 @@
 /**
  * The tools of one MCP upstream, opened from its row: turn the upstream on or off, sync its tools
  * (`POST .../sync` pins each definition by SHA-256), approve or revoke each pinned tool, and
- * grant a tool to an app, a person, or a group. `/mcp` serves a tool only when the upstream is on,
+ * grant a tool to an app, a person, or a group (`McpToolGrantsForm`). Tools can be approved one
+ * at a time or, when their schema can be checked, several at once. `/mcp` serves a tool only when the upstream is on,
  * the tool is approved for the hash it has now, and the app and the person (or one of their
  * groups) both hold a grant on it. Approving sends the hash and registration revision shown; each row shows the whole definition
  * that hash covers (`McpToolDefinition`). Tool text comes from the upstream and renders as plain
@@ -11,11 +12,12 @@ import { useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import { Section } from '../components/Page.tsx';
-import { SubmitButton } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show } from '../components/State.tsx';
 import type { McpUpstream } from './mcpUpstreamBody.ts';
 import { McpToolDefinition } from './McpToolDefinition.tsx';
+import { McpToolGrantsForm, type McpGrants } from './McpToolGrantsForm.tsx';
+import { bulkApproveBody, isBulkEligible, reviewOf, selectAll, selectedTools, type Selection } from './mcpToolSelection.ts';
 
 /** One row of `GET .../tools`. */
 export interface McpPinnedTool {
@@ -30,31 +32,28 @@ export interface McpPinnedTool {
   approved_sha256: string | null;
   drifted: boolean;
   removed_upstream: boolean;
+  schema_supported?: boolean;
+  schema_error?: string | null;
 }
 
-type GrantKind = 'app' | 'user' | 'group';
-interface Grant {
-  tool_name: string;
-  app_id?: string;
-  principal_id?: string;
-  group_id?: string;
-}
-interface Grants {
-  app_grants: Grant[];
-  user_grants: Grant[];
-  group_grants: Grant[];
-}
 interface SyncAnswer {
   sync: { added: number; changed: number; removed: number; unapproved: number };
 }
 
-const KINDS: { kind: GrantKind; label: string; list: keyof Grants; target: keyof Grant }[] = [
-  { kind: 'app', label: 'App', list: 'app_grants', target: 'app_id' },
-  { kind: 'user', label: 'Person', list: 'user_grants', target: 'principal_id' },
-  { kind: 'group', label: 'Group', list: 'group_grants', target: 'group_id' },
-];
-
 const short = (hash: string) => hash.slice(0, 12);
+
+function SchemaProblem({ t }: { t: McpPinnedTool }) {
+  if (t.schema_supported !== false) return null;
+  return (
+    <>
+      {' '}
+      <span class="badge badge-bad" title={t.schema_error ?? undefined}>
+        Schema unsupported
+      </span>
+      <p class="small">{t.schema_error}</p>
+    </>
+  );
+}
 
 function ToolState({ t }: { t: McpPinnedTool }) {
   if (t.removed_upstream) return <span class="badge badge-off">Removed upstream</span>;
@@ -65,7 +64,7 @@ function ToolState({ t }: { t: McpPinnedTool }) {
 export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: () => void }) {
   const base = `/admin/mcp-upstreams/${encodeURIComponent(u.id)}`;
   const [tools, reloadTools] = useLoad(`mcp-tools:${u.id}:${u.updated_at}`, (signal) => requestAll<McpPinnedTool>(`${base}/tools`, { signal }));
-  const [grants, reloadGrants] = useLoad(`mcp-grants:${u.id}`, (signal) => request<Grants>(`${base}/grants`, { signal }));
+  const [grants, reloadGrants] = useLoad(`mcp-grants:${u.id}`, (signal) => request<McpGrants>(`${base}/grants`, { signal }));
   const [toggle, runToggle] = useAction(
     () => request<McpUpstream>(base, { method: 'PATCH', body: { enabled: !u.enabled } }),
     onChanged,
@@ -84,13 +83,26 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
       }),
     reloadTools,
   );
-  const [change, runChange] = useAction(
-    (method: 'POST' | 'DELETE', body: { kind: GrantKind; target_id: string; tool_name: string }) =>
-      request<{ changed: number }>(`${base}/grants`, { method, body }),
-    reloadGrants,
+  const [selection, setSelection] = useState<Selection>(new Map());
+  const [bulk, runBulk] = useAction(
+    (chosen: McpPinnedTool[]) =>
+      request<{ approved: number }>(`${base}/approve-tools`, { method: 'POST', body: bulkApproveBody(chosen, u.updated_at) }),
+    () => {
+      setSelection(new Map());
+      reloadTools();
+    },
   );
-  const [kind, setKind] = useState<GrantKind>('app');
   const pinned = tools.status === 'ok' ? tools.data.items : [];
+  const eligible = pinned.filter((t) => isBulkEligible(t, u.updated_at));
+  const chosen = selectedTools(pinned, selection, u.updated_at);
+  const saving = approval.status === 'pending' || bulk.status === 'pending';
+  const allChosen = eligible.length > 0 && chosen.length === eligible.length;
+  const tick = (t: McpPinnedTool, on: boolean) => {
+    const next = new Map(selection);
+    if (on) next.set(t.tool_name, reviewOf(t));
+    else next.delete(t.tool_name);
+    setSelection(next);
+  };
 
   return (
     <Section title={`Tools of ${u.display_name}`}>
@@ -131,10 +143,30 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
         )}
       />
       <ActionStatus state={approval} pending="Saving approval" />
+      <ActionStatus state={bulk} pending="Approving tools" success={({ approved }) => <p>Approved {approved} tools.</p>} />
       {pinned.some((t) => t.upstream_updated_at !== u.updated_at) && (
         <button type="button" class="button button-small" onClick={onChanged}>
           Refresh upstream for approval
         </button>
+      )}
+      {eligible.length > 0 && (
+        <div class="actions">
+          <button
+            type="button"
+            class="button button-small"
+            onClick={() => setSelection(allChosen ? new Map() : selectAll(eligible, u.updated_at))}
+          >
+            {allChosen ? 'Clear selection' : 'Select all valid'}
+          </button>{' '}
+          <button
+            type="button"
+            class="button button-small button-primary"
+            aria-disabled={saving || chosen.length === 0 || undefined}
+            onClick={() => !saving && chosen.length > 0 && void runBulk(chosen)}
+          >
+            Approve selected ({chosen.length})
+          </button>
+        </div>
       )}
       <Show load={tools} label="Loading tools" retry={reloadTools}>
         {(page) =>
@@ -148,10 +180,33 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
               rows={page.items}
               rowKey={(t) => t.tool_name}
               columns={[
+                {
+                  label: 'Select',
+                  cell: (t) =>
+                    isBulkEligible(t, u.updated_at) && (
+                      <label class="check">
+                        <input
+                          type="checkbox"
+                          checked={selection.get(t.tool_name) === reviewOf(t)}
+                          onChange={(e) => tick(t, e.currentTarget.checked)}
+                        />
+                        <span class="visually-hidden">Select {t.tool_name}</span>
+                      </label>
+                    ),
+                },
                 { label: 'Tool', head: true, wrap: true, cell: (t) => <code>{t.tool_name}</code> },
                 { label: 'Description', wrap: true, cell: (t) => t.description || <span class="dim">None</span> },
                 { label: 'Definition', wrap: true, cell: (t) => <McpToolDefinition t={t} /> },
-                { label: 'State', cell: (t) => <ToolState t={t} /> },
+                {
+                  label: 'State',
+                  wrap: true,
+                  cell: (t) => (
+                    <>
+                      <ToolState t={t} />
+                      <SchemaProblem t={t} />
+                    </>
+                  ),
+                },
                 {
                   label: 'Hash',
                   cell: (t) => <code title={t.definition_sha256}>{short(t.definition_sha256)}</code>,
@@ -164,7 +219,7 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
                     const next = !t.approved;
                     if (next && t.removed_upstream) return null;
                     const unavailable =
-                      approval.status === 'pending' || (next && t.upstream_updated_at !== u.updated_at);
+                      saving || (next && (t.upstream_updated_at !== u.updated_at || t.schema_supported === false));
                     return (
                       <button
                         type="button"
@@ -183,89 +238,13 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
           )
         }
       </Show>
-      <h3>Grants</h3>
-      <p class="small">A call needs an app grant and a person or group grant on the same tool.</p>
-      {pinned.length > 0 && (
-        <form
-          class="form form-grid"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const f = new FormData(e.currentTarget);
-            const body = { kind, target_id: String(f.get('target_id') ?? '').trim(), tool_name: String(f.get('tool_name')) };
-            void runChange('POST', body);
-          }}
-        >
-          <label class="field">
-            <span>Grant to</span>
-            <select value={kind} onChange={(e) => setKind(e.currentTarget.value as GrantKind)}>
-              {KINDS.map((k) => (
-                <option key={k.kind} value={k.kind}>
-                  {k.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label class="field">
-            <span>{kind === 'user' ? 'Principal ID' : kind === 'app' ? 'App ID' : 'Group ID'}</span>
-            <input name="target_id" required autocomplete="off" spellcheck={false} />
-          </label>
-          <label class="field">
-            <span>Tool</span>
-            <select name="tool_name">
-              {pinned.map((t) => (
-                <option key={t.tool_name} value={t.tool_name}>
-                  {t.tool_name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div class="form-actions">
-            <SubmitButton busy={change.status === 'pending'}>Add grant</SubmitButton>
-          </div>
-        </form>
-      )}
-      <ActionStatus state={change} pending="Saving grant" />
-      <Show load={grants} label="Loading grants" retry={reloadGrants}>
-        {(g) => {
-          const rows = KINDS.flatMap((k) =>
-            g[k.list].map((grant) => ({ ...k, grant, who: String(grant[k.target] ?? '') })),
-          );
-          return rows.length === 0 ? (
-            <Empty>
-              <p>No grants on this upstream's tools.</p>
-            </Empty>
-          ) : (
-            <DataTable
-              label={`Grants on ${u.id}`}
-              rows={rows}
-              rowKey={(r) => `${r.kind}:${r.who}:${r.grant.tool_name}`}
-              columns={[
-                { label: 'Tool', head: true, wrap: true, cell: (r) => <code>{r.grant.tool_name}</code> },
-                { label: 'Kind', cell: (r) => r.label },
-                { label: 'Holder', wrap: true, cell: (r) => <code>{r.who}</code> },
-                {
-                  label: 'Actions',
-                  actions: true,
-                  hiddenLabel: true,
-                  cell: (r) => (
-                    <button
-                      type="button"
-                      class="button button-small button-quiet"
-                      aria-disabled={change.status === 'pending' || undefined}
-                      onClick={() =>
-                        change.status !== 'pending' &&
-                        void runChange('DELETE', { kind: r.kind, target_id: r.who, tool_name: r.grant.tool_name })
-                      }
-                    >
-                      Remove<span class="visually-hidden"> {`${r.label} ${r.who} on ${r.grant.tool_name}`}</span>
-                    </button>
-                  ),
-                },
-              ]}
-            />
-          );
-        }}
-      </Show>
+      <McpToolGrantsForm
+        upstreamId={u.id}
+        base={base}
+        toolNames={pinned.map((t) => t.tool_name)}
+        grants={grants}
+        reloadGrants={reloadGrants}
+      />
     </Section>
   );
 }

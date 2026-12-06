@@ -3,7 +3,10 @@
 //! approval names the hash and registration revision the operator reviewed and holds while the
 //! stored definition keeps that hash; a sync that changes it clears the approval (`store`), and so
 //! does a new endpoint (`admin_mcp_upstreams`). Only a tool whose `inputSchema` can be checked in
-//! full (`mcp::schema_check::validate_schema`) can be approved.
+//! full (`mcp::schema_check::validate_schema`) can be approved; the list says which can.
+//! `POST .../approve-tools` approves many reviewed tools in one transaction, or none of them.
+
+use std::collections::{HashMap, HashSet};
 
 use axum::{Json, extract::State as AxState};
 use kernel::{
@@ -24,6 +27,13 @@ use crate::{
 };
 
 const TARGET: &str = "mcp_upstream_tool";
+const BULK_ACTION: &str = "mcp_upstream_tool.bulk_approve";
+/// The most tools one sync pins, so also the most one bulk approval names.
+const MAX_BULK: usize = 200;
+/// The longest tool name a sync stores.
+const MAX_NAME: usize = 128;
+const SCHEMA_FIX: &str =
+    "Only a tool whose inputSchema uses the keywords listed in docs/MCP-UPSTREAMS.md can be approved.";
 
 /// One tool as the operator sees it. `drifted` means the definition no longer has the hash that
 /// was last approved.
@@ -73,8 +83,17 @@ pub async fn list(
     let next = (rows.len() as i64 == limit)
         .then(|| rows.last().map(|r| r.0.clone()))
         .flatten();
-    let items: Vec<Value> = rows.into_iter().map(|r| r.1).collect();
+    // At most one page of schemas, each within the size and depth a sync and the check allow.
+    let items: Vec<Value> = rows.into_iter().map(|r| with_schema_status(r.1)).collect();
     Ok(Json(json!({ "items": items, "next_cursor": next })))
+}
+
+/// Add `schema_supported` and `schema_error`, so the operator sees what approval would refuse.
+fn with_schema_status(mut item: Value) -> Value {
+    let error = validate_schema(&item["input_schema"]).err();
+    item["schema_supported"] = json!(error.is_none());
+    item["schema_error"] = json!(error);
+    item
 }
 
 #[derive(Deserialize)]
@@ -107,12 +126,11 @@ pub async fn approve(
         if !is_valid_id(&id) {
             return Err(invalid_id());
         }
-        let revision: Option<sqlx::types::Json<String>> = sqlx::query_scalar(
-            "SELECT to_jsonb(updated_at) FROM mcp_upstreams WHERE id = $1 FOR SHARE",
-        )
-        .bind(&id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let revision: Option<sqlx::types::Json<String>> =
+            sqlx::query_scalar("SELECT to_jsonb(updated_at) FROM mcp_upstreams WHERE id = $1 FOR SHARE")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
         let revision = revision.ok_or_else(|| ApiError::new(Code::NotFound))?;
         let current: Option<(String, bool, sqlx::types::Json<Value>)> = sqlx::query_as(
             "SELECT definition_sha256, removed_upstream, input_schema FROM mcp_upstream_tools
@@ -144,18 +162,25 @@ pub async fn approve(
                 .fix("Review the current definition, then approve its definition_sha256."));
             }
             let Some(expected_revision) = b.expected_upstream_updated_at.as_deref() else {
-                return Err(ApiError::validation("approving a tool needs the registration revision you reviewed")
-                    .field("/expected_upstream_updated_at"));
+                return Err(ApiError::validation(
+                    "approving a tool needs the registration revision you reviewed",
+                )
+                .field("/expected_upstream_updated_at"));
             };
             if expected_revision != revision.0 {
-                return Err(ApiError::with_message(Code::Conflict, "The upstream registration changed since it was reviewed.")
-                    .field("/expected_upstream_updated_at")
-                    .fix("Reload the upstream registration and review the tool before approving it."));
+                return Err(ApiError::with_message(
+                    Code::Conflict,
+                    "The upstream registration changed since it was reviewed.",
+                )
+                .field("/expected_upstream_updated_at")
+                .fix("Reload the upstream registration and review the tool before approving it."));
             }
             if let Err(why) = validate_schema(&schema.0) {
-                return Err(ApiError::validation(format!("the tool's input schema cannot be checked: {why}"))
-                    .field("/approved")
-                    .fix("Only a tool whose inputSchema uses the keywords listed in docs/MCP-UPSTREAMS.md can be approved."));
+                return Err(ApiError::validation(format!(
+                    "the tool's input schema cannot be checked: {why}"
+                ))
+                .field("/approved")
+                .fix(SCHEMA_FIX));
             }
         }
         let sql = format!(
@@ -187,5 +212,141 @@ pub async fn approve(
     match result {
         Ok(v) => Ok(Json(v)),
         Err(e) => Err(refused(db, actor, action, (TARGET, &target), &ctx, e).await),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkApproveBody {
+    /// The reviewed registration's `updated_at`.
+    expected_upstream_updated_at: String,
+    tools: Vec<ReviewedTool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedTool {
+    tool_name: String,
+    /// The `definition_sha256` the operator reviewed.
+    expected_sha256: String,
+}
+
+/// The distinct tool names of a bulk request, or why the request as a whole is refused.
+fn bulk_names(tools: &[ReviewedTool]) -> ApiResult<Vec<&str>> {
+    if tools.is_empty() || tools.len() > MAX_BULK {
+        return Err(ApiError::validation(format!("name 1 to {MAX_BULK} tools")).field("/tools"));
+    }
+    let mut seen = HashSet::new();
+    for (i, t) in tools.iter().enumerate() {
+        let name = t.tool_name.as_str();
+        let why = if name.is_empty() || name.len() > MAX_NAME || name.contains('\0') {
+            "not a tool name"
+        } else if !seen.insert(name) {
+            "a tool is named twice"
+        } else {
+            continue;
+        };
+        return Err(ApiError::validation(why).field(format!("/tools/{i}/tool_name")));
+    }
+    Ok(tools.iter().map(|t| t.tool_name.as_str()).collect())
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/mcp-upstreams/{id}/approve-tools", tag = "mcp-upstreams", params(("id" = String, Path)), request_body = serde_json::Value, responses((status = 200, description = "How many tools were approved: all of those named", body = serde_json::Value), (status = 409, description = "A definition or the registration changed; nothing was approved", body = kernel::openapi::ErrorBody), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+pub async fn approve_many(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    Operator(op): Operator,
+    PathArgs(id): PathArgs<String>,
+    Body(b): Body<BulkApproveBody>,
+) -> ApiResult<Json<Value>> {
+    let actor = op.principal.id;
+    let db = &state.kernel.db;
+    let result = async {
+        if !is_valid_id(&id) {
+            return Err(invalid_id());
+        }
+        let names = bulk_names(&b.tools)?;
+        let mut tx = db.begin().await?;
+        let revision: Option<sqlx::types::Json<String>> =
+            sqlx::query_scalar("SELECT to_jsonb(updated_at) FROM mcp_upstreams WHERE id = $1 FOR SHARE")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let revision = revision.ok_or_else(|| ApiError::new(Code::NotFound))?;
+        if b.expected_upstream_updated_at != revision.0 {
+            return Err(ApiError::with_message(
+                Code::Conflict,
+                "The upstream registration changed since it was reviewed.",
+            )
+            .field("/expected_upstream_updated_at")
+            .fix("Reload the upstream registration and review the tools before approving them."));
+        }
+        // Locked in name order, so two bulk approvals cannot deadlock each other.
+        let rows: Vec<(String, String, bool, sqlx::types::Json<Value>)> = sqlx::query_as(
+            "SELECT tool_name, definition_sha256, removed_upstream, input_schema FROM mcp_upstream_tools
+              WHERE upstream_id = $1 AND tool_name = ANY($2) ORDER BY tool_name FOR UPDATE",
+        )
+        .bind(&id)
+        .bind(&names)
+        .fetch_all(&mut *tx)
+        .await?;
+        let current: HashMap<&str, _> = rows.iter().map(|r| (r.0.as_str(), r)).collect();
+        let mut approved = Vec::with_capacity(b.tools.len());
+        for (i, t) in b.tools.iter().enumerate() {
+            let name = t.tool_name.as_str();
+            let at = format!("/tools/{i}/tool_name");
+            let Some((_, hash, removed, schema)) = current.get(name).copied() else {
+                return Err(
+                    ApiError::with_message(Code::NotFound, format!("Tool {name} is not pinned.")).field(at),
+                );
+            };
+            if *removed {
+                return Err(
+                    ApiError::validation(format!("the upstream no longer lists tool {name}"))
+                        .field(at)
+                        .fix("Sync the upstream's tools; a removed tool cannot be approved."),
+                );
+            }
+            if let Err(why) = validate_schema(&schema.0) {
+                return Err(ApiError::validation(format!(
+                    "the input schema of tool {name} cannot be checked: {why}"
+                ))
+                .field(at)
+                .fix(SCHEMA_FIX));
+            }
+            if t.expected_sha256 != *hash {
+                return Err(ApiError::with_message(
+                    Code::Conflict,
+                    format!("The definition of tool {name} changed since it was reviewed."),
+                )
+                .field(format!("/tools/{i}/expected_sha256"))
+                .fix("Review the current definitions, then approve their definition_sha256 values."));
+            }
+            approved.push(json!({ "tool_name": name, "definition_sha256": hash }));
+        }
+        sqlx::query(
+            "UPDATE mcp_upstream_tools SET approved = true, approved_sha256 = definition_sha256,
+                    approved_by = $3, approved_at = now()
+              WHERE upstream_id = $1 AND tool_name = ANY($2)",
+        )
+        .bind(&id)
+        .bind(&names)
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
+        let count = approved.len();
+        let detail = json!({ "count": count, "tools": approved });
+        audit::record(
+            &mut *tx,
+            Event::success(actor, ctx.id, BULK_ACTION, (TARGET, &id), detail),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(json!({ "approved": count }))
+    }
+    .await;
+    match result {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(refused(db, actor, BULK_ACTION, (TARGET, &id), &ctx, e).await),
     }
 }
