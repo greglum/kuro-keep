@@ -56,7 +56,9 @@ Each `POST /api/v1/admin/previews` mints a one-time URL on a distinct subdomain 
 preview host, such as `https://pv-<32 lowercase hex digits>.preview.example.test`. The token lasts
 60 seconds and is bound to the operator principal, app, release, and minted host. A browser
 navigation to `GET /_preview/{token}` on that host exchanges the token for a 30-minute preview
-session and redirects to `/`. The redirect sends `Clear-Site-Data: "storage", "cache"`.
+session and redirects to `/`. The redirect sends `Clear-Site-Data: "storage", "cache"`. If the
+operator is disabled, the exchange answers `403`, records a refused `preview.open`, and leaves the
+token unused.
 
 A top-level navigation gets a host-only `HttpOnly` cookie with `SameSite=Lax`. An iframe navigation
 gets a separate host-only `HttpOnly` cookie with `SameSite=None; Secure; Partitioned`. The server

@@ -4,8 +4,12 @@
 -- membership) and turns off each operator flag, app, resource and connection the live database has
 -- off, makes protected each app the live database protects, and takes private-network access from
 -- each connection the live database denies it, so a restore never brings back access revoked after
--- its snapshot. It also revokes each API key the live database does not list as unrevoked. An app
--- keeps storing conversations only if it does so on live too, and takes the greater conversation
+-- its snapshot. It also revokes each API key the live database does not list as unrevoked, and
+-- disables each sign-in identity (issuer, subject) the live database has disabled, at the live
+-- time, adding a disabled principal with no roles for one the copy lacks. Disable wins, as for an
+-- operator flag or app turned off in the copy. A copy from before 1002_principal_disabled cannot
+-- hold a disable: this then raises and changes nothing. It warns when no enabled operator is left.
+-- An app keeps storing conversations only if it does so on live too, and takes the greater conversation
 -- generation of the two, so an opt-out stays in force and stored responses from before an off/on
 -- cycle stay fenced. An app missing on live stops storing and, if it was storing, moves to a new
 -- generation, as an opt-out would. Each guardrail lock active on live whose app and principal are
@@ -26,6 +30,11 @@ DECLARE
   grp_grants bigint := 0;
   grp_rows bigint := 0;
   demoted_ops bigint := 0;
+  disabled_principals bigint := 0;
+  disables_unheld text;
+  has_disabled boolean := EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'principals'::regclass
+                                    AND attname = 'disabled_at' AND NOT attisdropped);
+  no_operator boolean;
   apps_off bigint := 0;
   res_off bigint := 0;
   conns_off bigint := 0;
@@ -100,6 +109,36 @@ BEGIN
     (SELECT n FROM ap_pv),
     (SELECT n FROM cn_pn)
   INTO legacy_grants, demoted_ops, apps_off, res_off, conns_off, apps_prot, conns_pub;
+
+  -- A separate statement from the principals UPDATE above, which may have changed these rows.
+  -- Sign-in finds a principal by its unique (issuer, subject), so that is the match. An identity
+  -- the copy lacks is added disabled, so a sign-in after promotion cannot create it enabled.
+  IF has_disabled THEN
+    EXECUTE $disable$
+      WITH lv AS (SELECT k::jsonb AS j FROM pg_temp.live WHERE t = 'principals.disabled'),
+        up AS (UPDATE principals x SET disabled_at = (lv.j ->> 'd')::timestamptz FROM lv
+                WHERE x.issuer = lv.j ->> 'i' AND x.subject = lv.j ->> 's' AND x.disabled_at IS NULL
+               RETURNING 1),
+        ad AS (INSERT INTO principals (id, issuer, subject, disabled_at)
+               SELECT gen_random_uuid(), j ->> 'i', j ->> 's', (j ->> 'd')::timestamptz FROM lv
+                WHERE NOT EXISTS (SELECT 1 FROM principals x WHERE x.issuer = j ->> 'i' AND x.subject = j ->> 's')
+               ON CONFLICT DO NOTHING RETURNING 1)
+      SELECT (SELECT count(*) FROM up) + (SELECT count(*) FROM ad)
+    $disable$
+    INTO disabled_principals;
+  ELSE
+    -- Every live disable counts, held or not: a later sign-in would recreate a missing one enabled.
+    SELECT string_agg(k::jsonb ->> 'p', ', ') INTO disables_unheld
+      FROM pg_temp.live WHERE t = 'principals.disabled';
+    IF disables_unheld IS NOT NULL THEN
+      RAISE EXCEPTION 'the restored copy cannot hold principal(s) disabled on the live database, because the backup is older than principal disables (migration 1002): %',
+        disables_unheld
+        USING HINT = 'Restore a newer set, or enable these principals on the live database first and disable them again after promoting (docs/RECOVERY.md, "Disabled principals").';
+    END IF;
+  END IF;
+  EXECUTE format('SELECT NOT EXISTS (SELECT 1 FROM principals WHERE is_operator%s)',
+                 CASE WHEN has_disabled THEN ' AND disabled_at IS NULL' ELSE '' END)
+    INTO no_operator;
 
   IF to_regclass('groups') IS NOT NULL THEN
     EXECUTE $grp$
@@ -273,11 +312,13 @@ BEGIN
     INTO locks_added USING live_locks;
   END IF;
 
-  RETURN format(
-    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled, %s guardrail lock(s) carried over, %s MCP upstream(s) turned off or kept off private networks, %s MCP tool approval(s) revoked',
+  -- The warning goes first, so the summary stays the last line.
+  RETURN CASE WHEN no_operator THEN E'WARNING: no enabled operator is left in the restored copy. After promoting, run the bootstrap-operator CLI for one; it also enables that principal (docs/RECOVERY.md, "No enabled operator").\n' ELSE '' END || format(
+    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s principal(s) disabled, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled, %s guardrail lock(s) carried over, %s MCP upstream(s) turned off or kept off private networks, %s MCP tool approval(s) revoked',
     legacy_grants + grp_grants + mcp_grants,
     grp_rows,
     demoted_ops,
+    disabled_principals,
     apps_off,
     res_off,
     conns_off,

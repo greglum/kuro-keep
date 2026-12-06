@@ -318,7 +318,7 @@ fn serve_policy(meta: FetchMeta<'_>, has_cookie: bool) -> Option<PolicyKind> {
 macro_rules! access_join {
     () => {
         " FROM preview_access pa
-           JOIN principals p ON p.id = pa.principal_id AND p.is_operator
+           JOIN principals p ON p.id = pa.principal_id AND p.is_operator AND p.disabled_at IS NULL
            JOIN releases r ON r.app_id = pa.app_id AND r.release_id = pa.release_id AND r.state = 'validated'
            JOIN apps a ON a.id = pa.app_id AND a.enabled
           WHERE pa.expires_at > now()"
@@ -392,19 +392,35 @@ async fn consume(
         return Err(ctx.err(Code::Forbidden));
     }
     let mut tx = st.kernel.db.begin().await?;
-    let row: Option<(uuid::Uuid, String, String)> = sqlx::query_as(
+    let row: Option<(uuid::Uuid, String, String, bool)> = sqlx::query_as(
         "UPDATE preview_tokens t SET used_at = now()
            FROM principals p, apps a
           WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > now()
             AND p.id = t.principal_id AND p.is_operator AND a.id = t.app_id AND a.enabled
-          RETURNING t.principal_id, t.app_id, t.release_id",
+          RETURNING t.principal_id, t.app_id, t.release_id, p.disabled_at IS NOT NULL",
     )
     .bind(&token_hash)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((principal, app, release)) = row else {
+    let Some((principal, app, release, disabled)) = row else {
         return Err(ctx.err(Code::Forbidden));
     };
+    let target = format!("{app}@{release}");
+    if disabled {
+        // Rolled back: the link stays unused and opens nothing while its operator is disabled.
+        drop(tx);
+        let detail = json!({ "reason": "principal_disabled" });
+        audit::refused(
+            &st.kernel.db,
+            principal,
+            ctx.id,
+            "preview.open",
+            ("release", &target),
+            detail,
+        )
+        .await;
+        return Err(ctx.err(Code::Forbidden));
+    }
     let access = random_token();
     sqlx::query(
         "INSERT INTO preview_access (access_hash, principal_id, app_id, release_id, created_at, expires_at)
@@ -419,13 +435,7 @@ async fn consume(
     .await?;
     audit::record(
         &mut *tx,
-        Event::success(
-            principal,
-            ctx.id,
-            "preview.open",
-            ("release", &format!("{app}@{release}")),
-            json!({}),
-        ),
+        Event::success(principal, ctx.id, "preview.open", ("release", &target), json!({})),
     )
     .await?;
     tx.commit().await?;
