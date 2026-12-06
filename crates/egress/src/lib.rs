@@ -165,7 +165,7 @@ fn check_parsed(url: Url, allow_private: bool, credential: bool) -> Result<Url, 
     match url.host() {
         Some(Host::Ipv4(ip)) => check_addr(IpAddr::V4(ip), allow_private)?,
         Some(Host::Ipv6(ip)) => check_addr(IpAddr::V6(ip), allow_private)?,
-        Some(Host::Domain(d)) if !d.is_empty() => {}
+        Some(Host::Domain(_)) => {}
         _ => return Err(Refused("base_url needs a host")),
     }
     Ok(url)
@@ -181,16 +181,19 @@ pub fn is_private(ip: IpAddr) -> bool {
 const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether `raw`'s host is a private IP literal or a name that resolves, now, only to private
-/// addresses. Any public address, an unparsable URL, a DNS failure or a lookup slower than
-/// [`LOOKUP_TIMEOUT`] is `false`: the answer fails closed.
+/// addresses. Any public address, a non-HTTP(S) scheme, an unparsable URL, a DNS failure or a
+/// lookup slower than `LOOKUP_TIMEOUT` is `false`: the answer fails closed.
 pub async fn private_only(raw: &str) -> bool {
     let Ok(url) = Url::parse(raw) else {
         return false;
     };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
     let host = match url.host() {
         Some(Host::Ipv4(ip)) => return is_private(IpAddr::V4(ip)),
         Some(Host::Ipv6(ip)) => return is_private(IpAddr::V6(ip)),
-        Some(Host::Domain(d)) if !d.is_empty() => d.to_owned(),
+        Some(Host::Domain(d)) => d.to_owned(),
         _ => return false,
     };
     let lookup = tokio::net::lookup_host((host.as_str(), 0));

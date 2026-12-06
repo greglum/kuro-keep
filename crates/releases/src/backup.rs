@@ -48,7 +48,7 @@ pub struct RecoveryManifest {
 /// on stdout (the database is the live one, which a promoted restore changes)
 /// and waits for one line on stdin. Meanwhile the host writes `control.dump` into `out_dir` from
 /// `pg_dump --snapshot <id>` and then sends `done`. Anything else, or nothing within
-/// [`DUMP_TIMEOUT`], fails the backup.
+/// `DUMP_TIMEOUT`, fails the backup.
 pub async fn backup(kernel: &Kernel, out_dir: &Path) -> Result<PathBuf, String> {
     tokio::fs::create_dir_all(out_dir)
         .await

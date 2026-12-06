@@ -33,7 +33,7 @@ use self::{
 const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COLLECTOR_RESP_BYTES: usize = 64 * 1024;
 
-/// Optional OTLP/HTTP JSON exporter handle stored inside [`crate::state::Shared`].
+/// Optional OTLP/HTTP JSON exporter handle stored inside `crate::state::Shared`.
 pub struct Telemetry {
     inner: Option<Arc<Enabled>>,
 }

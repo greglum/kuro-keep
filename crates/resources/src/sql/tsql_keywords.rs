@@ -1,6 +1,6 @@
 //! T-SQL reserved keywords and the ones a SQL Server operation may use. Source: Microsoft,
 //! "Reserved Keywords (Transact-SQL)",
-//! https://learn.microsoft.com/en-us/sql/t-sql/language-elements/reserved-keywords-transact-sql
+//! <https://learn.microsoft.com/en-us/sql/t-sql/language-elements/reserved-keywords-transact-sql>
 //! (read 2026-10-30 from the MicrosoftDocs/sql-docs `live` branch; page `ms.date` 2017-03-14).
 //! The SQL Server and Azure Synapse table, without Synapse's own `LABEL`; `WITHIN GROUP` is
 //! listed as the word `WITHIN`. ODBC and future keywords are not reserved by SQL Server.
