@@ -5,10 +5,26 @@ use sqlx::{Connection, PgConnection};
 
 /// Create a per-harness database on the same disposable PostgreSQL server.
 pub async fn create_isolated_database(url: &str, name: &str) -> String {
-    let mut url = url::Url::parse(url).expect("test database URL");
-    url.set_path(name);
+    let url = with_database(&url::Url::parse(url).expect("test database URL"), name);
     create_database(url.as_str(), false).await;
     url.into()
+}
+
+/// Point `url` at database `name`. SQLx applies a `dbname` query parameter after the path,
+/// so drop it to keep the path authoritative.
+fn with_database(url: &url::Url, name: &str) -> url::Url {
+    let mut url = url.clone();
+    let query: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "dbname")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.set_query(None);
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    url.set_path(name);
+    url
 }
 
 /// Create the database named by `url` through the server's `postgres` database, dropping it
@@ -16,13 +32,16 @@ pub async fn create_isolated_database(url: &str, name: &str) -> String {
 /// accepted in either mode. Other `CREATE DATABASE` errors cause a panic with the original error.
 pub async fn create_database(url: &str, recreate: bool) {
     let parsed = url::Url::parse(url).expect("test database URL");
+    assert!(
+        !parsed.query_pairs().any(|(key, _)| key == "dbname"),
+        "test database URL must name its database in the path, not a dbname parameter"
+    );
     let name = parsed.path().trim_start_matches('/');
     assert!(
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
         "test database name must be a plain identifier: {name:?}"
     );
-    let mut admin_url = parsed.clone();
-    admin_url.set_path("/postgres");
+    let admin_url = with_database(&parsed, "postgres");
     let mut admin = PgConnection::connect(admin_url.as_str())
         .await
         .expect("connect to the postgres database");
@@ -46,5 +65,23 @@ pub async fn create_database(url: &str, recreate: bool) {
             })
     {
         panic!("create test database {name:?}: {error:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use sqlx::postgres::PgConnectOptions;
+
+    #[test]
+    fn generated_name_overrides_dbname_parameter() {
+        let base =
+            url::Url::parse("postgres://u:p@localhost:5432/placeholder?dbname=postgres&sslmode=disable")
+                .expect("url");
+        let url = super::with_database(&base, "mw_isolated");
+        let options = PgConnectOptions::from_str(url.as_str()).expect("options");
+        assert_eq!(options.get_database(), Some("mw_isolated"));
+        assert_eq!(url.query(), Some("sslmode=disable"));
     }
 }
