@@ -101,7 +101,10 @@ pub async fn handle(
         let id = raw_id.filter(|id| era == Era::Legacy || valid_id(id));
         return invalid_request(era, id.cloned().unwrap_or(Value::Null));
     }
+    // `initialize` is exempt: the header is required only after it, and a newer client must be
+    // able to negotiate down to `2025-03-26` there.
     if era == Era::Legacy
+        && method != "initialize"
         && let Err(refusal) = wire::check_legacy(&headers)
     {
         return refusal.into_response(raw_id.cloned().unwrap_or(Value::Null));

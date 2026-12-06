@@ -4,7 +4,7 @@
 
 ## Picking a version
 
-- **`2025-03-26`** (legacy): `initialize` (with or without params) returns `2025-03-26`, then `notifications/initialized` (`202`), `ping`, and the business methods. A request without MCP headers is legacy. A legacy request may send `MCP-Protocol-Version: 2025-03-26` or omit it. If it names another handshake revision (`2024-11-05`, `2025-06-18`, or `2025-11-25`), it answers `400 -32022`, because Kurokeep serves only `2025-03-26` through the handshake.
+- **`2025-03-26`** (legacy): `initialize` (with or without params) returns `2025-03-26`, then `notifications/initialized` (`202`), `ping`, and the business methods. A request without MCP headers is legacy. A legacy request after `initialize` may send `MCP-Protocol-Version: 2025-03-26` or omit it. If it names another handshake revision (`2024-11-05`, `2025-06-18`, or `2025-11-25`), it answers `400 -32022`, because Kurokeep serves only `2025-03-26` through the handshake (2025-11-25 transport, Protocol Version Header). `initialize` itself is not checked, so a newer client can still negotiate down.
 - **`2026-07-28`** (modern): `server/discover` or any business method, with no handshake. A request is modern if `params._meta` has an `io.modelcontextprotocol/` key, `Mcp-Method` or `Mcp-Name` is sent, or `MCP-Protocol-Version` names a version that is not a handshake revision.
 
 `server/discover` lists `supportedVersions: ["2026-07-28", "2025-03-26"]`. Every `-32022` carries the same list in `data.supported`, with the version asked for in `data.requested`.
@@ -24,5 +24,5 @@ Modern `initialize`, `ping`, and unknown methods are `404 -32601`. Refusals that
 ## Shared refusals
 
 - Valid JSON that is not a JSON-RPC request is `-32600` in both versions (legacy keeps HTTP `200`). Only a body that is not JSON is `-32700`. Legacy still echoes any `id` and treats `null` as absent.
-- A present `Origin` that is not the origin's public URL answers `403` with an empty body in both versions, before the key is checked. Both transports allow an empty body here, and `2026-07-28` forbids the `-32002` code.
+- A present `Origin` that is not the origin's public URL answers `403` with an empty body in both versions, before the key is checked. The `2025-11-25` and `2026-07-28` transports allow an empty body here, `2025-03-26` sets no body format, and `2026-07-28` forbids the `-32002` code.
 - A disabled app or a key used on the wrong app origin answers `403`. Legacy requests keep the `-32002` JSON-RPC body. Requests whose headers mark them modern get an empty `403`. A request marked modern only by its body gets the legacy body; it lacks the required headers, so it is never a valid modern request.

@@ -207,8 +207,9 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             "Not found.",
         );
     }
-    // Both MCP transports allow an empty `403` for a refused Origin, and `2026-07-28` forbids
-    // the `-32002` code the shared mapper would add, so the body stays empty in both eras.
+    // `2025-11-25` and `2026-07-28` allow an empty `403` for a refused Origin (`2025-03-26` sets
+    // no body), and `2026-07-28` forbids the `-32002` the shared mapper would add, so the body
+    // stays empty in both eras.
     if surface == GatewaySurface::Mcp && !mcp_origin_allowed(req.headers(), &ctx.origin.public_url) {
         return StatusCode::FORBIDDEN.into_response();
     }

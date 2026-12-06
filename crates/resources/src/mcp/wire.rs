@@ -198,7 +198,8 @@ pub(crate) fn check_modern(headers: &HeaderMap, method: &str, params: &Value) ->
     Ok(())
 }
 
-/// A legacy request may name only `2025-03-26` in `MCP-Protocol-Version`, or omit it. A later
+/// A legacy request after `initialize` may name only `2025-03-26` in `MCP-Protocol-Version`, or
+/// omit it. A later
 /// handshake revision is one this endpoint does not serve, so the request answers `400`
 /// (2025-11-25 transports, Protocol Version Header).
 pub(crate) fn check_legacy(headers: &HeaderMap) -> Result<(), Refusal> {
