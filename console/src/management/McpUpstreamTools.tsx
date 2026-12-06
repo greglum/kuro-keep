@@ -8,7 +8,7 @@
  * that hash covers (`McpToolDefinition`). Tool text comes from the upstream and renders as plain
  * text only.
  */
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import { Section } from '../components/Page.tsx';
@@ -17,7 +17,15 @@ import { ActionStatus, Empty, Show } from '../components/State.tsx';
 import type { McpUpstream } from './mcpUpstreamBody.ts';
 import { McpToolDefinition } from './McpToolDefinition.tsx';
 import { McpToolGrantsForm, type McpGrants } from './McpToolGrantsForm.tsx';
-import { bulkApproveBody, isBulkEligible, reviewOf, selectAll, selectedTools, type Selection } from './mcpToolSelection.ts';
+import {
+  bulkApproveBody,
+  isBulkEligible,
+  pruneSelection,
+  reviewOf,
+  selectAll,
+  selectedTools,
+  type Selection,
+} from './mcpToolSelection.ts';
 
 /** One row of `GET .../tools`. */
 export interface McpPinnedTool {
@@ -83,6 +91,7 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
       }),
     reloadTools,
   );
+  const syncRef = useRef<HTMLButtonElement>(null);
   const [selection, setSelection] = useState<Selection>(new Map());
   const [bulk, runBulk] = useAction(
     (chosen: McpPinnedTool[]) =>
@@ -97,6 +106,26 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
   const chosen = selectedTools(pinned, selection, u.updated_at);
   const saving = approval.status === 'pending' || bulk.status === 'pending';
   const allChosen = eligible.length > 0 && chosen.length === eligible.length;
+
+  useEffect(() => {
+    setSelection(new Map());
+  }, [u.id]);
+
+  useEffect(() => {
+    if (tools.status === 'ok') {
+      setSelection((prev) => pruneSelection(tools.data.items, prev, u.updated_at));
+    }
+  }, [tools, u.updated_at]);
+
+  useEffect(() => {
+    if (
+      bulk.status === 'ok' &&
+      eligible.length === 0 &&
+      (document.activeElement === null || document.activeElement === document.body)
+    ) {
+      syncRef.current?.focus();
+    }
+  }, [bulk, eligible.length]);
   const tick = (t: McpPinnedTool, on: boolean) => {
     const next = new Map(selection);
     if (on) next.set(t.tool_name, reviewOf(t));
@@ -124,6 +153,7 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
           <span class="visually-hidden"> {u.id}</span>
         </button>{' '}
         <button
+          ref={syncRef}
           type="button"
           class="button button-small"
           aria-disabled={sync.status === 'pending' || undefined}

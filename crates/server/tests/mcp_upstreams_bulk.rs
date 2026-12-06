@@ -1,8 +1,6 @@
 //! Bulk approval of pinned upstream MCP tools (`POST .../approve-tools`) and the schema status in
 //! `GET .../tools`. Pinned rows are inserted directly: nothing here contacts an upstream.
 
-#![allow(clippy::unwrap_used)]
-
 // The harness carries SQL and model helpers this suite does not use.
 #[allow(dead_code)]
 mod mcp_support;
@@ -31,7 +29,10 @@ fn reviewed(name: &str) -> Value {
 /// Register an upstream and pin `good-a`, `good-b`, `approve-tools`, a removed tool and one with
 /// a schema that cannot be checked. Returns its id and registration revision.
 async fn seeded(h: &Harness) -> (String, String) {
-    let id = format!("bulk-{}", h.app_id.strip_prefix("mcpapp-").unwrap());
+    let id = format!(
+        "bulk-{}",
+        h.app_id.strip_prefix("mcpapp-").expect("mcpapp- prefix")
+    );
     let body = json!({ "id": id, "display_name": "Bulk", "endpoint_url": "https://mcp.example.test/mcp" });
     let (s, v) = h.admin(Method::POST, BASE, Some(body)).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
@@ -58,14 +59,17 @@ async fn seeded(h: &Harness) -> (String, String) {
         .expect("pin tool");
     }
     let listed = tools(h, &id).await;
-    let revision = listed[0]["upstream_updated_at"].as_str().unwrap().to_owned();
+    let revision = listed[0]["upstream_updated_at"]
+        .as_str()
+        .expect("upstream_updated_at string")
+        .to_owned();
     (id, revision)
 }
 
 async fn tools(h: &Harness, id: &str) -> Vec<Value> {
     let (s, v) = h.admin(Method::GET, &format!("{BASE}/{id}/tools"), None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    v["items"].as_array().unwrap().clone()
+    v["items"].as_array().expect("items array").clone()
 }
 
 async fn bulk(h: &Harness, id: &str, revision: &str, tools: Vec<Value>) -> (StatusCode, Value) {
@@ -114,7 +118,13 @@ async fn list_marks_unchecked_schemas_and_bulk_approves_the_rest() {
         assert_eq!(t["schema_supported"], json!(supported), "{t}");
         match supported {
             true => assert_eq!(t["schema_error"], Value::Null, "{t}"),
-            false => assert!(t["schema_error"].as_str().unwrap().contains("$ref"), "{t}"),
+            false => assert!(
+                t["schema_error"]
+                    .as_str()
+                    .expect("schema_error string")
+                    .contains("$ref"),
+                "{t}"
+            ),
         }
     }
 
@@ -262,6 +272,48 @@ async fn a_signed_in_non_operator_cannot_bulk_approve() {
         .expect("request");
     let (s, _, bytes) = h.send(request).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(approved_count(&h, &id).await, 0);
+    cleanup(&h).await;
+}
+
+#[tokio::test]
+async fn oversized_stored_schema_is_uncheckable_and_refused() {
+    let h = mcp_support::setup().await;
+    let (id, revision) = seeded(&h).await;
+    // PostgreSQL jsonb expands large exponents when emitted back as JSON text.
+    let expanded: Value =
+        serde_json::from_str(r#"{"type":"number","minimum":1e70000}"#).expect("expanded schema");
+    sqlx::query(
+        "INSERT INTO mcp_upstream_tools (upstream_id, tool_name, input_schema, definition_sha256)
+         VALUES ($1, 'huge-number', $2, $3)",
+    )
+    .bind(&id)
+    .bind(&expanded)
+    .bind(sha("huge-number"))
+    .execute(&h.db)
+    .await
+    .expect("pin huge-number");
+
+    let listed = tools(&h, &id).await;
+    let huge = listed
+        .iter()
+        .find(|t| t["tool_name"] == "huge-number")
+        .expect("huge-number listed");
+    assert_eq!(huge["schema_supported"], json!(false), "{huge}");
+    assert!(
+        huge["schema_error"]
+            .as_str()
+            .expect("schema_error string")
+            .contains("64 KiB"),
+        "{huge}"
+    );
+
+    let (s, v) = bulk(&h, &id, &revision, vec![reviewed("huge-number")]).await;
+    assert_eq!(
+        (s, v["error"]["field"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("/tools/0/tool_name")),
+        "{v}"
+    );
     assert_eq!(approved_count(&h, &id).await, 0);
     cleanup(&h).await;
 }

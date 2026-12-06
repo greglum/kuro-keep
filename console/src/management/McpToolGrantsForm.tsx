@@ -32,13 +32,28 @@ interface KindSpec {
   kind: GrantKind;
   label: string;
   many: string;
+  placeholder: string;
   list: keyof McpGrants;
   target: keyof Grant;
 }
 const KIND: Record<GrantKind, KindSpec> = {
-  app: { kind: 'app', label: 'App', many: 'apps', list: 'app_grants', target: 'app_id' },
-  user: { kind: 'user', label: 'Person', many: 'people', list: 'user_grants', target: 'principal_id' },
-  group: { kind: 'group', label: 'Group', many: 'groups', list: 'group_grants', target: 'group_id' },
+  app: { kind: 'app', label: 'App', many: 'apps', placeholder: 'App ID', list: 'app_grants', target: 'app_id' },
+  user: {
+    kind: 'user',
+    label: 'Person',
+    many: 'people',
+    placeholder: 'Principal UUID',
+    list: 'user_grants',
+    target: 'principal_id',
+  },
+  group: {
+    kind: 'group',
+    label: 'Group',
+    many: 'groups',
+    placeholder: 'Group ID',
+    list: 'group_grants',
+    target: 'group_id',
+  },
 };
 const KINDS = Object.values(KIND);
 
@@ -69,6 +84,7 @@ export function McpToolGrantsForm({
     reloadGrants,
   );
   const [kind, setKind] = useState<GrantKind>('app');
+  const [manualId, setManualId] = useState(false);
 
   const persons = people.status === 'ok' ? people.data.items : [];
   const withIssuer = manyIssuers(persons);
@@ -84,6 +100,7 @@ export function McpToolGrantsForm({
   };
   const current = KIND[kind];
   const source = sources[kind];
+  const useManual = manualId || source.load.status === 'error';
 
   return (
     <>
@@ -95,13 +112,19 @@ export function McpToolGrantsForm({
           onSubmit={(e) => {
             e.preventDefault();
             const f = new FormData(e.currentTarget);
-            const target = String(f.get('target_id') ?? '');
+            const target = String(f.get('target_id') ?? '').trim();
             if (target) void runChange('POST', { kind, target_id: target, tool_name: String(f.get('tool_name')) });
           }}
         >
           <label class="field">
             <span>Grant to</span>
-            <select value={kind} onChange={(e) => setKind(e.currentTarget.value as GrantKind)}>
+            <select
+              value={kind}
+              onChange={(e) => {
+                setKind(e.currentTarget.value as GrantKind);
+                setManualId(false);
+              }}
+            >
               {KINDS.map((k) => (
                 <option key={k.kind} value={k.kind}>
                   {k.label}
@@ -111,14 +134,18 @@ export function McpToolGrantsForm({
           </label>
           <label class="field">
             <span>{current.label}</span>
-            <select key={kind} name="target_id" required disabled={holders[kind].length === 0}>
-              <option value="">{`Choose from ${current.many}`}</option>
-              {holders[kind].map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.label}
-                </option>
-              ))}
-            </select>
+            {useManual ? (
+              <input key={`${kind}:manual`} name="target_id" type="text" required placeholder={current.placeholder} />
+            ) : (
+              <select key={kind} name="target_id" required disabled={holders[kind].length === 0}>
+                <option value="">{`Choose from ${current.many}`}</option>
+                {holders[kind].map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.label}
+                  </option>
+                ))}
+              </select>
+            )}
           </label>
           <label class="field">
             <span>Tool</span>
@@ -131,7 +158,7 @@ export function McpToolGrantsForm({
             </select>
           </label>
           <div class="form-actions">
-            <SubmitButton busy={change.status === 'pending'} disabled={holders[kind].length === 0}>
+            <SubmitButton busy={change.status === 'pending'} disabled={!useManual && holders[kind].length === 0}>
               Add grant
             </SubmitButton>
           </div>
@@ -139,13 +166,26 @@ export function McpToolGrantsForm({
       )}
       {toolNames.length > 0 && (
         <Show<{ items: unknown[]; truncated: boolean }> load={source.load} label={`Loading ${current.many}`} retry={source.reload}>
-          {(list) =>
-            list.items.length === 0 ? (
-              <p class="small">{`There are no ${current.many} to grant to yet.`}</p>
-            ) : list.truncated ? (
-              <p class="small">{`Only the first ${list.items.length} ${current.many} are listed.`}</p>
-            ) : null
-          }
+          {(list) => (
+            <>
+              {list.items.length === 0 ? (
+                <p class="small">{`There are no ${current.many} to grant to yet.`}</p>
+              ) : list.truncated ? (
+                <p class="small">{`Only the first ${list.items.length} ${current.many} are listed.`}</p>
+              ) : null}
+              {(list.truncated || manualId || list.items.length > 0) && (
+                <p class="small">
+                  <button
+                    type="button"
+                    class="button button-small button-quiet"
+                    onClick={() => setManualId((v) => !v)}
+                  >
+                    {manualId ? `Choose from loaded ${current.many}` : 'Enter ID manually'}
+                  </button>
+                </p>
+              )}
+            </>
+          )}
         </Show>
       )}
       <ActionStatus state={change} pending="Saving grant" />

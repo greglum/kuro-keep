@@ -291,7 +291,7 @@ pub async fn approve_many(
         .fetch_all(&mut *tx)
         .await?;
         let current: HashMap<&str, _> = rows.iter().map(|r| (r.0.as_str(), r)).collect();
-        let mut approved = Vec::with_capacity(b.tools.len());
+        let mut approved = Vec::with_capacity(rows.len().min(MAX_BULK));
         for (i, t) in b.tools.iter().enumerate() {
             let name = t.tool_name.as_str();
             let at = format!("/tools/{i}/tool_name");

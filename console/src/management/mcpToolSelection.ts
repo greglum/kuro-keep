@@ -40,6 +40,20 @@ export function selectAll(tools: ReviewedRow[], upstreamUpdatedAt: string): Sele
   );
 }
 
+/** Drop ticks whose tool is gone, ineligible, or changed since it was ticked. */
+export function pruneSelection(tools: ReviewedRow[], selection: Selection, upstreamUpdatedAt: string): Selection {
+  if (selection.size === 0) return selection;
+  const eligible = new Map<string, string>();
+  for (const t of tools) {
+    if (isBulkEligible(t, upstreamUpdatedAt)) eligible.set(t.tool_name, reviewOf(t));
+  }
+  const next = new Map<string, string>();
+  for (const [name, review] of selection) {
+    if (eligible.get(name) === review) next.set(name, review);
+  }
+  return next.size === selection.size ? selection : next;
+}
+
 export function bulkApproveBody(chosen: ReviewedRow[], upstreamUpdatedAt: string) {
   return {
     expected_upstream_updated_at: upstreamUpdatedAt,
