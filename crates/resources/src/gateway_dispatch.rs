@@ -63,7 +63,7 @@ pub(crate) struct GatewayDispatchInput {
 }
 
 impl GatewayDispatchInput {
-    /// The breakpoints one target receives: none for a resource without a cache-write rate.
+    /// The breakpoints one target receives: none for a resource without a positive cache-write rate.
     /// Every target receives the same system text either way.
     fn cache_for(&self, config: &crate::config::ResourceConfig) -> CacheBreakpoints {
         let pricing = match config {
