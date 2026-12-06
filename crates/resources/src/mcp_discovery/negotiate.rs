@@ -1,8 +1,10 @@
 //! Which protocol era an upstream speaks, read from its answer to one `server/discover` sent at
-//! MCP `2026-07-28` (modern). The answer is classified before any fallback, and only two answers
-//! lead to the legacy `initialize` handshake: HTTP 400 whose body is not a recognized modern
-//! error, and HTTP 200 with a `-32601` error to this request, which is what a server without
-//! `server/discover` (Kurokeep's own `/mcp` among them) answers. A refused credential, a rate
+//! MCP `2026-07-28` (modern). The answer is classified before any fallback, and only these lead
+//! to the legacy `initialize` handshake: HTTP 400 whose body is not a recognized modern error;
+//! HTTP 404 whose body is empty, not JSON-RPC, or a `-32601` error to this request; and HTTP 200
+//! with a `-32601` or `-32602` error to this request. Those are what servers without
+//! `server/discover` answer: Kurokeep's own `/mcp` gives 200 and `-32601`, the Python SDK's
+//! stateless JSON mode 200 and `-32602`, and many others 404. A refused credential, a rate
 //! limit, a server error, a redirect, a transport failure or a malformed success stops the
 //! exchange instead: none of them says the upstream is legacy.
 
@@ -21,6 +23,7 @@ const HEADER_MISMATCH: i64 = -32020;
 const MISSING_CAPABILITY: i64 = -32021;
 const UNSUPPORTED_VERSION: i64 = -32022;
 const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
 /// Versions read from an `UnsupportedProtocolVersion` error.
 const MAX_SUPPORTED: usize = 32;
 
@@ -44,7 +47,7 @@ pub(super) fn meta() -> Value {
 
 /// Whether the probe's status is one whose body is read at all.
 pub(super) fn readable(status: u16) -> bool {
-    matches!(status, 200 | 400)
+    matches!(status, 200 | 400 | 404)
 }
 
 /// Classify the answer to the `server/discover` request `id`. `legacy` lists the legacy
@@ -59,7 +62,11 @@ pub(super) fn classify(
     match status {
         200 => match answer::reply(media, bytes, id)? {
             Reply::Result(result) => discovered(&result),
-            Reply::Error { code, own: true, .. } if code == METHOD_NOT_FOUND => Ok(Era::Legacy(legacy[0])),
+            Reply::Error {
+                code: METHOD_NOT_FOUND | INVALID_PARAMS,
+                own: true,
+                ..
+            } => Ok(Era::Legacy(legacy[0])),
             Reply::Error { code, data, .. } => {
                 modern_error(code, &data, legacy).unwrap_or(Err(Failure::RpcError))
             }
@@ -70,13 +77,22 @@ pub(super) fn classify(
             }
             _ => Ok(Era::Legacy(legacy[0])),
         },
+        404 => match answer::reply(media, bytes, id) {
+            Ok(Reply::Error {
+                code: METHOD_NOT_FOUND,
+                own: true,
+                ..
+            }) => Ok(Era::Legacy(legacy[0])),
+            Ok(_) => Err(Failure::Http),
+            Err(_) => Ok(Era::Legacy(legacy[0])),
+        },
         _ => Err(Failure::Http),
     }
 }
 
 /// A `DiscoverResult`: complete, offering [`MODERN`], with tools.
 fn discovered(result: &Value) -> Result<Era, Failure> {
-    complete(result)?;
+    complete(result, false)?;
     let offers = result["supportedVersions"]
         .as_array()
         .is_some_and(|v| v.iter().any(|r| r == MODERN));
@@ -86,12 +102,13 @@ fn discovered(result: &Value) -> Result<Era, Failure> {
     Ok(Era::Modern)
 }
 
-/// A result's `resultType`: absent (an earlier revision) or `complete`. An interim
-/// `input_required`, or any other value, is not read as content.
-pub(super) fn complete(result: &Value) -> Result<(), Failure> {
-    match &result["resultType"] {
-        Value::Null => Ok(()),
-        Value::String(t) if t == "complete" => Ok(()),
+/// A result's `resultType`: exactly `complete`, or, from a `legacy` upstream only, absent. An
+/// interim `input_required`, `null`, or any other value is not read as content, so a list not
+/// marked complete never counts as the upstream's whole list.
+pub(super) fn complete(result: &Value, legacy: bool) -> Result<(), Failure> {
+    match result.get("resultType") {
+        None if legacy => Ok(()),
+        Some(Value::String(t)) if t == "complete" => Ok(()),
         _ => Err(Failure::Incomplete),
     }
 }

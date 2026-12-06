@@ -26,13 +26,22 @@ Operators can register external Streamable HTTP MCP servers on the management or
 | `PATCH /api/v1/admin/mcp-upstreams/{id}/tools/{tool}` | `{approved, expected_sha256?, expected_upstream_updated_at?}`. The tool name is percent-encoded in the path |
 
 - **Exchange**: discovery and sync check the stored row again, read the credential, confirm the row is unchanged (`409` if not), then talk to that URL over the pinned client, with no redirects. Tool text is untrusted.
-- **Protocol version**: the first request is `server/discover` at MCP `2026-07-28`, with empty client capabilities in `_meta` and `MCP-Protocol-Version` and `Mcp-Method` headers that mirror the body. Kurokeep reads the answer before it falls back:
-  - A complete discovery result that lists `2026-07-28` and a `tools` capability: `tools/list` follows with the same `_meta` and headers on every page. Any `Mcp-Session-Id` the upstream sends is ignored.
-  - HTTP 400 whose body is empty or not a modern JSON-RPC error, or HTTP 200 with a `-32601` error to this request (what a server without `server/discover` answers, Kurokeep's own `/mcp` included): one legacy `initialize` offering `2025-11-25` and accepting `2025-06-18` or `2025-03-26`, the `initialized` notification, then `tools/list`. A legacy session id is kept in memory for this exchange only.
-  - `-32022` (unsupported version): the same legacy handshake, offering the first of those three revisions the error's `data.supported` lists, or `502` (reason `revision`) if it lists none.
-  - `-32020` or `-32021`: a modern upstream refused the request. `502` (reason `negotiation`), with no fallback.
-  - Any other status (401, 403, 404, 429, 5xx, a redirect), a transport or TLS failure, a timeout, or a malformed success: `502` with no fallback.
-  - A result whose `resultType` is present and not `complete` (such as `input_required`) is `502` (reason `incomplete`). A missing `resultType` from an older upstream means complete.
+- **Protocol version**: the first request is `server/discover` at MCP `2026-07-28`, with empty client capabilities in `_meta` and `MCP-Protocol-Version` and `Mcp-Method` headers that mirror the body. Kurokeep reads the answer before it falls back. The fallback follows the backward compatibility rules in the spec's Streamable HTTP transport ([basic/transports, backward compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports#backward-compatibility)) and the version compatibility matrix ([basic/versioning](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#compatibility-matrix)). A JSON-RPC error counts only when it is well formed, with an integer `code` and a string `message`; "this request" means the error carries the probe's id.
+
+  | Answer to `server/discover` | Next step |
+  | --- | --- |
+  | `200`, a result with `resultType` exactly `complete`, listing `2026-07-28` and a `tools` capability | Modern: `tools/list` with the same `_meta` and headers on every page. Any `Mcp-Session-Id` is ignored |
+  | `200`, a result whose `resultType` is missing, `null`, or another value (such as `input_required`) | `502` (reason `incomplete`) |
+  | `200`, a `-32601` error to this request (Kurokeep's own `/mcp`, for one) | Legacy handshake |
+  | `200`, a `-32602` error to this request (the Python SDK in stateless JSON mode, for one) | Legacy handshake |
+  | `400`, a body that is empty or not a modern JSON-RPC error | Legacy handshake |
+  | `404`, a body that is empty, not JSON-RPC (an HTML page, say), or a `-32601` error to this request | Legacy handshake |
+  | `404` with any other JSON-RPC answer | `502` |
+  | `-32022` (unsupported version), at `200` or `400` | Legacy handshake offering the first of the three legacy revisions that `data.supported` lists, or `502` (reason `revision`) if it lists none |
+  | `-32020` or `-32021`, at `200` or `400` | A modern upstream refused the request: `502` (reason `negotiation`), no fallback |
+  | Any other status (`401`, `403`, `405`, `429`, `5xx`, a redirect), a transport or TLS failure, a timeout, or a malformed success | `502`, no fallback |
+
+  The legacy handshake is one `initialize` offering `2025-11-25` and accepting `2025-06-18` or `2025-03-26`, the `initialized` notification, then `tools/list`. A legacy session id is kept in memory for this exchange only. On that path a `tools/list` result may leave out `resultType`, as older revisions do; if it is present it must be `complete`. On the modern path it must always be exactly `complete`, so an empty or partial list is never taken as the upstream's whole list.
   - `protocol_version` in the answer is the revision used. Proxied `tools/call` still uses the legacy handshake.
 - **Limits**: two at once (`503 overloaded`, not audited), 10 seconds (or `model_timeout_secs` if lower) and 1 MiB read over the whole exchange, version probe and fallback included, 20 pages, 200 tools; per tool a 128-byte visible ASCII name, 1 KiB title, 8 KiB description, 64 KiB schema and 8 KiB annotations. Going over one of the upstream limits, a repeated or invalid cursor, or an answer repeating the credential fails the call with `502`. An event stream must end after its answer.
 - **Audit**: `mcp_upstream.discover_attempt` is written before anything is sent, so every outbound exchange has one. `mcp_upstream.discover` or `mcp_upstream.tools_sync` then records the outcome: counts, or a `code` and, where there is one, a fixed `reason`, never upstream text. The server waits up to five seconds for the outcome write. A call refused as overloaded, or because the server is already shutting down, records neither.

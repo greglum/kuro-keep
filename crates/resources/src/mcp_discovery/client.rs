@@ -129,7 +129,7 @@ impl Upstream {
     }
 
     /// `server/discover` at [`MODERN`], classified before any fallback. Only a status that can
-    /// say which era the upstream speaks (200 or 400) has its body read, within the byte limit.
+    /// say which era the upstream speaks (200, 400 or 404) has its body read, within the byte limit.
     async fn probe(&mut self) -> Result<Era, Failure> {
         self.modern = true;
         let id = self.next_id();
@@ -184,7 +184,7 @@ impl Upstream {
         let mut params = json!({});
         for page in 1..=MAX_PAGES {
             let (_, result) = self.call("tools/list", params).await?;
-            negotiate::complete(&result)?;
+            negotiate::complete(&result, !self.modern)?;
             let listed = result["tools"].as_array().ok_or(Failure::Malformed)?;
             if tools.len() + listed.len() > MAX_TOOLS {
                 return Err(Failure::Limit);

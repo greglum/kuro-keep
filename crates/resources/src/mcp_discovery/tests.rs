@@ -48,6 +48,7 @@ async fn a_hostile_upstream_fails_bounded() {
         ("bulky", Failure::Unreadable, 2),
         ("mismatch", Failure::Negotiation, 1),
         ("interim", Failure::Incomplete, 2),
+        ("untyped", Failure::Incomplete, 2),
         ("old", Failure::Revision, 2),
         ("slow", Failure::Timeout, 4),
         ("cycle", Failure::Cursor, 6),
@@ -142,8 +143,9 @@ async fn the_probe_answer_decides_the_requests_that_follow() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Only HTTP 400 without a recognized modern error, and HTTP 200 with `-32601` to this request,
-/// lead to the legacy handshake. Every other answer stops the exchange.
+/// Only HTTP 400 without a recognized modern error, HTTP 404 with an empty, non-JSON-RPC or
+/// `-32601` body, and HTTP 200 with `-32601` or `-32602` to this request lead to the legacy
+/// handshake. Every other answer stops the exchange.
 #[test]
 fn only_a_legacy_answer_leads_to_initialize() {
     use super::negotiate::{Era, classify};
@@ -159,9 +161,32 @@ fn only_a_legacy_answer_leads_to_initialize() {
         (400, json, error("4", -32600), legacy.clone()),
         (400, json, error("null", -32021), Err(Failure::Negotiation)),
         (200, json, error("4", -32601), legacy.clone()),
+        // The Python SDK's stateless JSON mode, which then negotiates 2025-03-26.
+        (200, json, error("4", -32602), legacy.clone()),
         (200, json, error("null", -32601), Err(Failure::RpcError)),
+        (200, json, error("null", -32602), Err(Failure::RpcError)),
+        (200, json, error("4", -32600), Err(Failure::RpcError)),
+        // An error must have an integer code and a string message to be read as one.
+        (
+            200,
+            json,
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601}}"#.to_owned(),
+            Err(Failure::Malformed),
+        ),
         (200, json, error("5", -32601), Err(Failure::Malformed)),
-        (200, json, result(&format!("{{{tools}}}")), Ok(Era::Modern)),
+        (
+            200,
+            json,
+            result(&format!(r#"{{"resultType":"complete",{tools}}}"#)),
+            Ok(Era::Modern),
+        ),
+        // A modern reply must say it is complete; only a legacy one may leave it out.
+        (
+            200,
+            json,
+            result(&format!("{{{tools}}}")),
+            Err(Failure::Incomplete),
+        ),
         (
             200,
             json,
@@ -171,13 +196,30 @@ fn only_a_legacy_answer_leads_to_initialize() {
         (
             200,
             json,
-            result(r#"{"supportedVersions":["2026-07-28"],"capabilities":{}}"#),
+            result(&format!(r#"{{"resultType":null,{tools}}}"#)),
+            Err(Failure::Incomplete),
+        ),
+        (
+            200,
+            json,
+            result(r#"{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{}}"#),
             Err(Failure::Revision),
         ),
         (200, Some("text/plain"), String::new(), Err(Failure::Malformed)),
         (401, None, String::new(), Err(Failure::Http)),
         (403, None, String::new(), Err(Failure::Http)),
-        (404, json, error("4", -32601), Err(Failure::Http)),
+        (404, json, error("4", -32601), legacy.clone()),
+        (404, None, String::new(), legacy.clone()),
+        (
+            404,
+            Some("text/html"),
+            "<h1>Not Found</h1>".to_owned(),
+            legacy.clone(),
+        ),
+        (404, json, error("null", -32601), Err(Failure::Http)),
+        (404, json, error("4", -32600), Err(Failure::Http)),
+        (405, None, String::new(), Err(Failure::Http)),
+        (405, json, error("4", -32601), Err(Failure::Http)),
         (429, None, String::new(), Err(Failure::Http)),
         (503, None, String::new(), Err(Failure::Http)),
     ] {

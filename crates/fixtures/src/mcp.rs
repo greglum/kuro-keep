@@ -11,7 +11,8 @@
 //!
 //! These are legacy servers: they answer `server/discover`, like any request sent before
 //! `initialize`, with `400` and a body that is not JSON-RPC. `/modern` speaks only `2026-07-28`
-//! ([`modern`]); `/interim` is the same but answers `tools/list` with `input_required`.
+//! ([`modern`]); `/interim` is the same but answers `tools/list` with `input_required`, and
+//! `/untyped` with a `null` `resultType`.
 //! `/kurokeep` answers `server/discover` with `200` and `-32601`, as Kurokeep's own `/mcp` does.
 //! `/dual` refuses it with `-32022` listing `2025-06-18`, `/version` with `-32022` listing only an
 //! unknown revision, and `/mismatch` with `-32020`. `/bulky` answers it with a `400` body of 64
@@ -164,7 +165,7 @@ async fn answer(
         }
         ("oversize", _) => return endless(Bytes::from(MARKER.repeat(1024)), Duration::ZERO),
         ("denied", _) => return (StatusCode::UNAUTHORIZED, MARKER).into_response(),
-        ("modern" | "interim", _) => return modern(&case, &headers, &body),
+        ("modern" | "interim" | "untyped", _) => return modern(&case, &headers, &body),
         ("kurokeep", "server/discover") => {
             let error = json!({ "code": -32601, "message": MARKER });
             return Json(json!({ "jsonrpc": "2.0", "id": body["id"], "error": error })).into_response();
@@ -265,11 +266,11 @@ fn modern(case: &str, headers: &HeaderMap, body: &Value) -> Response {
         && header(headers, "mcp-session-id").is_none();
     let answer = |result: Value| {
         let mut result = result;
-        result["resultType"] = json!(if case == "interim" && method == "tools/list" {
-            "input_required"
-        } else {
-            "complete"
-        });
+        result["resultType"] = match (case, method) {
+            ("interim", "tools/list") => json!("input_required"),
+            ("untyped", "tools/list") => Value::Null,
+            _ => json!("complete"),
+        };
         json!({ "jsonrpc": "2.0", "id": body["id"], "result": result })
     };
     if !valid {

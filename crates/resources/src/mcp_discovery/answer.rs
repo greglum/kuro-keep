@@ -124,8 +124,12 @@ pub(super) fn reply(media: Option<&str>, bytes: &[u8], id: u64) -> Result<Reply,
     }
     match (m.remove("result"), m.remove("error")) {
         (Some(r), None) if own && r.is_object() => Ok(Reply::Result(r)),
+        // Only a well-formed error counts: an integer `code` and a string `message`.
         (None, Some(mut e)) => {
             let code = e["code"].as_i64().ok_or(Failure::Malformed)?;
+            if !e["message"].is_string() {
+                return Err(Failure::Malformed);
+            }
             Ok(Reply::Error {
                 code,
                 data: e["data"].take(),
