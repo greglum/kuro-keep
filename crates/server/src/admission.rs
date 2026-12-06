@@ -14,7 +14,7 @@ use axum::{
 };
 use kernel::{
     ApiError, Code,
-    api_key::{classify_path, gateway_error_response},
+    api_key::{classify_path, gateway_error_response, mcp_modern_headers},
 };
 use tokio::sync::Semaphore;
 
@@ -59,6 +59,7 @@ pub async fn limit(State(slots): State<Slots>, req: Request, next: Next) -> Resp
         Err(_) => match classify_path(req.uri().path()) {
             Some(surface) => gateway_error_response(
                 surface,
+                mcp_modern_headers(req.headers()),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "service_unavailable",
                 "overloaded",

@@ -9,11 +9,13 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use kernel::{
     Kernel,
-    api_key::{ApiKeyAuth, GatewaySurface, classify_path, gateway_error_response as gateway_err},
+    api_key::{
+        ApiKeyAuth, GatewaySurface, classify_path, gateway_error_response as gateway_err, mcp_modern_headers,
+    },
     audit::{self, Actor},
     authz::Operation,
     config::OriginKind,
@@ -160,15 +162,30 @@ fn extract_gateway_token(headers: &HeaderMap, surface: GatewaySurface) -> Result
     }
 }
 
+/// MCP Streamable HTTP must refuse a present, invalid `Origin` (DNS rebinding). One header
+/// naming this origin's public URL passes; no header passes, since non-browser clients send none.
+fn mcp_origin_allowed(headers: &HeaderMap, public_url: &str) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = values.next() else {
+        return true;
+    };
+    values.next().is_none()
+        && first
+            .to_str()
+            .is_ok_and(|o| o.trim_end_matches('/') == public_url.trim_end_matches('/'))
+}
+
 /// Authenticate `Authorization: Bearer kkp_...` on `/v1/*` and `/mcp`
 /// requests, plus `x-api-key` on Anthropic `/v1/messages`, enforcing origin binding and RPM caps.
 pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Request, next: Next) -> Response {
     let Some(surface) = classify_path(req.uri().path()) else {
         return next.run(req).await;
     };
+    let mcp_modern = surface == GatewaySurface::Mcp && mcp_modern_headers(req.headers());
     let Some(ctx) = req.extensions().get::<RequestCtx>().cloned() else {
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "internal",
@@ -178,17 +195,25 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     if ctx.origin.kind == OriginKind::Preview {
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "not_found",
             "Not found.",
         );
     }
+    // `2025-11-25` and `2026-07-28` allow an empty `403` for a refused Origin (`2025-03-26` sets
+    // no body), and `2026-07-28` forbids the `-32002` the shared mapper would add, so the body
+    // stays empty in both eras.
+    if surface == GatewaySurface::Mcp && !mcp_origin_allowed(req.headers(), &ctx.origin.public_url) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let (token, prefix) = match extract_gateway_token(req.headers(), surface) {
         Ok(pair) => pair,
         Err(msg) => {
             return gateway_err(
                 surface,
+                mcp_modern,
                 StatusCode::UNAUTHORIZED,
                 "authentication_error",
                 "invalid_api_key",
@@ -217,6 +242,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             tracing::warn!(error = %e, "api_key lookup failed");
             return gateway_err(
                 surface,
+                mcp_modern,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server_error",
                 "unavailable",
@@ -228,6 +254,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     let Some(row) = row else {
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_api_key",
@@ -242,6 +269,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             .await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_api_key",
@@ -253,6 +281,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         state.record_auth_failure(&row, prefix, ctx.id, "revoked").await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "api_key_revoked",
@@ -264,6 +293,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         state.record_auth_failure(&row, prefix, ctx.id, "expired").await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "api_key_expired",
@@ -277,6 +307,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             .await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::FORBIDDEN,
             "permission_error",
             "principal_disabled",
@@ -290,6 +321,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             .await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::FORBIDDEN,
             "permission_error",
             "app_disabled",
@@ -303,6 +335,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             .await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::FORBIDDEN,
             "permission_error",
             "origin_mismatch",
@@ -315,6 +348,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     {
         let mut resp = gateway_err(
             surface,
+            mcp_modern,
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             "rate_limit_exceeded",

@@ -15,6 +15,7 @@ One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, rea
 ## Gateway, AI Providers, and Capabilities
 
 - [MCP-AND-GATEWAY.md](MCP-AND-GATEWAY.md) - Virtual API keys (`kkp_...`), OpenAI-compatible endpoints, prompt binding, failover/weighted routing, MCP server, guardrails, and metrics.
+- [MCP-PROTOCOL-VERSIONS.md](MCP-PROTOCOL-VERSIONS.md) - How `POST /mcp` serves MCP `2025-03-26` and `2026-07-28`, and its refusal codes.
 - [MCP-UPSTREAMS.md](MCP-UPSTREAMS.md) - Upstream MCP server records and operator tool discovery
 - [CONNECTIONS.md](CONNECTIONS.md) - Provider connection configuration, presets, credential refs, and endpoint rules.
 - [ADAPTERS.md](ADAPTERS.md) - Provider wire protocols and normalization across OpenAI, Anthropic, Gemini, Bedrock, Cohere, and adapters.

@@ -8,9 +8,9 @@ use kernel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, types::Json as SqlJson};
+use sqlx::{PgExecutor, PgPool, types::Json as SqlJson};
 
-use super::template::{PromptVariable, render_template};
+use super::template::{PromptVariable, render_template_with_limit};
 use crate::state::State;
 
 /// Enabled prompt summary shared by app runtime and MCP prompt listing.
@@ -34,6 +34,14 @@ pub(crate) async fn list_enabled_prompts(
     app_id: &str,
     limit: Option<i64>,
 ) -> ApiResult<Vec<EnabledPromptRow>> {
+    list_enabled_prompts_on(db, app_id, limit).await
+}
+
+async fn list_enabled_prompts_on<'e>(
+    exec: impl PgExecutor<'e>,
+    app_id: &str,
+    limit: Option<i64>,
+) -> ApiResult<Vec<EnabledPromptRow>> {
     let rows = sqlx::query_as(
         "SELECT p.id, p.display_name, p.description, p.app_id, p.tags, p.current_version,
                 r.variables, r.default_model, r.default_max_tokens
@@ -45,7 +53,7 @@ pub(crate) async fn list_enabled_prompts(
     )
     .bind(app_id)
     .bind(limit)
-    .fetch_all(db)
+    .fetch_all(exec)
     .await?;
     Ok(rows)
 }
@@ -78,6 +86,16 @@ pub(crate) async fn load_and_render(
     values: &Map<String, Value>,
     max_chars: usize,
 ) -> ApiResult<RenderedPrompt> {
+    let row = load_prompt_revision(db, app_id, prompt_id, version).await?;
+    render_prompt_row(prompt_id, row, values, max_chars)
+}
+
+async fn load_prompt_revision<'e>(
+    exec: impl PgExecutor<'e>,
+    app_id: Option<&str>,
+    prompt_id: &str,
+    version: Option<i32>,
+) -> ApiResult<PromptRevRow> {
     if !is_valid_id(prompt_id) {
         return Err(invalid_id().field("/prompt_id"));
     }
@@ -99,22 +117,24 @@ pub(crate) async fn load_and_render(
     .bind(prompt_id)
     .bind(app_id)
     .bind(version)
-    .fetch_optional(db)
+    .fetch_optional(exec)
     .await?;
 
-    let Some(row) = row else {
-        return Err(
-            ApiError::new(Code::NotFound).fix("Choose an enabled prompt ID and valid version for this app.")
-        );
-    };
-    let sys_raw = render_template(&row.system_template, &row.variables.0, values, max_chars)?;
-    let usr_raw = render_template(&row.user_template, &row.variables.0, values, max_chars)?;
-    let total_chars = sys_raw.chars().count() + usr_raw.chars().count();
-    if total_chars > max_chars {
-        return Err(ApiError::validation(format!(
-            "Rendered prompt exceeds {max_chars} characters."
-        )));
-    }
+    row.ok_or_else(|| {
+        ApiError::new(Code::NotFound).fix("Choose an enabled prompt ID and valid version for this app.")
+    })
+}
+
+fn render_prompt_row(
+    prompt_id: &str,
+    row: PromptRevRow,
+    values: &Map<String, Value>,
+    max_chars: usize,
+) -> ApiResult<RenderedPrompt> {
+    let (sys_raw, sys_total) =
+        render_template_with_limit(&row.system_template, &row.variables.0, values, 0, max_chars)?;
+    let (usr_raw, _) =
+        render_template_with_limit(&row.user_template, &row.variables.0, values, sys_total, max_chars)?;
     Ok(RenderedPrompt {
         prompt_id: prompt_id.to_owned(),
         version: row.version,
@@ -140,8 +160,8 @@ pub async fn list_app(AxState(state): AxState<State>, app: AppSession) -> ApiRes
     if !kernel::authz::has_app_access(&mut conn, app.session.principal.id, &app.app_id).await? {
         return Err(ApiError::new(Code::Forbidden));
     }
+    let items = list_enabled_prompts_on(&mut *conn, &app.app_id, Some(200)).await?;
     drop(conn);
-    let items = list_enabled_prompts(&state.kernel.db, &app.app_id, Some(200)).await?;
     Ok(Json(json!({ "items": items })))
 }
 
@@ -156,16 +176,9 @@ pub async fn render_app(
     if !kernel::authz::has_app_access(&mut conn, app.session.principal.id, &app.app_id).await? {
         return Err(ApiError::new(Code::Forbidden));
     }
-    drop(conn);
     let max_chars = state.kernel.config.limits.model_max_input_chars;
-    let rendered = load_and_render(
-        &state.kernel.db,
-        Some(&app.app_id),
-        &id,
-        b.version,
-        &b.variables,
-        max_chars,
-    )
-    .await?;
+    let row = load_prompt_revision(&mut *conn, Some(&app.app_id), &id, b.version).await?;
+    drop(conn);
+    let rendered = render_prompt_row(&id, row, &b.variables, max_chars)?;
     Ok(Json(rendered))
 }

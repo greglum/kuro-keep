@@ -107,7 +107,9 @@ Key protocol and security guarantees:
 
 ## 3. Governed Streamable HTTP MCP Server (`/mcp`)
 
-Kurokeep exposes `POST /mcp` using the Streamable HTTP transport (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0). Preview origins always answer `404`; management and app origins require a valid bearer key (`kkp_...`).
+Kurokeep exposes `POST /mcp` using the Streamable HTTP transport (JSON-RPC 2.0, single JSON responses, no sessions). Preview origins always answer `404`; management and app origins require a valid bearer key (`kkp_...`). A present `Origin` header that is not the origin's public URL answers an empty `403` before the key is checked.
+
+It serves `2025-03-26` (with the `initialize` handshake) and `2026-07-28` (per-request metadata and mirrored headers) on the same key and grants. How a request picks its version, the modern checks, and the error codes are in [MCP-PROTOCOL-VERSIONS.md](MCP-PROTOCOL-VERSIONS.md).
 
 Tools, prompts, and resources are filtered by **both** the key's scopes and the principal/app three-way grants:
 
