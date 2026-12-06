@@ -1,10 +1,12 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
+import { count } from '../lib/format.ts';
 import type { AppResource, PromptRenderResult } from '../lib/types.ts';
 import { Empty } from '../components/State.tsx';
 import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
 import { PromptPicker } from './PromptPicker.tsx';
 import { StopButton, StreamView } from './StreamView.tsx';
 import { useStream } from './useStream.ts';
+import { clampTokens, exceedsInputChars, modelLimits } from './modelLimits.ts';
 
 export function modelChoices(resources: AppResource[]): AppResource[] {
   return resources.filter((r) => r.kind === 'model' && r.operations.includes('model.generate'));
@@ -36,22 +38,37 @@ export function ModelSelect({
 export function MaxTokens({
   value,
   onInput,
+  min = 1,
+  max = 1024,
 }: {
   value?: string;
   onInput?: (next: string) => void;
+  min?: number;
+  max?: number;
 } = {}) {
+  const clampDraft = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (trimmed === '' || !Number.isSafeInteger(Number(trimmed))) return raw;
+    return String(clampTokens(Number(trimmed), { minTokens: min, maxTokens: max }));
+  };
   return (
     <label class="field field-narrow">
       <span>Longest answer, in tokens</span>
       <input
         name="max_tokens"
         type="number"
-        min={16}
-        max={4096}
+        min={min}
+        max={max}
         step={1}
         {...(value !== undefined && onInput
-          ? { value, onInput: (e) => onInput(e.currentTarget.value) }
-          : { defaultValue: '512' })}
+          ? { value, onInput: (e) => onInput(clampDraft(e.currentTarget.value)) }
+          : {
+              defaultValue: String(Math.min(512, max)),
+              onInput: (e) => {
+                const next = clampDraft(e.currentTarget.value);
+                if (next !== e.currentTarget.value) e.currentTarget.value = next;
+              },
+            })}
       />
     </label>
   );
@@ -63,25 +80,36 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
   const [system, setSystem] = useState('');
   const [prompt, setPrompt] = useState('');
   const [maxTokens, setMaxTokens] = useState('512');
+  const [inputError, setInputError] = useState('');
   const { s, start, cancel } = useStream();
+  const selected = models.some((m) => m.id === model) ? model : (models[0]?.id ?? '');
+  const limits = modelLimits(models.find((m) => m.id === selected));
+  const { minTokens, maxTokens: tokenMax, maxInputChars } = limits;
+  useEffect(() => {
+    setMaxTokens((current) => {
+      const next = String(clampTokens(current, { minTokens, maxTokens: tokenMax }));
+      return next === current ? current : next;
+    });
+  }, [minTokens, tokenMax]);
   if (models.length === 0)
     return (
       <Empty>
         <p>No model is granted to you through this app.</p>
       </Empty>
     );
-  const selected = models.some((m) => m.id === model) ? model : (models[0]?.id ?? '');
   const busy = s.phase === 'streaming';
 
   const applyRendered = (rendered: PromptRenderResult) => {
     setSystem(rendered.system ?? '');
     if (rendered.user != null) setPrompt(rendered.user);
+    const nextId =
+      rendered.default_model && models.some((m) => m.id === rendered.default_model) ? rendered.default_model : selected;
+    if (nextId !== model) setModel(nextId);
     if (rendered.default_max_tokens != null) {
-      setMaxTokens(String(Math.min(4096, Math.max(16, rendered.default_max_tokens))));
+      const nextLimits = modelLimits(models.find((m) => m.id === nextId));
+      setMaxTokens(String(clampTokens(rendered.default_max_tokens, nextLimits)));
     }
-    if (rendered.default_model && models.some((m) => m.id === rendered.default_model)) {
-      setModel(rendered.default_model);
-    }
+    setInputError('');
   };
 
   return (
@@ -95,7 +123,14 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
         class="form"
         onSubmit={(e) => {
           e.preventDefault();
-          const tokens = Math.min(4096, Math.max(16, Number(maxTokens) || 512));
+          if (exceedsInputChars([system, prompt], maxInputChars)) {
+            setInputError(
+              `System instruction and prompt together must stay within ${count(maxInputChars)} characters.`,
+            );
+            return;
+          }
+          setInputError('');
+          const tokens = clampTokens(maxTokens, limits);
           void start(selected, {
             ...(system.trim() ? { system: system.trim() } : {}),
             messages: [{ role: 'user', content: prompt }],
@@ -108,10 +143,14 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
           <textarea
             name="system"
             rows={2}
-            maxLength={20000}
+            maxLength={maxInputChars}
             value={system}
-            onInput={(e) => setSystem(e.currentTarget.value)}
+            onInput={(e) => {
+              setSystem(e.currentTarget.value);
+              if (inputError) setInputError('');
+            }}
             placeholder="Optional instruction applied before your prompt"
+            aria-describedby="gen-cap"
           />
         </label>
         <label class="field">
@@ -120,17 +159,28 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
             name="prompt"
             rows={5}
             required
-            maxLength={20000}
+            maxLength={maxInputChars}
             value={prompt}
-            onInput={(e) => setPrompt(e.currentTarget.value)}
+            onInput={(e) => {
+              setPrompt(e.currentTarget.value);
+              if (inputError) setInputError('');
+            }}
             onKeyDown={submitOnModEnter}
-            aria-describedby="gen-keys"
+            aria-describedby="gen-keys gen-cap"
           />
           <small id="gen-keys">Ctrl+Enter or Command+Enter runs it.</small>
         </label>
+        <p class="small" id="gen-cap">
+          System instruction and prompt together can be at most {count(maxInputChars)} characters.
+        </p>
+        {inputError && (
+          <p class="field-error" role="alert">
+            {inputError}
+          </p>
+        )}
         <div class="form-row">
           <ModelSelect models={models} value={selected} onChange={setModel} />
-          <MaxTokens value={maxTokens} onInput={setMaxTokens} />
+          <MaxTokens value={maxTokens} onInput={setMaxTokens} min={minTokens} max={tokenMax} />
         </div>
         <div class="form-actions">
           <SubmitButton busy={busy}>{busy ? 'Generating…' : 'Generate'}</SubmitButton>

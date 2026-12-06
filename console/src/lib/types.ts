@@ -343,6 +343,13 @@ export interface AppResource {
   corpora?: AppCorpus[];
   /** The output kind of a decision model (labels too), sent with `model.decide`. */
   decide_output?: AppDecideOutput;
+  /** Granted operation limits from `GET /_mw/api/v1/app`, when the server sends them. */
+  capabilities?: {
+    'model.generate'?: {
+      options?: { max_tokens?: { minimum?: number; maximum?: number } };
+      max_input_chars?: number;
+    };
+  };
 }
 
 /** A filter field a corpus declares: its type and the ops it takes. */

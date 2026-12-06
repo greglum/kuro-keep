@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allowanceWarning, summarizeGateway } from '../src/management/overviewSummary.ts';
+import { allowanceWarning, heldCostLabel, summarizeGateway } from '../src/management/overviewSummary.ts';
 import type { ApiKey, GuardrailLock, GuardrailPolicy, ModelRoute, PromptSummary, UsageBreakdown, UsageRow } from '../src/lib/types.ts';
 
 test('summarizeGateway counts active keys, enabled resources, active locks, and 30d totals', () => {
@@ -150,7 +150,47 @@ test('summarizeGateway counts active keys, enabled resources, active locks, and 
     requests30d: 20,
     costMicros30d: 1500,
     guardrailEvents30d: 5,
+    guardrailHitsTruncated: false,
   });
+
+  const withSummary: UsageBreakdown = {
+    ...breakdown,
+    summary: {
+      requests: 100,
+      ok_requests: 90,
+      errors: 10,
+      settled_tokens: 5000,
+      cost_micros: 9000,
+      p50_ms: 12,
+      p95_ms: 40,
+    },
+  };
+  const summarized = summarizeGateway({ keys, routes, prompts, policies, locks, breakdown: withSummary }, now);
+  assert.equal(summarized.requests30d, 100, 'summary overrides a smaller by_model sum');
+  assert.equal(summarized.costMicros30d, 9000);
+  assert.equal(summarized.guardrailHitsTruncated, false);
+
+  const hits = Array.from({ length: 100 }, (_, i) => ({
+    policy_id: `g${i}`,
+    stage: 'input',
+    action: 'redact',
+    events: 1,
+    matches: 1,
+  }));
+  const truncated = summarizeGateway(
+    { keys, routes, prompts, policies, locks, breakdown: { ...breakdown, guardrail_hits: hits } },
+    now,
+  );
+  assert.equal(truncated.guardrailHitsTruncated, true);
+  assert.equal(truncated.guardrailEvents30d, 100);
+});
+
+test('heldCostLabel names a safe hold and refuses an unsafe one', () => {
+  assert.equal(heldCostLabel(0), '');
+  assert.equal(heldCostLabel(-1), '');
+  assert.equal(heldCostLabel(3_500), '$0.0035 held');
+  assert.equal(heldCostLabel(5_000_000), '$5.00 held');
+  assert.equal(heldCostLabel(Number.MAX_SAFE_INTEGER + 1), 'held amount too large to display');
 });
 
 test('allowanceWarning counts held cost as admission does and names it only when it explains the share', () => {

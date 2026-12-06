@@ -304,7 +304,7 @@ function GatewaySummary({ gateway, reload }: { gateway: Load<GatewayOverviewSumm
               {
                 id: 'usage',
                 area: '30-day governed traffic',
-                detail: `${count(s.requests30d)} ${s.requests30d === 1 ? 'request' : 'requests'} · ${dollars(s.costMicros30d)} charged · ${count(s.guardrailEvents30d)} guardrail ${s.guardrailEvents30d === 1 ? 'hit' : 'hits'}`,
+                detail: `${count(s.requests30d)} ${s.requests30d === 1 ? 'request' : 'requests'} · ${dollars(s.costMicros30d)} charged · ${count(s.guardrailEvents30d)} guardrail ${s.guardrailEvents30d === 1 ? 'hit' : 'hits'}${s.guardrailHitsTruncated ? ' (top 100 groups)' : ''}`,
                 to: href('operations', 'usage'),
                 linkLabel: 'Usage breakdown',
               },

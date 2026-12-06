@@ -27,6 +27,8 @@ export interface GatewayOverviewSummary {
   requests30d: number;
   costMicros30d: number;
   guardrailEvents30d: number;
+  /** True when the hit table stopped at its 100-row cap. */
+  guardrailHitsTruncated: boolean;
 }
 
 export function summarizeGateway(input: GatewayOverviewInput, nowMs: number = Date.now()): GatewayOverviewSummary {
@@ -38,9 +40,15 @@ export function summarizeGateway(input: GatewayOverviewInput, nowMs: number = Da
 
   let requests30d = 0;
   let costMicros30d = 0;
-  for (const row of input.breakdown.by_model) {
-    requests30d += row.requests;
-    costMicros30d += row.cost_micros;
+  const summary = input.breakdown.summary;
+  if (summary) {
+    requests30d = summary.requests;
+    costMicros30d = summary.cost_micros;
+  } else {
+    for (const row of input.breakdown.by_model) {
+      requests30d += row.requests;
+      costMicros30d += row.cost_micros;
+    }
   }
 
   let guardrailEvents30d = 0;
@@ -61,7 +69,15 @@ export function summarizeGateway(input: GatewayOverviewInput, nowMs: number = Da
     requests30d,
     costMicros30d,
     guardrailEvents30d,
+    guardrailHitsTruncated: input.breakdown.guardrail_hits.length >= 100,
   };
+}
+
+/** Held cost beside a settled charge. Empty when nothing is held. */
+export function heldCostLabel(heldCostMicros: number): string {
+  if (heldCostMicros <= 0) return '';
+  if (!Number.isSafeInteger(heldCostMicros)) return 'held amount too large to display';
+  return `${exactDollars(heldCostMicros)} held`;
 }
 
 const NEAR = 0.8;

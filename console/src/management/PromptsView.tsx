@@ -241,7 +241,11 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                         <button
                           type="button"
                           class="button button-small"
-                          onClick={() => void togglePrompt({ pid: p.id, enabled: !p.enabled })}
+                          aria-disabled={toggleState.status === 'pending' || undefined}
+                          onClick={() => {
+                            if (toggleState.status === 'pending') return;
+                            void togglePrompt({ pid: p.id, enabled: !p.enabled });
+                          }}
                         >
                           {p.enabled ? 'Disable' : 'Enable'}
                           <span class="visually-hidden"> {p.id}</span>
