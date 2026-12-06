@@ -4,6 +4,7 @@
 //! - App `POST /_mw/api/v1/models/{resource}/decide` input guardrails (pre-guardrail authorization,
 //!   PII redaction across `input` and `context`, pre-redaction idempotency hashing, and prompt-
 //!   injection blocking at zero paid cost).
+//! - App decision output redaction and refusals after billing settles.
 
 #[path = "model_retrieve_and_decide_guardrails/decide_guardrails.rs"]
 mod decide_guardrails;
@@ -14,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     http::{Method, Request, StatusCode, header},
     routing::post,
 };
@@ -30,17 +31,18 @@ fn unix_secs() -> u64 {
         .as_secs()
 }
 
-/// Capturing OpenAI-compatible SSE mock returning a valid decide JSON label envelope.
-async fn spawn_capturing_decide_mock() -> (String, Arc<Mutex<Vec<Value>>>) {
+/// OpenAI-compatible SSE fixture returning a fixed decision and capturing requests.
+async fn register_capturing_decide_mock(h: &Harness, result: &str) -> Arc<Mutex<Vec<Value>>> {
     let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_c = seen.clone();
+    let payload = json!({ "result": result }).to_string();
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(body): Json<Value>| {
             let seen_c = seen_c.clone();
+            let payload = payload.clone();
             async move {
                 seen_c.lock().expect("lock").push(body);
-                let payload = json!({ "result": "approve" }).to_string();
                 let chunk1 = json!({
                     "id": "chatcmpl-decide",
                     "object": "chat.completion.chunk",
@@ -66,7 +68,23 @@ async fn spawn_capturing_decide_mock() -> (String, Arc<Mutex<Vec<Value>>>) {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("http://{addr}/v1"), seen)
+    let (status, body) = h
+        .admin(
+            Method::POST,
+            "/api/v1/admin/connections",
+            json!({
+                "id": "decide-conn",
+                "display_name": "Decision fixture",
+                "protocol": "openai_compatible",
+                "preset": "vllm",
+                "base_url": format!("http://{addr}/v1"),
+                "auth": { "kind": "none" },
+                "allow_private_network": true,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    seen
 }
 
 async fn v1_get(h: &Harness, key: &str, path: &str) -> (StatusCode, Value) {
@@ -84,6 +102,11 @@ async fn v1_get(h: &Harness, key: &str, path: &str) -> (StatusCode, Value) {
 }
 
 async fn app_decide(h: &Harness, resource: &str, idem: &str, body: Value) -> (StatusCode, Value) {
+    let (status, bytes) = app_decide_raw(h, resource, idem, body).await;
+    (status, json_of(&bytes))
+}
+
+async fn app_decide_raw(h: &Harness, resource: &str, idem: &str, body: Value) -> (StatusCode, Bytes) {
     let req = Request::builder()
         .method(Method::POST)
         .uri(format!("/_mw/api/v1/models/{resource}/decide"))
@@ -99,30 +122,13 @@ async fn app_decide(h: &Harness, resource: &str, idem: &str, body: Value) -> (St
     let resp = h.router.clone().oneshot(req).await.expect("infallible");
     let status = resp.status();
     let bytes = to_bytes(resp.into_body(), 1 << 20).await.expect("body");
-    (status, json_of(&bytes))
+    (status, bytes)
 }
 
 #[tokio::test]
 async fn v1_model_retrieve_and_decide_input_guardrails() {
     let h = setup().await;
-    let (mock_url, seen) = spawn_capturing_decide_mock().await;
-
-    let (cs, cv) = h
-        .admin(
-            Method::POST,
-            "/api/v1/admin/connections",
-            json!({
-                "id": "decide-conn",
-                "display_name": "Decide Mock",
-                "protocol": "openai_compatible",
-                "preset": "vllm",
-                "base_url": mock_url,
-                "auth": { "kind": "none" },
-                "allow_private_network": true,
-            }),
-        )
-        .await;
-    assert!(cs.is_success(), "{cs}: {cv}");
+    let seen = register_capturing_decide_mock(&h, "approve").await;
 
     for id in ["decide-ok", "decide-ungranted"] {
         let (rs, rv) = h
