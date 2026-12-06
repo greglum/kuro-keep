@@ -127,6 +127,23 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
     assert_eq!(v["result"]["ttlMs"], 0);
     let gen_names = names(&v);
     assert!(gen_names.contains(&model_tool) && !gen_names.contains(&sql_tool));
+    // An out-of-scope call is refused as invalid params: modern servers must not emit -32002.
+    let (s, v) = sent(
+        h,
+        tok_gen,
+        &[v_hdr, ("mcp-method", "tools/call"), ("mcp-name", &sql_tool)],
+        body(
+            25,
+            "tools/call",
+            json!({ "name": sql_tool, "arguments": { "region": "north" } }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, &v["error"]["code"]),
+        (StatusCode::OK, &json!(-32602)),
+        "scoped call: {v}"
+    );
 
     // A URI outside the header-safe set travels in the Base64 sentinel form.
     let encoded = format!("=?base64?{}?=", B64.encode(&sql_uri));

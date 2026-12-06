@@ -255,12 +255,15 @@ pub(crate) fn ok(era: Era, id: Value, method: &str, mut result: Value) -> Respon
         .into_response()
 }
 
-/// A JSON-RPC error. Legacy answers keep HTTP 200; a modern unknown method answers 404.
+/// A JSON-RPC error. Legacy answers keep HTTP 200 and their codes. A modern unknown method
+/// answers 404. `2026-07-28` forbids emitting `-32002` (replaced by `-32602`), so a modern
+/// refusal of an ungranted or unknown target uses `-32602` with the same message.
 pub(crate) fn err(era: Era, id: Value, err: RpcErr) -> Response {
-    let (status, version) = match era {
-        Era::Legacy => (StatusCode::OK, LEGACY_VERSION),
-        Era::Modern if err.code == -32601 => (StatusCode::NOT_FOUND, MODERN_VERSION),
-        Era::Modern => (StatusCode::OK, MODERN_VERSION),
+    let (status, version, code) = match era {
+        Era::Legacy => (StatusCode::OK, LEGACY_VERSION, err.code),
+        Era::Modern if err.code == -32601 => (StatusCode::NOT_FOUND, MODERN_VERSION, err.code),
+        Era::Modern if err.code == -32002 => (StatusCode::OK, MODERN_VERSION, -32602),
+        Era::Modern => (StatusCode::OK, MODERN_VERSION, err.code),
     };
     (
         status,
@@ -268,7 +271,7 @@ pub(crate) fn err(era: Era, id: Value, err: RpcErr) -> Response {
         Json(json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": { "code": err.code, "message": err.message },
+            "error": { "code": code, "message": err.message },
         })),
     )
         .into_response()
