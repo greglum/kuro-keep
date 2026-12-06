@@ -38,7 +38,7 @@ app binding, principal three-way grants, and limits:
 - Anthropic Messages (`POST /v1/messages` and `/v1/messages/*`) accepts `x-api-key: <key>` or
   `Authorization: Bearer <key>` (failing closed with `401` on missing, invalid, or conflicting
   headers) and returns Anthropic JSON errors (`{"type": "error", "error": {"type", "message"}}`).
-- MCP (`POST /mcp`) requires `Authorization: Bearer <key>` and returns JSON-RPC 2.0 errors. Raw JSON has a depth limit of 64 and reserved parser keys are refused. A present `Origin` that is not the origin's public URL is `403`. Modern (`2026-07-28`) envelope errors are `400` and unknown modern methods `404` ([MCP-AND-GATEWAY.md](MCP-AND-GATEWAY.md#3-governed-streamable-http-mcp-server-mcp)).
+- MCP (`POST /mcp`) requires `Authorization: Bearer <key>` and returns JSON-RPC 2.0 errors. Raw JSON has a depth limit of 64 and reserved parser keys are refused. A present `Origin` that is not the origin's public URL is an empty `403`. Modern (`2026-07-28`) envelope errors are `400` and unknown modern methods `404` ([MCP-PROTOCOL-VERSIONS.md](MCP-PROTOCOL-VERSIONS.md)).
 
 | Route | Scope | Purpose |
 | --- | --- | --- |

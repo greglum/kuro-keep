@@ -156,6 +156,7 @@ Individual targets:
 Full index: [docs/README.md](docs/README.md) · AI/agent index: [llms.txt](llms.txt) · Ecosystem & future milestones: [docs/ROADMAP.md](docs/ROADMAP.md)
 
 - [MCP and gateway guide](docs/MCP-AND-GATEWAY.md)
+- [MCP protocol versions](docs/MCP-PROTOCOL-VERSIONS.md)
 - [Upstream MCP registrations](docs/MCP-UPSTREAMS.md)
 - [Architecture and contracts](docs/ARCHITECTURE.md)
 - [HTTP routes (Management)](docs/HTTP-ROUTES.md) and [HTTP routes (App & Gateway)](docs/HTTP-ROUTES-APP.md)

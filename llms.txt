@@ -11,6 +11,7 @@
 - [HTTP Routes (Management)](docs/HTTP-ROUTES.md): Admin endpoints (`/api/v1/*`), pagination, and error envelopes
 - [HTTP Routes (App & Gateway)](docs/HTTP-ROUTES-APP.md): App runtime (`/_mw/api/v1/*`), `/v1/*`, `/mcp`, `/healthz`, `/readyz`, `/_preview/*`
 - [MCP & Gateway Guide](docs/MCP-AND-GATEWAY.md): Virtual API keys, structured outputs, tool calling, routing aliases, guardrails, and metrics
+- [MCP Protocol Versions](docs/MCP-PROTOCOL-VERSIONS.md): Legacy and modern MCP on `POST /mcp`, request checks, and error codes
 - [Upstream MCP Registrations](docs/MCP-UPSTREAMS.md): Upstream MCP server records and operator tool discovery
 - [Resources and Accounting](docs/RESOURCES-AND-ACCOUNTING.md): Idempotent microdollar reservations, budgets, and reconciliation
 - [Capabilities](docs/CAPABILITIES.md): Model operation support matrix (`tools`, `response_format`, `provider_options`)
