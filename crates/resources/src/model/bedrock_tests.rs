@@ -76,6 +76,7 @@ fn bedrock_requests_build_with_retries_disabled() {
         tool_choice: None,
         parallel_tool_calls: None,
         trace: None,
+        cache: Default::default(),
     };
     let built = Bedrock::converse_request(&client, &req).expect("valid request");
     let input = built.as_input();
@@ -105,6 +106,48 @@ fn bedrock_requests_build_with_retries_disabled() {
         .expect("tool_config");
     assert_eq!(tc.tools.len(), 1);
     assert!(matches!(tc.tool_choice, Some(BrToolChoice::Tool(_))));
+
+    // Prompt-cache breakpoints become `cachePoint` blocks after the marked unit, for Anthropic
+    // models only.
+    let cached = GenerateRequest {
+        system: Some("Be brief.\n\nRest.".into()),
+        cache: crate::model::cache::CacheBreakpoints {
+            system: vec!["Be brief.".len()],
+            tools: vec![0],
+            messages: vec![0],
+        },
+        ..tool_req
+    };
+    let nova = Bedrock::converse_request(&client, &cached).expect("valid nova request");
+    let nova = nova.as_input();
+    assert_eq!(
+        nova.get_system().as_ref().map(Vec::len),
+        Some(2),
+        "split, no cache point"
+    );
+    assert_eq!(nova.get_tool_config().as_ref().map(|t| t.tools.len()), Some(1));
+    let claude = GenerateRequest {
+        model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0".into(),
+        ..cached
+    };
+    let built = Bedrock::converse_request(&client, &claude).expect("valid claude request");
+    let input = built.as_input();
+    let system = input.get_system().as_ref().expect("system");
+    assert!(matches!(
+        system.as_slice(),
+        [SystemContentBlock::Text(a), SystemContentBlock::CachePoint(_), SystemContentBlock::Text(b)]
+            if a == "Be brief." && b == "\n\nRest."
+    ));
+    let tools = &input.get_tool_config().as_ref().expect("tool_config").tools;
+    assert!(matches!(
+        tools.as_slice(),
+        [Tool::ToolSpec(_), Tool::CachePoint(_)]
+    ));
+    let content = input.get_messages().as_ref().expect("messages")[0].content();
+    assert!(matches!(
+        content,
+        [ContentBlock::Text(_), ContentBlock::CachePoint(_)]
+    ));
 
     let huge_schema: Value =
         serde_json::from_str(&format!(r#"{{"type":"object","minimum":{}}}"#, "9".repeat(400)))

@@ -14,8 +14,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    AuthHeader, EventStream, GenerateRequest, HttpWire, ProviderError, Role, ToolChoice, auth, sse,
-    tools::parse_arguments_object,
+    AuthHeader, EventStream, GenerateRequest, HttpWire, ProviderError, Role, ToolChoice, auth,
+    cache::control_json, sse, tools::parse_arguments_object,
 };
 #[cfg(test)]
 use super::{
@@ -71,23 +71,30 @@ fn anthropic_messages(req: &GenerateRequest) -> Result<Vec<Value>, ProviderError
             out.push(json!({ "role": "user", "content": std::mem::take(pending) }));
         }
     };
-    for m in &req.messages {
+    for (i, m) in req.messages.iter().enumerate() {
+        // A breakpoint marks the last block sent for this message. Anthropic refuses one on
+        // empty text, so an empty message keeps none.
+        let cached = req.cache.message(i);
         match m.role {
             Role::Tool => {
-                pending_results.push(json!({
+                let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": m.tool_call_id.as_deref().unwrap_or_default(),
                     "content": m.content,
-                }));
+                });
+                if cached {
+                    block["cache_control"] = control_json();
+                }
+                pending_results.push(block);
             }
             Role::User => {
                 flush_results(&mut out, &mut pending_results);
-                out.push(json!({ "role": "user", "content": m.content }));
+                out.push(json!({ "role": "user", "content": text_content(&m.content, cached) }));
             }
             Role::Assistant => {
                 flush_results(&mut out, &mut pending_results);
                 if m.tool_calls.is_empty() {
-                    out.push(json!({ "role": "assistant", "content": m.content }));
+                    out.push(json!({ "role": "assistant", "content": text_content(&m.content, cached) }));
                 } else {
                     let mut blocks = Vec::new();
                     if !m.content.is_empty() {
@@ -101,6 +108,9 @@ fn anthropic_messages(req: &GenerateRequest) -> Result<Vec<Value>, ProviderError
                             "input": Value::Object(parse_arguments_object(&tc.arguments)?),
                         }));
                     }
+                    if cached && let Some(last) = blocks.last_mut() {
+                        last["cache_control"] = control_json();
+                    }
                     out.push(json!({ "role": "assistant", "content": blocks }));
                 }
             }
@@ -110,7 +120,16 @@ fn anthropic_messages(req: &GenerateRequest) -> Result<Vec<Value>, ProviderError
     Ok(out)
 }
 
-fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
+/// Plain string content, or one text block with a breakpoint when `cached` and not empty.
+fn text_content(text: &str, cached: bool) -> Value {
+    if cached && !text.is_empty() {
+        json!([{ "type": "text", "text": text, "cache_control": control_json() }])
+    } else {
+        json!(text)
+    }
+}
+
+pub(crate) fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
     let mut body = json!({
         "model": req.model,
         "max_tokens": req.max_tokens,
@@ -118,7 +137,23 @@ fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
         "stream": true,
     });
     if let Some(system) = &req.system {
-        body["system"] = json!(system);
+        body["system"] = if req.cache.system.is_empty() {
+            json!(system)
+        } else {
+            let blocks: Vec<Value> = req
+                .cache
+                .system_blocks(system)
+                .into_iter()
+                .map(|(text, cached)| {
+                    let mut b = json!({ "type": "text", "text": text });
+                    if cached {
+                        b["cache_control"] = control_json();
+                    }
+                    b
+                })
+                .collect();
+            Value::Array(blocks)
+        };
     }
     // Admission checked the option against the resource's flags and `budget_tokens < max_tokens`.
     if let Some(thinking) = req
@@ -133,13 +168,17 @@ fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
         let tools: Vec<Value> = req
             .tools
             .iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(i, t)| {
                 let mut obj = json!({
                     "name": t.name,
                     "input_schema": t.parameters,
                 });
                 if let Some(desc) = &t.description {
                     obj["description"] = json!(desc);
+                }
+                if req.cache.tool(i) {
+                    obj["cache_control"] = control_json();
                 }
                 obj
             })
@@ -277,6 +316,7 @@ mod tests {
             tool_choice: Some(ToolChoice::Required),
             parallel_tool_calls: Some(false),
             trace: None,
+            cache: Default::default(),
         };
         let b = body(&req).expect("valid body");
         assert_eq!(b["tool_choice"]["type"], "any");

@@ -19,7 +19,10 @@ use crate::{
         engine::PolicySpec,
         prepared::{PendingInputHits, check_duplicate_admitted, prepare_or_recheck_parts},
     },
-    model::{Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition},
+    model::{
+        Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition,
+        cache::{CacheBreakpoints, join_system_segments},
+    },
     openai_gateway::stream::error_from_stream_code,
     paid::{self, Spec},
     requests::{self, Ask},
@@ -43,6 +46,10 @@ pub(crate) struct GatewayDispatchInput {
     pub model: String,
     pub system: Option<String>,
     pub system_segments: Vec<String>,
+    /// Indexes of system segments that end at a prompt-cache breakpoint.
+    pub system_cache: Vec<usize>,
+    /// Tool and message breakpoints; `execute` fills `system` from `system_cache` after redaction.
+    pub cache: CacheBreakpoints,
     pub chain_guard: Option<ResponseChainGuard>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
@@ -200,6 +207,7 @@ async fn try_target(
             tool_choice: input.tool_choice.clone(),
             parallel_tool_calls: input.parallel_tool_calls,
             response_format: input.response_format.clone(),
+            cache: input.cache.clone(),
         },
         json!({}),
         if input.stream { generate::BUFFER } else { 64 },
@@ -326,7 +334,9 @@ pub(crate) async fn execute(
     };
 
     if !input.system_segments.is_empty() {
-        input.system = Some(input.system_segments.join("\n\n"));
+        let (system, marks) = join_system_segments(&input.system_segments, &input.system_cache);
+        input.system = Some(system);
+        input.cache.system = marks;
     }
     let max_chars = state.kernel.config.limits.model_max_input_chars;
     match input.total_chars(max_chars) {

@@ -1,0 +1,154 @@
+//! `cache_control` from a `/v1/messages` body to the Anthropic wire body, without a database:
+//! the parse seam, then what `gateway_dispatch::execute` does with system segments, then the
+//! adapter.
+
+use kernel::config::Limits;
+use serde_json::{Value, json};
+
+use super::{ParsedMessages, parse_body};
+use crate::model::{GenerateRequest, anthropic, cache::join_system_segments};
+
+fn parse(body: Value) -> kernel::ApiResult<ParsedMessages> {
+    let raw = serde_json::from_value(body).expect("body shape");
+    parse_body(raw, None, &Limits::default())
+}
+
+fn wire(p: ParsedMessages) -> Value {
+    let mut cache = p.cache;
+    let mut system = p.system;
+    if !p.system_segments.is_empty() {
+        let (joined, marks) = join_system_segments(&p.system_segments, &p.system_cache);
+        system = Some(joined);
+        cache.system = marks;
+    }
+    let req = GenerateRequest {
+        model: p.model,
+        system,
+        messages: p.messages,
+        max_tokens: p.max_tokens,
+        request_hash: String::new(),
+        response_format: None,
+        provider_options: None,
+        tools: p.tools,
+        tool_choice: p.tool_choice,
+        parallel_tool_calls: p.parallel_tool_calls,
+        trace: None,
+        cache,
+    };
+    anthropic::body(&req).expect("body")
+}
+
+fn tool(name: &str) -> Value {
+    json!({ "name": name, "input_schema": { "type": "object" } })
+}
+
+#[test]
+fn breakpoints_reach_the_anthropic_wire_body_on_the_same_blocks() {
+    let mut cached_tool = tool("search");
+    cached_tool["cache_control"] = json!({ "type": "ephemeral" });
+    let body = json!({
+        "model": "claude-test", "max_tokens": 16,
+        "tools": [tool("read"), cached_tool],
+        "system": [
+            { "type": "text", "text": "You are a coding agent.", "cache_control": { "type": "ephemeral", "ttl": "1h" } },
+            { "type": "text", "text": "Today is Friday." },
+        ],
+        "messages": [
+            { "role": "user", "content": "find it" },
+            { "role": "assistant", "content": [
+                { "type": "text", "text": "Searching." },
+                { "type": "tool_use", "id": "toolu_1", "name": "search", "input": { "q": "x" } },
+            ] },
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1",
+                  "content": [{ "type": "text", "text": "found", "cache_control": { "type": "ephemeral" } }] },
+                { "type": "text", "text": "and now?", "cache_control": { "type": "ephemeral", "ttl": "5m" } },
+            ] },
+        ],
+    });
+    let b = wire(parse(body).expect("valid"));
+    let mark = json!({ "type": "ephemeral" });
+
+    assert_eq!(b["tools"][0].get("cache_control"), None);
+    assert_eq!(b["tools"][1]["cache_control"], mark);
+    // The marked block ends a segment; the rest follows without a breakpoint. A 1 hour ttl is
+    // sent as the default cache, which is what pricing bills.
+    assert_eq!(
+        b["system"],
+        json!([
+            { "type": "text", "text": "You are a coding agent.", "cache_control": mark },
+            { "type": "text", "text": "\n\nToday is Friday." },
+        ])
+    );
+    assert_eq!(b["messages"][0]["content"], "find it");
+    assert_eq!(b["messages"][1]["content"][1].get("cache_control"), None);
+    // The adapter sends the tool result and the following text as two user turns; each keeps
+    // its own breakpoint.
+    let results = &b["messages"][2]["content"];
+    assert_eq!(results[0]["type"], "tool_result");
+    assert_eq!(results[0]["cache_control"], mark);
+    assert_eq!(
+        b["messages"][3]["content"],
+        json!([{ "type": "text", "text": "and now?", "cache_control": mark }])
+    );
+}
+
+#[test]
+fn unmarked_requests_keep_their_wire_shape() {
+    let body = json!({
+        "model": "claude-test", "max_tokens": 16,
+        "system": [{ "type": "text", "text": "a" }, { "type": "text", "text": "b" }],
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi", "cache_control": null }] }],
+    });
+    let p = parse(body).expect("valid");
+    assert!(p.system_segments.is_empty() && p.cache.is_empty());
+    let b = wire(p);
+    assert_eq!(b["system"], "a\nb");
+    assert_eq!(b["messages"][0]["content"], "hi");
+}
+
+#[test]
+fn a_mark_on_an_earlier_block_lands_on_its_message() {
+    let body = json!({
+        "model": "claude-test", "max_tokens": 16,
+        "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "one", "cache_control": { "type": "ephemeral" } },
+            { "type": "text", "text": "two" },
+        ] }],
+    });
+    let b = wire(parse(body).expect("valid"));
+    assert_eq!(
+        b["messages"][0]["content"],
+        json!([{ "type": "text", "text": "one\ntwo", "cache_control": { "type": "ephemeral" } }])
+    );
+}
+
+#[test]
+fn refuses_bad_values_and_a_fifth_breakpoint() {
+    let marked =
+        |text: &str| json!({ "type": "text", "text": text, "cache_control": { "type": "ephemeral" } });
+    let five = json!({
+        "model": "claude-test", "max_tokens": 16,
+        "system": [marked("a"), marked("b"), marked("c"), marked("d")],
+        "messages": [{ "role": "user", "content": [marked("e")] }],
+    });
+    let err = parse(five).err().expect("five breakpoints");
+    assert_eq!(err.field.as_deref(), Some("/messages/0/content/0/cache_control"));
+
+    for bad in [
+        json!({ "type": "persistent" }),
+        json!({ "type": "ephemeral", "ttl": "2h" }),
+        json!("ephemeral"),
+    ] {
+        let body = json!({
+            "model": "claude-test", "max_tokens": 16,
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "x", "cache_control": bad }] }],
+        });
+        let err = parse(body).err().expect("bad value");
+        assert_eq!(
+            err.field.as_deref(),
+            Some("/messages/0/content/0/cache_control"),
+            "{bad}"
+        );
+    }
+}

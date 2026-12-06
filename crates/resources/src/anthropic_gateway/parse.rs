@@ -2,11 +2,15 @@
 //! `POST /v1/messages`.
 
 use axum::http::HeaderMap;
-use kernel::{ApiError, ApiResult};
+use kernel::{ApiError, ApiResult, config::Limits};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::tools::{AnthropicTool, AnthropicToolChoice, ParsedTools, parse_tools_and_choice};
+use super::{
+    cache::{self, Plan},
+    text::{RawTextBlock, SystemPrompt, extract_text_blocks, join_text, parse_system},
+    tools::{AnthropicTool, AnthropicToolChoice, ParsedTools, parse_tools_and_choice},
+};
 use crate::{
     capabilities::{
         ProviderOptions,
@@ -14,6 +18,7 @@ use crate::{
     },
     model::{
         Message, Role, ToolCall,
+        cache::CacheBreakpoints,
         tools::{
             MAX_RAW_JSON_DEPTH, MAX_TOOLS, check_raw_json_body, has_reserved_serde_json_key,
             is_valid_tool_call_id, is_valid_tool_name,
@@ -23,6 +28,7 @@ use crate::{
         parse::{KurokeepExt, resolve_model, resolve_prompt},
         tools::ToolPairingValidator,
     },
+    prompts::runtime::RenderedPrompt,
     state::State,
 };
 
@@ -53,13 +59,6 @@ struct MessagesBody {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum SystemPrompt {
-    Text(String),
-    Blocks(Vec<RawTextBlock>),
-}
-
-#[derive(Deserialize)]
 struct AnthropicMsg {
     role: String,
     content: AnthropicContent,
@@ -70,14 +69,6 @@ struct AnthropicMsg {
 enum AnthropicContent {
     Text(String),
     Blocks(Vec<RawContentBlock>),
-}
-
-#[derive(Deserialize)]
-struct RawTextBlock {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +87,8 @@ struct RawContentBlock {
     tool_use_id: Option<String>,
     #[serde(default)]
     content: Option<ToolResultContent>,
+    #[serde(default)]
+    cache_control: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +101,13 @@ enum ToolResultContent {
 pub(super) struct ParsedMessages {
     pub model: String,
     pub system: Option<String>,
+    /// Set only when a system block has `cache_control`: the system text cut after each marked
+    /// block, so guardrails redact each piece and the breakpoints stay on their blocks.
+    pub system_segments: Vec<String>,
+    /// Indexes into `system_segments` that end at a breakpoint.
+    pub system_cache: Vec<usize>,
+    /// Tool and message breakpoints.
+    pub cache: CacheBreakpoints,
     pub messages: Vec<Message>,
     pub tools: Vec<crate::model::ToolDefinition>,
     pub tool_choice: Option<crate::model::ToolChoice>,
@@ -151,35 +151,12 @@ pub(super) fn validate_anthropic_version(headers: &HeaderMap) -> ApiResult<&'sta
     Ok(selected.unwrap_or(DEFAULT_ANTHROPIC_VERSION))
 }
 
-fn join_text(out: &mut String, part: &str) {
-    if !out.is_empty() && !part.is_empty() {
-        out.push('\n');
-    }
-    out.push_str(part);
-}
-
-fn extract_text_blocks(
-    blocks: Vec<RawTextBlock>,
-    unsupported_msg: &str,
-    err_field: &'static str,
-) -> ApiResult<String> {
-    let mut out = String::new();
-    for b in blocks {
-        if b.kind != "text" {
-            return Err(ApiError::validation(unsupported_msg).field(err_field));
-        }
-        let Some(text) = b.text else {
-            return Err(ApiError::validation("Text block requires a text field.").field(err_field));
-        };
-        join_text(&mut out, &text);
-    }
-    Ok(out)
-}
-
 fn parse_user_blocks(
     blocks: Vec<RawContentBlock>,
     pairing: &mut ToolPairingValidator,
     out: &mut Vec<Message>,
+    plan: &mut Plan,
+    pointer: &str,
 ) -> ApiResult<()> {
     if blocks.is_empty() {
         return Err(ApiError::validation("Message content blocks must not be empty.").field("messages"));
@@ -187,7 +164,10 @@ fn parse_user_blocks(
     let mut text_buf = String::new();
     let mut saw_text = false;
     let mut saw_tool_result = false;
-    for b in blocks {
+    let mut text_mark: Option<String> = None;
+    for (i, b) in blocks.into_iter().enumerate() {
+        let mark_pointer = || format!("{pointer}/{i}/cache_control");
+        let marked = cache::parse(b.cache_control.as_ref(), mark_pointer)?;
         match b.kind.as_str() {
             "text" => {
                 let Some(text) = b.text else {
@@ -196,6 +176,9 @@ fn parse_user_blocks(
                     );
                 };
                 saw_text = true;
+                if marked {
+                    text_mark = Some(mark_pointer());
+                }
                 join_text(&mut text_buf, &text);
             }
             "tool_result" => {
@@ -211,16 +194,20 @@ fn parse_user_blocks(
                         ApiError::validation("tool_result blocks require tool_use_id.").field("messages")
                     );
                 };
-                let content = match b.content {
-                    None => String::new(),
-                    Some(ToolResultContent::Text(s)) => s,
+                let (content, inner_marked) = match b.content {
+                    None => (String::new(), false),
+                    Some(ToolResultContent::Text(s)) => (s, false),
                     Some(ToolResultContent::Blocks(parts)) => extract_text_blocks(
                         parts,
                         "Only text blocks are supported inside tool_result content.",
                         "messages",
+                        &format!("{pointer}/{i}/content"),
                     )?,
                 };
                 let canonical_name = pairing.on_tool(&tool_use_id, None)?;
+                if marked || inner_marked {
+                    plan.message(out.len(), &mark_pointer())?;
+                }
                 out.push(Message {
                     role: Role::Tool,
                     content,
@@ -245,6 +232,9 @@ fn parse_user_blocks(
     }
     if saw_text || !saw_tool_result {
         pairing.on_non_tool_turn()?;
+        if let Some(p) = text_mark {
+            plan.message(out.len(), &p)?;
+        }
         out.push(Message::text(Role::User, text_buf));
     }
     Ok(())
@@ -254,13 +244,20 @@ fn parse_assistant_blocks(
     blocks: Vec<RawContentBlock>,
     pairing: &mut ToolPairingValidator,
     out: &mut Vec<Message>,
+    plan: &mut Plan,
+    pointer: &str,
 ) -> ApiResult<()> {
     if blocks.is_empty() {
         return Err(ApiError::validation("Message content blocks must not be empty.").field("messages"));
     }
     let mut text_buf = String::new();
     let mut tool_calls = Vec::new();
-    for b in blocks {
+    let mut mark: Option<String> = None;
+    for (i, b) in blocks.into_iter().enumerate() {
+        let mark_pointer = || format!("{pointer}/{i}/cache_control");
+        if cache::parse(b.cache_control.as_ref(), mark_pointer)? {
+            mark = Some(mark_pointer());
+        }
         match b.kind.as_str() {
             "text" => {
                 let Some(text) = b.text else {
@@ -327,6 +324,9 @@ fn parse_assistant_blocks(
         }
     }
     pairing.on_assistant(&tool_calls)?;
+    if let Some(p) = mark {
+        plan.message(out.len(), &p)?;
+    }
     out.push(Message {
         role: Role::Assistant,
         content: text_buf,
@@ -344,9 +344,18 @@ pub(super) async fn parse_and_prepare(
     body: &[u8],
 ) -> ApiResult<ParsedMessages> {
     let raw_str = check_raw_json_body(body, MAX_RAW_JSON_DEPTH)?;
-    let raw: MessagesBody =
+    let mut raw: MessagesBody =
         serde_json::from_str(raw_str).map_err(|_| ApiError::validation("Invalid JSON body for messages."))?;
-    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep).await?;
+    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep.take()).await?;
+    parse_body(raw, rendered, &state.kernel.config.limits)
+}
+
+/// Everything after prompt resolution, which is the only step that needs the database.
+fn parse_body(
+    raw: MessagesBody,
+    rendered: Option<RenderedPrompt>,
+    limits: &Limits,
+) -> ApiResult<ParsedMessages> {
     let (prompt_sys, prompt_usr, default_model, default_max) = match rendered {
         Some(p) => (p.system, p.user, p.default_model, p.default_max_tokens),
         None => (None, None, None, None),
@@ -354,7 +363,6 @@ pub(super) async fn parse_and_prepare(
 
     let model = resolve_model(raw.model, default_model)?;
 
-    let limits = &state.kernel.config.limits;
     let max_tokens = raw
         .max_tokens
         .or(default_max)
@@ -368,33 +376,29 @@ pub(super) async fn parse_and_prepare(
         .fix("Lower max_tokens or raise [limits].model_max_output_tokens in server config."));
     }
 
+    // Anthropic reads breakpoints in prompt order: tools, system, then messages.
+    let mut plan = Plan::default();
     let ParsedTools {
         tools,
         choice: tool_choice,
         parallel: parallel_tool_calls,
         chars: tool_chars,
-    } = parse_tools_and_choice(raw.tools, raw.tool_choice, limits.model_max_input_chars)?;
+    } = parse_tools_and_choice(
+        raw.tools,
+        raw.tool_choice,
+        limits.model_max_input_chars,
+        &mut plan,
+    )?;
 
-    let mut sys_parts: Vec<String> = prompt_sys.into_iter().collect();
-    if let Some(sys) = raw.system {
-        let text = match sys {
-            SystemPrompt::Text(s) => s,
-            SystemPrompt::Blocks(blocks) => {
-                extract_text_blocks(blocks, "Only text system blocks are supported.", "system")?
-            }
-        };
-        if !text.is_empty() {
-            sys_parts.push(text);
-        }
-    }
-    let system = (!sys_parts.is_empty()).then(|| sys_parts.join("\n\n"));
+    let (system, system_segments) = parse_system(prompt_sys, raw.system, &mut plan)?;
 
     let mut messages: Vec<Message> = prompt_usr
         .map(|content| Message::text(Role::User, content))
         .into_iter()
         .collect();
     let mut pairing = ToolPairingValidator::default();
-    for m in raw.messages {
+    for (mi, m) in raw.messages.into_iter().enumerate() {
+        let pointer = format!("/messages/{mi}/content");
         match m.role.as_str() {
             "user" => match m.content {
                 AnthropicContent::Text(s) => {
@@ -402,7 +406,7 @@ pub(super) async fn parse_and_prepare(
                     messages.push(Message::text(Role::User, s));
                 }
                 AnthropicContent::Blocks(blocks) => {
-                    parse_user_blocks(blocks, &mut pairing, &mut messages)?;
+                    parse_user_blocks(blocks, &mut pairing, &mut messages, &mut plan, &pointer)?;
                 }
             },
             "assistant" => match m.content {
@@ -411,7 +415,7 @@ pub(super) async fn parse_and_prepare(
                     messages.push(Message::text(Role::Assistant, s));
                 }
                 AnthropicContent::Blocks(blocks) => {
-                    parse_assistant_blocks(blocks, &mut pairing, &mut messages)?;
+                    parse_assistant_blocks(blocks, &mut pairing, &mut messages, &mut plan, &pointer)?;
                 }
             },
             _ => {
@@ -451,6 +455,9 @@ pub(super) async fn parse_and_prepare(
     Ok(ParsedMessages {
         model,
         system,
+        system_segments,
+        system_cache: plan.system,
+        cache: plan.cache,
         messages,
         tools,
         tool_choice,
@@ -460,3 +467,7 @@ pub(super) async fn parse_and_prepare(
         stream: raw.stream,
     })
 }
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod cache_tests;

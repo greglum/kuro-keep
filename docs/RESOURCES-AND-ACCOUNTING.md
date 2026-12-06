@@ -85,6 +85,8 @@ Known limits, by design for now:
   `reasoning_micros_per_mtok` overrides on top of base input/output rates. Reservations and
   unresolved holds price conservatively at the highest applicable input/output rate, while settled
   calls bill each provider-reported cache and reasoning subset at its configured rate.
+  `POST /v1/messages` forwards `cache_control` breakpoints only with the default 5 minute ttl,
+  since one cache-write rate cannot price Anthropic's dearer 1 hour writes.
 
 When a generate client disconnects or stops reading, the owner stops sending but keeps reading
 the provider until it ends or the model deadline passes, and settles with the provider's

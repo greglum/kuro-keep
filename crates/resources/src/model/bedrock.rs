@@ -14,10 +14,10 @@ use aws_sdk_bedrockruntime::{
     operation::converse_stream::builders::ConverseStreamFluentBuilder,
     primitives::Blob,
     types::{
-        AnyToolChoice, AutoToolChoice, ContentBlock, ConversationRole, InferenceConfiguration,
-        Message as BrMessage, SpecificToolChoice, SystemContentBlock, Tool, ToolChoice as BrToolChoice,
-        ToolConfiguration, ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolSpecification,
-        ToolUseBlock,
+        AnyToolChoice, AutoToolChoice, CachePointBlock, CachePointType, ContentBlock, ConversationRole,
+        InferenceConfiguration, Message as BrMessage, SpecificToolChoice, SystemContentBlock, Tool,
+        ToolChoice as BrToolChoice, ToolConfiguration, ToolInputSchema, ToolResultBlock,
+        ToolResultContentBlock, ToolSpecification, ToolUseBlock,
     },
 };
 use aws_smithy_types::{Document, Number};
@@ -36,6 +36,19 @@ use converse_stream::NORMAL_STOP;
 use converse_stream::StreamState;
 
 mod converse_stream;
+
+/// A Converse `cachePoint` (the default 5 minute cache), only for Anthropic models: other
+/// Bedrock models price or refuse cache points differently, and breakpoints only come from the
+/// Anthropic Messages gateway.
+fn cache_point(req: &GenerateRequest) -> Option<CachePointBlock> {
+    if !req.model.contains("anthropic.") {
+        return None;
+    }
+    CachePointBlock::builder()
+        .r#type(CachePointType::Default)
+        .build()
+        .ok()
+}
 
 fn json_to_document(v: &Value) -> Result<Document, ProviderError> {
     match v {
@@ -129,6 +142,9 @@ impl Bedrock {
         client: &Client,
         req: &GenerateRequest,
     ) -> Result<ConverseStreamFluentBuilder, ProviderError> {
+        let point = cache_point(req);
+        // The cache point that follows a marked unit, when the model takes one.
+        let after = |marked: bool| point.clone().filter(|_| marked);
         let mut messages: Vec<BrMessage> = Vec::with_capacity(req.messages.len());
         let mut pending_results: Vec<ContentBlock> = Vec::new();
         let flush_results = |messages: &mut Vec<BrMessage>, pending: &mut Vec<ContentBlock>| {
@@ -141,7 +157,8 @@ impl Bedrock {
                 messages.push(msg);
             }
         };
-        for m in &req.messages {
+        for (i, m) in req.messages.iter().enumerate() {
+            let marked = req.cache.message(i);
             match m.role {
                 Role::Tool => {
                     if let Ok(tr) = ToolResultBlock::builder()
@@ -150,13 +167,16 @@ impl Bedrock {
                         .build()
                     {
                         pending_results.push(ContentBlock::ToolResult(tr));
+                        pending_results.extend(after(marked).map(ContentBlock::CachePoint));
                     }
                 }
                 Role::User => {
                     flush_results(&mut messages, &mut pending_results);
+                    let mut content = vec![ContentBlock::Text(m.content.clone())];
+                    content.extend(after(marked && !m.content.is_empty()).map(ContentBlock::CachePoint));
                     if let Ok(msg) = BrMessage::builder()
                         .role(ConversationRole::User)
-                        .content(ContentBlock::Text(m.content.clone()))
+                        .set_content(Some(content))
                         .build()
                     {
                         messages.push(msg);
@@ -180,6 +200,8 @@ impl Bedrock {
                             blocks.push(ContentBlock::ToolUse(tu));
                         }
                     }
+                    let has_content = !m.content.is_empty() || !m.tool_calls.is_empty();
+                    blocks.extend(after(marked && has_content).map(ContentBlock::CachePoint));
                     if let Ok(msg) = BrMessage::builder()
                         .role(ConversationRole::Assistant)
                         .set_content(Some(blocks))
@@ -198,7 +220,12 @@ impl Bedrock {
             .set_messages(Some(messages))
             .inference_config(InferenceConfiguration::builder().max_tokens(max_tokens).build());
         if let Some(s) = &req.system {
-            b = b.system(SystemContentBlock::Text(s.clone()));
+            for (text, marked) in req.cache.system_blocks(s) {
+                b = b.system(SystemContentBlock::Text(text.to_owned()));
+                if let Some(p) = after(marked) {
+                    b = b.system(SystemContentBlock::CachePoint(p));
+                }
+            }
         }
         let has_tool_history = req
             .messages
@@ -207,7 +234,7 @@ impl Bedrock {
         let skip_tools = matches!(req.tool_choice, Some(ToolChoice::None)) && !has_tool_history;
         if !req.tools.is_empty() && !skip_tools {
             let mut tc_builder = ToolConfiguration::builder();
-            for t in &req.tools {
+            for (i, t) in req.tools.iter().enumerate() {
                 let schema_doc = json_to_document(&t.parameters)?;
                 let mut spec = ToolSpecification::builder()
                     .name(&t.name)
@@ -217,6 +244,9 @@ impl Bedrock {
                 }
                 if let Ok(built) = spec.build() {
                     tc_builder = tc_builder.tools(Tool::ToolSpec(built));
+                    if let Some(p) = after(req.cache.tool(i)) {
+                        tc_builder = tc_builder.tools(Tool::CachePoint(p));
+                    }
                 }
             }
             if let Some(choice) = &req.tool_choice {
