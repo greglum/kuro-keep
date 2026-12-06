@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use super::{ParsedMessages, parse_body, request_hash};
 use crate::{
     config::Pricing,
-    model::{GenerateRequest, anthropic, cache::forwards_breakpoints},
+    model::{
+        GenerateRequest, anthropic,
+        cache::{CacheBreakpoints, forwards_breakpoints},
+    },
 };
 
 fn parse(body: Value) -> kernel::ApiResult<ParsedMessages> {
@@ -133,7 +136,7 @@ fn unmarked_requests_keep_their_wire_shape() {
         "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi", "cache_control": null }] }],
     });
     let p = parse(body).expect("valid");
-    assert!(p.cache.is_empty());
+    assert_eq!(p.cache, CacheBreakpoints::default());
     let b = wire(p);
     assert_eq!(b["system"], "a\nb");
     assert_eq!(b["messages"][0]["content"], "hi");

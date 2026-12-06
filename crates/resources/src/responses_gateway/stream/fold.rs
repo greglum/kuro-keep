@@ -76,7 +76,7 @@ pub(super) fn push_sse(queue: &mut VecDeque<Event>, next_seq: &mut u64, event_ty
     *next_seq = next_seq.saturating_add(1);
     body["type"] = json!(event_type);
     body["sequence_number"] = json!(seq);
-    queue.push_back(Event::default().event(event_type).data(body.to_string()));
+    queue.push_back(crate::sse::event(event_type, body));
 }
 
 pub(super) fn open_message_item(st: &mut StreamFold) {
