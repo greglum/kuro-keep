@@ -3,6 +3,8 @@
 //! `MAX_EVAL_BYTES` budget while preserving exact numeric tokens byte-for-byte, preventing
 //! JSON-escape bypasses, and blocking malformed arguments under enforcing output policies.
 
+use std::borrow::Cow;
+
 use serde_json::{Value, value::RawValue};
 
 use super::engine::{EvalStage, GuardrailAction, PolicySpec, RuleHit, evaluate_text_bounded};
@@ -163,9 +165,11 @@ pub(super) fn scan_validated_json_arguments(
             }
             b'"' => {
                 let start = i;
+                let mut has_escape = false;
                 i += 1;
                 while i < b.len() {
                     if b[i] == b'\\' {
+                        has_escape = true;
                         i = (i + 2).min(b.len());
                     } else if b[i] == b'"' {
                         i += 1;
@@ -180,7 +184,13 @@ pub(super) fn scan_validated_json_arguments(
                     peek += 1;
                 }
                 let is_key = b.get(peek) == Some(&b':');
-                let Ok(decoded) = serde_json::from_str::<String>(&raw[start..end]) else {
+                let token = &raw[start..end];
+                let decoded = if has_escape {
+                    serde_json::from_str::<String>(token).map(Cow::Owned)
+                } else {
+                    serde_json::from_str::<&str>(token).map(Cow::Borrowed)
+                };
+                let Ok(decoded) = decoded else {
                     *blocked_msg = Some("Malformed tool call arguments could not be verified.".into());
                     return String::new();
                 };
@@ -269,7 +279,7 @@ pub(crate) fn evaluate_tool_arguments(
     if stage == EvalStage::Input && raw.trim().is_empty() {
         return raw.to_owned();
     }
-    if serde_json::from_str::<Box<RawValue>>(raw).is_ok() {
+    if serde_json::from_str::<&RawValue>(raw).is_ok() {
         return scan_validated_json_arguments(policies, stage, raw, true, remaining, hits, blocked_msg);
     }
     evaluate_immutable_text(
@@ -414,6 +424,32 @@ mod tests {
         assert!(blocked.is_none());
         assert_eq!(out, raw);
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn reserved_tool_argument_keys_block_in_both_string_encodings() {
+        let policies = [redact_email_policy()];
+        for raw in [
+            r#"{"$serde_json::label":"ok"}"#,
+            r#"{"\u0024serde_json::label":"ok"}"#,
+        ] {
+            let mut remaining = MAX_EVAL_BYTES;
+            let mut hits = Vec::new();
+            let mut blocked = None;
+            let out = evaluate_tool_arguments(
+                &policies,
+                EvalStage::Output,
+                raw,
+                &mut remaining,
+                &mut hits,
+                &mut blocked,
+            );
+            assert!(out.is_empty());
+            assert_eq!(
+                blocked.as_deref(),
+                Some("Tool call arguments contain a reserved JSON key.")
+            );
+        }
     }
 
     #[test]
