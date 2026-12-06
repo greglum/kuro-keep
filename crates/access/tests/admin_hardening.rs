@@ -458,4 +458,20 @@ async fn disabling_a_principal_ends_sessions_and_refuses_sign_in_until_enabled()
     );
     let back = e.login(&e.mgmt, "user-1").await;
     assert_eq!(e.get(&e.mgmt, "/api/v1/me", &back.cookie).await.status, 200);
+
+    // The session lookup refuses a disabled principal on its own, even when the session was not
+    // ended. Setting the column directly leaves the session row live.
+    for (disabled, status) in [(true, 401), (false, 200)] {
+        sqlx::query("UPDATE principals SET disabled_at = CASE WHEN $2 THEN now() END WHERE id = $1")
+            .bind(user_id)
+            .bind(disabled)
+            .execute(&e.kernel.db)
+            .await
+            .expect("set disabled_at");
+        assert_eq!(
+            e.get(&e.mgmt, "/api/v1/me", &back.cookie).await.status,
+            status,
+            "session check with disabled = {disabled}"
+        );
+    }
 }
