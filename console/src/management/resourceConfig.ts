@@ -73,7 +73,7 @@ export interface ResourceInput {
   clearWriterRef?: boolean;
 }
 
-/** The config to save from the generic resource form, or the first problem with it. */
+/** The config to save from the search resource form, or the first problem with it. */
 export function resourceConfig(input: ResourceInput): { config: Record<string, unknown> } | { problem: string } {
   let config: unknown;
   try {

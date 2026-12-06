@@ -5,7 +5,7 @@
  */
 import type { ApiError } from '../lib/api.ts';
 
-export type ErrorStep = 'sign-in' | 'fresh-session' | 'ask-for-grant' | 'reload' | 'wait-for-allowance' | 'retry' | null;
+type ErrorStep = 'sign-in' | 'fresh-session' | 'ask-for-grant' | 'reload' | 'wait-for-allowance' | 'retry' | null;
 
 /** A conflict that names a field is a refused create (the ID is taken), not stale data: its own
  * message is the title and a reload would not help. */
@@ -31,7 +31,7 @@ export function errorStep(error: Pick<ApiError, 'kind' | 'code' | 'field'>): Err
 
 /** How a notice offers its step: a sign-in link under the sentence, a button that reloads or
  *  retries the view (only when the view can), or the sentence alone. */
-export type StepAction =
+type StepAction =
   { kind: 'sign-in'; text: string } | { kind: 'button'; label: 'Reload' | 'Try again' } | { kind: 'text'; text: string };
 
 export function stepAction(step: ErrorStep, canRetry: boolean): StepAction | null {
