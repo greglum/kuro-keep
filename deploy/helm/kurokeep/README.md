@@ -36,7 +36,15 @@ Start from the values used by the existing release. Set `nameOverride` to the pr
 
 Render the new chart using those values and compare it with the installed manifest before running `helm upgrade`. Confirm the Deployment and StatefulSet names, selectors, PostgreSQL service name, secret references, and claim names match. If any storage or selector identity must change, use a new release and restore the backups before switching traffic.
 
-Legacy `kgk_` virtual API keys stop authenticating after the upgrade; reissue them as `kkp_` keys once the new chart is running.
+Provision the new variable names in the upgraded deployment. Update saved connection and MCP
+upstream secret references from `env:KUROGATE_CONN_*` to `env:KUROKEEP_CONN_*` and SQL and
+vector database references from `env:KUROGATE_*` to `env:KUROKEEP_*` before resuming client
+traffic. The new resource validators reject the retired prefixes.
+
+Before switching clients, replace the `kurogate` prompt body field with `kurokeep`, the
+`x-kurogate-prompt` header with `x-kurokeep-prompt`, and `kurogate://` MCP resource URIs
+with `kurokeep://`. Legacy `kgk_` API keys stop authenticating after the upgrade. If
+upgrading directly from v0.4.0, issue `kkp_` keys after the new chart is running.
 
 ## Preview ingress
 

@@ -227,8 +227,17 @@ check "mentions retired KUROGATE_DRY_RUN" grep -q "retired environment variable 
 check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
 finish "case 14: retired KUROGATE_DRY_RUN in env fails closed"
 
+echo "case 15: retired setting with space before equals fails closed"
+case_ok=1; setup_root 15
+printf '  export KUROGATE_VERIFY_COSIGN =1\n' >> "$ROOT/site.env"
+run_case 15
+check "exits non-zero" test "$RC" -ne 0
+check "names the retired site.env setting" grep -q "retired site.env setting KUROGATE_VERIFY_COSIGN" <<<"$OUT"
+check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
+finish "case 15: retired setting with space before equals fails closed"
+
 if [[ $failures -eq 0 ]]; then
-  echo "pull-update probe: all 14 cases PASS"
+  echo "pull-update probe: all 15 cases PASS"
 else
   echo "pull-update probe: $failures case(s) FAIL"
   exit 1

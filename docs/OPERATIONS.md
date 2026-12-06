@@ -36,6 +36,18 @@ Hosts can poll any OCI container registry (GHCR or Quay) using `deploy/host/pull
 | Promote that copy to live | on the host: `bash /srv/middleware/current/host/recovery.sh promote <stamp>` | RECOVERY.md, restore step 6 |
 | Turn held paid resources back on (promote schedules it) | on the host: `bash /srv/middleware/current/host/recovery.sh reenable <stamp>` | RECOVERY.md, restore step 8 |
 
+## Upgrading an existing Compose host
+
+1. Disable and stop `kurogate-update.timer`. Confirm no run of `kurogate-update.service`
+   is still in progress before changing any settings.
+2. Manually verify the signature for the new image digest. Prepare a copy of `site.env`
+   with the equivalent `KUROKEEP_*` settings and rename the old exported host settings.
+   Promote the verified digest with the new `deploy/promote.sh`, passing the edited copy
+   with `--site-env` so the promotion can stage it. Keep the old timer disabled throughout.
+3. Install the new service and `kurokeep-update.timer`. Check that the new service uses the
+   same signature verification and dry-run settings as the old one, then enable the new timer
+   if this host uses automatic updates.
+
 ## Host layout
 
 `/srv/middleware` is the encrypted data volume: `site.env` (hostnames, ACME contact, backup

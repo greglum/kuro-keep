@@ -118,7 +118,7 @@ discard_next() { rm -f "$config.next" "$site_env.next"; }
 if grep -q 'REPLACE-' "$use_config" "$use_site_env"; then
   discard_next; die "config or site.env still contains a REPLACE- placeholder"
 fi
-retired_setting=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(KUROGATE_[A-Za-z0-9_]*)=.*/\2/p' "$use_site_env" | head -n1 || true)
+retired_setting=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(KUROGATE_[A-Za-z0-9_]*)[[:space:]]*=.*/\2/p' "$use_site_env" | head -n1 || true)
 if [[ -n $retired_setting ]]; then
   discard_next
   die "retired site.env setting $retired_setting is no longer supported; rename to KUROKEEP_*"

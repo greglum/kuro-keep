@@ -34,7 +34,7 @@ done < <(compgen -e KUROGATE_ || true)
 [[ ! -f $ROOT/.env.failed ]] || die "$ROOT/.env.failed exists after a failed schema promotion; restore before polling"
 
 if [[ -r $ROOT/site.env ]]; then
-  retired_setting=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(KUROGATE_[A-Za-z0-9_]*)=.*/\2/p' "$ROOT/site.env" | head -n1 || true)
+  retired_setting=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(KUROGATE_[A-Za-z0-9_]*)[[:space:]]*=.*/\2/p' "$ROOT/site.env" | head -n1 || true)
   [[ -z $retired_setting ]] || die "retired site.env setting $retired_setting is no longer supported; rename to KUROKEEP_*"
 fi
 

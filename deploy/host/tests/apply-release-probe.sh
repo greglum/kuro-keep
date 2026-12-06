@@ -234,5 +234,16 @@ check "nothing pulled" no_call "pull"
 check "config, site.env, .env, current, state unchanged" test "$(snapshot)" == "$before"
 finish "case 6: retired KUROGATE_CONFIG_B64 env var"
 
-if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 6 cases PASS"
+# --- Case 7: retired setting with whitespace in staged site.env ----------------------------------
+echo "case 7: retired setting with whitespace before equals"
+case_ok=1; setup_root 7; before=$(snapshot)
+run_case 7 MW_SITE_ENV_B64="$(printf 'SITE=new\n  export KUROGATE_VERIFY_COSIGN \t=1\n' | base64)"
+check "exit non-zero" test "$RC" -ne 0
+check "names retired site.env setting" grep -q "retired site.env setting KUROGATE_VERIFY_COSIGN" <<<"$OUT"
+check "staged *.next discarded" no_next_files
+check "no compose command ran" no_call "compose"
+check "config, site.env, .env, current, state unchanged" test "$(snapshot)" == "$before"
+finish "case 7: retired setting with whitespace before equals"
+
+if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 7 cases PASS"
 else echo "apply-release probe: $failures case(s) FAIL"; exit 1; fi
