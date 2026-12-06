@@ -41,8 +41,8 @@ read -ra compose <<<"${KUROKEEP_COMPOSE:-${MW_COMPOSE:-docker compose --project-
 die() { echo "recovery: $*" >&2; exit 1; }
 log() { echo "recovery: $*"; }
 mw() { "${compose[@]}" exec -T middleware "$@"; }
-# A new host script can run against an image from before the CLI was renamed.
-container_cli='for cli in kurokeep middleware; do
+# Pre-upgrade backups of a running v0.4.0 container only find /app/bin/kurogate.
+container_cli='for cli in kurokeep kurogate middleware; do
   if command -v "$cli" >/dev/null 2>&1; then exec "$cli" "$@"; fi
 done
 echo "recovery: no supported CLI in the container" >&2

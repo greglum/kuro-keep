@@ -413,6 +413,36 @@ async fn guardrails_and_prompts_end_to_end() {
     );
     assert_eq!(json_of(&lpb)["error"]["param"], "model");
 
+    // The retired `x-kurogate-prompt` header fails closed even when `model` and `messages` exist.
+    let (hps, hpb) = h
+        .send(
+            h.req(
+                Method::POST,
+                &h.app_host,
+                "/v1/chat/completions",
+                &[
+                    ("authorization", h.bearer.as_str()),
+                    ("content-type", "application/json"),
+                    ("x-kurogate-prompt", "triage@1"),
+                ],
+                Some(
+                    json!({
+                        "model": "echo-fast",
+                        "messages": [{ "role": "user", "content": "Hello" }]
+                    })
+                    .to_string(),
+                ),
+            ),
+        )
+        .await;
+    assert_eq!(
+        hps,
+        StatusCode::BAD_REQUEST,
+        "retired prompt header chat: {}",
+        String::from_utf8_lossy(&hpb)
+    );
+    assert_eq!(json_of(&hpb)["error"]["param"], "x-kurogate-prompt");
+
     // 6. GET /api/v1/admin/requests exposes api_key_id and api_key_prefix.
     let (rqs, rqv) = h
         .admin(

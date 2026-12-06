@@ -36,6 +36,8 @@ Start from the values used by the existing release. Set `nameOverride` to the pr
 
 Render the new chart using those values and compare it with the installed manifest before running `helm upgrade`. Confirm the Deployment and StatefulSet names, selectors, PostgreSQL service name, secret references, and claim names match. If any storage or selector identity must change, use a new release and restore the backups before switching traffic.
 
+Legacy `kgk_` virtual API keys stop authenticating after the upgrade; reissue them as `kkp_` keys once the new chart is running.
+
 ## Preview ingress
 
 If you use previews, configure wildcard routing before upgrading. Keep the base preview host,

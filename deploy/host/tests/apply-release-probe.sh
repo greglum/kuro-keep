@@ -223,5 +223,16 @@ check "nothing pulled" no_call "pull"
 check "config, site.env, .env, current, state unchanged" test "$(snapshot)" == "$before"
 finish "case 5: other registry"
 
-if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 5 cases PASS"
+# --- Case 6: retired KUROGATE_* env var fails closed -----------------------------------------------
+echo "case 6: retired KUROGATE_CONFIG_B64 env var"
+case_ok=1; setup_root 6; before=$(snapshot)
+KUROGATE_CONFIG_B64=invalid run_case 6
+echo "  exit=$RC"
+check "exit non-zero" test "$RC" -ne 0
+check "mentions retired env var" grep -q "retired environment variable KUROGATE_CONFIG_B64" <<<"$OUT"
+check "nothing pulled" no_call "pull"
+check "config, site.env, .env, current, state unchanged" test "$(snapshot)" == "$before"
+finish "case 6: retired KUROGATE_CONFIG_B64 env var"
+
+if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 6 cases PASS"
 else echo "apply-release probe: $failures case(s) FAIL"; exit 1; fi

@@ -27,6 +27,10 @@ IMAGE_RE='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
 die() { echo "apply-release: $*" >&2; exit 1; }
 log() { echo "apply-release: $*"; }
 
+while IFS= read -r name; do
+  [[ -z $name ]] || die "retired environment variable $name is no longer supported; rename to KUROKEEP_*"
+done < <(compgen -e KUROGATE_ || true)
+
 mode=${1:-}
 case $mode in
   promote) image=${2:-}; verify_host=${3:-} ;;
@@ -113,6 +117,11 @@ use_site_env=$(stage "${KUROKEEP_SITE_ENV_B64:-${MW_SITE_ENV_B64:-}}" "$site_env
 discard_next() { rm -f "$config.next" "$site_env.next"; }
 if grep -q 'REPLACE-' "$use_config" "$use_site_env"; then
   discard_next; die "config or site.env still contains a REPLACE- placeholder"
+fi
+retired_setting=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(KUROGATE_[A-Za-z0-9_]*)=.*/\2/p' "$use_site_env" | head -n1 || true)
+if [[ -n $retired_setting ]]; then
+  discard_next
+  die "retired site.env setting $retired_setting is no longer supported; rename to KUROKEEP_*"
 fi
 # The OIDC client secret comes from SSM (SecureString) when site.env names a parameter. It goes
 # straight to a 0400 file owned by the middleware uid; it is never printed.

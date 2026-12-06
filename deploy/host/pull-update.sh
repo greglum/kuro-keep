@@ -27,7 +27,16 @@ APPLY=${KUROKEEP_APPLY_RELEASE:-${MW_APPLY_RELEASE:-$HERE/apply-release.sh}}
 die() { echo "pull-update: $*" >&2; exit 1; }
 log() { echo "pull-update: $*"; }
 
+while IFS= read -r name; do
+  [[ -z $name ]] || die "retired environment variable $name is no longer supported; rename to KUROKEEP_*"
+done < <(compgen -e KUROGATE_ || true)
+
 [[ ! -f $ROOT/.env.failed ]] || die "$ROOT/.env.failed exists after a failed schema promotion; restore before polling"
+
+if [[ -r $ROOT/site.env ]]; then
+  retired_setting=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(KUROGATE_[A-Za-z0-9_]*)=.*/\2/p' "$ROOT/site.env" | head -n1 || true)
+  [[ -z $retired_setting ]] || die "retired site.env setting $retired_setting is no longer supported; rename to KUROKEEP_*"
+fi
 
 setting() {
   local val

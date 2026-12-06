@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Removed
+
+- **KuroGate compatibility aliases and legacy `kgk_` API keys**: Removed `KUROGATE_*` environment and secret references, `kurogate` request fields and `x-kurogate-*` headers, `kurogate://` MCP URIs, `io.kurogate.schema` container labels, and `kgk_` virtual API key authentication (`401 Unauthorized` even when a matching row remains). Upgrading from `v0.4.0` requires renaming any `KUROGATE_*` host env settings to `KUROKEEP_*` before running host scripts and reissuing `kgk_` API keys as `kkp_` after upgrading.
+
 ### Added
 
 - **Upstream MCP tools on `/mcp`**: Operators sync an upstream's tools, which pins each definition by SHA-256 (`migrations/2024_mcp_upstream_tools.sql`), approve the reviewed hash, grant each tool to apps and to people or groups, and turn the upstream on. Keys with the new `mcp.call` scope call them as `upstream__<upstream_id>__<tool_name>` behind schema checks, input and output guardrails, and credential echo refusal. A changed definition loses its approval at once. Restores keep these revocations. See [MCP-UPSTREAMS.md](docs/MCP-UPSTREAMS.md).

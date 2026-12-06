@@ -237,8 +237,15 @@ impl ParsedChat {
     }
 }
 
-/// Parse the optional `x-kurokeep-prompt: <id>[@<version>]` gateway header.
+/// Parse the optional `x-kurokeep-prompt: <id>[@<version>]` gateway header, failing closed on
+/// the retired `x-kurogate-prompt` header.
 fn parse_prompt_header(headers: &HeaderMap) -> ApiResult<Option<(String, Option<i32>)>> {
+    if headers.contains_key("x-kurogate-prompt") {
+        return Err(
+            ApiError::validation("x-kurogate-prompt has been removed; use x-kurokeep-prompt.")
+                .field("x-kurogate-prompt"),
+        );
+    }
     let Some(raw) = headers.get("x-kurokeep-prompt") else {
         return Ok(None);
     };
@@ -266,7 +273,15 @@ pub(crate) async fn resolve_prompt(
     ext: Option<KurokeepExt>,
 ) -> ApiResult<Option<RenderedPrompt>> {
     let target = match ext {
-        Some(k) => Some((k.prompt_id, k.prompt_version, k.variables)),
+        Some(k) => {
+            if headers.contains_key("x-kurogate-prompt") {
+                return Err(ApiError::validation(
+                    "x-kurogate-prompt has been removed; use x-kurokeep-prompt.",
+                )
+                .field("x-kurogate-prompt"));
+            }
+            Some((k.prompt_id, k.prompt_version, k.variables))
+        }
         None => parse_prompt_header(headers)?.map(|(id, ver)| (id, ver, Map::new())),
     };
     let Some((id, ver, vars)) = target else {
@@ -445,4 +460,23 @@ pub(super) async fn parse_and_prepare(
         stream: raw.stream,
         include_usage: raw.stream_options.is_some_and(|o| o.include_usage),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn parse_prompt_header_rejects_retired_kurogate_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-kurogate-prompt", HeaderValue::from_static("triage@1"));
+        let err = parse_prompt_header(&headers).expect_err("retired header should fail closed");
+        assert_eq!(
+            err.message.as_deref(),
+            Some("x-kurogate-prompt has been removed; use x-kurokeep-prompt.")
+        );
+        assert_eq!(err.field.as_deref(), Some("x-kurogate-prompt"));
+    }
 }
