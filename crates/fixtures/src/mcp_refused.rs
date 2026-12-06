@@ -3,7 +3,7 @@
 
 use axum::{
     Json,
-    http::{StatusCode, header::CONTENT_TYPE},
+    http::{HeaderValue, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -14,7 +14,9 @@ use super::{MARKER, MODERN, REVISION, Recorder, Seen, held};
 /// `result-400` a complete result at `400`, `stray` a version refusal with a `null` id,
 /// `misnamed` one whose `requested` is another version, `ok-200` a well-formed refusal at `200`,
 /// `repeated-id` one that names another id first and this one last, `stream-refusal` a
-/// well-formed refusal sent as an event stream, `odd-supported` one whose `supported` also lists a number,
+/// well-formed refusal sent as an event stream, `two-types` one sent with two `Content-Type`
+/// fields and `joined-type` one with both types in one field, `odd-supported` one whose
+/// `supported` also lists a number,
 /// and any other text a well-formed refusal at `400` listing [`REVISION`]. A text starting with
 /// `held` is answered only once [`release`](super::release) has been called for each such call.
 pub(super) async fn refused_call(rec: &Recorder, body: &Value) -> Response {
@@ -40,6 +42,20 @@ pub(super) async fn refused_call(rec: &Recorder, body: &Value) -> Response {
             let refusal = json!({ "jsonrpc": "2.0", "id": id, "error": error });
             let stream = format!("data: {refusal}\n\n");
             return (status, [(CONTENT_TYPE, "text/event-stream")], stream).into_response();
+        }
+        "two-types" | "joined-type" => {
+            let error = json!({ "code": -32022, "message": MARKER, "data": data });
+            let raw = json!({ "jsonrpc": "2.0", "id": id, "error": error }).to_string();
+            let mut resp = (status, raw).into_response();
+            let headers = resp.headers_mut();
+            if text == "two-types" {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                headers.append(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+            } else {
+                let both = "application/json; charset=utf-8, text/event-stream";
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static(both));
+            }
+            return resp;
         }
         "odd-supported" => data["supported"] = json!([REVISION, 7]),
         "stray" => id = Value::Null,

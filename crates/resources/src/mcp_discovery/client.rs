@@ -285,14 +285,20 @@ impl Upstream {
         Ok((headers, result))
     }
 
-    /// The media type and body of an answer, charged to the one byte limit of this exchange.
+    /// The media type and body of an answer, charged to the one byte limit of this exchange. A
+    /// missing, repeated or comma-joined `Content-Type` has no media type, so the answer is refused
+    /// rather than read by whichever value comes first.
     async fn read(&mut self, resp: reqwest::Response) -> Result<(Option<String>, Vec<u8>), Failure> {
-        let media = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            .map(|v| v.trim().to_ascii_lowercase());
+        let mut types = resp.headers().get_all(CONTENT_TYPE).iter();
+        let media = match (types.next(), types.next()) {
+            (Some(only), None) => only
+                .to_str()
+                .ok()
+                .filter(|v| !v.contains(','))
+                .and_then(|v| v.split(';').next())
+                .map(|v| v.trim().to_ascii_lowercase()),
+            _ => None,
+        };
         let bytes = read_capped(resp, self.bytes_left)
             .await
             .map_err(|_| Failure::Unreadable)?;

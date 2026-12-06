@@ -47,8 +47,9 @@ async fn mcp_upstream_modern_call_falls_back_only_on_its_own_version_refusal() {
     let before = handshakes(&rec);
 
     // A result at `400`, a refusal with a `null` id, one naming another version, one at `200`,
-    // one with a repeated `id`, a well-formed refusal sent as an event stream, and one whose
-    // `supported` lists a number: each is sent once and fails, with no handshake.
+    // one with a repeated `id`, a well-formed refusal sent as an event stream or with two content
+    // types, and one whose `supported` lists a number: each is sent once and fails, with no
+    // handshake.
     let ambiguous = [
         "result-400",
         "stray",
@@ -56,6 +57,8 @@ async fn mcp_upstream_modern_call_falls_back_only_on_its_own_version_refusal() {
         "ok-200",
         "repeated-id",
         "stream-refusal",
+        "joined-type",
+        "two-types",
         "odd-supported",
     ];
     for (n, text) in ambiguous.into_iter().enumerate() {
@@ -72,15 +75,19 @@ async fn mcp_upstream_modern_call_falls_back_only_on_its_own_version_refusal() {
     let v = call(&h, &token, &name, json!({ "text": "held-ok" })).await;
     assert_eq!(v["result"]["content"][0]["text"], "held-ok", "{v}");
     let sent = tool_calls(&rec, PATH);
-    assert_eq!(sent.len(), 9, "{sent:?}");
-    assert_eq!(sent[7].protocol.as_deref(), Some(MODERN));
+    assert_eq!(sent.len(), 11, "{sent:?}");
+    assert_eq!(sent[9].protocol.as_deref(), Some(MODERN));
     assert_eq!(
-        sent[8].params,
+        sent[10].params,
         json!({ "name": "echo", "arguments": { "text": "held-ok" } })
     );
     assert_eq!(
-        (sent[8].mcp_method.as_deref(), sent[8].session.is_some()),
-        (None, true)
+        (
+            sent[10].mcp_method.as_deref(),
+            sent[10].mcp_name.as_deref(),
+            sent[10].session.is_some()
+        ),
+        (None, None, true)
     );
     assert_eq!(handshakes(&rec), (before.0 + 1, before.1 + 1));
     finish(&h, &[&key_id]).await;
