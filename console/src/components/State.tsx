@@ -187,7 +187,7 @@ export function Show<T>({
 }
 
 /** The server's message for the form control `name`, when the action's error points at it. */
-export function fieldError(state: ActionState<unknown>, name: string): string {
+function fieldError(state: ActionState<unknown>, name: string): string {
   if (state.status !== 'error' || !state.error.field) return '';
   const pointer = state.error.field;
   const matches = name.startsWith('/') ? pointer === name || pointer.startsWith(`${name}/`) : fieldName(pointer) === name;
@@ -195,7 +195,7 @@ export function fieldError(state: ActionState<unknown>, name: string): string {
 }
 
 /** The server's fix for that same refusal, or '' when it gives none. */
-export function fieldFix(state: ActionState<unknown>, name: string): string {
+function fieldFix(state: ActionState<unknown>, name: string): string {
   return fieldError(state, name) && state.status === 'error' ? state.error.fix : '';
 }
 
