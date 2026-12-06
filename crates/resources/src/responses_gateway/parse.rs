@@ -50,7 +50,7 @@ struct ResponsesBody {
     reasoning: Option<Value>,
     #[serde(default)]
     metadata: Option<Value>,
-    #[serde(default, alias = "kurogate")]
+    #[serde(default)]
     kurokeep: Option<KurokeepExt>,
 }
 

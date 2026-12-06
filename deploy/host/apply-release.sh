@@ -79,16 +79,13 @@ schema() {
   local s
   s=$(docker image inspect --format '{{index .Config.Labels "io.kurokeep.schema"}}' "$1" 2>/dev/null || true)
   if [[ -z $s || $s == '<no value>' ]]; then
-    s=$(docker image inspect --format '{{index .Config.Labels "io.kurogate.schema"}}' "$1" 2>/dev/null || true)
-  fi
-  if [[ -z $s || $s == '<no value>' ]]; then
     s=$(docker image inspect --format '{{index .Config.Labels "io.middleware.schema"}}' "$1" 2>/dev/null || true)
   fi
   [[ $s == '<no value>' ]] && s=""
   printf '%s' "$s"
 }
 new_schema=$(schema "$image")
-[[ -n $new_schema ]] || die "image has no io.kurokeep.schema (or io.kurogate.schema / io.middleware.schema) label (build it with deploy/publish.sh)"
+[[ -n $new_schema ]] || die "image has no io.kurokeep.schema (or io.middleware.schema) label (build it with deploy/publish.sh)"
 
 # 2. Extract the deploy files that travel with this image.
 release_dir=$ROOT/releases/${digest#sha256:}
@@ -156,7 +153,7 @@ if [[ -n $current ]]; then
     || "${COMPOSE[@]}" up -d --wait --wait-timeout 180 \
     || die "the current release does not start; restore per RECOVERY.md before promoting"
   cur_schema=$(schema "$current")
-  [[ -n $cur_schema ]] || die "current image has no io.kurokeep.schema (or io.kurogate.schema / io.middleware.schema) label"
+  [[ -n $cur_schema ]] || die "current image has no io.kurokeep.schema (or io.middleware.schema) label"
 fi
 if [[ -n $current && $new_schema != "$cur_schema" ]]; then
   if [[ $mode == rollback ]]; then

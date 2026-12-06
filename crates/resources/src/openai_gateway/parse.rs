@@ -42,7 +42,7 @@ struct ChatCompletionBody {
     parallel_tool_calls: Option<bool>,
     #[serde(default)]
     response_format: Option<OpenAiResponseFormat>,
-    #[serde(default, alias = "kurogate")]
+    #[serde(default)]
     kurokeep: Option<KurokeepExt>,
 }
 
@@ -237,13 +237,9 @@ impl ParsedChat {
     }
 }
 
-/// Parse optional `x-kurokeep-prompt: <id>[@<version>]` gateway header (falling back to legacy
-/// `x-kurogate-prompt`).
+/// Parse the optional `x-kurokeep-prompt: <id>[@<version>]` gateway header.
 fn parse_prompt_header(headers: &HeaderMap) -> ApiResult<Option<(String, Option<i32>)>> {
-    let Some(raw) = headers
-        .get("x-kurokeep-prompt")
-        .or_else(|| headers.get("x-kurogate-prompt"))
-    else {
+    let Some(raw) = headers.get("x-kurokeep-prompt") else {
         return Ok(None);
     };
     let s = raw

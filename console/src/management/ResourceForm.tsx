@@ -1,7 +1,7 @@
 /**
  * Create a resource or a new revision of one. The server takes `{id, kind, display_name, config}`
  * or `{config, expected_revision}` and derives the operations from the config. The database
- * connection is a reference (`env:KUROKEEP_<NAME>`, legacy `env:KUROGATE_<NAME>` / `env:MW_<NAME>`,
+ * connection is a reference (`env:KUROKEEP_<NAME>`, `env:MW_<NAME>`,
  * or `file:/path`) inside
  * the config; the console never
  * receives a credential value, and a blank field on a revision keeps the current reference.
@@ -199,8 +199,7 @@ export function ResourceForm({
             required={!existing}
           />
           <small>
-            A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (legacy{' '}
-            <code>env:KUROGATE_*</code> / <code>env:MW_*</code> also work) or a <code>file:</code> path.
+            A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (or <code>env:MW_*</code>) or a <code>file:</code> path.
             {current && (
               <>
                 {' '}
@@ -222,8 +221,7 @@ export function ResourceForm({
               placeholder="env:KUROKEEP_VECTOR_WRITER or file:/run/secrets/vector-writer"
             />
             <small>
-              Optional writable PostgreSQL role for runtime document ingestion (<code>env:KUROKEEP_&lt;NAME&gt;</code>, legacy{' '}
-              <code>env:KUROGATE_*</code> / <code>env:MW_*</code>, or <code>file:</code>). Search queries always use the read connection.
+              Optional writable PostgreSQL role for runtime document ingestion (<code>env:KUROKEEP_&lt;NAME&gt;</code>, <code>env:MW_*</code>, or <code>file:</code>). Search queries always use the read connection.
               {currentWriter && (
                 <>
                   {' '}

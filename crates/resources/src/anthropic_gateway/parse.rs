@@ -49,7 +49,7 @@ struct MessagesBody {
     thinking: Option<Thinking>,
     #[serde(default)]
     stream: bool,
-    #[serde(default, alias = "kurogate")]
+    #[serde(default)]
     kurokeep: Option<KurokeepExt>,
 }
 

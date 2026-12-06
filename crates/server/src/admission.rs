@@ -257,7 +257,7 @@ mod tests {
                 "GET /healthz with Authorization",
                 Method::GET,
                 "/healthz",
-                vec![(header::AUTHORIZATION, "Bearer kgk_12345678.secret")],
+                vec![(header::AUTHORIZATION, "Bearer kkp_12345678.secret")],
             ),
             (
                 "GET /healthz with x-api-key",

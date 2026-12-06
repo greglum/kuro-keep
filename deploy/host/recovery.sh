@@ -42,7 +42,7 @@ die() { echo "recovery: $*" >&2; exit 1; }
 log() { echo "recovery: $*"; }
 mw() { "${compose[@]}" exec -T middleware "$@"; }
 # A new host script can run against an image from before the CLI was renamed.
-container_cli='for cli in kurokeep kurogate middleware; do
+container_cli='for cli in kurokeep middleware; do
   if command -v "$cli" >/dev/null 2>&1; then exec "$cli" "$@"; fi
 done
 echo "recovery: no supported CLI in the container" >&2

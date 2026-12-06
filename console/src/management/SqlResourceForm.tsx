@@ -116,8 +116,7 @@ export function SqlResourceForm({
             onInput={(e) => setDbRef(e.currentTarget.value)}
           />
           <small>
-            A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (legacy{' '}
-            <code>env:KUROGATE_*</code> / <code>env:MW_*</code> also work) or a <code>file:</code> path. {info.connection}
+            A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (or <code>env:MW_*</code>) or a <code>file:</code> path. {info.connection}
             {current && (
               <>
                 {' '}

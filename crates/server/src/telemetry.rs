@@ -10,14 +10,14 @@ use kernel::{
     trace_context::TraceContext,
 };
 
-/// Resolve the log filter directive (`KUROKEEP_LOG` > `KUROGATE_LOG` > `MW_LOG` > `RUST_LOG` > `"info"`).
+/// Resolve the log filter directive (`KUROKEEP_LOG` > `MW_LOG` > `RUST_LOG` > `"info"`).
 pub fn resolve_log_directive() -> String {
     resolve_log_directive_with(|k| std::env::var(k))
 }
 
 /// Injectable-lookup variant of [`resolve_log_directive`] for unit tests.
 pub fn resolve_log_directive_with(lookup: impl FnMut(&str) -> Result<String, std::env::VarError>) -> String {
-    kernel::env::env_var_chain_with(&["KUROKEEP_LOG", "KUROGATE_LOG", "MW_LOG", "RUST_LOG"], lookup)
+    kernel::env::env_var_chain_with(&["KUROKEEP_LOG", "MW_LOG", "RUST_LOG"], lookup)
         .unwrap_or_else(|| "info".to_owned())
 }
 
@@ -33,7 +33,7 @@ pub fn init_tracing() {
         .try_init();
 }
 
-/// Validate config against the active runtime environment (`KUROKEEP_ENV` > `KUROGATE_ENV` > `MW_ENV` > `MIDDLEWARE_ENV`).
+/// Validate config against the active runtime environment (`KUROKEEP_ENV` > `MW_ENV` > `MIDDLEWARE_ENV`).
 pub fn validate_runtime_env(config: &Config) -> Result<(), ConfigError> {
     config.validate_runtime_env(kernel::env::runtime_env().as_deref())
 }
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn log_directive_precedence_prefers_kurokeep_then_kurogate_then_mw_then_rust() {
+    fn log_directive_precedence_prefers_kurokeep_then_mw_then_rust() {
         let lookup = |entries: &[(&str, &str)]| {
             let table: HashMap<String, String> = entries
                 .iter()
@@ -245,7 +245,6 @@ mod tests {
         assert_eq!(
             resolve_log_directive_with(lookup(&[
                 ("KUROKEEP_LOG", "trace"),
-                ("KUROGATE_LOG", "debug"),
                 ("MW_LOG", "warn"),
                 ("RUST_LOG", "error")
             ])),
@@ -254,15 +253,6 @@ mod tests {
         assert_eq!(
             resolve_log_directive_with(lookup(&[
                 ("KUROKEEP_LOG", " "),
-                ("KUROGATE_LOG", "debug"),
-                ("MW_LOG", "warn"),
-                ("RUST_LOG", "error")
-            ])),
-            "debug"
-        );
-        assert_eq!(
-            resolve_log_directive_with(lookup(&[
-                ("KUROGATE_LOG", " "),
                 ("MW_LOG", "warn"),
                 ("RUST_LOG", "error")
             ])),

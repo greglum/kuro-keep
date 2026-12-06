@@ -107,7 +107,7 @@ fails at once; nothing clears the lock by hand). Before anything live changes it
 checks the target platform (`MW_PLATFORM`, defaulting to the host architecture), stages config and
 site.env as `*.next`, and runs the new image's `kurokeep check-config` (site.env gets the
 `REPLACE-` and `BACKUP_REGION` checks). If the image's schema label (`io.kurokeep.schema` or legacy
-`io.kurogate.schema` / `io.middleware.schema`) differs from the running image's, it takes a recovery set first and
+`io.middleware.schema`) differs from the running image's, it takes a recovery set first and
 stops if that fails. Then it swaps config, site.env, `.env` and `current` (keeping `*.prev`), waits
 for health, recreates Caddy when the Caddyfile changed, and checks `/readyz` and `x-mw-release`
 through Caddy. An image change must not change the active frontend release; if the header

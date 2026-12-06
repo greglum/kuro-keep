@@ -47,8 +47,10 @@ case $1 in
     case $args in
       *RepoDigests*) echo "[\"$img\"]" ;;
       *Architecture*) echo "${PROBE_ARCH:-linux/arm64}" ;;
-      *io.kurokeep.schema*|*io.kurogate.schema*|*io.middleware.schema*)
-        if [[ $img == "$PROBE_NEW_IMAGE" ]]; then echo "$PROBE_NEW_SCHEMA"; else echo 7; fi ;;
+      *io.kurokeep.schema*)
+        if [[ $img == "$PROBE_NEW_IMAGE" ]]; then echo "$PROBE_NEW_SCHEMA"; else echo '<no value>'; fi ;;
+      *io.middleware.schema*)
+        if [[ $img == "$PROBE_NEW_IMAGE" ]]; then echo '<no value>'; else echo 7; fi ;;
     esac ;;
   create) echo probe-cid ;;
   cp) cp -R "$PROBE_RELEASE_SRC/." "${*: -1}" ;;

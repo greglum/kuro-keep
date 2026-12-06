@@ -106,17 +106,6 @@ fn directional_env_candidates(name: &str) -> Vec<String> {
     {
         return vec![
             name.to_owned(),
-            format!("KUROGATE_{rest}"),
-            format!("MW_{rest}"),
-            format!("MIDDLEWARE_{rest}"),
-        ];
-    }
-    if let Some(rest) = name.strip_prefix("KUROGATE_")
-        && !rest.is_empty()
-        && !rest.starts_with("CONN_")
-    {
-        return vec![
-            name.to_owned(),
             format!("MW_{rest}"),
             format!("MIDDLEWARE_{rest}"),
         ];
@@ -132,8 +121,7 @@ impl SecretRef {
     }
 
     /// Resolve a secret using `lookup`, applying directional fallback only for non-connection
-    /// `KUROKEEP_*` (`KUROKEEP_<X>` -> `KUROGATE_<X>` -> `MW_<X>` -> `MIDDLEWARE_<X>`) and
-    /// `KUROGATE_*` (`KUROGATE_<X>` -> `MW_<X>` -> `MIDDLEWARE_<X>`) references. `*_CONN_*` and
+    /// `KUROKEEP_*` references (`KUROKEEP_<X>` -> `MW_<X>` -> `MIDDLEWARE_<X>`). `*_CONN_*` and
     /// `MW_*` references never fall back so resource scoping remains isolated. Explicit empty
     /// primary values fail closed.
     pub fn resolve_with(
@@ -206,39 +194,13 @@ mod tests {
             (
                 vec![
                     ("KUROKEEP_DB_URL", "postgres://keep\n"),
-                    ("KUROGATE_DB_URL", "postgres://primary"),
                     ("MW_DB_URL", "postgres://compat"),
                 ],
                 Some("postgres://keep"),
             ),
             (
                 vec![
-                    ("KUROGATE_DB_URL", "postgres://primary"),
-                    ("MW_DB_URL", "postgres://compat"),
-                ],
-                Some("postgres://primary"),
-            ),
-            (
-                vec![("KUROKEEP_DB_URL", ""), ("KUROGATE_DB_URL", "postgres://primary")],
-                None,
-            ),
-        ] {
-            let got = keep.resolve_with(lookup_from(&vars));
-            assert_eq!(got.as_ref().ok().map(Secret::expose), want, "{vars:?}");
-        }
-
-        let kuro = env_ref("KUROGATE_DB_URL");
-        for (vars, want) in [
-            (
-                vec![
-                    ("KUROKEEP_DB_URL", "postgres://keep"),
-                    ("KUROGATE_DB_URL", "postgres://primary\n"),
-                    ("MW_DB_URL", "postgres://compat"),
-                ],
-                Some("postgres://primary"),
-            ),
-            (
-                vec![
+                    ("KUROGATE_DB_URL", "postgres://retired"),
                     ("MW_DB_URL", "postgres://compat"),
                     ("MIDDLEWARE_DB_URL", "postgres://legacy"),
                 ],
@@ -249,7 +211,7 @@ mod tests {
                 Some("postgres://legacy"),
             ),
             (
-                vec![("KUROGATE_DB_URL", ""), ("MW_DB_URL", "postgres://compat")],
+                vec![("KUROKEEP_DB_URL", ""), ("MW_DB_URL", "postgres://compat")],
                 None,
             ),
             (
@@ -257,16 +219,22 @@ mod tests {
                 None,
             ),
         ] {
-            let got = kuro.resolve_with(lookup_from(&vars));
+            let got = keep.resolve_with(lookup_from(&vars));
             assert_eq!(got.as_ref().ok().map(Secret::expose), want, "{vars:?}");
         }
+
+        let retired = env_ref("KUROGATE_DB_URL");
+        assert!(
+            retired
+                .resolve_with(lookup_from(&[("MW_DB_URL", "postgres://compat")]))
+                .is_err()
+        );
 
         // Strict sandbox: env:MW_* and env:*_CONN_* never fall back across prefixes.
         let mw = env_ref("MW_FACTS_READER_URL");
         assert!(
             mw.resolve_with(lookup_from(&[
                 ("KUROKEEP_FACTS_READER_URL", "postgres://keep"),
-                ("KUROGATE_FACTS_READER_URL", "postgres://kuro"),
                 ("MIDDLEWARE_FACTS_READER_URL", "postgres://legacy"),
             ]))
             .is_err()
@@ -281,10 +249,7 @@ mod tests {
         let conn_secret = env_ref("KUROKEEP_CONN_API_KEY");
         assert!(
             conn_secret
-                .resolve_with(lookup_from(&[
-                    ("KUROGATE_CONN_API_KEY", "sk-wrong"),
-                    ("MW_CONN_API_KEY", "sk-wrong"),
-                ]))
+                .resolve_with(lookup_from(&[("MW_CONN_API_KEY", "sk-wrong")]))
                 .is_err()
         );
     }

@@ -1,6 +1,6 @@
 # Kurokeep maintenance waves
 
-Run a bounded maintenance wave in the Kurogate T3 project. Review, revise, and
+Run a bounded maintenance wave in the Kurokeep T3 project. Review, revise, and
 land pending Kurokeep work. Improve the private skills catalog when this run
 reveals a reusable correction. Default to one delivery wave per invocation.
 Repeat this prompt to start the next wave from fresh evidence.

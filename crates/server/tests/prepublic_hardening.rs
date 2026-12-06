@@ -123,23 +123,23 @@ async fn prepublic_chat_denies_prompt_probe_without_app_access() {
     let auth = format!("Bearer {}", h.token);
     for (label, path, hdrs, body) in [
         (
-            "chat existing kurogate.prompt_id missing required var",
+            "chat existing kurokeep.prompt_id missing required var",
             "/v1/chat/completions",
             vec![("authorization", auth.as_str())],
-            json!({ "kurogate": { "prompt_id": prompt_id, "variables": {} } }),
+            json!({ "kurokeep": { "prompt_id": prompt_id, "variables": {} } }),
         ),
         (
-            "chat missing kurogate.prompt_id",
+            "chat missing kurokeep.prompt_id",
             "/v1/chat/completions",
             vec![("authorization", auth.as_str())],
-            json!({ "kurogate": { "prompt_id": "no-such-prompt", "variables": {} } }),
+            json!({ "kurokeep": { "prompt_id": "no-such-prompt", "variables": {} } }),
         ),
         (
-            "chat existing x-kurogate-prompt header",
+            "chat existing x-kurokeep-prompt header",
             "/v1/chat/completions",
             vec![
                 ("authorization", auth.as_str()),
-                ("x-kurogate-prompt", prompt_id.as_str()),
+                ("x-kurokeep-prompt", prompt_id.as_str()),
             ],
             json!({ "messages": [{ "role": "user", "content": "hi" }] }),
         ),

@@ -4,13 +4,13 @@ fn preview_config(preview_host: &str, preview_url: &str, extra_origins: &str) ->
     let raw = format!(
         r#"
         listen = "127.0.0.1:8080"
-        database_url = "env:KUROGATE_DATABASE_URL"
+        database_url = "env:KUROKEEP_DATABASE_URL"
         artifacts_dir = "/tmp/artifacts"
         staging_dir = "/tmp/staging"
         console_dir = "/tmp/console"
         [oidc]
         issuer = "https://issuer.example.test"
-        client_id = "kurogate"
+        client_id = "kurokeep"
         [[origins]]
         host = "console.example.test"
         kind = "management"
