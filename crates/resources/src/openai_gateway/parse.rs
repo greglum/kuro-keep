@@ -10,7 +10,6 @@ use super::tools::{
     OpenAiTool, OpenAiToolCall, ToolPairingValidator, parse_assistant_tool_calls, parse_tools_and_choice,
 };
 use crate::{
-    accounting::chat_input_tokens,
     model::{Message, ResponseFormat, ResponseSchema, Role, ToolChoice, ToolDefinition},
     prompts::runtime::{RenderedPrompt, load_and_render},
     state::State,
@@ -224,16 +223,6 @@ impl ParsedChat {
 
     pub(super) fn has_tool_history(&self) -> bool {
         Message::has_tool_history(&self.messages)
-    }
-
-    pub(super) fn estimated_input_tokens(&self) -> i64 {
-        chat_input_tokens(
-            self.system.as_deref(),
-            &self.messages,
-            &self.tools,
-            self.tool_choice.as_ref(),
-            self.response_format.as_ref(),
-        )
     }
 }
 

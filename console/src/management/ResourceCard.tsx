@@ -9,7 +9,7 @@ import { credentialsOf, type Connection, type Corpus, type Resource } from '../l
 import { ActionStatus, Announce, Show } from '../components/State.tsx';
 import { InlineConfirm, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
-import { ResourceForm } from './ResourceForm.tsx';
+import { VectorResourceForm } from './VectorResourceForm.tsx';
 import { ModelResourceForm } from './ModelResourceForm.tsx';
 import { SqlResourceForm } from './SqlResourceForm.tsx';
 import { CorpusIngest } from './CorpusIngest.tsx';
@@ -118,7 +118,7 @@ export function ResourceCard({
           ) : r.kind === 'sql' ? (
             <SqlResourceForm existing={r} onDone={done} onCancel={() => setEditing(false)} />
           ) : (
-            <ResourceForm kind={r.kind} existing={r} connections={connections} onDone={done} onCancel={() => setEditing(false)} />
+            <VectorResourceForm existing={r} connections={connections} onDone={done} onCancel={() => setEditing(false)} />
           )}
         </div>
       )}

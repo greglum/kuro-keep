@@ -165,7 +165,6 @@ pub async fn create(
         max_tokens: assembled.max_output_tokens,
         stream: assembled.stream,
         raw_input_hash: sha256_hex(hash_bytes),
-        estimated_input_tokens: assembled.estimated_input_tokens,
         has_tool_history: assembled.has_tool_history,
     };
 
@@ -177,6 +176,7 @@ pub async fn create(
             target_model,
             route_id,
             output_policies,
+            ..
         } => {
             let input_items = materialized_input_items(
                 &assembled.turn_item_refs,
