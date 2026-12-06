@@ -339,7 +339,7 @@ async fn upsert_inner(
     )
     .await
     {
-        paid::release(state, ticket.request_id, Code::Unavailable, "unavailable").await;
+        let _ = paid::release(state, ticket.request_id, Code::Unavailable, "unavailable").await;
         return Err(e);
     }
 

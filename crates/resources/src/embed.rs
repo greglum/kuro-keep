@@ -88,7 +88,7 @@ async fn own(
         .ok_or_else(|| ApiError::new(Code::UnsupportedCapability))?;
     let _slot = match paid::dispatch(&state, &t, gone.cancelled()).await {
         Ok(s) => s,
-        Err(code) => {
+        Err(released) => {
             state.telemetry.record_ticket_outcome(
                 &t,
                 &span_trace,
@@ -98,11 +98,13 @@ async fn own(
                 start_ns,
                 started.elapsed().as_secs_f64(),
                 None,
-                crate::telemetry::record::BillingCommit::ReleasedNoCharge,
+                crate::telemetry::record::BillingCommit::ReleasedNoCharge {
+                    confirmed: released.confirmed,
+                },
                 None,
-                Some(code.as_str()),
+                Some(released.code.as_str()),
             );
-            return Err(ApiError::new(code));
+            return Err(ApiError::new(released.code));
         }
     };
     let bound = (text_bound(inputs.iter().map(String::as_str)), 0);
@@ -152,8 +154,12 @@ async fn own(
             Terminal::unresolved(reason, None, bound, t.model.pricing),
         ),
     };
-    let tr = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
-    let err_code = result.is_err().then_some(Code::UpstreamFailed.as_str());
+    let finish = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
+    let err_code = if !finish.confirmed {
+        Some(Code::Unavailable.as_str())
+    } else {
+        result.is_err().then_some(Code::UpstreamFailed.as_str())
+    };
     state.telemetry.record_ticket_outcome(
         &t,
         &span_trace,
@@ -165,12 +171,17 @@ async fn own(
         None,
         crate::telemetry::record::BillingCommit::FromLedger {
             proposed: &terminal,
-            transition: tr.as_ref(),
+            transition: finish.transition.as_ref(),
+            confirmed: finish.confirmed,
             provider_usage,
         },
         None,
         err_code,
     );
+    if !finish.confirmed {
+        requests::finish(db, &state.metrics, id, Code::Unavailable.as_str()).await;
+        return Err(ApiError::new(Code::Unavailable).request(id));
+    }
     match result {
         Ok(result) => {
             if finish_row {

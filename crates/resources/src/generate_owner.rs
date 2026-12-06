@@ -41,8 +41,8 @@ pub(crate) async fn own_stream(
     let db = &state.kernel.db;
     let id = t.request_id;
     let timer = crate::telemetry::record::ChatTimer::start(&req);
-    // A client already gone (or leaving while queued or while dispatch intent commits) releases
-    // without charge before `start` is emitted or the provider is called.
+    // A client already gone (or leaving while queued or while dispatch intent commits) triggers
+    // a release attempt before `start` is emitted or the provider is called.
     let gone = async {
         match pre_dispatch_cancel.as_ref() {
             Some(tok) => tokio::select! {
@@ -54,26 +54,30 @@ pub(crate) async fn own_stream(
     };
     let slot = match paid::dispatch(&state, &t, gone).await {
         Ok(slot) => slot,
-        Err(code) => {
-            state.telemetry.record_chat_drop(&t, &timer, code.as_str());
+        Err(released) => {
+            state
+                .telemetry
+                .record_chat_drop(&t, &timer, released.code.as_str(), released.confirmed);
             let _ = send(&state, &tx, StreamMsg::Start(start)).await;
-            let _ = send(
-                &state,
-                &tx,
-                StreamMsg::Usage {
-                    usage_json: Terminal::NoCharge.usage(),
-                    input_tokens: None,
-                    output_tokens: None,
-                    breakdown: TokenBreakdown::default(),
-                },
-            )
-            .await;
+            if released.confirmed {
+                let _ = send(
+                    &state,
+                    &tx,
+                    StreamMsg::Usage {
+                        usage_json: Terminal::NoCharge.usage(),
+                        input_tokens: None,
+                        output_tokens: None,
+                        breakdown: TokenBreakdown::default(),
+                    },
+                )
+                .await;
+            }
             let _ = send(
                 &state,
                 &tx,
                 StreamMsg::Error {
-                    code: code.as_str(),
-                    no_charge: true,
+                    code: released.code.as_str(),
+                    no_charge: released.confirmed,
                 },
             )
             .await;
@@ -85,25 +89,29 @@ pub(crate) async fn own_stream(
     {
         drop(slot);
         let outcome = "pre_dispatch_revoked";
-        let _ = paid::release(&state, id, err_code, outcome).await;
-        state.telemetry.record_chat_drop(&t, &timer, outcome);
-        let _ = send(
-            &state,
-            &tx,
-            StreamMsg::Usage {
-                usage_json: Terminal::NoCharge.usage(),
-                input_tokens: None,
-                output_tokens: None,
-                breakdown: TokenBreakdown::default(),
-            },
-        )
-        .await;
+        let released = paid::release(&state, id, err_code, outcome).await;
+        state
+            .telemetry
+            .record_chat_drop(&t, &timer, outcome, released.confirmed);
+        if released.confirmed {
+            let _ = send(
+                &state,
+                &tx,
+                StreamMsg::Usage {
+                    usage_json: Terminal::NoCharge.usage(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    breakdown: TokenBreakdown::default(),
+                },
+            )
+            .await;
+        }
         let _ = send(
             &state,
             &tx,
             StreamMsg::Error {
                 code: err_code.as_str(),
-                no_charge: true,
+                no_charge: released.confirmed,
             },
         )
         .await;
@@ -120,8 +128,10 @@ pub(crate) async fn own_stream(
             Some(SendErr::Stalled) => "slow_client",
             _ => "client_disconnect",
         };
-        let _ = paid::release(&state, id, Code::Unavailable, outcome).await;
-        state.telemetry.record_chat_drop(&t, &timer, outcome);
+        let released = paid::release(&state, id, Code::Unavailable, outcome).await;
+        state
+            .telemetry
+            .record_chat_drop(&t, &timer, outcome, released.confirmed);
         return;
     }
     let bound = (request_input_bound(&req), i64::from(req.max_tokens));
@@ -143,13 +153,18 @@ pub(crate) async fn own_stream(
         t.model.pricing,
         breakdown,
     );
-    let (tr, settlement_confirmed) =
-        ledger::finish_and_record_confirmed(db, &state.metrics, id, terminal).await;
-    let outcome = client.unwrap_or(end).outcome();
+    let finish = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
+    let settlement_confirmed = finish.confirmed;
+    let outcome = if client.is_none() && !settlement_confirmed {
+        Code::Unavailable.as_str()
+    } else {
+        client.unwrap_or(end).outcome()
+    };
     requests::finish_native(db, &state.metrics, id, outcome, native.finish_reason.as_deref()).await;
     let commit = crate::telemetry::record::BillingCommit::FromLedger {
         proposed: &terminal,
-        transition: tr.as_ref(),
+        transition: finish.transition.as_ref(),
+        confirmed: settlement_confirmed,
         provider_usage: usage,
     };
     state
@@ -163,7 +178,7 @@ pub(crate) async fn own_stream(
             &state,
             &tx,
             StreamMsg::Error {
-                code: "unavailable",
+                code: Code::Unavailable.as_str(),
                 no_charge: false,
             },
         )

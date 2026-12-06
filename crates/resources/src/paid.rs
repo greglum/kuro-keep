@@ -270,20 +270,28 @@ pub async fn dispatch_or_err(
     }
 }
 
-/// Wait for a run slot and persist dispatch intent, releasing without charge on failure.
+/// Result of attempting to release a paid hold before provider dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "callers must inspect confirmation before reporting or acting on a no-charge release"]
+pub struct ReleaseOutcome {
+    pub code: Code,
+    pub confirmed: bool,
+}
+
+/// Wait for a run slot and persist dispatch intent, attempting release on failure.
 pub async fn dispatch(
     state: &State,
     t: &Ticket,
     gone: impl Future<Output = ()>,
-) -> Result<OwnedSemaphorePermit, Code> {
+) -> Result<OwnedSemaphorePermit, ReleaseOutcome> {
     match dispatch_or_err(state, t, gone).await {
         Ok(slot) => Ok(slot),
         Err((code, outcome)) => Err(release(state, t.request_id, code, outcome).await),
     }
 }
 
-/// Persist dispatch intent, or release without charge (nothing has been sent).
-pub async fn intend(state: &State, id: Uuid) -> Result<(), Code> {
+/// Persist dispatch intent, or attempt to release the hold (nothing has been sent).
+pub async fn intend(state: &State, id: Uuid) -> Result<(), ReleaseOutcome> {
     match ledger::mark_dispatched(&state.kernel.db, id).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(release(state, id, Code::Conflict, "conflict").await),
@@ -294,14 +302,18 @@ pub async fn intend(state: &State, id: Uuid) -> Result<(), Code> {
     }
 }
 
-/// Release a hold that never reached a provider and close its request row with `outcome`.
-pub async fn release(state: &State, id: Uuid, code: Code, outcome: &str) -> Code {
+/// Attempt to release a hold that never reached a provider and close its request row with `outcome`.
+pub async fn release(state: &State, id: Uuid, code: Code, outcome: &str) -> ReleaseOutcome {
     let db = &state.kernel.db;
-    if ledger::finish(db, id, Terminal::NoCharge).await.is_err() {
-        tracing::error!(request_id = %id, "could not release reservation");
+    let finish = ledger::finish_and_record(db, &state.metrics, id, Terminal::NoCharge).await;
+    if !finish.confirmed {
+        tracing::error!(request_id = %id, "could not confirm reservation release");
     }
     requests::finish(db, &state.metrics, id, outcome).await;
-    code
+    ReleaseOutcome {
+        code,
+        confirmed: finish.confirmed,
+    }
 }
 
 #[cfg(test)]

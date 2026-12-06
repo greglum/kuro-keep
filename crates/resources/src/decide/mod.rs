@@ -237,7 +237,7 @@ async fn own(
     let req_max_tokens = d.max_tokens(state.kernel.config.limits.model_max_output_tokens);
     let _slot = match paid::dispatch(&state, &t, gone.cancelled()).await {
         Ok(s) => s,
-        Err(code) => {
+        Err(released) => {
             state.telemetry.record_ticket_outcome(
                 &t,
                 &span_trace,
@@ -247,11 +247,13 @@ async fn own(
                 start_ns,
                 started.elapsed().as_secs_f64(),
                 None,
-                crate::telemetry::record::BillingCommit::ReleasedNoCharge,
+                crate::telemetry::record::BillingCommit::ReleasedNoCharge {
+                    confirmed: released.confirmed,
+                },
                 None,
-                Some(code.as_str()),
+                Some(released.code.as_str()),
             );
-            return Err(ApiError::new(code));
+            return Err(ApiError::new(released.code));
         }
     };
     let req = GenerateRequest {
@@ -280,15 +282,17 @@ async fn own(
         t.model.pricing,
         native.token_breakdown(),
     );
-    let tr = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
-    let commit = || crate::telemetry::record::BillingCommit::FromLedger {
+    let finish = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
+    let commit = crate::telemetry::record::BillingCommit::FromLedger {
         proposed: &terminal,
-        transition: tr.as_ref(),
+        transition: finish.transition.as_ref(),
+        confirmed: finish.confirmed,
         provider_usage: usage,
     };
     let rejected = |msg: String| ("content_filter", ApiError::validation(msg).field("guardrail"));
     let failure = |code: Code| (code.as_str(), ApiError::new(code));
     let result = match end {
+        _ if !finish.confirmed => Err(failure(Code::Unavailable)),
         End::Done => match text.as_deref().and_then(|text| contract::parse(&d, text)) {
             Some(result) if output_policies.is_empty() => Ok(result),
             Some(result) => {
@@ -341,7 +345,7 @@ async fn own(
         start_ns,
         started.elapsed().as_secs_f64(),
         None,
-        commit(),
+        commit,
         native.normalized(),
         error_code,
     );

@@ -214,24 +214,22 @@ pub async fn finish<'e>(db: impl PgExecutor<'e>, id: Uuid, t: Terminal) -> Resul
     })
 }
 
-/// Persist terminal state via [`finish`] and record any committed settlement in Prometheus.
+/// Result of attempting to persist a terminal paid-operation state with retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "callers must inspect confirmation before reporting success or no-charge release"]
+pub struct FinishOutcome {
+    pub transition: Option<Transition>,
+    pub confirmed: bool,
+}
+
+/// Persist terminal state with brief idempotent retries on transient DB errors and verify that the
+/// operation reached `terminal.state()` before reporting success.
 pub async fn finish_and_record(
     db: &PgPool,
     metrics: &crate::process_metrics::ProcessMetrics,
     id: Uuid,
     terminal: Terminal,
-) -> Option<Transition> {
-    finish_and_record_confirmed(db, metrics, id, terminal).await.0
-}
-
-/// Persist terminal state with brief idempotent retries on transient DB errors and verify that the
-/// operation reached `terminal.state()` before reporting success.
-pub(crate) async fn finish_and_record_confirmed(
-    db: &PgPool,
-    metrics: &crate::process_metrics::ProcessMetrics,
-    id: Uuid,
-    terminal: Terminal,
-) -> (Option<Transition>, bool) {
+) -> FinishOutcome {
     let target_state = terminal.state();
     for delay_ms in [0u64, 50, 150] {
         if delay_ms > 0 {
@@ -243,24 +241,34 @@ pub(crate) async fn finish_and_record_confirmed(
                     metrics.record_settled(settled);
                 }
                 if res.changed {
-                    return (Some(res), true);
+                    return FinishOutcome {
+                        transition: Some(res),
+                        confirmed: true,
+                    };
                 }
                 let persisted: Result<Option<String>, _> =
                     sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1")
                         .bind(id)
                         .fetch_optional(db)
                         .await;
-                let confirmed = persisted.ok().flatten().as_deref() == Some(target_state);
+                let Ok(row) = persisted else { continue };
+                let confirmed = row.as_deref() == Some(target_state);
                 if !confirmed {
-                    tracing::error!(request_id = %id, "could not record terminal state");
+                    tracing::error!(request_id = %id, target_state, persisted_state = ?row, "could not record terminal state");
                 }
-                return (Some(res), confirmed);
+                return FinishOutcome {
+                    transition: Some(res),
+                    confirmed,
+                };
             }
             Err(_) => continue,
         }
     }
-    tracing::error!(request_id = %id, "could not record terminal state");
-    (None, false)
+    tracing::error!(request_id = %id, target_state, "could not record terminal state");
+    FinishOutcome {
+        transition: None,
+        confirmed: false,
+    }
 }
 
 /// An operator's resolution of an `unresolved` operation.
@@ -451,3 +459,6 @@ impl End {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

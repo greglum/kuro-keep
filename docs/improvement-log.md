@@ -46,10 +46,12 @@ Canonical record for autonomous continuous improvement waves in this repository.
    - Merged in `71fbf90bcd8e64f93f11a5838c3d553013163f2e` (`https://github.com/greglum/kurokeep/pull/107`).
 8. **Wave 8 (Completed, PR #108 merged)**: Allocation-free guardrail prefilter (`TextHints`)
    - Merged in `3444befdedaf256b22438cd4d848def3afb064b1` (`https://github.com/greglum/kurokeep/pull/108`).
-9. **Wave 9 (Active): Console and Workbench UX fixes**
-   - Read Workbench `max_tokens` and `max_input_chars` from `capabilities['model.generate']`, show `held_cost_micros` on Usage, read 30-day totals from `breakdown.summary`, guard pending toggle clicks on Prompts and Guardrails, and add explicit cap notices on bounded admin views.
-10. **Wave 10+: Fresh codebase discovery sweeps and Neon advisor reviews**
-   - Continue fresh discovery and targeted PRs until 3 consecutive waves with Gemini 4 Neon find no improvement worth a PR.
+9. **Wave 9 (Completed, PR #109 merged)**: Console and Workbench UX fixes
+   - Merged in `35467451ff7189158c247ee9430a1cc75304df8f` (`https://github.com/greglum/kurokeep/pull/109`).
+10. **Wave 10 (Active): Confirm ledger settlement and release across all paid owners**
+    - Require confirmed `paid_operations` terminal states via `#[must_use]` `FinishOutcome` and `ReleaseOutcome` across `embed`, `decide`, `search::managed`, `generate_owner`, and `paid::release`, fix retry-after-commit telemetry, and fail closed with `503` `unavailable` instead of reporting success or triggering unsafe gateway failover.
+11. **Wave 11+: Remaining verified correctness, security, deploy, and Console waves**
+    - Continue fresh discovery and targeted PRs until 3 consecutive waves with Gemini 4 Neon find no improvement worth a PR.
 
 ## Decision Log
 
@@ -74,12 +76,13 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 6 | `https://github.com/greglum/kurokeep/pull/106` (`db4bb537`) | `gpt-6.2-sol` | Required `cache_write_micros_per_mtok > 0` for `forwards_breakpoints`, rejected explicit `0` on paid saves while preserving `!priced` precedence and private keyless exemption. `505/505` Rust, `120/120` Console, `13/13` PR checks, main green. Neon **Approve** (2 doc/comment fixes; left `check_priced_users` unchanged). |
 | 7 | `https://github.com/greglum/kurokeep/pull/107` (`71fbf90b`) | `gpt-6.2-sol` | Rejected regressed generations in `PolicyCache::for_app_at`, coalesced `check_lock_and_generation`, consolidated `embed`/MCP onto `PolicyCache`, deleted dead pool-only helpers, batched `guardrail_hits` via `UNNEST`. `506/506` Rust, `120/120` Console, probes/k8s, `13/13` PR checks, main green. Neon **Approve** (trimmed Wave 8 note). |
 | 8 | `https://github.com/greglum/kurokeep/pull/108` (`3444befd`) | `claude-opus-5-5` | Added allocation-free `TextHints` ASCII prefilters (`11.64x` clean p50: `41,708 -> 3,583 ns`; `2.38x` redact p50: `28,750 -> 12,083 ns`; `7.46x` tool JSON p50). `509/509` Rust, `120/120` Console, `gitleaks` `0` leaks (`concat!` on test literals), `13/13` PR checks. Neon **Approve** (`0` blocking; fixed test literals + log wording; kept eager cross-segment scan). |
+| 9 | `https://github.com/greglum/kurokeep/pull/109` (`35467451`) | `grok-4.7`, `claude-sonnet-5-5`, `gpt-6.2-sol` | Read Workbench `max_tokens`/`max_input_chars` from `capabilities['model.generate']`, removed mid-keystroke token clamping, showed `held_cost_micros` and conditional summary notice in Usage, read 30d totals from `breakdown.summary`, added cap notices and pending toggle guards. `509/509` Rust, `126/126` Console, `500 KB` bundle, `13/13` PR checks, main green. Neon **Approve**. |
 
-### Wave 9 (Active): Console and Workbench UX fixes
+### Wave 10 (Active): Confirm ledger settlement and release across all paid owners
 
-- **Branch**: `wave-9/console-and-workbench-ux-fixes` (from `origin/main` `3444befdedaf256b22438cd4d848def3afb064b1`)
-- **Author models**: `grok-4.7` (`1966a6b`), `claude-sonnet-5-5` (`dd73893`), `gpt-6.2-sol` (`67c2013`)
-- **Design check**: Reading `max_tokens` and `max_input_chars` from `capabilities['model.generate']`, avoiding mid-keystroke token clamping, showing `held_cost_micros` and conditional summary notices in Usage, reading 30-day totals from `breakdown.summary`, adding cap notices with pluralization fixes, and guarding pending toggle clicks extends existing views without rewriting the Console stack.
+- **Branch**: `wave-10/confirm-ledger-settlement-and-release` (from `origin/main` `35467451ff7189158c247ee9430a1cc75304df8f`)
+- **Author model**: `gpt-6.2-sol`
+- **Design check**: Returning `#[must_use]` `FinishOutcome` from `ledger::finish_and_record` and `ReleaseOutcome` from `paid::release`, `paid::dispatch`, and `paid::intend` removes the unconfirmed wrapper and enforces fail-closed confirmation in `embed`, `decide`, `search::managed`, `generate_owner`, and `telemetry::record` without changing SQL schema or retention rules.
 - **Acceptance condition**:
-  - `npm --prefix console run typecheck`, `npm --prefix console run lint`, `npm --prefix console test` (`126/126`), `npm --prefix console run build` (`<= 1024 KB`), `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` (`509/509` Rust, `126/126` Console), `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make check-docs`, `gitleaks git`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
+  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check`, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make check-docs`, `bash scripts/check-invariants.sh origin/main`, and `gitleaks git` all exit 0; new `ledger_confirmation`, `ledger::tests`, and `telemetry::record::tests` regressions pass.
 - **Verification / Review / Merge**: Pending full local checks, PR creation, CI run, and Gemini 4 Neon review.
