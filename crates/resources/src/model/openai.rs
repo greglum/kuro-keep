@@ -247,6 +247,7 @@ mod tests {
             tool_choice: Some(ToolChoice::Auto),
             parallel_tool_calls: Some(false),
             trace: None,
+            cache: Default::default(),
         };
         let b = chat_body(&req, true, true);
         assert_eq!(b["parallel_tool_calls"], false);
