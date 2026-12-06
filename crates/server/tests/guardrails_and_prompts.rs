@@ -414,26 +414,22 @@ async fn guardrails_and_prompts_end_to_end() {
     assert_eq!(json_of(&lpb)["error"]["param"], "model");
 
     // The retired `x-kurogate-prompt` header fails closed even when `model` and `messages` exist.
+    let valid_auth = format!("Bearer {}", h.token);
     let (hps, hpb) = h
-        .send(
-            h.req(
-                Method::POST,
-                &h.app_host,
-                "/v1/chat/completions",
-                &[
-                    ("authorization", h.bearer.as_str()),
-                    ("content-type", "application/json"),
-                    ("x-kurogate-prompt", "triage@1"),
-                ],
-                Some(
-                    json!({
-                        "model": "echo-fast",
-                        "messages": [{ "role": "user", "content": "Hello" }]
-                    })
-                    .to_string(),
-                ),
-            ),
-        )
+        .send(h.req(
+            Method::POST,
+            &h.app_host,
+            "/v1/chat/completions",
+            &[
+                ("authorization", valid_auth.as_str()),
+                ("content-type", "application/json"),
+                ("x-kurogate-prompt", "triage@1"),
+            ],
+            Some(json!({
+                "model": "echo-fast",
+                "messages": [{ "role": "user", "content": "Hello" }]
+            })),
+        ))
         .await;
     assert_eq!(
         hps,
