@@ -23,14 +23,6 @@ fn maps_parts_usage_and_a_clean_end() {
             ProviderEvent::Done,
         ]
     );
-    // A later usage with a smaller output count never lowers the bill.
-    let mut d = Events::new();
-    d.line(br#"data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":9}}"#);
-    d.line(br#"data: {"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#);
-    assert_eq!(
-        d.end().into_iter().map(|r| r.expect("ok")).collect::<Vec<_>>(),
-        vec![ProviderEvent::Usage { input: 5, output: 9 }, ProviderEvent::Done]
-    );
     // No finish reason: the end adds nothing, so the caller records the stream as ended early.
     let mut d = Events::new();
     d.line(br#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]}}]}"#);
@@ -44,13 +36,43 @@ fn maps_parts_usage_and_a_clean_end() {
     d.line(br#"data: {"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":7,"thoughtsTokenCount":40}}"#);
     assert_eq!(
         d.end().into_iter().map(|r| r.expect("ok")).collect::<Vec<_>>(),
-        vec![ProviderEvent::Usage { input: 7, output: 40 }, ProviderEvent::Done]
+        vec![
+            Native::event(None, &[("thoughtsTokenCount", 40)]),
+            ProviderEvent::Usage { input: 7, output: 40 },
+            ProviderEvent::Done,
+        ]
     );
     // Before any finish reason, a missing candidate count is still no usage.
     let mut d = Events::new();
     d.line(br#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]}}],"usageMetadata":{"promptTokenCount":7}}"#);
     d.line(br#"data: {"candidates":[{"finishReason":"STOP"}]}"#);
     assert!(matches!(d.end().as_slice(), [Ok(ProviderEvent::Done)]));
+}
+
+#[test]
+fn trailing_usage_cannot_split_native_counts_from_the_winning_totals() {
+    let first = br#"data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":8,"cachedContentTokenCount":3,"thoughtsTokenCount":2}}"#;
+    for trailing in [
+        r#"{"promptTokenCount":9,"candidatesTokenCount":2,"cachedContentTokenCount":1,"thoughtsTokenCount":1}"#,
+        r#"{"promptTokenCount":6,"candidatesTokenCount":5,"cachedContentTokenCount":1,"thoughtsTokenCount":5}"#,
+        r#"{"cachedContentTokenCount":1}"#,
+    ] {
+        let mut d = Events::new();
+        let line = format!(r#"data: {{"usageMetadata":{trailing}}}"#);
+        let mut events = d.line(first);
+        events.extend(d.line(line.as_bytes()));
+        events.extend(d.end());
+        assert_eq!(
+            events.into_iter().map(|r| r.expect("ok")).collect::<Vec<_>>(),
+            [
+                Native::event(Some("STOP"), &[]),
+                Native::event(None, &[("cachedContentTokenCount", 3), ("thoughtsTokenCount", 2)]),
+                ProviderEvent::Usage { input: 7, output: 10 },
+                ProviderEvent::Done,
+            ],
+            "{trailing}",
+        );
+    }
 }
 
 #[test]
@@ -78,7 +100,21 @@ fn a_blocked_prompt_finishes_as_a_content_filter_with_usage() {
     }
     // A blocked prompt without usage ends `Done` with none, so the ledger holds it unresolved.
     let block = r#"data: {"candidates":[],"promptFeedback":{"blockReason":"SAFETY"}}"#;
-    assert_eq!(run(&[block]), vec![finish("SAFETY"), ProviderEvent::Done]);
+    let incomplete = r#"data: {"usageMetadata":{"cachedContentTokenCount":1}}"#;
+    assert_eq!(
+        run(&[block, incomplete]),
+        vec![finish("SAFETY"), ProviderEvent::Done]
+    );
+    let reported = r#"data: {"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":0,"cachedContentTokenCount":3}}"#;
+    assert_eq!(
+        run(&[block, reported, incomplete]),
+        vec![
+            finish("SAFETY"),
+            Native::event(None, &[("cachedContentTokenCount", 3)]),
+            ProviderEvent::Usage { input: 7, output: 0 },
+            ProviderEvent::Done,
+        ]
+    );
     // Any other block reason, or feedback that blocks nothing, is not a finish.
     for feedback in [
         r#"{"blockReason":"OTHER"}"#,
@@ -99,24 +135,15 @@ fn a_blocked_prompt_finishes_as_a_content_filter_with_usage() {
     let delta = || ProviderEvent::Delta("x".into());
     assert_eq!(run(&[text, block]), vec![delta()]);
     assert_eq!(run(&[block, text]), vec![delta()]);
-    // Later chunks without a usable total keep the block's usage, and equal output takes the later.
-    for (first, later, input) in [
-        (r#"{"promptTokenCount":7}"#, r#"{"cachedContentTokenCount":1}"#, 7),
-        (
-            r#"{"promptTokenCount":7,"candidatesTokenCount":0}"#,
-            r#"{"promptTokenCount":9}"#,
-            9,
-        ),
-    ] {
-        let first =
-            format!(r#"data: {{"promptFeedback":{{"blockReason":"SAFETY"}},"usageMetadata":{first}}}"#);
-        let later = format!(r#"data: {{"usageMetadata":{later}}}"#);
-        let out = run(&[&first, &later]);
-        assert!(
-            out.contains(&ProviderEvent::Usage { input, output: 0 }),
-            "{out:?}"
-        );
-    }
+    let larger = r#"data: {"usageMetadata":{"promptTokenCount":9}}"#;
+    assert_eq!(
+        run(&[block, reported, larger]),
+        vec![
+            finish("SAFETY"),
+            ProviderEvent::Usage { input: 9, output: 0 },
+            ProviderEvent::Done
+        ]
+    );
     // A candidate after a block keeps the usage the stream already reported, and only that.
     let usage = r#"data: {"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":4}}"#;
     let stop = r#"data: {"candidates":[{"finishReason":"STOP"}]}"#;

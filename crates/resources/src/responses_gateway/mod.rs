@@ -266,13 +266,16 @@ async fn collect_json_response(
         } => {
             let output_items = build_output_items(&content, &tool_calls);
             let (status, incomplete_details) = completion_status(finish_reason);
-            let usage = responses_usage_json(input_tokens, output_tokens, breakdown);
+            let usage = match (input_tokens, output_tokens) {
+                (Some(i), Some(o)) => Some(responses_usage_json(i, o, breakdown)),
+                _ => None,
+            };
             let route_id = meta.route_id.clone();
             let target_model = meta.target_model.clone();
             let resp_json = meta.to_json(
                 status,
                 output_items.clone(),
-                Some(usage.clone()),
+                usage.clone(),
                 incomplete_details.clone(),
                 None,
             );
@@ -283,7 +286,7 @@ async fn collect_json_response(
                     status,
                     finish_reason,
                     output_items,
-                    usage,
+                    usage.unwrap_or(Value::Null),
                     incomplete_details,
                 )
                 .await

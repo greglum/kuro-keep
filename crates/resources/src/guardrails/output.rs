@@ -74,8 +74,8 @@ pub(crate) enum CollectedOutput {
         content: String,
         tool_calls: Vec<ToolCall>,
         finish_reason: Option<&'static str>,
-        input_tokens: i64,
-        output_tokens: i64,
+        input_tokens: Option<i64>,
+        output_tokens: Option<i64>,
         breakdown: TokenBreakdown,
     },
     Blocked(String),
@@ -301,8 +301,8 @@ pub(crate) async fn collect_guarded_stream(
     let mut content = String::new();
     let mut tool_calls = Vec::new();
     let mut buffered_bytes = 0usize;
-    let mut input_tokens = 0i64;
-    let mut output_tokens = 0i64;
+    let mut input_tokens = None;
+    let mut output_tokens = None;
     let mut breakdown = TokenBreakdown::default();
     loop {
         let next_msg = match pending.pop_front() {
@@ -340,8 +340,8 @@ pub(crate) async fn collect_guarded_stream(
                 breakdown: b,
                 ..
             } => {
-                input_tokens = i.unwrap_or(0);
-                output_tokens = o.unwrap_or(0);
+                input_tokens = i;
+                output_tokens = o;
                 breakdown = b;
             }
             StreamMsg::Done { finish_reason, .. } => {
@@ -360,5 +360,48 @@ pub(crate) async fn collect_guarded_stream(
             }
             StreamMsg::Error { code, .. } => return CollectedOutput::StreamError(code),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn collected_output_preserves_missing_usage() {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let guard = OutputGuardRef {
+            db: &db,
+            metrics: &ProcessMetrics::new(),
+            request_id: Uuid::nil(),
+            app_id: "app",
+            principal_id: Uuid::nil(),
+            api_key_id: None,
+            policies: &[],
+            response_format: None,
+        };
+        let (_, mut rx) = mpsc::channel(1);
+        let mut pending = VecDeque::from([
+            StreamMsg::Usage {
+                usage_json: Value::Null,
+                input_tokens: None,
+                output_tokens: None,
+                breakdown: TokenBreakdown::default(),
+            },
+            StreamMsg::Done {
+                finish_reason: Some("stop"),
+                native: None,
+            },
+        ]);
+        assert!(matches!(
+            collect_guarded_stream(&mut rx, &mut pending, guard).await,
+            CollectedOutput::Ok {
+                input_tokens: None,
+                output_tokens: None,
+                ..
+            }
+        ));
     }
 }
