@@ -29,7 +29,7 @@ concurrent probes receive `503 overloaded`), whereas `/readyz` stays on ordinary
 saturated instance can fail readiness and stop receiving traffic.
 
 Model and MCP gateways on management and app origins (`/v1/*` and `/mcp`; never browser cookies;
-`404` on preview origins). Virtual API keys (`kkp_...` or legacy `kgk_...`) enforce key scopes,
+`404` on preview origins). Virtual API keys (`kkp_...`) enforce key scopes,
 app binding, principal three-way grants, and limits:
 
 - OpenAI-compatible routes (`/v1/models`, `/v1/models/{model}`, `/v1/chat/completions`,

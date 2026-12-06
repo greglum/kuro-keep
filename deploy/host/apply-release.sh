@@ -27,6 +27,10 @@ IMAGE_RE='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
 die() { echo "apply-release: $*" >&2; exit 1; }
 log() { echo "apply-release: $*"; }
 
+while IFS= read -r name; do
+  [[ -z $name ]] || die "retired environment variable $name is no longer supported; rename to KUROKEEP_*"
+done < <(compgen -e KUROGATE_ || true)
+
 mode=${1:-}
 case $mode in
   promote) image=${2:-}; verify_host=${3:-} ;;
@@ -79,16 +83,13 @@ schema() {
   local s
   s=$(docker image inspect --format '{{index .Config.Labels "io.kurokeep.schema"}}' "$1" 2>/dev/null || true)
   if [[ -z $s || $s == '<no value>' ]]; then
-    s=$(docker image inspect --format '{{index .Config.Labels "io.kurogate.schema"}}' "$1" 2>/dev/null || true)
-  fi
-  if [[ -z $s || $s == '<no value>' ]]; then
     s=$(docker image inspect --format '{{index .Config.Labels "io.middleware.schema"}}' "$1" 2>/dev/null || true)
   fi
   [[ $s == '<no value>' ]] && s=""
   printf '%s' "$s"
 }
 new_schema=$(schema "$image")
-[[ -n $new_schema ]] || die "image has no io.kurokeep.schema (or io.kurogate.schema / io.middleware.schema) label (build it with deploy/publish.sh)"
+[[ -n $new_schema ]] || die "image has no io.kurokeep.schema (or io.middleware.schema) label (build it with deploy/publish.sh)"
 
 # 2. Extract the deploy files that travel with this image.
 release_dir=$ROOT/releases/${digest#sha256:}
@@ -116,6 +117,11 @@ use_site_env=$(stage "${KUROKEEP_SITE_ENV_B64:-${MW_SITE_ENV_B64:-}}" "$site_env
 discard_next() { rm -f "$config.next" "$site_env.next"; }
 if grep -q 'REPLACE-' "$use_config" "$use_site_env"; then
   discard_next; die "config or site.env still contains a REPLACE- placeholder"
+fi
+retired_setting=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(KUROGATE_[A-Za-z0-9_]*)[[:space:]]*=.*/\2/p' "$use_site_env" | head -n1 || true)
+if [[ -n $retired_setting ]]; then
+  discard_next
+  die "retired site.env setting $retired_setting is no longer supported; rename to KUROKEEP_*"
 fi
 # The OIDC client secret comes from SSM (SecureString) when site.env names a parameter. It goes
 # straight to a 0400 file owned by the middleware uid; it is never printed.
@@ -156,7 +162,7 @@ if [[ -n $current ]]; then
     || "${COMPOSE[@]}" up -d --wait --wait-timeout 180 \
     || die "the current release does not start; restore per RECOVERY.md before promoting"
   cur_schema=$(schema "$current")
-  [[ -n $cur_schema ]] || die "current image has no io.kurokeep.schema (or io.kurogate.schema / io.middleware.schema) label"
+  [[ -n $cur_schema ]] || die "current image has no io.kurokeep.schema (or io.middleware.schema) label"
 fi
 if [[ -n $current && $new_schema != "$cur_schema" ]]; then
   if [[ $mode == rollback ]]; then
@@ -164,8 +170,8 @@ if [[ -n $current && $new_schema != "$cur_schema" ]]; then
   fi
   log "schema changes ($cur_schema -> $new_schema): taking a recovery set first"
   [[ -n ${KUROKEEP_CONFIG_B64:-${MW_CONFIG_B64:-}}${KUROKEEP_SITE_ENV_B64:-${MW_SITE_ENV_B64:-}} ]] && log "backup uses the live site.env, not the staged one"
-  # Kept to name the set if the promotion fails after the new image may have migrated.
-  backup_out=$(KUROKEEP_LOCK_HELD=1 MW_LOCK_HELD=1 bash "$release_dir/host/backup.sh" 2>&1) \
+  # Use the running release's tools so the backup matches its CLI and schema.
+  backup_out=$(KUROKEEP_LOCK_HELD=1 MW_LOCK_HELD=1 bash "$ROOT/current/host/backup.sh" 2>&1) \
     || { printf '%s\n' "$backup_out"; discard_next; die "pre-promotion backup failed; nothing changed"; }
   printf '%s\n' "$backup_out"
   recovery_set=$(sed -n 's/^backup: \(s3:\/\/[^ ]*\) verified and uploaded$/\1/p' <<<"$backup_out" | tail -n1)

@@ -119,7 +119,7 @@ def report(path, line, kind, what, ok):
         print(f"{path}:{line}: {kind} not found: {what}")
 
 def vars_in(text, path, lineno):
-    for env_prefix in ("MW_", "KUROGATE_", "KUROKEEP_"):
+    for env_prefix in ("MW_", "KUROKEEP_"):
         for m in re.finditer(env_prefix + r"[A-Z0-9_]*", text):
             name = m.group()
             nxt = text[m.end(): m.end() + 1]

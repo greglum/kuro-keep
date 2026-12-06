@@ -1,7 +1,7 @@
 //! Scope of a SQL or vector resource's `database_url` reference. An operator picks the reference,
 //! and the resource then connects to the host named in its value, so the reference must not
 //! reach an arbitrary host file or environment variable: environment references must be
-//! `env:KUROKEEP_*` (or legacy `env:KUROGATE_*` / `env:MW_*`), and file references must name a file inside `/run/secrets` (compose secrets) or
+//! `env:KUROKEEP_*` (or legacy `env:MW_*`), and file references must name a file inside `/run/secrets` (compose secrets) or
 //! `connection_secrets_dir`, read under the connection-secret rules (`connection/secrets.rs`: a
 //! regular file of at most 16 KiB, no symlink anywhere below the directory). The control
 //! database URL and OIDC secret refusal (`ResourceConfig::check_database_ref`) still applies.
@@ -15,10 +15,10 @@ use kernel::{
 
 use crate::connection::secrets;
 
-const ENV_PREFIXES: &[&str] = &["KUROKEEP_", "KUROGATE_", "MW_"];
+const ENV_PREFIXES: &[&str] = &["KUROKEEP_", "MW_"];
 const RUN_SECRETS: &str = "/run/secrets";
 
-pub const OUT_OF_SCOPE: &str = "database_url must be env:KUROKEEP_* (or legacy env:KUROGATE_* / env:MW_*) or a file inside /run/secrets or connection_secrets_dir";
+pub const OUT_OF_SCOPE: &str = "database_url must be env:KUROKEEP_* (or legacy env:MW_*) or a file inside /run/secrets or connection_secrets_dir";
 
 /// The lexical rule, checked before any read: `Ok(None)` for an in-scope environment
 /// reference, `Ok(Some(dir))` for a file reference and the directory it is read under.
@@ -165,7 +165,6 @@ mod tests {
         let r = |s: &str| SecretRef::try_from(s.to_owned()).expect("reference");
         for ok in [
             "env:KUROKEEP_FACTS_READER_URL",
-            "env:KUROGATE_FACTS_READER_URL",
             "env:MW_FACTS_READER_URL",
             "file:/run/secrets/sql_reader_url",
             "file:/etc/middleware/connections/facts-reader",
@@ -175,7 +174,7 @@ mod tests {
         for bad in [
             "env:DATABASE_URL",
             "env:KUROKEEP_",
-            "env:KUROGATE_",
+            "env:KUROGATE_FACTS_READER_URL",
             "env:MW_",
             "file:/etc/passwd",
             "file:/run/secrets",

@@ -250,6 +250,10 @@ async fn connection_secrets_stay_inside_their_scope() {
     };
     let refused = [
         ("env:DATABASE_URL".to_owned(), "env:KUROKEEP_CONN_"),
+        (
+            "env:KUROGATE_CONN_NOT_PROVISIONED".to_owned(),
+            "env:KUROKEEP_CONN_",
+        ),
         (file(&outside), "env:KUROKEEP_CONN_"),
         // Never followed, so where it points is not revealed: refused as a symlink.
         (file(&link), "no symlink"),
@@ -267,18 +271,16 @@ async fn connection_secrets_stay_inside_their_scope() {
         );
     }
 
-    // In scope but not provisioned yet (KUROKEEP_CONN_, legacy KUROGATE_CONN_, and MW_CONN_): accepted, shown as unset.
+    // In-scope references that are not provisioned show as unset.
     let body = conn("env:KUROKEEP_CONN_NOT_PROVISIONED");
     let id = body["id"].as_str().unwrap().to_owned();
     let (s, v) = e.create_connection(body).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["auth"]["secret"]["set"], false);
 
-    for legacy in ["env:KUROGATE_CONN_NOT_PROVISIONED", "env:MW_CONN_NOT_PROVISIONED"] {
-        let (s, v) = e.create_connection(conn(legacy)).await;
-        assert_eq!(s, StatusCode::CREATED, "{legacy}: {v}");
-        assert_eq!(v["auth"]["secret"]["set"], false);
-    }
+    let (s, v) = e.create_connection(conn("env:MW_CONN_NOT_PROVISIONED")).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["auth"]["secret"]["set"], false);
 
     let path = format!("/api/v1/admin/connections/{id}");
     for (secret, _) in &refused {

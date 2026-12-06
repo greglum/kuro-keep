@@ -54,8 +54,14 @@ struct MessagesBody {
     thinking: Option<Thinking>,
     #[serde(default)]
     stream: bool,
-    #[serde(default, alias = "kurogate")]
+    #[serde(default)]
     kurokeep: Option<KurokeepExt>,
+    #[serde(
+        default,
+        rename = "kurogate",
+        deserialize_with = "crate::openai_gateway::parse::retired_prompt_field"
+    )]
+    retired_prompt: bool,
     /// Automatic caching: a breakpoint on the last message.
     #[serde(default)]
     cache_control: Option<Value>,
@@ -350,7 +356,7 @@ pub(super) async fn parse_and_prepare(
     let raw_str = check_raw_json_body(body, MAX_RAW_JSON_DEPTH)?;
     let mut raw: MessagesBody =
         serde_json::from_str(raw_str).map_err(|_| ApiError::validation("Invalid JSON body for messages."))?;
-    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep.take()).await?;
+    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep.take(), raw.retired_prompt).await?;
     parse_body(raw, rendered, &state.kernel.config.limits)
 }
 

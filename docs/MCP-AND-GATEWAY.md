@@ -2,7 +2,7 @@
 
 Kurokeep pairs governed internal app hosting with OpenAI-compatible (`/v1/chat/completions`, `/v1/embeddings`, `/v1/responses*`, `/v1/models*`) and Anthropic Messages (`/v1/messages`) gateways, a Streamable HTTP MCP server (`POST /mcp`), policy guardrails, versioned prompt templates, model routing aliases, and Prometheus metrics.
 
-Every gateway call authenticates with a virtual API key (`Authorization: Bearer kkp_...` or legacy `kgk_...`; `/v1/messages` also accepts `x-api-key`) bound to a principal and an app, and enforces the same three-way grants (`user_app_access`, `app_resource_grants`, `user_resource_grants`), corpus/document filters, and monthly microdollar budgets as app sessions.
+Every gateway call authenticates with a virtual API key (`Authorization: Bearer kkp_...`) bound to a principal and an app, and enforces the same three-way grants (`user_app_access`, `app_resource_grants`, `user_resource_grants`), corpus/document filters, and monthly microdollar budgets as app sessions. `/v1/messages` also accepts `x-api-key`.
 
 ---
 
@@ -55,7 +55,7 @@ Stateful persistence follows Kurokeep's privacy-by-default rules:
 
 ### Prompt registry binding
 
-Bind a stored prompt template (`POST /api/v1/admin/prompts`) to a `/v1/chat/completions` call using either the `x-kurokeep-prompt` header (legacy `x-kurogate-prompt` also works; value `handbook-brief` or `handbook-brief@1`) or the request body field (`kurogate` alias also accepted):
+Bind a stored prompt template (`POST /api/v1/admin/prompts`) to a `/v1/chat/completions` call using either the `x-kurokeep-prompt` header with a value such as `handbook-brief` or `handbook-brief@1`, or the `kurokeep` request body field.
 
 ```json
 {
@@ -98,7 +98,7 @@ curl https://app.example.test/v1/messages \
 
 Key protocol and security guarantees:
 
-- **Authentication and routing surface**: Accepts `x-api-key: kkp_...` or `Authorization: Bearer kkp_...` (legacy `kgk_...` also works) on `/v1/messages` and `/v1/messages/*`. Sending conflicting `x-api-key` and `Authorization: Bearer` tokens, or duplicate conflicting headers, fails closed with `401`. Optional `anthropic-version` accepts supported versions (`2023-06-01`, failing closed with `400` otherwise).
+- **Authentication and routing surface**: Accepts `x-api-key: kkp_...` or `Authorization: Bearer kkp_...` on `/v1/messages` and `/v1/messages/*`. Sending conflicting `x-api-key` and `Authorization: Bearer` tokens, or duplicate conflicting headers, fails closed with `401`. Optional `anthropic-version` accepts supported versions (`2023-06-01`, failing closed with `400` otherwise).
 - **Wire errors**: Refusals (including gateway `413` body-size and `408` timeout rejections) use Anthropic's JSON error envelope (`{"type": "error", "error": {"type": "...", "message": "..."}}`), mapping authentication, permission, not-found, rate-limit, validation, overloaded, and upstream errors cleanly.
 - **Capabilities and accounting**: Translates across OpenAI-compatible, Anthropic, Gemini, and Bedrock adapters, supporting `system` prompts, `tools`/`tool_choice` and `tool_use`/`tool_result` turns (with `tool_result.is_error` accepted; separate upstream error flag propagation and streamed `thinking` output blocks deferred), capability-gated `thinking` options, `cache_control` prompt-cache breakpoints (at most 4, on tools, system text blocks, message content blocks, or top level for the last message; a value counts only when its `type` is `"ephemeral"`, and any other shape sets no breakpoint; sent to Anthropic as `cache_control` and to Bedrock Anthropic models as `cachePoint` blocks, ignored by other adapters; forwarded only to a resource whose pricing sets `cache_write_micros_per_mtok`, checked per failover target, and otherwise stripped so the request goes out as if it had none; a breakpoint on a text or `tool_use` block lands on the end of its merged message, a marked system block ends a system segment joined to the next by a blank line, and every breakpoint is sent with the default 5 minute ttl, including one that asks for `"1h"`, because pricing has one cache-write rate), route alias failover, input/output guardrails, JSON or Anthropic SSE streaming (`message_start` carries an estimated total `input_tokens`; final usage, in the JSON response or `message_delta`, reports the uncached part in `input_tokens` and cache tokens only in `cache_creation_input_tokens` and `cache_read_input_tokens`), `Idempotency-Key` `200 {"duplicate": true, ...}` privacy-safe replays (`409` on mismatches including `stream` toggles), and pre-dispatch microdollar reservations. Non-text image and PDF content blocks are rejected (deferred to Phase 3 Multimodal).
 - **Using with Claude Code and agent SDKs**: Default conservative `[limits]` (`model_max_input_chars = 32000`, `model_max_output_tokens = 1024`, `model_max_items = 64`) reject large coding-agent tool definitions and `32k+` `max_tokens` requests. For Claude Code or multi-step coding agents, raise `[limits]` in server configuration (for example `model_max_input_chars = 400000`, `model_max_output_tokens = 32768`, `model_max_items = 256`, and `request_body_bytes = 4194304`).
@@ -107,7 +107,7 @@ Key protocol and security guarantees:
 
 ## 3. Governed Streamable HTTP MCP Server (`/mcp`)
 
-Kurokeep exposes `POST /mcp` using the Streamable HTTP transport (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0). Preview origins always answer `404`; management and app origins require a valid bearer key (`kkp_...` or legacy `kgk_...`).
+Kurokeep exposes `POST /mcp` using the Streamable HTTP transport (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0). Preview origins always answer `404`; management and app origins require a valid bearer key (`kkp_...`).
 
 Tools, prompts, and resources are filtered by **both** the key's scopes and the principal/app three-way grants:
 
@@ -124,7 +124,7 @@ curl https://app.example.test/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-Prompt templates are exposed via `prompts/list` and `prompts/get` (readable by any valid app-bound API key for enabled global or app-scoped prompts), and sanitized resource metadata (`kurokeep://<kind>/<id>` and `kurokeep://corpus/<resource>/<corpus>`, with legacy `kurogate://` reads accepted) via `resources/list` and `resources/read`.
+Prompt templates are exposed via `prompts/list` and `prompts/get` (readable by any valid app-bound API key for enabled global or app-scoped prompts), and sanitized resource metadata (`kurokeep://<kind>/<id>` and `kurokeep://corpus/<resource>/<corpus>`) via `resources/list` and `resources/read`.
 
 ### Upstream MCP tools
 

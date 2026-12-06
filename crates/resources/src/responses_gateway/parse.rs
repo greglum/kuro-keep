@@ -50,8 +50,14 @@ struct ResponsesBody {
     reasoning: Option<Value>,
     #[serde(default)]
     metadata: Option<Value>,
-    #[serde(default, alias = "kurogate")]
+    #[serde(default)]
     kurokeep: Option<KurokeepExt>,
+    #[serde(
+        default,
+        rename = "kurogate",
+        deserialize_with = "crate::openai_gateway::parse::retired_prompt_field"
+    )]
+    retired_prompt: bool,
 }
 
 #[derive(Deserialize)]
@@ -310,7 +316,7 @@ pub(super) async fn parse_request(
     let raw_str = check_raw_json_body(body, MAX_RAW_JSON_DEPTH)?;
     let raw: ResponsesBody = serde_json::from_str(raw_str)
         .map_err(|_| ApiError::validation("Invalid JSON body for responses."))?;
-    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep).await?;
+    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep, raw.retired_prompt).await?;
     let (prompt_sys, prompt_usr, default_model, default_max) = match rendered {
         Some(p) => (p.system, p.user, p.default_model, p.default_max_tokens),
         None => (None, None, None, None),
