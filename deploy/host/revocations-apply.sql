@@ -1,29 +1,19 @@
--- Run on the restored copy as mw_control by recovery.sh, after the INSERTs revocations-read.sql
--- printed from the live database. Removes each grant, group, and group membership the live database
--- no longer has (matching membership `source` so a restored manual row never outlives a live OIDC
--- membership) and turns off each operator flag, app, resource and connection the live database has
--- off, makes protected each app the live database protects, and takes private-network access from
--- each connection the live database denies it, so a restore never brings back access revoked after
--- its snapshot. It also revokes each API key the live database does not list as unrevoked, and
--- disables each sign-in identity (issuer, subject) the live database has disabled, at the live
--- time, adding a disabled principal with no roles for one the copy lacks. Disable wins, as for an
--- operator flag or app turned off in the copy. A copy from before 1002_principal_disabled cannot
--- hold a disable: this then raises and changes nothing. It warns when no enabled operator is left.
--- An app keeps storing conversations only if it does so on live too, and takes the greater conversation
--- generation of the two, so an opt-out stays in force and stored responses from before an off/on
--- cycle stay fenced. An app missing on live stops storing and, if it was storing, moves to a new
--- generation, as an opt-out would. Each guardrail lock active on live whose app and principal are
--- in the copy is active there too, to the later of the two expiries when the copy holds one for the
--- same policy, app and principal. If the copy cannot hold it (a backup from before 2014_guardrails
--- or from before the lock's policy), this raises an error and changes nothing. Unlocks are not
--- carried over. Nothing else the live database added is copied: a restore keeps the backup's
--- grants otherwise. An upstream MCP server the live database has disabled, denied private networks
--- or deleted is the same in the copy. A retired endpoint loses enabled and private-network access.
--- A tool approval needs the same endpoint and definition hash on live. Per-tool grants live no
--- longer has are removed. Group, API key, conversation
--- storage and upstream MCP reconciliation run only when the restored copy has those tables or
--- columns (migrations 2018_groups, 0004_api_keys, 2020_threads, 2023_mcp_upstreams and
--- 2024_mcp_upstream_tools), while legacy revocation checks always run. Prints the counts it changed.
+-- Run on the restored copy as mw_control by recovery.sh after loading revocations-read.sql output.
+-- Remove revoked grants, groups, memberships (including a change of source) and keys. Carry over
+-- operator demotions, disabled apps, resources and connections, protected app visibility, and
+-- private-network restrictions. Match demotions by UUID or sign-in identity (issuer, subject).
+-- Carry over live disables by sign-in identity, adding missing principals without roles. A copy
+-- from before 1002_principal_disabled cannot hold a disable and recovery stops. Warn if no
+-- enabled operator remains.
+-- Keep conversation storage only when both databases allow it and keep the higher generation.
+-- An app missing on live stops storing and advances its generation if it was storing.
+-- Carry live locks when the app and principal are in the copy, keeping the later expiry for each
+-- policy, app and principal. Stop if the copy lacks the policy or is from before 2014_guardrails.
+-- Keep the copy's own locks and grants unless reconciled above. MCP upstreams that are off,
+-- public only, deleted or have a retired endpoint lose the corresponding access. Tool approvals
+-- need a matching live endpoint and definition hash. Remove revoked per-tool grants.
+-- Skip groups, keys, conversation storage and upstream MCP checks when the copy lacks their
+-- tables or columns. Run legacy revocation checks on all copies and print the change counts.
 CREATE OR REPLACE FUNCTION pg_temp.apply_revocations() RETURNS text LANGUAGE plpgsql AS $revocations$
 DECLARE
   legacy_grants bigint := 0;
@@ -74,8 +64,11 @@ BEGIN
             WHERE t = 'document_grants'
               AND k = jsonb_build_object('p', x.principal_id, 'r', x.resource_id, 'c', x.corpus, 'd', x.document_id)::text)
           RETURNING 1),
-    op AS (UPDATE principals SET is_operator = false WHERE is_operator
-             AND id::text IN (SELECT k FROM pg_temp.live WHERE t = 'principals.off') RETURNING 1),
+    op AS (UPDATE principals x SET is_operator = false WHERE x.is_operator
+             AND EXISTS (SELECT 1 FROM pg_temp.live WHERE t = 'principals.off'
+               AND CASE WHEN k LIKE '{%' THEN k::jsonb ->> 'p' = x.id::text
+                         OR (k::jsonb ->> 'i', k::jsonb ->> 's') = (x.issuer, x.subject)
+                        ELSE k = x.id::text END) RETURNING 1),
     rs AS (UPDATE resources SET enabled = false WHERE enabled
              AND id IN (SELECT k FROM pg_temp.live WHERE t = 'resources.off') RETURNING 1),
     -- One UPDATE per table: PostgreSQL applies only one change to a row two CTEs both update. The
@@ -260,12 +253,17 @@ BEGIN
     INTO apps_threads;
   END IF;
 
+  -- A lock ID can belong to only one row. Prefer the sign-in match if the UUID names another row.
   WITH lv AS MATERIALIZED (SELECT k::jsonb AS j FROM pg_temp.live WHERE t = 'guardrail_locks.active'),
-    kept AS (SELECT DISTINCT ON (j ->> 'o', j ->> 'a', j ->> 'p') j FROM lv
-              WHERE (j ->> 'u')::timestamptz > now()
-                AND EXISTS (SELECT 1 FROM apps WHERE id = j ->> 'a')
-                AND EXISTS (SELECT 1 FROM principals WHERE id = (j ->> 'p')::uuid)
-              ORDER BY j ->> 'o', j ->> 'a', j ->> 'p', (j ->> 'u')::timestamptz DESC)
+    kept AS (SELECT DISTINCT ON (lv.j ->> 'o', lv.j ->> 'a', pr.id)
+               lv.j || jsonb_build_object('p', pr.id) AS j FROM lv
+               JOIN LATERAL (SELECT id FROM principals
+                              WHERE id = (lv.j ->> 'p')::uuid
+                                 OR (issuer, subject) = (lv.j ->> 'i', lv.j ->> 's')
+                              ORDER BY id = (lv.j ->> 'p')::uuid LIMIT 1) pr ON true
+              WHERE (lv.j ->> 'u')::timestamptz > now()
+                AND EXISTS (SELECT 1 FROM apps WHERE id = lv.j ->> 'a')
+              ORDER BY lv.j ->> 'o', lv.j ->> 'a', pr.id, (lv.j ->> 'u')::timestamptz DESC)
   SELECT COALESCE(jsonb_agg(j), '[]') INTO live_locks FROM kept;
 
   EXECUTE format($unheld$
@@ -304,7 +302,8 @@ BEGIN
                            WHERE x.policy_id = j ->> 'o' AND x.app_id = j ->> 'a'
                              AND x.principal_id = (j ->> 'p')::uuid
                              AND x.cleared_at IS NULL AND x.locked_until > now())
-                  ON CONFLICT (id) DO UPDATE SET locked_until = EXCLUDED.locked_until,
+                  ON CONFLICT (id) DO UPDATE SET principal_id = EXCLUDED.principal_id,
+                    reason = EXCLUDED.reason, locked_until = EXCLUDED.locked_until,
                     cleared_at = NULL, cleared_by = NULL
                   RETURNING 1)
       SELECT count(*) FROM ad
