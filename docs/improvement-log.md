@@ -32,9 +32,9 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 1. **Wave 1 (Completed, PR #101 merged)**: CI, egress mutation tests, supply chain, and rustdoc cleanliness
    - Merged in `50bbfa05d18b53b02d18a2c57f154ae33276b2e3` (`https://github.com/greglum/kurokeep/pull/101`).
-2. **Wave 2 (Active): DR identity recovery for operator restrictions and lockouts**
-   - Carry operator principal demotions (`principals.off`) and active guardrail lockouts across principal UUID changes via `(issuer, subject)` matching (`deploy/host/revocations-read.sql`, `deploy/host/revocations-apply.sql`, `crates/server/tests/principal_disable_recovery.rs`).
-3. **Wave 3: Atomic `mcp_upstream.tools_sync` success audit**
+2. **Wave 2 (Completed, PR #102 merged)**: DR identity recovery for operator restrictions and lockouts
+   - Merged in `c655e8a1eb34c954bf7fe47ac7a3b326b9cae9f2` (`https://github.com/greglum/kurokeep/pull/102`).
+3. **Wave 3 (Active): Atomic `mcp_upstream.tools_sync` success audit**
    - Move `mcp_upstream.tools_sync` success audit inside `store::save`'s transaction (`crates/resources/src/mcp_discovery/store.rs`, `crates/resources/src/mcp_discovery/mod.rs`, `crates/resources/src/mcp_discovery/tests.rs`).
 4. **Wave 4: `model.decide` output guardrails**
    - Apply output guardrails against `d.envelope()` before returning `model.decide` responses while keeping billing settlement and `422 validation_failed` (`field: guardrail`) behavior intact (`crates/resources/src/decide/mod.rs`, `docs/DECISIONS.md`).
@@ -64,30 +64,22 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ### Wave 1 (Completed): Close egress mutants, fix E2E console setup, and clear audit/rustdoc warnings
 
-- **PR**: `https://github.com/greglum/kurokeep/pull/101` (merged as `50bbfa05d18b53b02d18a2c57f154ae33276b2e3`, head `60ed25fdf34cc329ff9987fdabedef88ce00057d`, branch `wave-1/fix-ci-egress-mutants-audit-rustdoc` from `498586774061cc18843bccedeed0166de7618359`)
-- **Author model**: `claude-opus-5-5` (plus parent progress log and non-blocking review fixes; `.github/workflows/nightly.yml` excluded due to token scope)
-- **Verification**:
-  - Prior full tree (`f2dda16`): `make check` exit 0 (75 Rust suites: 501/501; Console 120/120), `make audit` exit 0, `make deny` exit 0, `make test-probes` exit 0, `make compose-config` exit 0, `make check-kubernetes` exit 0, `cargo mutants` exit 0 (80 tested: 75 caught, 5 unviable, 0 missed).
-  - Final PR head (`60ed25f`): `make fmt-check`, `make clippy`, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make test-rust ARGS="-p kurokeep-egress"`, `make check-docs`, and `bash scripts/check-invariants.sh origin/main` exited 0; all 13/13 GitHub PR #101 checks passed (`10` required, `3` informational). Post-merge `main` workflows (`CI` `47690633546`, `CodeQL` `47690633568`, `OpenSSF Scorecard` `47690633563` on `50bbfa05`) all succeeded.
-- **Review and learned**: `gemini-4-neon-high` returned **Approve** (0 blocking, 2 non-blocking doc/hint nits fixed in `60ed25f`) and ruled PR #74 superseded by merged PR #77 (`99d6da1` / `cc44fc5`). Learned that the local `gh` OAuth token lacks `workflow` scope, so workflow fixes belong in host scripts (`scripts/e2e-local.sh`) unless a human refreshes `workflow` scope.
+- **PR**: `https://github.com/greglum/kurokeep/pull/101` (merged `50bbfa05d18b53b02d18a2c57f154ae33276b2e3`, head `60ed25f`, author `claude-opus-5-5`).
+- **Checks & Review**: `make check` (`501/501` Rust, `120/120` Console), `cargo doc -D warnings`, `make audit`, `make deny`, `make test-probes`, `make compose-config`, `make check-kubernetes`, `cargo mutants` (`75 caught, 5 unviable, 0 missed`), `13/13` PR checks, and post-merge `main` workflows (`47690633546`, `47690633568`, `47690633563`) all passed. `gemini-4-neon-high` **Approve**; both non-blocking nits fixed in `60ed25f`. Learned `gh` lacks `workflow` scope and PR #74 is superseded by PR #77.
 
-### Wave 2 (Active): Carry operator demotions and guardrail lockouts across DR principal UUID changes
+### Wave 2 (Completed): Carry operator demotions and guardrail lockouts across DR principal UUID changes
 
-- **PR**: `https://github.com/greglum/kurokeep/pull/102` (`wave-2/dr-principal-identity-recovery` from `origin/main` `50bbfa05d18b53b02d18a2c57f154ae33276b2e3`)
-- **Author model**: `gpt-6.2-sol` (DR files from `3c3d1a4`, split cleanly into its own theme, plus doc updates in `docs/RECOVERY.md` and `docs/improvement-log.md`)
-- **Design check (rebuild vs patch)**: Patching `deploy/host/revocations-read.sql` and `deploy/host/revocations-apply.sql` to carry `(issuer, subject)` alongside `principal_id` is simpler than redesigning the snapshot export format. Plain-UUID fallback preserves compatibility with legacy `revocations-read.sql` rows, while pre-2014 and pre-2020 restored-copy compatibility comes from querying only `principals` and `apps` before checking `has_locks`.
+- **PR**: `https://github.com/greglum/kurokeep/pull/102` (merged `c655e8a1eb34c954bf7fe47ac7a3b326b9cae9f2`, head `40bed6f45d26511071c1fda849875c532aad9816`, author `gpt-6.2-sol` + doc updates in `40bed6f`).
+- **Design check**: Patching `deploy/host/revocations-read.sql` and `deploy/host/revocations-apply.sql` to carry `(issuer, subject)` with plain-UUID fallback for legacy snapshots is simpler than redesigning the snapshot format. Pre-2014/pre-2020 restored-copy compatibility comes from querying only `principals` and `apps` before checking `has_locks`.
+- **Checks & Review**: `principal_disable_recovery` (`6/6`), `revocation_recovery` (`4/4`), `make check` (`502/502` Rust, `120/120` Console), `cargo doc -D warnings`, `make test-probes`, `make compose-config`, `make check-kubernetes`, and `13/13` PR #102 checks all passed. `gemini-4-neon-high` **Approve** (`0` blocking; applied `docs/RECOVERY.md` and `docs/improvement-log.md` notes, skipped legacy lock JSON test without `'i'`/`'s'` per test economy).
+
+### Wave 3 (Active): Audit `mcp_upstream.tools_sync` atomically inside `store::save`
+
+- **Branch**: `wave-3/atomic-mcp-sync-audit` (from `origin/main` `c655e8a1eb34c954bf7fe47ac7a3b326b9cae9f2`)
+- **Author model**: `gpt-6.2-sol` (MCP sync audit files from `3c3d1a4`)
+- **Design check (rebuild vs patch)**: Moving `audit::record` for `mcp_upstream.tools_sync` inside `store::save`'s transaction preserves error-path auditing and discovery flow without rewriting sync storage.
 - **Acceptance condition**:
-  - `make test-rust ARGS="-p server --test principal_disable_recovery"` exits 0 (verifying operator demotions and active guardrail lockouts carry across changed principal UUIDs via `(issuer, subject)` while legacy snapshots remain supported).
-  - `make test-rust ARGS="-p server --test revocation_recovery"` exits 0.
-  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check`, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make test-probes`, `make compose-config`, `make check-kubernetes`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
-- **Verification (`15bb41a`)**:
-  - `bash scripts/check-invariants.sh origin/main` -> exit 0 (38 migration versions checked; largest source 19,738 bytes)
-  - `make test-rust ARGS="-p server --test principal_disable_recovery"` -> exit 0 (6/6 passed)
-  - `make test-rust ARGS="-p server --test revocation_recovery"` -> exit 0 (4/4 passed)
-  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` -> exit 0 (75 Rust suites: 502/502 passed; Console 120/120; `check-docs` 686 refs; `fmt-check`, `clippy`, `check-rustdoc`, `check-shell` clean)
-  - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` -> exit 0 (0 warnings)
-  - `make test-probes` -> exit 0 (`apply-release` 7/7, `pull-update` 15/15, `recovery-reenable` 4/4, `recovery-fetch` 8/8)
-  - `make compose-config` -> exit 0
-  - `make check-kubernetes` -> exit 0 (`helm lint` clean + 5/5 `kubeconform -strict`: 50 valid resources)
-  - Doc updates on PR head re-verified via `make check-docs` and `bash scripts/check-invariants.sh origin/main`.
-- **Review**: `gemini-4-neon-high` reviewed `15bb41a` and returned **Approve** (0 blocking findings, 3 non-blocking notes). Applied non-blocking doc updates in `docs/RECOVERY.md` and `docs/improvement-log.md`; skipped adding a synthetic legacy `guardrail_locks.active` JSON test without `'i'`/`'s'` per test economy because PostgreSQL `(issuer, subject) = (NULL::text, NULL::text)` evaluates to `NULL` and falls back to `id = (lv.j ->> 'p')::uuid` by inspection. GitHub PR #102 CI checks running before merge.
+  - `make test-rust ARGS="-p resources mcp_discovery"` exits 0 (verifying a rolled-back `store::save` writes no `mcp_upstream.tools_sync` success audit while a committed sync writes both atomically).
+  - `make test-rust ARGS="-p server --test mcp_upstreams"` exits 0.
+  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check`, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
+- **Verification / Review / Merge**: Pending local verification, PR creation, CI run, and Gemini 4 Neon review.

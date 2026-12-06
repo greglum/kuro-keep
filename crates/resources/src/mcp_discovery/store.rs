@@ -3,11 +3,13 @@
 //! definition. A tool whose definition changed, or that the upstream no longer lists, loses its
 //! approval at once: an approval holds for one hash only (rug-pull defense).
 
-use kernel::{ApiError, ApiResult, Code, sha256_hex};
+use kernel::{ApiError, ApiResult, Code, audit, sha256_hex};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
-use super::answer::Tool;
+use super::{AUDIT_LIMIT, Call, SYNC_ACTION, client::Found, stop};
 use crate::{
     mcp::schema_check::{MAX_ANNOTATIONS_BYTES, MAX_SCHEMA_BYTES, fits_expanded_bytes},
     mcp_upstreams::Row,
@@ -32,12 +34,18 @@ pub(crate) fn definition_sha256(
     sha256_hex(canonical.to_string())
 }
 
-/// Store `tools` as the upstream's whole list, and `revision` as the hint of what it speaks, and
-/// answer the counts. `409` if the registration changed since it was read. The hint write leaves
-/// `updated_at` alone, so it never moves the fence an operator's patch sets.
-pub(super) async fn save(db: &PgPool, row: &Row, revision: &str, tools: &[Tool]) -> ApiResult<Value> {
+/// Commit the complete list, revision hint, and success audit together. Return the change counts.
+pub(super) async fn save(
+    db: &PgPool,
+    row: &Row,
+    found: &Found,
+    call: &Call,
+    shutdown: &CancellationToken,
+    started: Instant,
+    detail: &mut Value,
+) -> ApiResult<Value> {
     // PostgreSQL writes a number such as `1e70000` out in full, so size is checked as stored.
-    let fits = tools.iter().all(|t| {
+    let fits = found.tools.iter().all(|t| {
         fits_expanded_bytes(&t.input_schema, MAX_SCHEMA_BYTES)
             && t.annotations
                 .as_ref()
@@ -49,7 +57,33 @@ pub(super) async fn save(db: &PgPool, row: &Row, revision: &str, tools: &[Tool])
             "Upstream tool definition expands past the storage size limit.",
         ));
     }
-    let mut tx = db.begin().await?;
+    let pending = async {
+        let mut tx = db.begin().await?;
+        let counts = pin(&mut tx, row, found).await?;
+        let mut audit_detail = counts.clone();
+        audit_detail["pages"] = json!(found.pages);
+        audit_detail["tools"] = json!(found.tools.len());
+        audit_detail["elapsed_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let event = call.success(SYNC_ACTION, audit_detail);
+        tokio::time::timeout(AUDIT_LIMIT, audit::record(&mut *tx, event))
+            .await
+            .map_err(|_| ApiError::new(Code::Unavailable))??;
+        Ok::<_, ApiError>((tx, counts))
+    };
+    let (tx, counts) = tokio::select! {
+        biased;
+        reason = call.cancellation_reason(shutdown) => return Err(stop(detail, Code::Unavailable, reason)),
+        ready = pending => ready.map_err(|e| match e.code {
+            Code::Conflict => stop(detail, Code::Conflict, "changed"),
+            _ => e,
+        })?,
+    };
+    // Once COMMIT is sent, wait for its result even if the caller is gone.
+    tx.commit().await?;
+    Ok(counts)
+}
+
+async fn pin(tx: &mut PgConnection, row: &Row, found: &Found) -> ApiResult<Value> {
     let unchanged: Option<bool> =
         sqlx::query_scalar("SELECT to_jsonb(updated_at) = $2 FROM mcp_upstreams WHERE id = $1 FOR UPDATE")
             .bind(&row.id)
@@ -59,14 +93,15 @@ pub(super) async fn save(db: &PgPool, row: &Row, revision: &str, tools: &[Tool])
     if unchanged != Some(true) {
         return Err(ApiError::new(Code::Conflict));
     }
+    // Leave updated_at unchanged so the hint write never moves the fence an operator's patch sets.
     sqlx::query("UPDATE mcp_upstreams SET negotiated_protocol_version = $2 WHERE id = $1")
         .bind(&row.id)
-        .bind(revision)
+        .bind(found.revision)
         .execute(&mut *tx)
         .await?;
     let (mut added, mut changed, mut unapproved) = (0, 0, 0);
-    let mut names = Vec::with_capacity(tools.len());
-    for t in tools {
+    let mut names = Vec::with_capacity(found.tools.len());
+    for t in &found.tools {
         let description = t.description.as_deref().unwrap_or_default();
         let hash = definition_sha256(
             &t.name,
@@ -120,7 +155,6 @@ pub(super) async fn save(db: &PgPool, row: &Row, revision: &str, tools: &[Tool])
     .bind(&names)
     .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(json!({
         "added": added,
         "changed": changed,
