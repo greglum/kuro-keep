@@ -117,7 +117,8 @@ failure removes the copy; `drill` removes it after the checks pass too.
    last matters when the app ID is created again): after one, a later restore of a set taken
    before it can make responses from before an opt-out readable while storage is on. Native threads have no generation: as on a live server, they are readable
    whenever storage is on.
-4. Remove every session and preview, and hold every resource that does paid work: model resources,
+4. Remove every session and preview, forget each upstream MCP server's revision hint (a copy from
+   before migration 2027 has none), and hold every resource that does paid work: model resources,
    and vector resources on a managed search connection (Azure AI Search, Bedrock Knowledge Bases,
    Vertex AI Search), whose queries are priced and reserved on the vector resource itself. Only
    resources still enabled after step 3 are held, so `reenable` never turns on one an operator had
