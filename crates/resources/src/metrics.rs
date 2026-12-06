@@ -192,18 +192,15 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
     .fetch_all(db)
     .await?;
 
-    let active_keys: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM api_keys WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
-    )
-    .fetch_one(db)
-    .await?;
-    let enabled_routes: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM model_routes WHERE enabled")
-        .fetch_one(db)
-        .await?;
-    let enabled_prompts: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM prompts WHERE enabled")
-        .fetch_one(db)
-        .await?;
-    let stored_threads: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM threads")
+    // The four simple counts share one round trip.
+    let (active_keys, enabled_routes, enabled_prompts, stored_threads): (i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM api_keys
+                      WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()))::bigint,
+                    (SELECT COUNT(*) FROM model_routes WHERE enabled)::bigint,
+                    (SELECT COUNT(*) FROM prompts WHERE enabled)::bigint,
+                    (SELECT COUNT(*) FROM threads)::bigint",
+        )
         .fetch_one(db)
         .await?;
     let period = period_of(time::OffsetDateTime::now_utc());
