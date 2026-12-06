@@ -101,7 +101,7 @@ failure removes the copy; `drill` removes it after the checks pass too.
    role. `--no-comments` skips `COMMENT ON EXTENSION`, which only the extension's owner may run.
 3. Carry revocations over from the live database (next section): remove each grant it no longer
    has (user-app, group-app, app-resource, user-resource, group-resource, corpus grants, group
-   memberships, and removed groups), turn off each operator flag, app, resource and connection it
+   memberships, and removed groups), turn off each operator flag (matching by UUID or sign-in identity `(issuer, subject)`), app, resource and connection it
    has off, make protected each app it protects, deny private networks to each connection it
    denies them, revoke each API key that is revoked or missing there, disable each sign-in identity
    it has disabled ([below](#disabled-principals)), warn when no enabled operator is left
@@ -218,8 +218,10 @@ principal.
 ### Guardrail locks
 
 A caller locked by a guardrail on the live database stays locked after a restore, until the live
-lock's own expiry. If the copy has an active lock for the same policy, app and principal, the later
-expiry applies. A lock is skipped when its app or principal is not in the copy. Guardrail hits
+lock's own expiry. Live locks match restored principals by sign-in identity `(issuer, subject)` as
+well as UUID, preferring `(issuer, subject)` if a UUID collides. If the copy has an active lock
+for the same policy, app and principal, the later expiry applies. A lock is skipped when its app or
+principal is not in the copy. Guardrail hits
 recorded after the backup are not carried, so a caller's count toward a future lock restarts from
 the backup's hits.
 
