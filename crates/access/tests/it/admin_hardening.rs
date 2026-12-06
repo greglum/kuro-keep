@@ -5,7 +5,7 @@
 //! 3. `admin_apps` rejects NUL/oversized cursors and invalid app IDs with bounded `"invalid"`
 //!    audit refusals, and concurrent `ensure_app` calls succeed without conflict.
 //! 4. Disabling a principal ends its sessions and refuses sign-in, both audited; enabling it lets
-//!    it sign in again. API key refusal is checked in server/tests/openai_gateway.rs.
+//!    it sign in again. API key refusal is checked in server/tests/it/openai_gateway/mod.rs.
 
 use std::sync::Arc;
 

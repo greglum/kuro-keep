@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the Rust workspace tests against a throwaway Docker pgvector container.
-# Each test binary receives its own isolated database (mw_<binary>) via CARGO_TARGET_*_RUNNER.
+# Each test binary receives its own isolated database (mw_<pkg>_<binary>) via CARGO_TARGET_*_RUNNER.
 # Usage: scripts/test-rust.sh [--coverage] [cargo test args...]
 set -euo pipefail
 

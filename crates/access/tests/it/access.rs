@@ -195,7 +195,7 @@ async fn non_operators_are_refused_until_promoted() {
     let user = e.login(&e.mgmt, "user-1").await;
     let me = e.get(&e.mgmt, "/api/v1/me", &user.cookie).await;
     assert_eq!(me.body["is_operator"], false);
-    // Every admin route's refusal is checked in server/tests/admin_operator_wiring.rs.
+    // Every admin route's refusal is checked in server/tests/it/admin_operator_wiring.rs.
     let r = e.get(&e.mgmt, "/api/v1/admin/apps", &user.cookie).await;
     assert_eq!((r.status, r.code()), (403, "forbidden"));
     // Extractor refusals carry the request id from the request's scope.

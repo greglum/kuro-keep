@@ -98,4 +98,4 @@ Canonical record for autonomous continuous improvement waves in this repository.
   - `make test-rust ARGS="-p server --test it model_retrieve_and_decide_guardrails"` exits 0 (`2/2` passed).
   - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` exits 0 with Rust tests >= 504 passed, 0 failed, 0 ignored (zero dropped tests) and Console 120 passed, 0 failed.
   - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` exits 0.
-- **Verification / Review / Merge**: Pending full local checks, PR creation, CI run, and Gemini 4 Neon review.
+- **Verification & Review**: PR `https://github.com/greglum/kurokeep/pull/105`; local `make check` (`504/504` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-shell`, `check-invariants.sh`, and focused `model_retrieve_and_decide_guardrails` (`2/2`) all exited 0. `gemini-4-neon-high` **Approve** (`0` blocking; updated `FSIZE_LOCK`, `scripts/test-rust.sh`, and `crates/access/tests/it/` comments; kept `[profile.dev-full]` dependency `debug = false` as intended).

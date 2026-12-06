@@ -28,7 +28,8 @@ pub const CONSOLE: &str = "console.test";
 pub const PREVIEW: &str = "preview.test";
 
 /// Process-wide reader/writer lock so `disk_full` can lower `RLIMIT_FSIZE` without racing
-/// concurrent fixtures writing files in the same integration test binary.
+/// concurrent fixtures writing files in the same integration test binary. Because
+/// `tokio::sync::RwLock` is write-preferring, a test must not hold two `Env` guards at once.
 static FSIZE_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 pub struct Env {
