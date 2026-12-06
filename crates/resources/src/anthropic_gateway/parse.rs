@@ -110,14 +110,7 @@ enum ToolResultContent {
 pub(super) struct ParsedMessages {
     pub model: String,
     pub system: Option<String>,
-    /// Set only when a system block has `cache_control`: the system text cut after each marked
-    /// block, so guardrails redact each piece and the breakpoints stay on their blocks.
-    pub system_segments: Vec<String>,
-    /// Indexes into `system_segments` that end at a breakpoint.
-    pub system_cache: Vec<usize>,
-    /// The separator after each of `system_segments` but the last.
-    pub system_separators: Vec<&'static str>,
-    /// Tool and message breakpoints.
+    /// Tool, message, and system breakpoints; system ones are byte offsets in `system`.
     pub cache: CacheBreakpoints,
     pub messages: Vec<Message>,
     pub tools: Vec<crate::model::ToolDefinition>,
@@ -400,7 +393,7 @@ fn parse_body(
         &mut plan,
     )?;
 
-    let (system, system_segments, system_separators) = parse_system(prompt_sys, raw.system, &mut plan)?;
+    let system = parse_system(prompt_sys, raw.system, &mut plan)?;
 
     let mut messages: Vec<Message> = prompt_usr
         .map(|content| Message::text(Role::User, content))
@@ -470,9 +463,6 @@ fn parse_body(
     Ok(ParsedMessages {
         model,
         system,
-        system_segments,
-        system_cache: plan.system,
-        system_separators,
         cache: plan.cache,
         messages,
         tools,

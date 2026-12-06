@@ -125,9 +125,7 @@ pub async fn messages(
     let mut dispatch = GatewayDispatchInput {
         model: parsed.model,
         system: parsed.system,
-        system_segments: parsed.system_segments,
-        system_cache: parsed.system_cache,
-        system_separators: parsed.system_separators,
+        system_segments: Vec::new(),
         cache: parsed.cache,
         chain_guard: None,
         messages: parsed.messages,

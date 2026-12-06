@@ -3,18 +3,17 @@
 //! Bedrock `ConverseStream` for Anthropic models (a `cachePoint` block after it). Every other
 //! adapter ignores them, since a breakpoint changes what a call costs, not what it answers.
 //!
-//! A breakpoint names a normalized unit, never a text position, so guardrail redaction cannot
-//! move it: a tool by index, a message by index (the adapter marks the last block it sends for
-//! that message), and a system block by the byte offset where it ends. The gateway computes
-//! system offsets after redaction, from the redacted system segments.
+//! A tool or message breakpoint names a normalized unit by index, so guardrail redaction cannot
+//! move it; the adapter marks the last block it sends for that message. A system breakpoint is
+//! the byte offset where a marked system block ends in the joined system text.
+//!
+//! Marks never change guardrail input or outcome. Guardrails scan the joined system text once,
+//! exactly as without breakpoints, and then `keep_system_marks` moves each system offset into
+//! the redacted text, or drops it when a redaction makes its place unclear.
 //!
 //! Breakpoints go only to a target whose resource pricing sets `cache_write_micros_per_mtok`.
 //! Without that rate, cache writes would bill at the plain input rate while Anthropic charges
 //! more, so such a target gets the request exactly as if it had no breakpoints.
-//!
-//! Marks never change the system text. Every target gets the text joined as before breakpoints
-//! existed (the app prompt, a blank line, then the request's blocks joined by newlines), and
-//! guardrails scan that same text with the same separators.
 //!
 //! Every breakpoint is sent as `{"type": "ephemeral"}`, the 5 minute cache. Pricing has one
 //! cache-write rate, and Anthropic bills 1 hour writes higher, so a `ttl` of `"1h"` is sent as
@@ -27,9 +26,6 @@ use crate::config::Pricing;
 
 /// Anthropic's limit on breakpoints in one request.
 pub const MAX_BREAKPOINTS: usize = 4;
-
-/// The separator between two system segments when the caller names none: a blank line.
-pub const DEFAULT_SYSTEM_SEPARATOR: &str = "\n\n";
 
 /// The Anthropic Messages wire value for every breakpoint.
 pub fn control_json() -> Value {
@@ -85,31 +81,41 @@ pub fn forwards_breakpoints(pricing: Option<&Pricing>) -> bool {
     pricing.is_some_and(|p| p.cache_write_micros_per_mtok.is_some())
 }
 
-/// The separator after system segment `i`: `separators[i]`, or a blank line when unset.
-pub fn system_separator(separators: &[&'static str], i: usize) -> &'static str {
-    separators.get(i).copied().unwrap_or(DEFAULT_SYSTEM_SEPARATOR)
-}
-
-/// Join system segments with their separators, the one text every target receives and
-/// guardrails scan, and turn marked segment indexes into the byte offsets where those segments
-/// end in it.
-pub fn join_system_segments(
-    segments: &[String],
-    separators: &[&'static str],
-    marked: &[usize],
-) -> (String, Vec<usize>) {
-    let mut joined = String::new();
-    let mut out = Vec::with_capacity(marked.len());
-    for (i, seg) in segments.iter().enumerate() {
-        if i > 0 {
-            joined.push_str(system_separator(separators, i - 1));
-        }
-        joined.push_str(seg);
-        if marked.contains(&i) {
-            out.push(joined.len());
-        }
+/// System marks (byte offsets in `before`) moved into `after`, the text guardrails returned.
+/// A mark stays where the text before it is unchanged, and shifts by the length change where
+/// the text after it is unchanged. A mark at the end stays at the end. Any other mark, or one
+/// both rules place differently, is dropped: a redaction overlaps it or makes its place
+/// unclear. A mark between two separate redactions is dropped too; that costs a cache hit,
+/// never correctness, since marks only split the text every target receives anyway.
+pub fn keep_system_marks(before: &str, after: &str, marks: &[usize]) -> Vec<usize> {
+    if before == after {
+        return marks.to_vec();
     }
-    (joined, out)
+    let (b, a) = (before.as_bytes(), after.as_bytes());
+    let prefix = b.iter().zip(a).take_while(|(x, y)| x == y).count();
+    let suffix = b
+        .iter()
+        .rev()
+        .zip(a.iter().rev())
+        .take(b.len().min(a.len()) - prefix)
+        .take_while(|(x, y)| x == y)
+        .count();
+    marks
+        .iter()
+        .filter_map(|&at| {
+            if at == b.len() {
+                return Some(a.len());
+            }
+            let kept = (at <= prefix).then_some(at);
+            // `at + a.len() >= b.len()` here, since `at >= b.len() - suffix` and `suffix <= a.len()`.
+            let shifted = (at >= b.len() - suffix).then(|| at + a.len() - b.len());
+            match (kept, shifted) {
+                (Some(k), Some(s)) if k != s => None,
+                (k, s) => k.or(s),
+            }
+        })
+        .filter(|&at| at > 0 && after.is_char_boundary(at))
+        .collect()
 }
 
 #[cfg(test)]
@@ -117,28 +123,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redacted_segments_keep_marks_on_their_segment_ends() {
-        // Redaction grew the first segment; the mark still ends exactly at that segment.
-        let segs = [
-            "SSN [REDACTED:SSN]".to_owned(),
-            "tail é".to_owned(),
-            "rest".to_owned(),
-        ];
-        let (joined, offsets) = join_system_segments(&segs, &["\n\n", "\n"], &[0, 1]);
-        assert_eq!(joined, "SSN [REDACTED:SSN]\n\ntail é\nrest");
+    fn system_marks_follow_unchanged_text_and_drop_inside_redactions() {
+        // Unchanged text keeps every mark.
+        assert_eq!(keep_system_marks("alpha\nbeta", "alpha\nbeta", &[5]), vec![5]);
+        // A redaction after the mark keeps it; one before shifts it; the end stays the end.
+        let before = "alpha\nbeta é\ngamma";
+        let after = "alpha\n[REDACTED] é\ngamma";
+        assert_eq!(
+            keep_system_marks(before, after, &[5, 13, before.len()]),
+            vec![5, 19, after.len()]
+        );
+        assert_eq!(&after[..19], "alpha\n[REDACTED] é");
+        let before = "SSN 123\nrest";
+        let after = "SSN [REDACTED:SSN]\nrest";
+        assert_eq!(keep_system_marks(before, after, &[7]), vec![18]);
+        // A redaction across the mark drops it, as does text inserted exactly at it.
+        assert!(keep_system_marks("alpha\nbeta", "masked", &[5]).is_empty());
+        assert!(keep_system_marks("ab", "aXb", &[1]).is_empty());
+        // A mark between two separate redactions is dropped.
+        assert!(keep_system_marks("x1 mid x2", "R mid R", &[6]).is_empty());
+
         let cache = CacheBreakpoints {
-            system: offsets,
+            system: vec![19],
             ..Default::default()
         };
-        let blocks = cache.system_blocks(&joined);
+        let after = "alpha\n[REDACTED] é\ngamma";
         assert_eq!(
-            blocks,
-            vec![
-                ("SSN [REDACTED:SSN]", true),
-                ("\n\ntail é", true),
-                ("\nrest", false)
-            ]
+            cache.system_blocks(after),
+            vec![("alpha\n[REDACTED] é", true), ("\ngamma", false)]
         );
-        assert_eq!(blocks.iter().map(|b| b.0).collect::<String>(), joined);
     }
 }

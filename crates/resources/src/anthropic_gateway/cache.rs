@@ -3,8 +3,9 @@
 //!
 //! Text and `tool_use` blocks of one message merge into one normalized message, so a breakpoint
 //! on any of them lands on the end of that message. A breakpoint on a `tool_result` block, or on
-//! the last block of its `content`, lands on that tool result. A system breakpoint ends a system
-//! segment. Two breakpoints that land on the same place count once.
+//! the last block of its `content`, lands on that tool result. A system breakpoint is the byte
+//! offset where its block ends in the joined system text. Two breakpoints that land on the same
+//! place count once.
 
 use kernel::{ApiError, ApiResult};
 use serde_json::Value;
@@ -19,17 +20,16 @@ pub(super) fn parse(raw: Option<&Value>) -> bool {
     raw.and_then(|v| v.get("type")).and_then(Value::as_str) == Some("ephemeral")
 }
 
-/// Breakpoints in normalized units. System entries are segment indexes until the gateway turns
-/// them into byte offsets after guardrails ran.
+/// Breakpoints in normalized units. System entries are byte offsets in the unredacted system
+/// text; the gateway moves them into the redacted text after guardrails ran.
 #[derive(Default)]
 pub(super) struct Plan {
-    pub system: Vec<usize>,
     pub cache: CacheBreakpoints,
 }
 
 impl Plan {
     fn count(&self) -> usize {
-        self.system.len() + self.cache.tools.len() + self.cache.messages.len()
+        self.cache.system.len() + self.cache.tools.len() + self.cache.messages.len()
     }
 
     fn add(list: &mut Vec<usize>, at: usize, count: usize, pointer: &str) -> ApiResult<()> {
@@ -51,9 +51,9 @@ impl Plan {
         Self::add(&mut self.cache.tools, index, n, pointer)
     }
 
-    pub fn system_segment(&mut self, index: usize, pointer: &str) -> ApiResult<()> {
+    pub fn system(&mut self, offset: usize, pointer: &str) -> ApiResult<()> {
         let n = self.count();
-        Self::add(&mut self.system, index, n, pointer)
+        Self::add(&mut self.cache.system, offset, n, pointer)
     }
 
     pub fn message(&mut self, index: usize, pointer: &str) -> ApiResult<()> {

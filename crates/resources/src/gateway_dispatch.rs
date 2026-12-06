@@ -21,7 +21,7 @@ use crate::{
     },
     model::{
         Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition,
-        cache::{CacheBreakpoints, forwards_breakpoints, join_system_segments},
+        cache::{CacheBreakpoints, forwards_breakpoints, keep_system_marks},
     },
     openai_gateway::stream::error_from_stream_code,
     paid::{self, Spec},
@@ -46,12 +46,8 @@ pub(crate) struct GatewayDispatchInput {
     pub model: String,
     pub system: Option<String>,
     pub system_segments: Vec<String>,
-    /// Indexes of system segments that end at a prompt-cache breakpoint.
-    pub system_cache: Vec<usize>,
-    /// The separator after each system segment but the last; unset ones are a blank line. The
-    /// joined text is what every target receives and what guardrails scan.
-    pub system_separators: Vec<&'static str>,
-    /// Tool and message breakpoints; `execute` fills `system` from `system_cache` after redaction.
+    /// Prompt-cache breakpoints. System ones are byte offsets in `system`, which `execute` moves
+    /// into the redacted text after guardrails scanned it, exactly as without breakpoints.
     pub cache: CacheBreakpoints,
     pub chain_guard: Option<ResponseChainGuard>,
     pub messages: Vec<Message>,
@@ -332,6 +328,9 @@ pub(crate) async fn execute(
         }
     }
 
+    let unredacted_system = (!input.cache.system.is_empty())
+        .then(|| input.system.clone())
+        .flatten();
     let pending = match prepare_or_recheck_parts(
         &state.kernel.db,
         &state.metrics,
@@ -340,7 +339,6 @@ pub(crate) async fn execute(
         idem_key.as_ref().zip(expected_hash.as_deref()),
         &mut input.system,
         &mut input.system_segments,
-        &input.system_separators,
         &mut input.messages,
         &mut input.tools,
         input.response_format.as_mut(),
@@ -353,13 +351,10 @@ pub(crate) async fn execute(
     };
 
     if !input.system_segments.is_empty() {
-        let (system, marks) = join_system_segments(
-            &input.system_segments,
-            &input.system_separators,
-            &input.system_cache,
-        );
-        input.system = Some(system);
-        input.cache.system = marks;
+        input.system = Some(input.system_segments.join("\n\n"));
+    }
+    if let (Some(before), Some(after)) = (&unredacted_system, &input.system) {
+        input.cache.system = keep_system_marks(before, after, &input.cache.system);
     }
     let max_chars = state.kernel.config.limits.model_max_input_chars;
     match input.total_chars(max_chars) {

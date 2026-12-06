@@ -69,53 +69,94 @@ async fn cache_control_reaches_the_upstream_and_cache_tokens_bill_at_their_rates
     );
 }
 
-/// Priced and unpriced targets receive the same system text, joined as before breakpoints
-/// existed, and guardrails scan that exact text: a policy that needs the single newline between
-/// two system blocks blocks the request whether or not a block is marked.
+/// The system text one upstream request carried, whether sent as a string or as blocks.
+fn sent_system(sent: &Value) -> String {
+    match &sent["system"] {
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+        v => v.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// Marks never change guardrail input or outcome. Guardrails scan the joined system text once,
+/// as without breakpoints, on priced and unpriced targets alike: `^alpha$` never matches
+/// `alpha\nbeta` even when `alpha` is marked, and a redaction across the marked block's end
+/// forwards the redacted text without that breakpoint instead of refusing.
 #[tokio::test]
 async fn guardrails_scan_the_system_text_every_target_receives() {
-    let h = setup().await;
-    let tag = h.app_id.strip_prefix("gpapp-").unwrap_or("x");
-    admin_post(
-        &h,
-        "/api/v1/admin/guardrails",
-        json!({
-            "id": format!("anth-nl-block-{tag}"), "display_name": "Newline Block", "app_id": h.app_id,
-            "stage": "input", "action": "block", "priority": 10,
-            "rules": [{ "kind": "regex", "name": "nl", "pattern": "alpha\\nbeta" }],
-        }),
-    )
-    .await;
+    // (action, pattern, unmarked status, text the upstream receives)
+    let cases = [
+        ("block", "^alpha$", StatusCode::OK, Some("alpha\nbeta")),
+        ("audit", "^alpha$", StatusCode::OK, Some("alpha\nbeta")),
+        ("redact", "^alpha$", StatusCode::OK, Some("alpha\nbeta")),
+        ("block", "alpha\\nbeta", StatusCode::BAD_REQUEST, None),
+        ("redact", "alpha\\nbeta", StatusCode::OK, Some("masked")),
+    ];
     let priced = json!({
         "input_micros_per_mtok": 1_000_000, "output_micros_per_mtok": 2_000_000,
         "cache_read_micros_per_mtok": 100_000, "cache_write_micros_per_mtok": 1_250_000,
     });
     let unpriced = json!({ "input_micros_per_mtok": 1_000_000, "output_micros_per_mtok": 2_000_000 });
-    for (name, pricing) in [("unpriced", unpriced), ("priced", priced)] {
-        let model = format!("anth-nl-{name}-{tag}");
-        let seen = cached_usage_model_priced(&h, &model, pricing).await;
-        for mark in [json!({ "type": "ephemeral" }), Value::Null] {
-            let body = json!({
-                "model": model, "max_tokens": 16,
-                "system": [
-                    { "type": "text", "text": "alpha", "cache_control": mark },
-                    { "type": "text", "text": "beta" },
-                ],
-                "messages": [{ "role": "user", "content": "hi" }],
-            });
-            let (s, _, b) = x_msg(&h, body).await;
+    for (action, pattern, status, text) in cases {
+        // Policies apply per app, so each case gets its own.
+        let h = setup().await;
+        let tag = h.app_id.strip_prefix("gpapp-").unwrap_or("x");
+        admin_post(
+            &h,
+            "/api/v1/admin/guardrails",
+            json!({
+                "id": format!("anth-sys-{action}-{tag}"), "display_name": "System", "app_id": h.app_id,
+                "stage": "input", "action": action, "priority": 10,
+                "rules": [{ "kind": "regex", "name": "sys", "pattern": pattern, "replacement": "masked" }],
+            }),
+        )
+        .await;
+        for (name, pricing) in [("unpriced", unpriced.clone()), ("priced", priced.clone())] {
+            let model = format!("anth-sys-{name}-{tag}");
+            let seen = cached_usage_model_priced(&h, &model, pricing).await;
+            let mut outcomes = Vec::new();
+            for mark in [Value::Null, json!({ "type": "ephemeral" })] {
+                let at = format!("{action} {pattern} {name} {mark}");
+                let hits_before = hit_count(&h).await;
+                let body = json!({
+                    "model": model, "max_tokens": 16,
+                    "system": [
+                        { "type": "text", "text": "alpha", "cache_control": mark },
+                        { "type": "text", "text": "beta" },
+                    ],
+                    "messages": [{ "role": "user", "content": "hi" }],
+                });
+                let (s, _, b) = x_msg(&h, body).await;
+                assert_eq!(s, status, "{at}: {}", String::from_utf8_lossy(&b));
+                let sent = (s == StatusCode::OK).then(|| seen.lock().expect("seen").pop().expect("sent"));
+                assert_eq!(sent.as_ref().map(sent_system).as_deref(), text, "{at}: {sent:?}");
+                if text == Some("masked") {
+                    assert!(
+                        !sent
+                            .map(|v| v["system"].to_string())
+                            .unwrap_or_default()
+                            .contains("cache_control"),
+                        "{at}: the breakpoint inside the redaction is dropped"
+                    );
+                }
+                outcomes.push(hit_count(&h).await - hits_before);
+            }
             assert_eq!(
-                s,
-                StatusCode::BAD_REQUEST,
-                "{name} {mark}: {}",
-                String::from_utf8_lossy(&b)
+                outcomes[0], outcomes[1],
+                "{action} {pattern} {name}: marks change no hits"
             );
+            if pattern == "^alpha$" {
+                assert_eq!(outcomes[0], 0, "{action} {name}: nothing matches");
+            }
         }
-        assert!(
-            seen.lock().expect("seen").is_empty(),
-            "{name}: nothing reaches the upstream"
-        );
     }
+}
+
+async fn hit_count(h: &crate::gp_support::Harness) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM guardrail_hits WHERE app_id = $1")
+        .bind(&h.app_id)
+        .fetch_one(&h.db)
+        .await
+        .expect("hits")
 }
 
 /// Breakpoints are not part of the Idempotency-Key hash: a retry that adds or drops them replays

@@ -1,6 +1,6 @@
 //! `cache_control` from a `/v1/messages` body to the Anthropic wire body, without a database:
-//! the parse seam, then what `gateway_dispatch::execute` does with system segments, then the
-//! adapter.
+//! the parse seam, then the per-target breakpoint filter, then the adapter. Guardrail redaction
+//! and `model::cache::keep_system_marks` are tested on their own.
 
 use kernel::config::Limits;
 use serde_json::{Value, json};
@@ -8,10 +8,7 @@ use serde_json::{Value, json};
 use super::{ParsedMessages, parse_body, request_hash};
 use crate::{
     config::Pricing,
-    model::{
-        GenerateRequest, anthropic,
-        cache::{forwards_breakpoints, join_system_segments},
-    },
+    model::{GenerateRequest, anthropic, cache::forwards_breakpoints},
 };
 
 fn parse(body: Value) -> kernel::ApiResult<ParsedMessages> {
@@ -19,21 +16,10 @@ fn parse(body: Value) -> kernel::ApiResult<ParsedMessages> {
     parse_body(raw, None, &Limits::default())
 }
 
-/// The wire body for a target with `pricing`, mirroring `gateway_dispatch::execute` and
-/// `GatewayDispatchInput::cache_for`.
+/// The wire body for a target with `pricing`, mirroring `GatewayDispatchInput::cache_for`.
 fn wire_for(p: ParsedMessages, pricing: Option<&Pricing>) -> Value {
     let mut cache = p.cache;
-    let mut system = p.system;
-    if !p.system_segments.is_empty() {
-        let (joined, marks) = join_system_segments(&p.system_segments, &p.system_separators, &p.system_cache);
-        assert_eq!(
-            system.as_deref(),
-            Some(joined.as_str()),
-            "marks never change the system text"
-        );
-        system = Some(joined);
-        cache.system = marks;
-    }
+    let system = p.system;
     if !forwards_breakpoints(pricing) {
         cache = Default::default();
     }
@@ -147,7 +133,7 @@ fn unmarked_requests_keep_their_wire_shape() {
         "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi", "cache_control": null }] }],
     });
     let p = parse(body).expect("valid");
-    assert!(p.system_segments.is_empty() && p.cache.is_empty());
+    assert!(p.cache.is_empty());
     let b = wire(p);
     assert_eq!(b["system"], "a\nb");
     assert_eq!(b["messages"][0]["content"], "hi");
@@ -224,7 +210,7 @@ fn breakpoints_leave_the_idempotency_hash_as_main_computed_it() {
     };
     let marked = parse(body(json!({ "type": "ephemeral" }))).expect("valid");
     let plain = parse(body(Value::Null)).expect("valid");
-    assert!(!marked.cache.is_empty() && !marked.system_cache.is_empty());
+    assert!(!marked.cache.system.is_empty());
     let hash = request_hash("2023-06-01", &marked).expect("hash");
     assert_eq!(hash, request_hash("2023-06-01", &plain).expect("hash"));
 

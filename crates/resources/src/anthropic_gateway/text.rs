@@ -6,7 +6,6 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::cache::{self, Plan};
-use crate::model::cache::join_system_segments;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -54,16 +53,13 @@ pub(super) fn extract_text_blocks(
 }
 
 /// Prompt system text and the request's system blocks, joined as before breakpoints existed:
-/// the app prompt, a blank line, then the blocks joined by newlines. A block with
-/// `cache_control` ends a segment. Returns the joined text, and when any block is marked, the
-/// segments and the separator after each one (empty otherwise).
+/// the app prompt, a blank line, then the blocks joined by newlines. Each marked block adds a
+/// breakpoint at the byte offset where it ends in that text; marks never change the text.
 pub(super) fn parse_system(
     prompt: Option<String>,
     raw: Option<SystemPrompt>,
     plan: &mut Plan,
-) -> ApiResult<(Option<String>, Vec<String>, Vec<&'static str>)> {
-    let mut parts: Vec<String> = prompt.into_iter().collect();
-    let prompt_segments = parts.len();
+) -> ApiResult<Option<String>> {
     let blocks = match raw {
         None => Vec::new(),
         Some(SystemPrompt::Text(s)) => vec![RawTextBlock {
@@ -73,36 +69,25 @@ pub(super) fn parse_system(
         }],
         Some(SystemPrompt::Blocks(blocks)) => blocks,
     };
-    let mut current = String::new();
-    let mut any_marked = false;
+    // Block text starts after the app prompt and its blank line.
+    let start = prompt.as_ref().map_or(0, |p| p.len() + 2);
+    let mut text = String::new();
     for (i, b) in blocks.into_iter().enumerate() {
         if b.kind != "text" {
             return Err(ApiError::validation("Only text system blocks are supported.").field("system"));
         }
-        let pointer = || format!("/system/{i}/cache_control");
         let marked = cache::parse(b.cache_control.as_ref());
-        let Some(text) = b.text else {
+        let Some(part) = b.text else {
             return Err(ApiError::validation("Text block requires a text field.").field("system"));
         };
-        join_text(&mut current, &text);
-        if marked && !current.is_empty() {
-            any_marked = true;
-            plan.system_segment(parts.len(), &pointer())?;
-            parts.push(std::mem::take(&mut current));
+        join_text(&mut text, &part);
+        if marked && !text.is_empty() {
+            plan.system(start + text.len(), &format!("/system/{i}/cache_control"))?;
         }
     }
-    if !current.is_empty() {
-        parts.push(current);
+    let mut parts: Vec<String> = prompt.into_iter().collect();
+    if !text.is_empty() {
+        parts.push(text);
     }
-    // A blank line after the app prompt; a newline between block segments, as `join_text` joins
-    // the blocks inside one segment.
-    let separators: Vec<&'static str> = (1..parts.len())
-        .map(|next| if next == prompt_segments { "\n\n" } else { "\n" })
-        .collect();
-    let system = (!parts.is_empty()).then(|| join_system_segments(&parts, &separators, &[]).0);
-    Ok(if any_marked {
-        (system, parts, separators)
-    } else {
-        (system, Vec::new(), Vec::new())
-    })
+    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
 }

@@ -120,11 +120,11 @@ fn bedrock_requests_build_with_retries_disabled() {
     };
     let nova = Bedrock::converse_request(&client, &cached).expect("valid nova request");
     let nova = nova.as_input();
-    assert_eq!(
-        nova.get_system().as_ref().map(Vec::len),
-        Some(2),
-        "split, no cache point"
-    );
+    // A model without cache points gets the system text unsplit, as without breakpoints.
+    assert!(matches!(
+        nova.get_system().as_deref(),
+        Some([SystemContentBlock::Text(s)]) if s == "Be brief.\n\nRest."
+    ));
     assert_eq!(nova.get_tool_config().as_ref().map(|t| t.tools.len()), Some(1));
     let claude = GenerateRequest {
         model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0".into(),

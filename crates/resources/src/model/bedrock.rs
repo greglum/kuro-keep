@@ -219,13 +219,18 @@ impl Bedrock {
             .model_id(&req.model)
             .set_messages(Some(messages))
             .inference_config(InferenceConfiguration::builder().max_tokens(max_tokens).build());
-        if let Some(s) = &req.system {
-            for (text, marked) in req.cache.system_blocks(s) {
-                b = b.system(SystemContentBlock::Text(text.to_owned()));
-                if let Some(p) = after(marked) {
-                    b = b.system(SystemContentBlock::CachePoint(p));
+        // Split the system text only where a cache point follows; otherwise send it whole.
+        match (&req.system, &point) {
+            (Some(s), Some(p)) => {
+                for (text, marked) in req.cache.system_blocks(s) {
+                    b = b.system(SystemContentBlock::Text(text.to_owned()));
+                    if marked {
+                        b = b.system(SystemContentBlock::CachePoint(p.clone()));
+                    }
                 }
             }
+            (Some(s), None) => b = b.system(SystemContentBlock::Text(s.clone())),
+            (None, _) => {}
         }
         let has_tool_history = req
             .messages
