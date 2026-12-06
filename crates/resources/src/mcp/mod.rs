@@ -18,7 +18,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use kernel::{ApiError, ApiResult, api_key::ApiKeyAuth, context::RequestCtx, id::is_valid_id};
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tools::RpcErr;
 use wire::Era;
@@ -33,21 +32,28 @@ use crate::{
 pub(crate) use wire::{HEADER_PROTOCOL, LEGACY_VERSION as PROTOCOL_VERSION};
 pub(crate) const UPSTREAM_CALLS: usize = upstream_call::MAX_CONCURRENT;
 
-#[derive(Deserialize)]
-struct RpcRequest {
-    jsonrpc: String,
-    #[serde(default)]
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
-
-/// The request, if the body is one. Depth and reserved `$serde_json::` keys are refused before
-/// `serde_json` reads it, as on the other JSON gateways.
-fn parse_request(body: &[u8]) -> Option<RpcRequest> {
+/// The body as JSON, if it is JSON. Depth and reserved `$serde_json::` keys are refused before
+/// `serde_json` reads it, as on the other JSON gateways. Structure is checked by the caller, so
+/// valid JSON that is not a JSON-RPC request is `-32600`, not `-32700`.
+fn parse_json(body: &[u8]) -> Option<Value> {
     let raw = check_raw_json_body(body, MAX_RAW_JSON_DEPTH).ok()?;
     serde_json::from_str(raw).ok()
+}
+
+/// A JSON-RPC id as MCP allows it: a string or an integer.
+fn valid_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
+fn invalid_request(era: Era, id: Value) -> Response {
+    wire::err(
+        era,
+        id,
+        RpcErr {
+            code: -32600,
+            message: "Invalid Request".into(),
+        },
+    )
 }
 
 fn api_to_rpc(e: ApiError) -> RpcErr {
@@ -71,7 +77,7 @@ pub async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(req) = parse_request(&body) else {
+    let Some(req) = parse_json(&body) else {
         return wire::err(
             Era::Legacy,
             Value::Null,
@@ -81,20 +87,29 @@ pub async fn handle(
             },
         );
     };
-    let era = wire::classify(&headers, &req.params);
-    if req.jsonrpc != "2.0" || req.method.is_empty() {
-        return wire::err(
-            era,
-            req.id.unwrap_or(Value::Null),
-            RpcErr {
-                code: -32600,
-                message: "Invalid Request".into(),
-            },
-        );
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+    let era = wire::classify(&headers, &params);
+    // Legacy keeps its id handling: any id is echoed and `null` counts as absent. Modern ids
+    // must be a string or an integer; only an absent id marks a notification.
+    let raw_id = req.get("id");
+    let id_ok = match (era, raw_id) {
+        (Era::Legacy, _) | (Era::Modern, None) => true,
+        (Era::Modern, Some(id)) => valid_id(id),
+    };
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || method.is_empty() || !id_ok {
+        let id = raw_id.filter(|id| era == Era::Legacy || valid_id(id));
+        return invalid_request(era, id.cloned().unwrap_or(Value::Null));
     }
+    if era == Era::Legacy
+        && let Err(refusal) = wire::check_legacy(&headers)
+    {
+        return refusal.into_response(raw_id.cloned().unwrap_or(Value::Null));
+    }
+    let id = raw_id.filter(|id| !id.is_null()).cloned();
     let notification = match era {
-        Era::Legacy => req.id.is_none() || req.method.starts_with("notifications/"),
-        Era::Modern => req.id.is_none(),
+        Era::Legacy => id.is_none() || method.starts_with("notifications/"),
+        Era::Modern => id.is_none(),
     };
     if notification {
         let version = match era {
@@ -103,25 +118,25 @@ pub async fn handle(
         };
         return (StatusCode::ACCEPTED, [(HEADER_PROTOCOL, version)]).into_response();
     }
-    let id = req.id.unwrap_or(Value::Null);
+    let id = id.unwrap_or(Value::Null);
     if era == Era::Modern
-        && let Err(refusal) = wire::check_modern(&headers, &req.method, &req.params)
+        && let Err(refusal) = wire::check_modern(&headers, method, &params)
     {
         return refusal.into_response(id);
     }
 
-    let outcome = match (era, req.method.as_str()) {
+    let outcome = match (era, method) {
         (Era::Legacy, "initialize") => Some(Ok(wire::legacy_initialize())),
         (Era::Legacy, "ping") => Some(Ok(json!({}))),
         (Era::Modern, "server/discover") => Some(Ok(wire::discover())),
-        (_, method) => dispatch(&state, &ctx, &key, method, &req.params).await,
+        (_, method) => dispatch(&state, &ctx, &key, method, &params).await,
     };
     match outcome {
-        Some(Ok(result)) => wire::ok(era, id, &req.method, result),
+        Some(Ok(result)) => wire::ok(era, id, method, result),
         Some(Err(e)) => wire::err(era, id, e),
         None => {
             let message = match era {
-                Era::Legacy => format!("Method not found: {}", req.method),
+                Era::Legacy => format!("Method not found: {method}"),
                 Era::Modern => "Method not found".into(),
             };
             wire::err(

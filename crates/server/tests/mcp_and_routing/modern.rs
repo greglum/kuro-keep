@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::mcp_support::Harness;
 
 const MODERN: &str = "2026-07-28";
+const LEGACY: &str = "2025-03-26";
 
 /// Label, request headers, body, expected HTTP status, expected JSON-RPC code.
 type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, Value, StatusCode, i64);
@@ -64,7 +65,7 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
         Some(MODERN)
     );
     let r = &v["result"];
-    assert_eq!(r["supportedVersions"], json!([MODERN]));
+    assert_eq!(r["supportedVersions"], json!([MODERN, LEGACY]));
     assert_eq!(
         (&r["resultType"], &r["ttlMs"], &r["cacheScope"]),
         (&json!("complete"), &json!(0), &json!("private"))
@@ -174,6 +175,14 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
         .remove("io.modelcontextprotocol/clientCapabilities");
     let mut future = call(31);
     future["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
+    let list = |id| body(id, "tools/list", json!({}));
+    let list_hdrs = vec![v_hdr, ("mcp-method", "tools/list")];
+    let mut bool_id = list(0);
+    bool_id["id"] = json!(true);
+    let mut null_id = list(0);
+    null_id["id"] = Value::Null;
+    let mut numeric_jsonrpc = list(43);
+    numeric_jsonrpc["jsonrpc"] = json!(2);
     let cases: Vec<Case<'_>> = vec![
         (
             "name mismatch",
@@ -249,6 +258,53 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
             -32020,
         ),
         (
+            "name on a method without a name field",
+            vec![v_hdr, ("mcp-method", "tools/list"), ("mcp-name", "example")],
+            list(40),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            "repeated name on a method without a name field",
+            vec![
+                v_hdr,
+                ("mcp-method", "tools/list"),
+                ("mcp-name", "a"),
+                ("mcp-name", "a"),
+            ],
+            list(41),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            "boolean id",
+            list_hdrs.clone(),
+            bool_id,
+            StatusCode::BAD_REQUEST,
+            -32600,
+        ),
+        (
+            "null id is not a notification",
+            list_hdrs.clone(),
+            null_id,
+            StatusCode::BAD_REQUEST,
+            -32600,
+        ),
+        (
+            "jsonrpc is not the string 2.0",
+            list_hdrs.clone(),
+            numeric_jsonrpc,
+            StatusCode::BAD_REQUEST,
+            -32600,
+        ),
+        (
+            "legacy request naming an unserved revision",
+            vec![("mcp-protocol-version", "2025-11-25")],
+            json!({ "jsonrpc": "2.0", "id": 44, "method": "tools/list" }),
+            StatusCode::BAD_REQUEST,
+            -32022,
+        ),
+        (
             "modern initialize",
             vec![v_hdr, ("mcp-method", "initialize")],
             body(38, "initialize", json!({})),
@@ -264,7 +320,11 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
         ),
     ];
     for (label, headers, req, status, code) in cases {
-        let id = req["id"].clone();
+        // An id MCP does not allow cannot be echoed.
+        let id = match &req["id"] {
+            id @ (Value::String(_) | Value::Number(_)) => id.clone(),
+            _ => Value::Null,
+        };
         let (s, v) = sent(h, tok_full, &headers, req).await;
         assert_eq!(
             (s, &v["error"]["code"], &v["id"]),
@@ -277,9 +337,14 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
             "{label} echoed a value: {v}"
         );
         if code == -32022 {
+            let requested = headers
+                .iter()
+                .find(|(k, _)| *k == "mcp-protocol-version")
+                .map(|(_, v)| *v);
             assert_eq!(
                 v["error"]["data"],
-                json!({ "requested": "2099-01-01", "supported": [MODERN] })
+                json!({ "requested": requested, "supported": [MODERN, LEGACY] }),
+                "{label}"
             );
         }
     }
@@ -294,8 +359,9 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
         "a refused request opened a request row"
     );
 
-    // A present Origin must name this origin (DNS rebinding); either era.
-    let ping = json!({ "jsonrpc": "2.0", "id": 40, "method": "ping" });
+    // A present Origin must name this origin (DNS rebinding); either era. The refusal has an
+    // empty body, so no -32002 reaches a modern client.
+    let ping = json!({ "jsonrpc": "2.0", "id": 46, "method": "ping" });
     let same = format!("http://{}", h.app_host);
     for (origin, status) in [
         ("http://evil.example", StatusCode::FORBIDDEN),
@@ -304,4 +370,20 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
         let (s, v) = sent(h, tok_full, &[("origin", origin)], ping.clone()).await;
         assert_eq!(s, status, "origin {origin}: {v}");
     }
+    let (s, v) = sent(
+        h,
+        tok_full,
+        &[
+            v_hdr,
+            ("mcp-method", "tools/list"),
+            ("origin", "http://evil.example"),
+        ],
+        list(47),
+    )
+    .await;
+    assert_eq!(
+        (s, &v),
+        (StatusCode::FORBIDDEN, &Value::Null),
+        "modern origin: {v}"
+    );
 }

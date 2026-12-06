@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use kernel::api_key::mcp_modern_headers;
 use serde_json::{Map, Value, json};
 
 use super::tools::RpcErr;
@@ -21,11 +22,8 @@ pub(crate) const MODERN_VERSION: &str = "2026-07-28";
 pub(crate) const HEADER_PROTOCOL: &str = "mcp-protocol-version";
 const HEADER_METHOD: &str = "mcp-method";
 const HEADER_NAME: &str = "mcp-name";
-/// Modern revisions served per request. `server/discover` and `-32022` both report this list.
-const SUPPORTED: [&str; 1] = [MODERN_VERSION];
-/// Revisions that negotiate with `initialize`. A legacy client that negotiated down sends
-/// `MCP-Protocol-Version: 2025-03-26`, so a header naming one of these is not a modern marker.
-const LEGACY_REVISIONS: [&str; 4] = ["2024-11-05", LEGACY_VERSION, "2025-06-18", "2025-11-25"];
+/// Every revision this endpoint serves. `server/discover` and `-32022` both report this list.
+const SUPPORTED: [&str; 2] = [MODERN_VERSION, LEGACY_VERSION];
 const META_PREFIX: &str = "io.modelcontextprotocol/";
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -56,6 +54,14 @@ impl Refusal {
         }
     }
 
+    fn unsupported(requested: &str) -> Self {
+        Self {
+            code: -32022,
+            message: "Unsupported protocol version",
+            data: Some(json!({ "requested": requested, "supported": SUPPORTED })),
+        }
+    }
+
     fn invalid(message: &'static str) -> Self {
         Self {
             code: -32602,
@@ -77,19 +83,14 @@ impl Refusal {
     }
 }
 
-/// Modern when the body carries reserved `io.modelcontextprotocol/*` metadata, a mirrored
-/// method or name header is present, or the version header names a non-legacy revision.
+/// Modern when the body carries reserved `io.modelcontextprotocol/*` metadata or the headers
+/// are modern ([`mcp_modern_headers`]: a mirrored method or name, or a non-handshake version).
 pub(crate) fn classify(headers: &HeaderMap, params: &Value) -> Era {
     let meta_marked = params
         .get("_meta")
         .and_then(Value::as_object)
         .is_some_and(|m| m.keys().any(|k| k.starts_with(META_PREFIX)));
-    let mirror_marked = headers.contains_key(HEADER_METHOD) || headers.contains_key(HEADER_NAME);
-    let version_marked = headers
-        .get_all(HEADER_PROTOCOL)
-        .iter()
-        .any(|v| v.to_str().map_or(true, |s| !LEGACY_REVISIONS.contains(&s)));
-    if meta_marked || mirror_marked || version_marked {
+    if meta_marked || mcp_modern_headers(headers) {
         Era::Modern
     } else {
         Era::Legacy
@@ -142,12 +143,16 @@ pub(crate) fn check_modern(headers: &HeaderMap, method: &str, params: &Value) ->
     let method_header = single(headers, HEADER_METHOD)?
         .ok_or_else(|| Refusal::mismatch("Header mismatch: Mcp-Method is required."))?;
     let field = name_field(method);
-    let name_header = match field {
-        Some(_) => Some(
-            single(headers, HEADER_NAME)?
-                .ok_or_else(|| Refusal::mismatch("Header mismatch: Mcp-Name is required."))?,
-        ),
-        None => None,
+    let name_header = match (field, single(headers, HEADER_NAME)?) {
+        (Some(_), None) => {
+            return Err(Refusal::mismatch("Header mismatch: Mcp-Name is required."));
+        }
+        (None, Some(_)) => {
+            return Err(Refusal::mismatch(
+                "Header mismatch: Mcp-Name has no matching body field.",
+            ));
+        }
+        (_, name) => name,
     };
 
     let meta = params
@@ -186,14 +191,25 @@ pub(crate) fn check_modern(headers: &HeaderMap, method: &str, params: &Value) ->
         }
     }
 
-    if !SUPPORTED.contains(&version) {
-        return Err(Refusal {
-            code: -32022,
-            message: "Unsupported protocol version",
-            data: Some(json!({ "requested": version, "supported": SUPPORTED })),
-        });
+    // `2025-03-26` is served only through the `initialize` handshake, never per request.
+    if version != MODERN_VERSION {
+        return Err(Refusal::unsupported(version));
     }
     Ok(())
+}
+
+/// A legacy request may name only `2025-03-26` in `MCP-Protocol-Version`, or omit it. A later
+/// handshake revision is one this endpoint does not serve, so the request answers `400`
+/// (2025-11-25 transports, Protocol Version Header).
+pub(crate) fn check_legacy(headers: &HeaderMap) -> Result<(), Refusal> {
+    match headers
+        .get_all(HEADER_PROTOCOL)
+        .iter()
+        .find(|v| v.as_bytes() != LEGACY_VERSION.as_bytes())
+    {
+        Some(other) => Err(Refusal::unsupported(other.to_str().unwrap_or(""))),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn server_info() -> Value {
@@ -256,12 +272,13 @@ pub(crate) fn ok(era: Era, id: Value, method: &str, mut result: Value) -> Respon
 }
 
 /// A JSON-RPC error. Legacy answers keep HTTP 200 and their codes. A modern unknown method
-/// answers 404. `2026-07-28` forbids emitting `-32002` (replaced by `-32602`), so a modern
+/// answers 404 and a modern invalid request 400. `2026-07-28` forbids emitting `-32002` (replaced by `-32602`), so a modern
 /// refusal of an ungranted or unknown target uses `-32602` with the same message.
 pub(crate) fn err(era: Era, id: Value, err: RpcErr) -> Response {
     let (status, version, code) = match era {
         Era::Legacy => (StatusCode::OK, LEGACY_VERSION, err.code),
         Era::Modern if err.code == -32601 => (StatusCode::NOT_FOUND, MODERN_VERSION, err.code),
+        Era::Modern if err.code == -32600 => (StatusCode::BAD_REQUEST, MODERN_VERSION, err.code),
         Era::Modern if err.code == -32002 => (StatusCode::OK, MODERN_VERSION, -32602),
         Era::Modern => (StatusCode::OK, MODERN_VERSION, err.code),
     };

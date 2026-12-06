@@ -4,7 +4,7 @@
 use axum::{
     Json,
     extract::FromRequestParts,
-    http::{StatusCode, request::Parts},
+    http::{HeaderMap, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -38,6 +38,22 @@ pub fn classify_path(path: &str) -> Option<GatewaySurface> {
     } else {
         None
     }
+}
+
+/// MCP revisions that negotiate with `initialize`. A legacy client that negotiated down sends
+/// `MCP-Protocol-Version: 2025-03-26`, so a header naming one of these is not a modern marker.
+pub const MCP_HANDSHAKE_REVISIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+/// True when the HTTP headers alone mark an MCP request as per-request (`2026-07-28`) era: a
+/// mirrored `Mcp-Method` or `Mcp-Name`, or an `MCP-Protocol-Version` that is not a handshake
+/// revision. Middleware uses this before the body is read; the handler also checks `_meta`.
+pub fn mcp_modern_headers(headers: &HeaderMap) -> bool {
+    headers.contains_key("mcp-method")
+        || headers.contains_key("mcp-name")
+        || headers
+            .get_all("mcp-protocol-version")
+            .iter()
+            .any(|v| v.to_str().map_or(true, |s| !MCP_HANDSHAKE_REVISIONS.contains(&s)))
 }
 
 /// Format a gateway refusal in the surface's wire protocol while preserving its HTTP status.
