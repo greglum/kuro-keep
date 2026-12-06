@@ -227,7 +227,8 @@ function NeedsYou({
       <li key="guardrail-locks" class="attention-alert">
         <span>
           <strong>
-            {count(n)}{gateway.data.locksCapped && '+'} active guardrail {n === 1 ? 'lockout' : 'lockouts'}
+            {count(n)}{gateway.data.locksCapped && '+'} active guardrail{' '}
+            {n === 1 && !gateway.data.locksCapped ? 'lockout' : 'lockouts'}
           </strong>{' '}
           blocking model calls after repeated policy hits.
         </span>

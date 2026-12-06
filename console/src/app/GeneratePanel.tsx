@@ -46,11 +46,6 @@ export function MaxTokens({
   min?: number;
   max?: number;
 } = {}) {
-  const clampDraft = (raw: string): string => {
-    const trimmed = raw.trim();
-    if (trimmed === '' || !Number.isSafeInteger(Number(trimmed))) return raw;
-    return String(clampTokens(Number(trimmed), { minTokens: min, maxTokens: max }));
-  };
   return (
     <label class="field field-narrow">
       <span>Longest answer, in tokens</span>
@@ -61,14 +56,8 @@ export function MaxTokens({
         max={max}
         step={1}
         {...(value !== undefined && onInput
-          ? { value, onInput: (e) => onInput(clampDraft(e.currentTarget.value)) }
-          : {
-              defaultValue: String(Math.min(512, max)),
-              onInput: (e) => {
-                const next = clampDraft(e.currentTarget.value);
-                if (next !== e.currentTarget.value) e.currentTarget.value = next;
-              },
-            })}
+          ? { value, onInput: (e) => onInput(e.currentTarget.value) }
+          : { defaultValue: String(clampTokens(512, { minTokens: min, maxTokens: max })) })}
       />
     </label>
   );
@@ -123,7 +112,8 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
         class="form"
         onSubmit={(e) => {
           e.preventDefault();
-          if (exceedsInputChars([system, prompt], maxInputChars)) {
+          const instruction = system.trim();
+          if (exceedsInputChars([instruction, prompt], maxInputChars)) {
             setInputError(
               `System instruction and prompt together must stay within ${count(maxInputChars)} characters.`,
             );
@@ -132,7 +122,7 @@ export function GeneratePanel({ resources }: { resources: AppResource[] }) {
           setInputError('');
           const tokens = clampTokens(maxTokens, limits);
           void start(selected, {
-            ...(system.trim() ? { system: system.trim() } : {}),
+            ...(instruction ? { system: instruction } : {}),
             messages: [{ role: 'user', content: prompt }],
             max_tokens: tokens,
           });

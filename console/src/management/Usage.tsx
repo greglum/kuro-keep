@@ -196,7 +196,8 @@ export function UsagePanel() {
                 <>
                   {data.by_model.length >= 100 && (
                     <p class="small dim">
-                      Showing the top 100 resource operations; the summary above covers the full window.
+                      Showing the top 100 resource operations.
+                      {data.summary && ' The summary above covers the full window.'}
                     </p>
                   )}
                   <DataTable

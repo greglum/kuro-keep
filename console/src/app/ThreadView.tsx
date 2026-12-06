@@ -4,6 +4,7 @@
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
+import { count } from '../lib/format.ts';
 import { useLoad } from '../lib/hooks.ts';
 import { idleStream, streamThreadTurn, type StreamState } from '../lib/stream.ts';
 import type { AppResource, ThreadDetail } from '../lib/types.ts';
@@ -94,7 +95,7 @@ export function ThreadView({
     const text = submittedRaw.trim();
     if (!tid || tid !== threadId || !text || busy || ctrlRef.current) return;
     if (exceedsInputChars([text], maxInputChars)) {
-      setDraftError(`A message can be at most ${maxInputChars} characters.`);
+      setDraftError(`A message can be at most ${count(maxInputChars)} characters.`);
       return;
     }
     const ctrl = new AbortController();

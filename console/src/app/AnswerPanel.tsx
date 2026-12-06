@@ -7,6 +7,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError } from '../lib/api.ts';
+import { count } from '../lib/format.ts';
 import { factsText } from '../lib/sqlResult.ts';
 import type { AppResource, SqlResult, VectorResult } from '../lib/types.ts';
 import { Empty, ErrorNotice, RequestId } from '../components/State.tsx';
@@ -85,7 +86,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       return;
     }
     if (exceedsInputChars([question], limits.maxInputChars)) {
-      setProblem(`A question can be at most ${limits.maxInputChars} characters.`);
+      setProblem(`A question can be at most ${count(limits.maxInputChars)} characters.`);
       return;
     }
     const k = positiveInt(form.get('k'), 5, 1, 10);
