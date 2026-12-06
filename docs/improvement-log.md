@@ -36,17 +36,19 @@ Canonical record for autonomous continuous improvement waves in this repository.
    - Merged in `c655e8a1eb34c954bf7fe47ac7a3b326b9cae9f2` (`https://github.com/greglum/kurokeep/pull/102`).
 3. **Wave 3 (Completed, PR #103 merged)**: Atomic `mcp_upstream.tools_sync` success audit
    - Merged in `874797887504a796c26b7faad23e85097c893ec6` (`https://github.com/greglum/kurokeep/pull/103`).
-4. **Wave 4 (Active): `model.decide` output guardrails**
-   - Apply output guardrails against `d.envelope()` before returning `model.decide` responses while keeping billing settlement and `422 validation_failed` (`field: guardrail`) behavior intact (`crates/resources/src/decide/mod.rs`, `docs/DECISIONS.md`).
-5. **Wave 5: Prompt-cache positive `cache_write_micros_per_mtok` guard**
+4. **Wave 4 (Completed, PR #104 merged)**: `model.decide` output guardrails
+   - Merged in `6f58641ea187896b9aac5d16db85de7f0a3fe8aa` (`https://github.com/greglum/kurokeep/pull/104`).
+5. **Wave 5 (Active): Shrink dev Rust build footprint and consolidate integration test binaries**
+   - Apply `Cargo.toml` dev profiles, consolidate 63 integration test binaries into 4 (`tests/it/main.rs`), namespace test DBs in `scripts/test-rust.sh`, and update `docs/ADAPTERS.md` and `docs/SQL.md`.
+6. **Wave 6: Prompt-cache positive `cache_write_micros_per_mtok` guard**
    - Require `cache_write_micros_per_mtok > 0` for `forwards_breakpoints` (`crates/resources/src/model/cache.rs`) and reject explicit `0` on paid model saves (`crates/resources/src/connection/mod.rs`, `docs/RESOURCES-AND-ACCOUNTING.md`, `docs/MCP-AND-GATEWAY.md`).
-6. **Wave 6: `PolicyCache` generation hardening, consolidation, and batch hit recording**
+7. **Wave 7: `PolicyCache` generation hardening, consolidation, and batch hit recording**
    - Reject regressed DB generations in `PolicyCache::for_app_at` (`crates/resources/src/guardrails/cache.rs`), fold lockout and generation lookup into `check_lock_and_generation` (`crates/resources/src/guardrails/hits.rs`), consolidate `embed` and `/mcp` onto `PolicyCache`, delete dead pool-only helpers, and batch `guardrail_hits` inserts with `UNNEST`.
-7. **Wave 7: Allocation-free guardrail prefilter (`TextHints`)**
+8. **Wave 8: Allocation-free guardrail prefilter (`TextHints`)**
    - Add sound ASCII byte prefilters for built-in PII and prompt-injection regexes (`crates/resources/src/guardrails/patterns.rs`, `crates/resources/src/guardrails/engine/evaluate.rs`, `crates/resources/src/guardrails/runtime.rs`) with before/after microbenchmarks and inline `prepare_texts` in `crates/resources/src/guardrails/prepared.rs`.
-8. **Wave 8: Console and Workbench UX fixes**
+9. **Wave 9: Console and Workbench UX fixes**
    - Read Workbench `max_tokens` and `max_input_chars` from `capabilities['model.generate']`, show `held_cost_micros` on Usage, read 30-day totals from `breakdown.summary`, guard pending toggle clicks on Prompts and Guardrails, and add explicit cap notices on bounded admin views.
-9. **Wave 9+: Fresh codebase discovery sweeps and Neon advisor reviews**
+10. **Wave 10+: Fresh codebase discovery sweeps and Neon advisor reviews**
    - Continue fresh discovery and targeted PRs until 3 consecutive waves with Gemini 4 Neon find no improvement worth a PR.
 
 ## Decision Log
@@ -79,13 +81,21 @@ Canonical record for autonomous continuous improvement waves in this repository.
 - **Design check**: Moving `audit::record` for `mcp_upstream.tools_sync` inside `store::save`'s transaction preserves error-path auditing and discovery flow without rewriting sync storage.
 - **Checks & Review**: `mcp_discovery` (`5/5`), `mcp_upstreams` (`8/8`), `make check` (`503/503` Rust, `120/120` Console), `cargo doc -D warnings`, `check-invariants.sh`, and `13/13` PR #103 checks all passed. `gemini-4-neon-high` **Approve** (`0` blocking; skipped redundant unit DB re-query in `crates/resources/src/mcp_discovery/tests.rs` per test economy since integration suites cover committed pins and revision hints).
 
-### Wave 4 (Active): Apply output guardrails to `model.decide` responses
+### Wave 4 (Completed): Apply output guardrails to `model.decide` responses
 
-- **Branch**: `wave-4/decide-output-guardrails` (from `origin/main` `874797887504a796c26b7faad23e85097c893ec6`)
-- **Author model**: `gpt-6.2-sol` (`44aefb6`, cherry-picked from `bddf3c5`)
-- **Design check (rebuild vs patch)**: Passing `output_policies` and `principal_id` into `decide::run` and `own`, then reusing `evaluate_output_parts_with_policies` against `d.envelope()` and `contract::parse`, keeps billing settlement and schema validation unified and is simpler than rewriting `decide`.
+- **PR**: `https://github.com/greglum/kurokeep/pull/104` (merged `6f58641ea187896b9aac5d16db85de7f0a3fe8aa`, head `b96547d08ec83b0fdc486c1e51817a542e7b0a4b`, author `gpt-6.2-sol` + doc updates in `b96547d`).
+- **Design check**: Passing `output_policies` and `principal_id` into `decide::run` and `own`, then reusing `evaluate_output_parts_with_policies` against `d.envelope()` and `contract::parse`, keeps billing settlement and schema validation unified without rewriting `decide`. Note: Wave 3 post-merge `main` workflows (`47694130961`, `47694130951`, `47694130946` on `8747978`) all passed before merge.
+- **Checks & Review**: Local `make check` (`504/504` Rust, `120/120` Console), `cargo doc -D warnings`, `check-invariants.sh`, focused `model_retrieve_and_decide_guardrails` (`2/2`) + `decide` (`4/4`), and `13/13` PR #104 checks passed. `gemini-4-neon-high` **Approve** (`0` blocking; applied `docs/DECISIONS.md` global-and-app scope wording and `docs/improvement-log.md` test-scope wording; skipped duplicate `audit` integration row per test economy since `crates/resources/src/guardrails/structured_json.rs` unit-tests `audit`).
+
+### Wave 5 (Active): Shrink dev Rust build footprint and consolidate integration test binaries
+
+- **Branch**: `wave-5/rust-build-footprint-and-test-consolidation` (from `origin/main` `6f58641ea187896b9aac5d16db85de7f0a3fe8aa`)
+- **Author**: Peer handoff commit `21a7725` cherry-picked cleanly as `aadb213` (non-Neon author), preserving Wave 4's `crates/server/tests/it/model_retrieve_and_decide_guardrails/mod.rs` and `crates/server/tests/it/model_retrieve_and_decide_guardrails/decide_guardrails.rs`.
+- **Scope & Design check**: `Cargo.toml` adds `[profile.dev]` (`debug = "line-tables-only"`, `[profile.dev.package."*"] debug = false`) and `[profile.dev-full]`; 63 integration test binaries consolidate into 4 (`crates/access/tests/it/main.rs`, `crates/releases/tests/it/main.rs`, `crates/resources/tests/it/main.rs`, `crates/server/tests/it/main.rs`) using `kernel::test_db::create_isolated_database`, `FSIZE_LOCK` around `crates/releases/tests/it/disk_full.rs`, and shared `crates/server/tests/it/fixtures.rs`; `scripts/test-rust.sh` namespaces per-binary DBs with `$CARGO_PKG_NAME` and sets `-c max_connections=300`; `docs/ADAPTERS.md` and `docs/SQL.md` reflect `--test it` paths. Cuts dev build footprint from ~18-25 GiB to 2.7 GiB per worktree (paired with `kache` APFS reflinks).
+- **Convention for Wave 6+**: Run focused suites with `--test it` and a module filter (for example `make test-rust ARGS="-p server --test it mcp_upstreams"`), and register new integration tests inside `tests/it/main.rs` rather than adding top-level integration binaries.
 - **Acceptance condition**:
-  - `make test-rust ARGS="-p server --test model_retrieve_and_decide_guardrails"` exits 0 (proving `model.decide` output guardrails redact in-schema, block with `422 validation_failed` `field: guardrail`, and refuse redactions that break `d.envelope()`, while settling billing and recording `content_filter`; `audit` flows through `evaluate_structured_output`, unit-tested in `crates/resources/src/guardrails/structured_json.rs`).
-  - `make test-rust ARGS="-p resources --test decide"` exits 0.
-  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check`, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
-- **Verification & Review**: PR `https://github.com/greglum/kurokeep/pull/104`; local `make check` (`504/504` Rust, `120/120` Console), `cargo doc -D warnings`, `check-invariants.sh`, and focused `model_retrieve_and_decide_guardrails` (`2/2`) + `decide` (`4/4`) all exited 0. `gemini-4-neon-high` **Approve** (`0` blocking; applied `docs/DECISIONS.md` global-and-app scope wording and `docs/improvement-log.md` test-scope wording; skipped adding a duplicate integration `audit` row per test economy because `crates/resources/src/guardrails/structured_json.rs` unit-tests `audit`).
+  - `bash scripts/check-invariants.sh origin/main`, `make check-docs`, and `make check-shell` exit 0.
+  - `make test-rust ARGS="-p server --test it model_retrieve_and_decide_guardrails"` exits 0 (`2/2` passed).
+  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` exits 0 with Rust tests >= 504 passed, 0 failed, 0 ignored (zero dropped tests) and Console 120 passed, 0 failed.
+  - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` exits 0.
+- **Verification & Review**: PR `https://github.com/greglum/kurokeep/pull/105`; local `make check` (`504/504` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-shell`, `check-invariants.sh`, and focused `model_retrieve_and_decide_guardrails` (`2/2`) all exited 0. `gemini-4-neon-high` **Approve** (`0` blocking; updated `FSIZE_LOCK`, `scripts/test-rust.sh`, and `crates/access/tests/it/` comments; kept `[profile.dev-full]` dependency `debug = false` as intended).

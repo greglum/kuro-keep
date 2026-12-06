@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the Rust workspace tests against a throwaway Docker pgvector container.
-# Each test binary receives its own isolated database (mw_<binary>) via CARGO_TARGET_*_RUNNER.
+# Each test binary receives its own isolated database (mw_<pkg>_<binary>) via CARGO_TARGET_*_RUNNER.
 # Usage: scripts/test-rust.sh [--coverage] [cargo test args...]
 set -euo pipefail
 
@@ -40,7 +40,7 @@ name="kurokeep-test-pg-$$"
 POSTGRES_PASSWORD=$(openssl rand -hex 16)
 export POSTGRES_PASSWORD
 
-cid=$(docker run -d --rm --name "$name" -e POSTGRES_PASSWORD -p 127.0.0.1::5432 "$IMAGE")
+cid=$(docker run -d --rm --name "$name" -e POSTGRES_PASSWORD -p 127.0.0.1::5432 "$IMAGE" -c max_connections=300)
 port=$(docker port "$cid" 5432/tcp | sed -n 's/^127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' | head -n 1)
 [[ -n $port ]] || { echo "test-rust: PostgreSQL container published no port" >&2; exit 1; }
 
@@ -61,7 +61,8 @@ runner="$tmpdir/db-runner.sh"
 cat > "$runner" <<'EOF'
 #!/usr/bin/env bash
 db="$(basename "$1")"
-db="${db%-*}"
+pkg="${CARGO_PKG_NAME:+${CARGO_PKG_NAME}_}"
+db="${pkg}${db%-*}"
 export MW_TEST_DATABASE_URL="${MW_TEST_DATABASE_BASE}mw_${db//[^A-Za-z0-9_]/_}"
 exec "$@"
 EOF

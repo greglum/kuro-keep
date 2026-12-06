@@ -197,7 +197,7 @@ because it creates a database, tables and a reader login.
 # MySQL 8.4 (arm64 and amd64 images exist); the same suite runs on mariadb:11
 docker run -d --name mw-mysql -p 127.0.0.1:55433:3306 -e MYSQL_ROOT_PASSWORD=dev-root-only mysql:8.4
 MW_TEST_MYSQL_URL=mysql://root:dev-root-only@127.0.0.1:55433/mysql \
-  cargo test -p resources --test sql_mysql
+  cargo test -p resources --test it sql_mysql
 docker rm -f mw-mysql
 ```
 
@@ -213,7 +213,7 @@ until docker exec mw-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa \
   -P 'Dev-Only-Passw0rd!' -Q 'SELECT 1' >/dev/null 2>&1; do sleep 2; done
 MW_TEST_DATABASE_URL=postgres://... \
 MW_TEST_MSSQL_URL='server=tcp:127.0.0.1,55434;user=sa;password=Dev-Only-Passw0rd!;TrustServerCertificate=true' \
-  cargo test -p resources --test sql_mssql -- --nocapture
+  cargo test -p resources --test it sql_mssql -- --nocapture
 docker rm -f mw-mssql
 ```
 

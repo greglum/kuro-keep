@@ -168,7 +168,7 @@ at `http://127.0.0.1:9092/v1` (and `/openai/v1` for Azure-style paths). `fixture
 Vertex-style `/v1/projects/{p}/locations/{l}/publishers/google/models/...`) and Cohere (`/v2/chat`,
 `/v2/embed`) doubles on one port. `fixtures stores --listen 127.0.0.1:9094 --redis-listen 127.0.0.1:9095`
 serves Qdrant, OpenSearch, Elasticsearch, Chroma, Weaviate, Milvus and Pinecone search doubles over
-HTTP and a Redis (RESP) double (`crates/resources/tests/search_conformance.rs`). Conformance tests: `crates/resources/tests/openai_conformance.rs`,
+HTTP and a Redis (RESP) double (`crates/resources/tests/it/search_conformance.rs`). Conformance tests: `crates/resources/tests/it/openai_conformance.rs`,
 `anthropic_conformance.rs`, `gemini_conformance.rs`, `cohere_conformance.rs` and
-`tests/connections.rs`. The inline `http_fixture` model provider needs `dev_fixture_providers = true`
+`tests/it/connections.rs`. The inline `http_fixture` model provider needs `dev_fixture_providers = true`
 in the server config (local hosts only); it is refused on save and at admission otherwise.
