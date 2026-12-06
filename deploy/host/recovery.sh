@@ -22,8 +22,8 @@
 # need PostgreSQL running, not the middleware server, and hold state/promote.lock.
 #
 # A restore first removes from the copy every grant the live database no longer has, revokes every
-# API key revoked or missing there, keeps its active guardrail locks, disables every principal it
-# has disabled, and turns off what the live database has off (revocations-read.sql,
+# API key revoked or missing there, keeps its active guardrail locks, disables every sign-in
+# identity it has disabled (adding one the copy lacks), and turns off what the live database has off (revocations-read.sql,
 # revocations-apply.sql), so access revoked
 # after the snapshot does not come back; promote repeats that with the server stopped. It then
 # holds every resource that does paid work (docs/RECOVERY.md step 4), lists them in

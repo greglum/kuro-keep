@@ -90,7 +90,10 @@ fn bootstrap_event<'a>(target: &'a str, source: &str) -> Event<'a> {
     }
 }
 
-/// CLI `bootstrap-operator`: create the principal if needed and make it an operator.
+/// CLI `bootstrap-operator`: create the principal if needed, make it an operator, and enable it.
+/// Only a host admin can run it, so it is the way back in when no enabled operator is left, for
+/// example after a restore where disables on both sides cover every operator. Clearing a disable
+/// is audited as `principal.enable` with no actor.
 pub async fn bootstrap_operator(kernel: &Kernel, issuer: &str, subject: &str) -> Result<Uuid, String> {
     let issuer = issuer.trim_end_matches('/');
     if issuer.is_empty() || subject.is_empty() {
@@ -107,7 +110,20 @@ pub async fn bootstrap_operator(kernel: &Kernel, issuer: &str, subject: &str) ->
         .bind(subject)
         .fetch_one(&mut *tx)
         .await?;
-        audit::record(&mut *tx, bootstrap_event(&id.to_string(), "cli")).await?;
+        let target = id.to_string();
+        audit::record(&mut *tx, bootstrap_event(&target, "cli")).await?;
+        let enabled =
+            sqlx::query("UPDATE principals SET disabled_at = NULL WHERE id = $1 AND disabled_at IS NOT NULL")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        if enabled.rows_affected() > 0 {
+            let event = Event {
+                action: "principal.enable",
+                ..bootstrap_event(&target, "cli")
+            };
+            audit::record(&mut *tx, event).await?;
+        }
         tx.commit().await?;
         Ok::<_, sqlx::Error>(id)
     };

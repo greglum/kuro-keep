@@ -1,8 +1,13 @@
 //! Recovery revocation SQL (`deploy/host/revocations-{read,apply}.sql`) for disabled principals:
-//! a principal disabled on live after the backup ends disabled in the restored copy, and a disable
-//! in the copy is never lost to a later enable on live. A live database from before migration 1002
-//! still reads, and a copy from before 1002 refuses rather than drop a live disable.
+//! a principal disabled on live after the backup ends disabled in the restored copy, matched by
+//! its sign-in identity, and a disable in the copy is never lost to a later enable on live. A
+//! disabled identity the copy lacks is added disabled. A live database from before migration 1002
+//! still reads, and a copy from before 1002 refuses rather than drop a live disable. A copy left
+//! with no enabled operator warns, and the `bootstrap-operator` CLI enables one again.
 
+use std::sync::Arc;
+
+use kernel::{Config, Kernel};
 use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions, types::Uuid};
 
 const READ_SQL: &str = include_str!("../../../deploy/host/revocations-read.sql");
@@ -160,16 +165,129 @@ async fn principal_disable_refuses_a_copy_from_before_1002() {
     exec(&live, "UPDATE principals SET disabled_at = now()").await;
     let rows = read(&live).await;
 
-    // Only a principal the copy has matters: one created after the backup is not there to enable.
+    // A principal the copy lacks counts too: its next sign-in would recreate it enabled.
     let copy = database("copy_pre1002", true).await;
-    let summary = apply(&copy, &rows).await.expect("nobody to hold");
-    assert!(summary.contains("0 principal(s) disabled"), "{summary}");
-
     add_principal(&copy, &held).await;
     let err = apply(&copy, &rows)
         .await
         .expect_err("copy cannot hold the disable");
     let msg = err.to_string();
-    assert!(msg.contains("migration 1002") && msg.contains(&held), "{msg}");
-    assert!(!msg.contains(&gone), "{msg}");
+    assert!(msg.contains("migration 1002"), "{msg}");
+    assert!(msg.contains(&held) && msg.contains(&gone), "{msg}");
+}
+
+#[tokio::test]
+async fn principal_disable_matches_the_sign_in_identity_and_adds_a_missing_one() {
+    let db = database("identity", false).await;
+    let (pid, fresh, copy_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    add_principal(&db, &pid.to_string()).await;
+    add_principal(&db, &fresh.to_string()).await;
+    exec(
+        &db,
+        "UPDATE principals SET disabled_at = '2026-01-02 03:04:05+00'",
+    )
+    .await;
+    let live = read(&db).await;
+    // The copy holds the first identity under another id (an earlier sign-in) and lacks the
+    // second, first seen on live after the backup.
+    exec(
+        &db,
+        &format!(
+            "DELETE FROM principals;
+             INSERT INTO principals (id, issuer, subject) VALUES ('{copy_id}', 'http://localhost:9090', 'sub-{pid}')"
+        ),
+    )
+    .await;
+
+    let summary = apply(&db, &live).await.expect("apply");
+    let added: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT to_char(disabled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), is_operator
+           FROM principals WHERE issuer = 'http://localhost:9090' AND subject = $1",
+    )
+    .bind(format!("sub-{fresh}"))
+    .fetch_optional(&db)
+    .await
+    .expect("added");
+    let at = Some("2026-01-02 03:04:05".to_owned());
+    assert_eq!(
+        (disabled_at(&db, &copy_id.to_string()).await, added),
+        (at.clone(), Some((at, false))),
+        "{summary}"
+    );
+    assert!(summary.contains("2 principal(s) disabled"), "{summary}");
+    let again = apply(&db, &live).await.expect("apply again");
+    assert!(again.contains("0 principal(s) disabled"), "{again}");
+}
+
+#[tokio::test]
+async fn no_enabled_operator_warns_and_bootstrap_operator_enables_one() {
+    let db = database("no_operator", false).await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    add_principal(&db, &a.to_string()).await;
+    add_principal(&db, &b.to_string()).await;
+    // Live: A enabled, B disabled. The backup: A disabled, B enabled. Disable wins on both.
+    exec(
+        &db,
+        &format!(
+            "UPDATE principals SET is_operator = true, disabled_at = CASE WHEN id = '{b}' THEN now() END"
+        ),
+    )
+    .await;
+    let live = read(&db).await;
+    exec(
+        &db,
+        &format!("UPDATE principals SET disabled_at = CASE WHEN id = '{a}' THEN now() END"),
+    )
+    .await;
+    let summary = apply(&db, &live).await.expect("apply");
+    assert!(
+        summary.contains("WARNING: no enabled operator") && summary.contains("bootstrap-operator"),
+        "{summary}"
+    );
+
+    let dir = std::env::temp_dir().join(format!("mw-principal-disable-{a}"));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let toml = format!(
+        r#"
+        listen = "127.0.0.1:0"
+        database_url = "env:MW_TEST_UNUSED"
+        artifacts_dir = "{d}/artifacts"
+        staging_dir = "{d}/staging"
+        console_dir = "{d}"
+        connection_secrets_dir = "{d}"
+        dev_insecure_cookies = true
+        [oidc]
+        issuer = "http://127.0.0.1:9"
+        client_id = "middleware-test"
+        [[origins]]
+        host = "console.localhost"
+        kind = "management"
+        public_url = "http://console.localhost"
+        "#,
+        d = dir.display()
+    );
+    std::fs::write(dir.join("middleware.toml"), toml).expect("write config");
+    let config = Config::load(&dir.join("middleware.toml")).expect("config");
+    std::fs::remove_dir_all(&dir).expect("remove temp dir");
+    let kernel = Kernel {
+        config: Arc::new(config),
+        db: db.clone(),
+    };
+    let id = access::bootstrap_operator(&kernel, "http://localhost:9090", &format!("sub-{a}"))
+        .await
+        .expect("bootstrap-operator");
+    let enabled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'principal.enable' AND outcome = 'success'
+            AND target_id = $1 AND detail ->> 'source' = 'cli'",
+    )
+    .bind(a.to_string())
+    .fetch_one(&db)
+    .await
+    .expect("audit");
+    assert_eq!(
+        (id, disabled_at(&db, &a.to_string()).await, enabled),
+        (a, None, 1)
+    );
+    let again = apply(&db, &live).await.expect("apply again");
+    assert!(!again.contains("WARNING"), "{again}");
 }

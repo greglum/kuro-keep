@@ -47,8 +47,10 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   UNION ALL SELECT 'api_keys.active', id::text FROM api_keys
     WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
   UNION ALL SELECT 'principals.off', id::text FROM principals WHERE NOT is_operator
-  -- Read through to_jsonb so a live database from before 1002_principal_disabled lists none.
-  UNION ALL SELECT 'principals.disabled', jsonb_build_object('p', j -> 'id', 'd', j -> 'disabled_at')::text
+  -- Read through to_jsonb so a live database from before 1002_principal_disabled lists none. The
+  -- sign-in identity goes with each, since the copy may hold it under another id or not at all.
+  UNION ALL SELECT 'principals.disabled', jsonb_build_object('p', j -> 'id', 'i', j -> 'issuer',
+                                                             's', j -> 'subject', 'd', j -> 'disabled_at')::text
     FROM (SELECT to_jsonb(principals) AS j FROM principals) p WHERE j ->> 'disabled_at' IS NOT NULL
   UNION ALL SELECT 'apps.off', id FROM apps WHERE NOT enabled
   UNION ALL SELECT 'resources.off', id FROM resources WHERE NOT enabled

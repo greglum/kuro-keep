@@ -73,7 +73,11 @@ by polling, so operators should wait for shutdown before starting a replacement.
   the same transaction. While it is disabled, sign-in is refused (audited as a refused
   `auth.login`), session and preview lookups treat it as signed out, and API key auth refuses
   its keys. Its paid operations stay reconcilable. A disabled operator does not count toward
-  the last operator, and an operator cannot disable itself.
+  the last operator, and an operator cannot disable itself. The `bootstrap-operator` CLI also
+  clears the disable of the principal it bootstraps (audited as `principal.enable`); the config's
+  `bootstrap_operators` list does not. Preview link redemption is refused, and audited as a
+  refused `preview.open`, while the link's operator is disabled. A restore carries disables by
+  sign-in identity ([RECOVERY.md](RECOVERY.md)).
 
 ## Authorization
 

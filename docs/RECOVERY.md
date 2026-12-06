@@ -103,8 +103,9 @@ failure removes the copy; `drill` removes it after the checks pass too.
    has (user-app, group-app, app-resource, user-resource, group-resource, corpus grants, group
    memberships, and removed groups), turn off each operator flag, app, resource and connection it
    has off, make protected each app it protects, deny private networks to each connection it
-   denies them, revoke each API key that is revoked or missing there, disable each principal it
-   has disabled ([below](#disabled-principals)), turn off or keep public each
+   denies them, revoke each API key that is revoked or missing there, disable each sign-in identity
+   it has disabled ([below](#disabled-principals)), warn when no enabled operator is left
+   ([below](#no-enabled-operator)), turn off or keep public each
    upstream MCP server it has off or public, and turn off a restored upstream whose endpoint
    differs from live. Revoke MCP tool approvals unless the endpoint and hash still match and
    remove grants live no longer holds. Keep each guardrail lock active there
@@ -185,17 +186,31 @@ them from that list first.
 ### Disabled principals
 
 A principal disabled on the live database is disabled in the copy too, with the live disable time.
-Disable wins: a principal the copy has disabled stays disabled even if live enabled it again since.
-Enable it in the console after promoting. A principal created after the backup is not in the copy,
-so there is nothing to carry.
+The match is the sign-in identity (OIDC issuer and subject), not the principal ID, because sign-in
+finds a principal by its identity. If the copy has no principal for that identity (it first signed
+in after the backup), the copy gets a disabled principal for it with no roles, so its next sign-in
+is refused instead of creating it enabled. Disable wins: a principal the copy has disabled stays
+disabled even if live enabled it again since. Enable it in the console after promoting.
 
 If the backup is older than migration 1002_principal_disabled, the copy cannot hold a disable.
-When live has disabled a principal the copy has, `drill`, `restore`, `promote` and `recover` fail
-and name each one. Restore a newer set, or accept that the principal gets back in until you
+When live has disabled any principal, whether or not the copy has it, `drill`, `restore`,
+`promote` and `recover` fail and name each one by its live ID. Restore a newer set, or accept that the principal gets back in until you
 disable it again: enable it on the live database first, in the console or, when the server is
 stopped, with `UPDATE principals SET disabled_at = NULL WHERE id = '<principal id>'` there, then
 disable it again in the console after promoting. That update writes no `principal.enable` audit
 event, so record the principal ID and the time.
+
+### No enabled operator
+
+Disable wins on both sides, so a copy can end with every operator disabled: for example, the backup
+has operator A disabled and B enabled, while live has A enabled again and B disabled. The revocation
+step then prints `WARNING: no enabled operator is left in the restored copy`. It is a warning, not
+an error, because the copy is still safe to promote. After promoting, run
+`kurokeep bootstrap-operator <issuer> <subject>` on the host for one operator. It makes that
+principal an operator, clears its disable, and records `principal.bootstrap_operator` and
+`principal.enable` audit events with source `cli` and no actor. Only the CLI clears a disable this
+way: the config's `bootstrap_operators` list promotes at start but never enables a disabled
+principal.
 
 ### Guardrail locks
 

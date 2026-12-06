@@ -452,6 +452,27 @@ async fn non_navigation_and_wrong_host_token_probes_preserve_token_for_operator(
         assert!(!token_used(&e, &p).await);
     }
 
+    // A link whose operator is now disabled is refused, audited, and left unused.
+    let set = |on: bool| {
+        sqlx::query("UPDATE principals SET disabled_at = CASE WHEN $2 THEN now() END WHERE id = $1")
+            .bind(e.operator)
+            .bind(on)
+            .execute(&e.kernel.db)
+    };
+    set(true).await.expect("disable");
+    let disabled = get(&e, &p.host, &p.path, "cross-site", "navigate", "iframe", None).await;
+    assert_denied(&disabled, "disabled operator");
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events
+          WHERE action = 'preview.open' AND outcome = 'refused' AND actor_principal = $1",
+    )
+    .bind(e.operator)
+    .fetch_one(&e.kernel.db)
+    .await
+    .expect("audit");
+    assert_eq!((token_used(&e, &p).await, refused), (false, 1));
+    set(false).await.expect("enable");
+
     let (consume, sc) = open(&e, &p, "cross-site", "iframe").await;
     assert_eq!(consume.status, StatusCode::FOUND);
     assert!(sc.starts_with("__Host-mw_preview_frame="), "{sc}");
