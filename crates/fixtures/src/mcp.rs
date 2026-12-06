@@ -12,7 +12,8 @@
 //! These are legacy servers: they answer `server/discover`, like any request sent before
 //! `initialize`, with `400` and a body that is not JSON-RPC. `/modern` speaks only `2026-07-28`
 //! ([`modern`]); `/interim` is the same but answers `tools/list` with `input_required`, and
-//! `/untyped` with a `null` `resultType`.
+//! `/untyped` with a `null` `resultType`. `/modern-tools` is modern too: it lists and calls the
+//! proxy tools below, needs `Mcp-Name` on `tools/call`, and answers `fail` with `-32602`.
 //! `/kurokeep` answers `server/discover` with `200` and `-32601`, as Kurokeep's own `/mcp` does.
 //! `/dual` refuses it with `-32022` listing `2025-06-18`, `/version` with `-32022` listing only an
 //! unknown revision, and `/mismatch` with `-32020`. `/bulky` answers it with a `400` body of 64
@@ -54,9 +55,10 @@ pub struct Seen {
     pub path: String,
     pub method: String,
     pub authorization: Option<String>,
-    /// `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Session-Id` as sent.
+    /// `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` and `Mcp-Session-Id` as sent.
     pub protocol: Option<String>,
     pub mcp_method: Option<String>,
+    pub mcp_name: Option<String>,
     pub session: Option<String>,
     /// The JSON-RPC `params` as sent.
     pub params: Value,
@@ -73,6 +75,7 @@ pub fn release(rec: &Recorder) {
         authorization: None,
         protocol: None,
         mcp_method: None,
+        mcp_name: None,
         session: None,
         params: Value::Null,
     });
@@ -148,6 +151,7 @@ async fn answer(
         authorization: authorization.clone(),
         protocol: header(&headers, "mcp-protocol-version"),
         mcp_method: header(&headers, "mcp-method"),
+        mcp_name: header(&headers, "mcp-name"),
         session: header(&headers, "mcp-session-id"),
         params: body["params"].clone(),
     });
@@ -165,7 +169,9 @@ async fn answer(
         }
         ("oversize", _) => return endless(Bytes::from(MARKER.repeat(1024)), Duration::ZERO),
         ("denied", _) => return (StatusCode::UNAUTHORIZED, MARKER).into_response(),
-        ("modern" | "interim" | "untyped", _) => return modern(&case, &headers, &body),
+        ("modern" | "interim" | "untyped" | "modern-tools", _) => {
+            return modern(&case, &headers, &body, &caller);
+        }
         ("kurokeep", "server/discover") => {
             let error = json!({ "code": -32601, "message": MARKER });
             return Json(json!({ "jsonrpc": "2.0", "id": body["id"], "error": error })).into_response();
@@ -254,16 +260,19 @@ async fn answer(
 
 /// A server that speaks only `2026-07-28`. Every request must carry that revision in its header
 /// and `_meta`, `Mcp-Method` equal to its method, an object of client capabilities, and no
-/// session (`400 -32020` otherwise). `server/discover` also sets a session id, which a modern
-/// client must ignore. `tools/list` gives `alpha` as an event stream, then `beta`.
-fn modern(case: &str, headers: &HeaderMap, body: &Value) -> Response {
+/// session (`400 -32020` otherwise), and `Mcp-Name` equal to a `tools/call`'s tool name.
+/// `server/discover` also sets a session id, which a modern client must ignore. `tools/list` gives
+/// `alpha` as an event stream, then `beta`; `/modern-tools` gives the proxy tools instead.
+fn modern(case: &str, headers: &HeaderMap, body: &Value, caller: &str) -> Response {
     let method = body["method"].as_str().unwrap_or_default();
     let meta = &body["params"]["_meta"];
     let valid = header(headers, "mcp-protocol-version").as_deref() == Some(MODERN)
         && header(headers, "mcp-method").as_deref() == Some(method)
         && meta["io.modelcontextprotocol/protocolVersion"] == MODERN
         && meta["io.modelcontextprotocol/clientCapabilities"].is_object()
-        && header(headers, "mcp-session-id").is_none();
+        && header(headers, "mcp-session-id").is_none()
+        && (method != "tools/call"
+            || header(headers, "mcp-name").as_deref() == body["params"]["name"].as_str());
     let answer = |result: Value| {
         let mut result = result;
         result["resultType"] = match (case, method) {
@@ -286,6 +295,18 @@ fn modern(case: &str, headers: &HeaderMap, body: &Value) -> Response {
                 "_meta": { "io.modelcontextprotocol/serverInfo": { "name": MARKER, "version": "1" } },
             });
             ([("mcp-session-id", SESSION)], Json(answer(result))).into_response()
+        }
+        ("tools/list", _) if case == "modern-tools" => {
+            Json(answer(json!({ "tools": proxied(false) }))).into_response()
+        }
+        ("tools/call", _) if case == "modern-tools" => {
+            let mut called = call(body, caller);
+            if body["params"]["name"] == "fail" {
+                called["error"]["code"] = json!(-32602);
+            } else if called["result"].is_object() {
+                called["result"]["resultType"] = json!("complete");
+            }
+            Json(called).into_response()
         }
         ("tools/list", None) => {
             let first = answer(json!({ "tools": [tool("alpha", "First")], "nextCursor": "p2" }));

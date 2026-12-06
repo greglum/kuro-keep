@@ -21,7 +21,7 @@ pub(crate) const LEGACY_VERSION: &str = "2025-03-26";
 pub(crate) const MODERN_VERSION: &str = "2026-07-28";
 pub(crate) const HEADER_PROTOCOL: &str = "mcp-protocol-version";
 const HEADER_METHOD: &str = "mcp-method";
-const HEADER_NAME: &str = "mcp-name";
+pub(crate) const HEADER_NAME: &str = "mcp-name";
 /// Every revision this endpoint serves. `server/discover` and `-32022` both report this list.
 const SUPPORTED: [&str; 2] = [MODERN_VERSION, LEGACY_VERSION];
 const META_PREFIX: &str = "io.modelcontextprotocol/";
@@ -120,6 +120,23 @@ fn decode_name(raw: &str) -> Result<String, Refusal> {
     let bad = || Refusal::mismatch("Header mismatch: malformed Mcp-Name encoding.");
     let bytes = B64.decode(inner).map_err(|_| bad())?;
     String::from_utf8(bytes).map_err(|_| bad())
+}
+
+/// The `Mcp-Name` value a client sends for `name`: the name itself when it is a plain header
+/// value, otherwise the Base64 sentinel form. Non-ASCII, control characters, leading or trailing
+/// whitespace, and a value shaped like the sentinel are all encoded (2026-07-28 Streamable HTTP,
+/// Value Encoding).
+pub(crate) fn encode_name(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t' || b.is_ascii_graphic())
+        && name.trim() == name
+        && !(name.starts_with(SENTINEL_PREFIX) && name.ends_with(SENTINEL_SUFFIX));
+    if plain {
+        return name.to_owned();
+    }
+    format!("{SENTINEL_PREFIX}{}{SENTINEL_SUFFIX}", B64.encode(name))
 }
 
 /// The body field `Mcp-Name` mirrors, if the method has one.
@@ -302,4 +319,24 @@ pub(crate) fn err(era: Era, id: Option<Value>, err: RpcErr) -> Response {
         )),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_name, encode_name};
+
+    /// The spec's examples (2026-07-28 Streamable HTTP, Value Encoding), and the round trip.
+    #[test]
+    fn mcp_name_encoding_matches_the_spec() {
+        for (name, sent) in [
+            ("get_weather", "get_weather"),
+            ("Hello, 世界", "=?base64?SGVsbG8sIOS4lueVjA==?="),
+            (" padded ", "=?base64?IHBhZGRlZCA=?="),
+            ("line1\nline2", "=?base64?bGluZTEKbGluZTI=?="),
+            ("=?base64?literal?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="),
+        ] {
+            assert_eq!(encode_name(name), sent, "{name}");
+            assert_eq!(decode_name(sent).ok().as_deref(), Some(name), "{name}");
+        }
+    }
 }

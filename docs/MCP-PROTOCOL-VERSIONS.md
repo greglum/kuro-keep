@@ -2,6 +2,8 @@
 
 `POST /mcp` serves two MCP protocol versions on one endpoint with the same key, scopes, grants, and execution paths. This page covers how a request picks its version and how each version refuses bad requests. Tools, prompts, resources, and grants are in [MCP-AND-GATEWAY.md](MCP-AND-GATEWAY.md#3-governed-streamable-http-mcp-server-mcp).
 
+The version a caller speaks here is separate from the one Kurokeep speaks to a registered upstream. That one comes from the upstream's last sync, and a modern call to it can fall back to the legacy handshake once ([MCP-UPSTREAMS.md](MCP-UPSTREAMS.md#calls-on-mcp)).
+
 ## Picking a version
 
 - **`2025-03-26`** (legacy): `initialize` (with or without params) returns `2025-03-26`, then `notifications/initialized` (`202`), `ping`, and the business methods. A request without MCP headers is legacy. A legacy request after `initialize` may send `MCP-Protocol-Version: 2025-03-26` or omit it. If it names another handshake revision (`2024-11-05`, `2025-06-18`, or `2025-11-25`), it answers `400 -32022`, because Kurokeep serves only `2025-03-26` through the handshake (2025-11-25 transport, Protocol Version Header). `initialize` itself is not checked, so a newer client can still negotiate down.

@@ -93,6 +93,46 @@ pub(super) fn classify(
     }
 }
 
+/// What a modern `tools/call` was answered.
+#[derive(Debug)]
+pub(super) enum Called {
+    /// A complete result. The tool may have run.
+    Result(Value),
+    /// The upstream refused the request as one it does not speak, so nothing ran: send
+    /// `initialize` offering this legacy revision, then the call once more.
+    Legacy(&'static str),
+}
+
+/// Classify the answer to the modern `tools/call` request `id`. A `400` or `404` is read as
+/// [`classify`] reads it, since neither runs a tool. A `200` may come from a tool that ran, so
+/// only a complete result or a `-32022` that lists a legacy revision is accepted: any other
+/// error, `-32601` and `-32602` included, is a failure and is never retried.
+pub(super) fn called(
+    status: u16,
+    media: Option<&str>,
+    bytes: &[u8],
+    id: u64,
+    legacy: &[&'static str],
+) -> Result<Called, Failure> {
+    if status != 200 {
+        return match classify(status, media, bytes, id, legacy)? {
+            Era::Legacy(offer) => Ok(Called::Legacy(offer)),
+            Era::Modern => Err(Failure::Malformed),
+        };
+    }
+    match answer::reply(media, bytes, id)? {
+        Reply::Result(result) => {
+            complete(&result, false)?;
+            Ok(Called::Result(result))
+        }
+        Reply::Error { code, data, .. } => match modern_error(code, &data, legacy) {
+            Some(Ok(Era::Legacy(offer))) => Ok(Called::Legacy(offer)),
+            Some(Err(f)) => Err(f),
+            _ => Err(Failure::RpcError),
+        },
+    }
+}
+
 /// A `DiscoverResult`: complete, offering [`MODERN`], with tools.
 fn discovered(result: &Value) -> Result<Era, Failure> {
     complete(result, false)?;

@@ -1,6 +1,8 @@
 //! What a call checks around its exchange with the upstream: a new endpoint clears every tool
 //! approval, access that ends while the upstream answers `initialize` stops the call before
-//! `tools/call` is sent, and each attempt is audited before anything is sent.
+//! `tools/call` is sent, and each attempt is audited before anything is sent. A `2026-07-28`
+//! revision hint sends one modern request with no handshake, and falls back once only when the
+//! upstream says it is legacy.
 
 use std::time::Duration;
 
@@ -265,5 +267,145 @@ async fn mcp_upstream_failed_call_keeps_its_attempt() {
             ("mcp_upstream_tool.call", "refused")
         ]
     );
+    finish(&h, &[&key_id]).await;
+}
+
+const MODERN: &str = "2026-07-28";
+
+/// The tool calls `path` has seen, in order.
+fn tool_calls(rec: &fixture::Recorder, path: &str) -> Vec<fixture::Seen> {
+    rec.all()
+        .into_iter()
+        .filter(|s| s.path == path && s.method == "tools/call")
+        .collect()
+}
+
+#[tokio::test]
+async fn mcp_upstream_modern_call_sends_no_handshake_and_no_retry() {
+    let h = mcp_support::setup().await;
+    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("fixture");
+    let id = format!("up-{}-m", tag(&h));
+    register(&h, &id, format!("http://{addr}/modern-tools")).await;
+    let (s, v) = sync(&h, &id).await;
+    assert_eq!(
+        (s, &v["protocol_version"]),
+        (StatusCode::OK, &json!(MODERN)),
+        "{v}"
+    );
+    ready(&h, &id, "echo").await;
+    ready(&h, &id, "fail").await;
+    let (key_id, token) = h.create_key("modern", &["mcp.call"]).await;
+
+    let v = call(
+        &h,
+        &token,
+        &format!("upstream__{id}__echo"),
+        json!({ "text": "hi" }),
+    )
+    .await;
+    assert_eq!(v["result"]["content"][0]["text"], "hi", "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let sent = tool_calls(&rec, "/modern-tools");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let sent = &sent[0];
+    assert_eq!(
+        (
+            sent.protocol.as_deref(),
+            sent.mcp_method.as_deref(),
+            sent.mcp_name.as_deref()
+        ),
+        (Some(MODERN), Some("tools/call"), Some("echo"))
+    );
+    assert_eq!(sent.session, None);
+    assert_eq!(sent.authorization, Some(format!("Bearer {SECRET_VALUE}")));
+    let meta = &sent.params["_meta"];
+    assert_eq!(meta["io.modelcontextprotocol/protocolVersion"], MODERN, "{meta}");
+    assert_eq!(
+        meta["io.modelcontextprotocol/clientCapabilities"],
+        json!({}),
+        "{meta}"
+    );
+    assert_eq!(
+        (&sent.params["name"], &sent.params["arguments"]),
+        (&json!("echo"), &json!({ "text": "hi" }))
+    );
+
+    // A JSON-RPC error to a modern call, even `-32602`, may come from a tool that ran: not retried.
+    let v = call(&h, &token, &format!("upstream__{id}__fail"), json!({})).await;
+    let error = &v["result"]["structuredContent"]["error"];
+    assert_eq!(
+        error["message"], "The upstream tool call failed (rpc_error).",
+        "{v}"
+    );
+    assert_eq!(tool_calls(&rec, "/modern-tools").len(), 2);
+    assert_eq!(seen(&rec, "/modern-tools", "initialize"), 0);
+    finish(&h, &[&key_id]).await;
+}
+
+#[tokio::test]
+async fn mcp_upstream_refused_modern_call_falls_back_once() {
+    let h = mcp_support::setup().await;
+    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("fixture");
+    let id = format!("up-{}-l", tag(&h));
+    register(&h, &id, format!("http://{addr}/tools")).await;
+    assert_eq!(sync(&h, &id).await.0, StatusCode::OK);
+    ready(&h, &id, "echo").await;
+    let (key_id, token) = h.create_key("fallback", &["mcp.call"]).await;
+    let name = format!("upstream__{id}__echo");
+
+    // A legacy hint: today's exchange, with no modern header or `_meta`.
+    let v = call(&h, &token, &name, json!({ "text": "hi" })).await;
+    assert_eq!(v["result"]["content"][0]["text"], "hi", "{v}");
+    let legacy = tool_calls(&rec, "/tools");
+    assert_eq!(legacy.len(), 1, "{legacy:?}");
+    assert_eq!(
+        (legacy[0].mcp_method.as_deref(), legacy[0].mcp_name.as_deref()),
+        (None, None)
+    );
+    assert_eq!(
+        legacy[0].params,
+        json!({ "name": "echo", "arguments": { "text": "hi" } })
+    );
+
+    // A stale modern hint: the legacy upstream answers the modern call `400` with a body that is
+    // not a modern error, so the call is sent once more after `initialize`.
+    let hint = "UPDATE mcp_upstreams SET negotiated_protocol_version = $2 WHERE id = $1";
+    sqlx::query(hint)
+        .bind(&id)
+        .bind(MODERN)
+        .execute(&h.db)
+        .await
+        .expect("sql");
+    let before = seen(&rec, "/tools", "initialize");
+    let v = call(&h, &token, &name, json!({ "text": "again" })).await;
+    assert_eq!(v["result"]["content"][0]["text"], "again", "{v}");
+    let sent = tool_calls(&rec, "/tools");
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(
+        (
+            sent[1].protocol.as_deref(),
+            sent[1].mcp_name.as_deref(),
+            &sent[1].session
+        ),
+        (Some(MODERN), Some("echo"), &None)
+    );
+    assert_eq!(
+        sent[2].params,
+        json!({ "name": "echo", "arguments": { "text": "again" } })
+    );
+    assert!(sent[2].session.is_some());
+    assert_eq!(seen(&rec, "/tools", "initialize"), before + 1);
+    // The proxy never writes the hint; only a sync does.
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT negotiated_protocol_version FROM mcp_upstreams WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&h.db)
+            .await
+            .expect("sql");
+    assert_eq!(stored.as_deref(), Some(MODERN));
     finish(&h, &[&key_id]).await;
 }
