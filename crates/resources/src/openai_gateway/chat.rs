@@ -95,6 +95,7 @@ pub async fn chat_completions(
         system: parsed.system,
         system_segments: Vec::new(),
         system_cache: Vec::new(),
+        system_prompt_segments: 0,
         cache: Default::default(),
         chain_guard: None,
         messages: parsed.messages,

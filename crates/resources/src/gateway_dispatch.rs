@@ -21,7 +21,7 @@ use crate::{
     },
     model::{
         Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition,
-        cache::{CacheBreakpoints, join_system_segments},
+        cache::{CacheBreakpoints, forwards_breakpoints, join_system_segments, join_system_unmarked},
     },
     openai_gateway::stream::error_from_stream_code,
     paid::{self, Spec},
@@ -48,6 +48,8 @@ pub(crate) struct GatewayDispatchInput {
     pub system_segments: Vec<String>,
     /// Indexes of system segments that end at a prompt-cache breakpoint.
     pub system_cache: Vec<usize>,
+    /// How many leading system segments are the app prompt, for `join_system_unmarked`.
+    pub system_prompt_segments: usize,
     /// Tool and message breakpoints; `execute` fills `system` from `system_cache` after redaction.
     pub cache: CacheBreakpoints,
     pub chain_guard: Option<ResponseChainGuard>,
@@ -64,6 +66,30 @@ pub(crate) struct GatewayDispatchInput {
 }
 
 impl GatewayDispatchInput {
+    /// The system text and breakpoints one target receives. A resource without a cache-write
+    /// rate gets no breakpoints and the system text joined as before breakpoints existed.
+    fn system_and_cache_for(
+        &self,
+        config: &crate::config::ResourceConfig,
+    ) -> (Option<String>, CacheBreakpoints) {
+        let pricing = match config {
+            crate::config::ResourceConfig::Model(m) => m.pricing.as_ref(),
+            _ => None,
+        };
+        if forwards_breakpoints(pricing) {
+            return (self.system.clone(), self.cache.clone());
+        }
+        let system = if self.system_cache.is_empty() {
+            self.system.clone()
+        } else {
+            Some(join_system_unmarked(
+                &self.system_segments,
+                self.system_prompt_segments,
+            ))
+        };
+        (system, CacheBreakpoints::default())
+    }
+
     /// Message, system, tool, and schema characters, recounted because redaction can expand input.
     fn total_chars(&self, max_chars: usize) -> ApiResult<usize> {
         let tool_chars =
@@ -193,12 +219,13 @@ async fn try_target(
     if let Some(guard) = &input.chain_guard {
         guard.strip_foreign_signatures(target_model, &mut messages);
     }
+    let (system, cache) = input.system_and_cache_for(&admitted.config);
     let (_, mut rx) = generate::spawn_guarded_model_stream(
         state,
         ticket,
         &admitted.config,
         target_model,
-        input.system.clone(),
+        system,
         messages,
         input.max_tokens,
         input.provider_options.clone(),
@@ -207,7 +234,7 @@ async fn try_target(
             tool_choice: input.tool_choice.clone(),
             parallel_tool_calls: input.parallel_tool_calls,
             response_format: input.response_format.clone(),
-            cache: input.cache.clone(),
+            cache,
         },
         json!({}),
         if input.stream { generate::BUFFER } else { 64 },

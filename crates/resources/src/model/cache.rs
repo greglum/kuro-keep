@@ -8,12 +8,18 @@
 //! that message), and a system block by the byte offset where it ends. The gateway computes
 //! system offsets after redaction, from the redacted system segments.
 //!
+//! Breakpoints go only to a target whose resource pricing sets `cache_write_micros_per_mtok`.
+//! Without that rate, cache writes would bill at the plain input rate while Anthropic charges
+//! more, so such a target gets the request exactly as if it had no breakpoints.
+//!
 //! Every breakpoint is sent as `{"type": "ephemeral"}`, the 5 minute cache. Pricing has one
 //! cache-write rate, and Anthropic bills 1 hour writes higher, so a `ttl` of `"1h"` is sent as
-//! the default to keep billing exact.
+//! the default 5 minute cache.
 
 use serde::Serialize;
 use serde_json::{Value, json};
+
+use crate::config::Pricing;
 
 /// Anthropic's limit on breakpoints in one request.
 pub const MAX_BREAKPOINTS: usize = 4;
@@ -67,6 +73,24 @@ impl CacheBreakpoints {
         }
         out
     }
+}
+
+/// Whether a target with this pricing may receive breakpoints: only when a cache-write rate is
+/// set, so cache writes never bill at the cheaper plain input rate.
+pub fn forwards_breakpoints(pricing: Option<&Pricing>) -> bool {
+    pricing.is_some_and(|p| p.cache_write_micros_per_mtok.is_some())
+}
+
+/// The system text a target without breakpoints receives, byte for byte as before breakpoints
+/// existed: the first `prompt` segments (the app prompt) and the request's system blocks joined
+/// by a blank line, and the block segments, cut only at breakpoints, joined by a newline.
+pub fn join_system_unmarked(segments: &[String], prompt: usize) -> String {
+    let prompt = prompt.min(segments.len());
+    let mut parts = segments[..prompt].to_vec();
+    if prompt < segments.len() {
+        parts.push(segments[prompt..].join("\n"));
+    }
+    parts.join(SYSTEM_SEGMENT_SEPARATOR)
 }
 
 /// Join system segments the way the gateway sends them and turn marked segment indexes into the

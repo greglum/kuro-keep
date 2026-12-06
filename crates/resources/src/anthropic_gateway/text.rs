@@ -55,13 +55,15 @@ pub(super) fn extract_text_blocks(
 
 /// Prompt system text, then the request's system blocks. Unmarked blocks join by newlines as
 /// before; a block with `cache_control` ends a segment, and segments join with a blank line.
-/// Returns the joined text, and the segments when any block is marked (empty otherwise).
+/// Returns the joined text, the segments when any block is marked (empty otherwise), and how
+/// many leading segments are the app prompt (0 or 1).
 pub(super) fn parse_system(
     prompt: Option<String>,
     raw: Option<SystemPrompt>,
     plan: &mut Plan,
-) -> ApiResult<(Option<String>, Vec<String>)> {
+) -> ApiResult<(Option<String>, Vec<String>, usize)> {
     let mut parts: Vec<String> = prompt.into_iter().collect();
+    let prompt_segments = parts.len();
     let blocks = match raw {
         None => Vec::new(),
         Some(SystemPrompt::Text(s)) => vec![RawTextBlock {
@@ -93,5 +95,9 @@ pub(super) fn parse_system(
         parts.push(current);
     }
     let system = (!parts.is_empty()).then(|| parts.join(SYSTEM_SEGMENT_SEPARATOR));
-    Ok((system, if any_marked { parts } else { Vec::new() }))
+    Ok((
+        system,
+        if any_marked { parts } else { Vec::new() },
+        prompt_segments,
+    ))
 }

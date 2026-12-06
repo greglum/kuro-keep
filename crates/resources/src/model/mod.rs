@@ -174,7 +174,8 @@ pub struct GenerateRequest {
     pub parallel_tool_calls: Option<bool>,
     /// W3C `traceparent`/`tracestate` forwarded to outbound HTTP providers when telemetry is active.
     pub trace: Option<kernel::trace_context::OutboundTrace>,
-    /// Anthropic prompt-cache breakpoints (`/v1/messages`); only Anthropic-native adapters send them.
+    /// Anthropic prompt-cache breakpoints (`/v1/messages`); only Anthropic-native adapters send
+    /// them, and the gateway leaves them empty for a resource without a cache-write rate.
     pub cache: cache::CacheBreakpoints,
 }
 

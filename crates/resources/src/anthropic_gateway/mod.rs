@@ -148,6 +148,7 @@ pub async fn messages(
         system: parsed.system,
         system_segments: parsed.system_segments,
         system_cache: parsed.system_cache,
+        system_prompt_segments: parsed.system_prompt_segments,
         cache: parsed.cache,
         chain_guard: None,
         messages: parsed.messages,

@@ -109,6 +109,8 @@ pub(super) struct ParsedMessages {
     pub system_segments: Vec<String>,
     /// Indexes into `system_segments` that end at a breakpoint.
     pub system_cache: Vec<usize>,
+    /// How many leading `system_segments` are the app prompt (0 or 1).
+    pub system_prompt_segments: usize,
     /// Tool and message breakpoints.
     pub cache: CacheBreakpoints,
     pub messages: Vec<Message>,
@@ -392,7 +394,7 @@ fn parse_body(
         &mut plan,
     )?;
 
-    let (system, system_segments) = parse_system(prompt_sys, raw.system, &mut plan)?;
+    let (system, system_segments, system_prompt_segments) = parse_system(prompt_sys, raw.system, &mut plan)?;
 
     let mut messages: Vec<Message> = prompt_usr
         .map(|content| Message::text(Role::User, content))
@@ -464,6 +466,7 @@ fn parse_body(
         system,
         system_segments,
         system_cache: plan.system,
+        system_prompt_segments,
         cache: plan.cache,
         messages,
         tools,

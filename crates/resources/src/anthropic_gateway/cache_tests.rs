@@ -6,20 +6,33 @@ use kernel::config::Limits;
 use serde_json::{Value, json};
 
 use super::{ParsedMessages, parse_body};
-use crate::model::{GenerateRequest, anthropic, cache::join_system_segments};
+use crate::{
+    config::Pricing,
+    model::{
+        GenerateRequest, anthropic,
+        cache::{forwards_breakpoints, join_system_segments, join_system_unmarked},
+    },
+};
 
 fn parse(body: Value) -> kernel::ApiResult<ParsedMessages> {
     let raw = serde_json::from_value(body).expect("body shape");
     parse_body(raw, None, &Limits::default())
 }
 
-fn wire(p: ParsedMessages) -> Value {
+/// The wire body for a target with `pricing`, mirroring `GatewayDispatchInput::system_and_cache_for`.
+fn wire_for(p: ParsedMessages, pricing: Option<&Pricing>) -> Value {
     let mut cache = p.cache;
     let mut system = p.system;
     if !p.system_segments.is_empty() {
         let (joined, marks) = join_system_segments(&p.system_segments, &p.system_cache);
         system = Some(joined);
         cache.system = marks;
+    }
+    if !forwards_breakpoints(pricing) {
+        if !p.system_cache.is_empty() {
+            system = Some(join_system_unmarked(&p.system_segments, p.system_prompt_segments));
+        }
+        cache = Default::default();
     }
     let req = GenerateRequest {
         model: p.model,
@@ -36,6 +49,18 @@ fn wire(p: ParsedMessages) -> Value {
         cache,
     };
     anthropic::body(&req).expect("body")
+}
+
+/// The wire body for a resource with a cache-write rate.
+fn wire(p: ParsedMessages) -> Value {
+    let pricing = Pricing {
+        input_micros_per_mtok: 1,
+        output_micros_per_mtok: 1,
+        cache_read_micros_per_mtok: None,
+        cache_write_micros_per_mtok: Some(1),
+        reasoning_micros_per_mtok: None,
+    };
+    wire_for(p, Some(&pricing))
 }
 
 fn tool(name: &str) -> Value {
@@ -66,7 +91,7 @@ fn breakpoints_reach_the_anthropic_wire_body_on_the_same_blocks() {
             ] },
         ],
     });
-    let b = wire(parse(body).expect("valid"));
+    let b = wire(parse(body.clone()).expect("valid"));
     let mark = json!({ "type": "ephemeral" });
 
     assert_eq!(b["tools"][0].get("cache_control"), None);
@@ -91,6 +116,24 @@ fn breakpoints_reach_the_anthropic_wire_body_on_the_same_blocks() {
         b["messages"][3]["content"],
         json!([{ "type": "text", "text": "and now?", "cache_control": mark }])
     );
+
+    // A resource without a cache-write rate gets no breakpoint and the bytes sent before
+    // breakpoints were forwarded, so its cache writes never bill at the plain input rate.
+    for pricing in [
+        None,
+        Some(Pricing {
+            input_micros_per_mtok: 1,
+            output_micros_per_mtok: 1,
+            cache_read_micros_per_mtok: Some(1),
+            cache_write_micros_per_mtok: None,
+            reasoning_micros_per_mtok: None,
+        }),
+    ] {
+        let b = wire_for(parse(body.clone()).expect("valid"), pricing.as_ref());
+        assert!(!b.to_string().contains("cache_control"), "{b}");
+        assert_eq!(b["system"], "You are a coding agent.\nToday is Friday.");
+        assert_eq!(b["messages"][3]["content"], "and now?");
+    }
 }
 
 #[test]

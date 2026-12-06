@@ -1,6 +1,6 @@
 //! Prompt-cache breakpoints through `POST /v1/messages`: `cache_control` reaches the Anthropic
 //! upstream on the same blocks, and the provider's cache-read and cache-write counts settle at
-//! their configured rates.
+//! their configured rates. A resource without a cache-write rate gets no breakpoints.
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ async fn cache_control_reaches_the_upstream_and_cache_tokens_bill_at_their_rates
             { "type": "text", "text": "Read the repo.", "cache_control": mark },
         ] }],
     });
-    let (s, _, b) = x_msg(&h, body).await;
+    let (s, _, b) = x_msg(&h, body.clone()).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
 
     let sent: Value = seen.lock().expect("seen")[0].clone();
@@ -51,4 +51,20 @@ async fn cache_control_reaches_the_upstream_and_cache_tokens_bill_at_their_rates
             .await
             .expect("ledger");
     assert_eq!((state.as_str(), input, cost), ("settled", Some(800), Some(500)));
+
+    // Without a cache-write rate, cache writes would bill at the input rate, so the same body
+    // reaches the upstream with no breakpoint, as before breakpoints were forwarded.
+    let plain = format!("anth-nocache-{tag}");
+    let pricing = json!({ "input_micros_per_mtok": 1_000_000, "output_micros_per_mtok": 2_000_000 });
+    let seen = cached_usage_model_priced(&h, &plain, pricing).await;
+    let mut body = body;
+    body["model"] = json!(plain);
+    let (s, _, b) = x_msg(&h, body).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let sent: Value = seen.lock().expect("seen")[0].clone();
+    assert!(!sent.to_string().contains("cache_control"), "{sent}");
+    assert_eq!(
+        sent["system"], "You are a coding agent.\nToday is Friday.",
+        "{sent}"
+    );
 }
