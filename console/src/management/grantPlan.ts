@@ -65,7 +65,7 @@ export const GOALS: GoalSpec[] = [
   },
 ];
 
-export const KIND_OPS: Record<ResourceKind, Operation[]> = {
+const KIND_OPS: Record<ResourceKind, Operation[]> = {
   sql: ['sql.query'],
   vector: ['search.query', 'vector.search'],
   model: ['model.generate', 'model.embed', 'model.decide'],

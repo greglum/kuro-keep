@@ -89,7 +89,7 @@ export interface SqlDraft {
 }
 
 let seq = 0;
-export const newKey = () => `k${++seq}`;
+const newKey = () => `k${++seq}`;
 
 export const emptyParam = (): ParamDraft => ({
   key: newKey(),
