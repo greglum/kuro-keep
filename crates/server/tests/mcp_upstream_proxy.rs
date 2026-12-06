@@ -2,8 +2,11 @@
 //! a key reaches a tool only with the `mcp.call` scope, app access, an app grant and a user or
 //! group grant on that one tool. Calls send the upstream's credential, never the caller's. The
 //! guardrail, rug-pull and hostile-upstream cases are in `guards`, the checks around the
-//! upstream handshake in `handshake`, and tool names and paging in `listing`.
+//! upstream handshake in `handshake`, the one fallback from a modern call in `fallback`, and
+//! tool names and paging in `listing`.
 
+#[path = "mcp_upstream_proxy/fallback.rs"]
+mod fallback;
 #[allow(dead_code)]
 #[path = "../../fixtures/src/mcp.rs"]
 mod fixture;

@@ -98,15 +98,18 @@ pub(super) fn classify(
 pub(super) enum Called {
     /// A complete result. The tool may have run.
     Result(Value),
-    /// The upstream refused the request as one it does not speak, so nothing ran: send
-    /// `initialize` offering this legacy revision, then the call once more.
+    /// The upstream refused the request for its version, so nothing ran: send `initialize`
+    /// offering this legacy revision, then the call once more.
     Legacy(&'static str),
 }
 
-/// Classify the answer to the modern `tools/call` request `id`. A `400` or `404` is read as
-/// [`classify`] reads it, since neither runs a tool. A `200` may come from a tool that ran, so
-/// only a complete result or a `-32022` that lists a legacy revision is accepted: any other
-/// error, `-32601` and `-32602` included, is a failure and is never retried.
+/// Classify the answer to the modern `tools/call` request `id`. Unlike [`classify`], this
+/// treats any doubt as "the tool may have run". Only one answer leads to the legacy path: the
+/// spec's version refusal, a `400` with a `-32022` error that carries this request's id, names
+/// [`MODERN`] in `data.requested`, and lists a revision of `legacy` in `data.supported`. Every
+/// other answer is a failure and is never sent again: a `200` error, `-32601` and `-32602`
+/// included, since it may come from a tool that ran; a `400` that holds a result or another
+/// error; a `-32022` that is not ours or names another version; and any `404`.
 pub(super) fn called(
     status: u16,
     media: Option<&str>,
@@ -114,22 +117,38 @@ pub(super) fn called(
     id: u64,
     legacy: &[&'static str],
 ) -> Result<Called, Failure> {
-    if status != 200 {
-        return match classify(status, media, bytes, id, legacy)? {
-            Era::Legacy(offer) => Ok(Called::Legacy(offer)),
-            Era::Modern => Err(Failure::Malformed),
-        };
-    }
-    match answer::reply(media, bytes, id)? {
-        Reply::Result(result) => {
-            complete(&result, false)?;
-            Ok(Called::Result(result))
-        }
-        Reply::Error { code, data, .. } => match modern_error(code, &data, legacy) {
-            Some(Ok(Era::Legacy(offer))) => Ok(Called::Legacy(offer)),
-            Some(Err(f)) => Err(f),
-            _ => Err(Failure::RpcError),
+    let reply = answer::reply(media, bytes, id);
+    match (status, reply) {
+        (200, reply) => match reply? {
+            Reply::Result(result) => {
+                complete(&result, false)?;
+                Ok(Called::Result(result))
+            }
+            Reply::Error {
+                code: HEADER_MISMATCH | MISSING_CAPABILITY,
+                ..
+            } => Err(Failure::Negotiation),
+            Reply::Error { .. } => Err(Failure::RpcError),
         },
+        (
+            400,
+            Ok(Reply::Error {
+                code: UNSUPPORTED_VERSION,
+                data,
+                own: true,
+            }),
+        ) if data["requested"] == MODERN => match modern_error(UNSUPPORTED_VERSION, &data, legacy) {
+            Some(Ok(Era::Legacy(offer))) => Ok(Called::Legacy(offer)),
+            _ => Err(Failure::Revision),
+        },
+        (
+            400,
+            Ok(Reply::Error {
+                code: HEADER_MISMATCH | MISSING_CAPABILITY,
+                ..
+            }),
+        ) => Err(Failure::Negotiation),
+        _ => Err(Failure::Http),
     }
 }
 

@@ -2,7 +2,7 @@
 
 `POST /mcp` serves two MCP protocol versions on one endpoint with the same key, scopes, grants, and execution paths. This page covers how a request picks its version and how each version refuses bad requests. Tools, prompts, resources, and grants are in [MCP-AND-GATEWAY.md](MCP-AND-GATEWAY.md#3-governed-streamable-http-mcp-server-mcp).
 
-The version a caller speaks here is separate from the one Kurokeep speaks to a registered upstream. That one comes from the upstream's last sync, and a modern call to it can fall back to the legacy handshake once ([MCP-UPSTREAMS.md](MCP-UPSTREAMS.md#calls-on-mcp)).
+The version a caller speaks here is separate from the one Kurokeep speaks to a registered upstream. That one comes from the upstream's last sync, and a modern call to it falls back to the legacy handshake once, and only on a version refusal to that call ([MCP-UPSTREAMS.md](MCP-UPSTREAMS.md#calls-on-mcp)).
 
 ## Picking a version
 

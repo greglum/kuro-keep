@@ -1,14 +1,14 @@
 //! What a call checks around its exchange with the upstream: a new endpoint clears every tool
 //! approval, access that ends while the upstream answers `initialize` stops the call before
 //! `tools/call` is sent, and each attempt is audited before anything is sent. A `2026-07-28`
-//! revision hint sends one modern request with no handshake, and falls back once only when the
-//! upstream says it is legacy.
+//! revision hint sends one modern request with no handshake, and an answer that is not a version
+//! refusal is never followed by a second request (`fallback.rs` covers the refusal).
 
 use std::time::Duration;
 
 use super::*;
 
-fn assert_changed(v: &Value) {
+pub(super) fn assert_changed(v: &Value) {
     let error = &v["result"]["structuredContent"]["error"];
     assert_eq!(error["code"], "upstream_failed", "{v}");
     assert_eq!(
@@ -18,7 +18,7 @@ fn assert_changed(v: &Value) {
 }
 
 /// Calls of `path` the fixture has seen with `method`.
-fn seen(rec: &fixture::Recorder, path: &str, method: &str) -> usize {
+pub(super) fn seen(rec: &fixture::Recorder, path: &str, method: &str) -> usize {
     rec.all()
         .iter()
         .filter(|s| s.path == path && s.method == method)
@@ -270,10 +270,10 @@ async fn mcp_upstream_failed_call_keeps_its_attempt() {
     finish(&h, &[&key_id]).await;
 }
 
-const MODERN: &str = "2026-07-28";
+pub(super) const MODERN: &str = "2026-07-28";
 
 /// The tool calls `path` has seen, in order.
-fn tool_calls(rec: &fixture::Recorder, path: &str) -> Vec<fixture::Seen> {
+pub(super) fn tool_calls(rec: &fixture::Recorder, path: &str) -> Vec<fixture::Seen> {
     rec.all()
         .into_iter()
         .filter(|s| s.path == path && s.method == "tools/call")
@@ -345,7 +345,7 @@ async fn mcp_upstream_modern_call_sends_no_handshake_and_no_retry() {
 }
 
 #[tokio::test]
-async fn mcp_upstream_refused_modern_call_falls_back_once() {
+async fn mcp_upstream_generic_400_to_a_modern_call_is_not_resent() {
     let h = mcp_support::setup().await;
     let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
@@ -372,7 +372,7 @@ async fn mcp_upstream_refused_modern_call_falls_back_once() {
     );
 
     // A stale modern hint: the legacy upstream answers the modern call `400` with a body that is
-    // not a modern error, so the call is sent once more after `initialize`.
+    // not a version refusal. The tool may have run, so nothing more is sent.
     let hint = "UPDATE mcp_upstreams SET negotiated_protocol_version = $2 WHERE id = $1";
     sqlx::query(hint)
         .bind(&id)
@@ -382,9 +382,10 @@ async fn mcp_upstream_refused_modern_call_falls_back_once() {
         .expect("sql");
     let before = seen(&rec, "/tools", "initialize");
     let v = call(&h, &token, &name, json!({ "text": "again" })).await;
-    assert_eq!(v["result"]["content"][0]["text"], "again", "{v}");
+    let error = &v["result"]["structuredContent"]["error"];
+    assert_eq!(error["code"], "upstream_failed", "{v}");
     let sent = tool_calls(&rec, "/tools");
-    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent.len(), 2, "{sent:?}");
     assert_eq!(
         (
             sent[1].protocol.as_deref(),
@@ -393,12 +394,7 @@ async fn mcp_upstream_refused_modern_call_falls_back_once() {
         ),
         (Some(MODERN), Some("echo"), &None)
     );
-    assert_eq!(
-        sent[2].params,
-        json!({ "name": "echo", "arguments": { "text": "again" } })
-    );
-    assert!(sent[2].session.is_some());
-    assert_eq!(seen(&rec, "/tools", "initialize"), before + 1);
+    assert_eq!(seen(&rec, "/tools", "initialize"), before);
     // The proxy never writes the hint; only a sync does.
     let stored: Option<String> =
         sqlx::query_scalar("SELECT negotiated_protocol_version FROM mcp_upstreams WHERE id = $1")

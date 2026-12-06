@@ -118,8 +118,9 @@ impl Upstream {
 
     /// One `tools/call` at [`MODERN`], with per-request `_meta`, mirrored headers, no handshake and
     /// no session; the caller's own checks come first. Only a status that can say which era the
-    /// upstream speaks has its body read, and only a refusal that says nothing ran leads to
-    /// [`ModernCall::Legacy`] (`negotiate::called`).
+    /// upstream speaks has its body read, and only a version refusal to this very request leads
+    /// to [`ModernCall::Legacy`] (`negotiate::called`). The caller checks again before it sends
+    /// anything more.
     pub async fn call_tool_modern(&mut self, name: &str, arguments: Value) -> Result<ModernCall, Failure> {
         self.modern = true;
         let id = self.next_id();

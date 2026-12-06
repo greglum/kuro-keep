@@ -9,11 +9,12 @@
 //!    Then the stored registration is validated again, the upstream's own credential read (never
 //!    the caller's key), and the authorization, the pin and the registration checked once more.
 //!    When sync last saw the upstream speak `2026-07-28`, `tools/call` is then sent as one modern
-//!    request with no handshake. Otherwise, or when that request is refused as one the upstream
-//!    does not speak (so nothing ran), `initialize` is sent, the checks run again, and then the
-//!    legacy `tools/call`: a grant, key or approval revoked, or an upstream turned off or
-//!    changed, while the upstream answered stops the call before any argument is sent. A modern
-//!    call that may have run is never sent again, and the proxy never writes the hint.
+//!    request with no handshake. Only a `400` version refusal to that very request, naming
+//!    `2026-07-28` and listing a legacy revision, leads to a fallback: the checks run again before
+//!    `initialize` is sent, and again after it, before the legacy `tools/call`. A grant, key,
+//!    principal or approval revoked, or an upstream turned off or changed, while the upstream
+//!    answered stops the call before anything more is sent. Any other answer to a modern call
+//!    may mean the tool ran, so it is never sent again, and the proxy never writes the hint.
 //! 3. A well-formed result with text-only content, output guardrails over the whole result
 //!    (`upstream_result`), and a metadata-only record: a `resource_requests` row, an
 //!    `execute_tool` span, process metrics and the `mcp_upstream_tool.call` audit event, with ids,
@@ -221,7 +222,9 @@ async fn start(state: &State, ask: &Ask<'_>) -> Result<(), ApiError> {
 
 /// Validate the stored registration and read its credential; then, only while the key may still
 /// call the same pinned definition on the same registration, `tools/call`: modern when the
-/// stored hint says so, else (or on a modern refusal) after `initialize` and a second check.
+/// stored hint says so, else after `initialize` and a second check. A modern version refusal is
+/// checked again before the fallback `initialize`, so a revoke committed while the modern call
+/// was out sends nothing more.
 /// One deadline and the client's one byte limit cover it all. A fixed reason on failure, never
 /// upstream text.
 async fn exchange(
@@ -249,7 +252,10 @@ async fn exchange(
                 .map_err(reason)?
             {
                 ModernCall::Answered(result) => return Ok(result),
-                ModernCall::Legacy(offer) => upstream.handshake(offer).await.map_err(reason)?,
+                ModernCall::Legacy(offer) => {
+                    still_allowed(state, key, name, pinned, &settings).await?;
+                    upstream.handshake(offer).await.map_err(reason)?
+                }
             };
         } else {
             upstream.initialize().await.map_err(reason)?;
@@ -291,8 +297,8 @@ async fn load(conn: &mut PgConnection, pinned: &Pinned) -> Result<Stored, &'stat
     }
 }
 
-/// The key, its app access and grants, the upstream being on, and the approval all still hold
-/// for exactly `pinned`, and the registration still has `settings`.
+/// The key, its principal, its app access and grants, the upstream being on, and the approval
+/// all still hold for exactly `pinned`, and the registration still has `settings`.
 async fn still_allowed(
     state: &State,
     key: &ApiKeyAuth,

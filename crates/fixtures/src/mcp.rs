@@ -23,6 +23,7 @@
 //! lists the same tools until its first `tools/call`, then `echo` with a wider schema. `/hold`
 //! lists them too, but answers each `initialize` only once [`release`] has been called as many
 //! times as `/hold` has been initialized, so a test can act while a call waits on its handshake.
+//! `/dual-call` lists them too, but refuses a modern `tools/call` ([`refused_call`]).
 //! `/odd` lists `sync` and `malformed`, whose results do not fit `CallToolResult`.
 //!
 //! This file is also compiled into the server and resources tests (`#[path]`), so it uses only
@@ -81,16 +82,12 @@ pub fn release(rec: &Recorder) {
     });
 }
 
-/// Wait, at most ten seconds, until `/hold` has been released once for each `initialize`.
-async fn held(rec: &Recorder) {
+/// Wait, at most ten seconds, until [`release`] has been called once for each request `waits`.
+async fn held(rec: &Recorder, waits: impl Fn(&Seen) -> bool) {
     for _ in 0..1000 {
         let all = rec.all();
-        let count = |path: &str, method: &str| {
-            all.iter()
-                .filter(|s| s.path == path && (method.is_empty() || s.method == method))
-                .count()
-        };
-        if count("/release", "") >= count("/hold", "initialize") {
+        let released = all.iter().filter(|s| s.path == "/release").count();
+        if released >= all.iter().filter(|s| waits(s)).count() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -189,9 +186,14 @@ async fn answer(
         ("bulky", "server/discover") => {
             return (StatusCode::BAD_REQUEST, " ".repeat((1 << 20) - 64)).into_response();
         }
+        ("dual-call", "tools/call")
+            if header(&headers, "mcp-protocol-version").as_deref() == Some(MODERN) =>
+        {
+            return refused_call(&rec, &body).await;
+        }
         (_, "initialize") => {
             if case == "hold" {
-                held(&rec).await;
+                held(&rec, |s| s.path == "/hold" && s.method == "initialize").await;
             }
             let revision = if case == "old" { "2024-11-05" } else { REVISION };
             let result = json!({
@@ -237,7 +239,7 @@ async fn answer(
         ("long", _) => ok(json!({ "tools": [tool("long", &"d".repeat(9_000))] })),
         ("kurokeep" | "dual", _) => ok(json!({ "tools": [tool("alpha", "First")] })),
         ("echo", _) => ok(json!({ "tools": [tool("echo", &caller)] })),
-        ("tools" | "hold", _) => ok(json!({ "tools": proxied(false) })),
+        ("tools" | "hold" | "dual-call", _) => ok(json!({ "tools": proxied(false) })),
         ("odd", _) => {
             let plain = |n: &str| json!({ "name": n, "description": n, "inputSchema": { "type": "object" } });
             ok(json!({ "tools": [plain("sync"), plain("malformed")] }))
@@ -322,6 +324,47 @@ fn modern(case: &str, headers: &HeaderMap, body: &Value, caller: &str) -> Respon
             (StatusCode::NOT_FOUND, Json(missing)).into_response()
         }
     }
+}
+
+/// The answer of `/dual-call` to a modern `tools/call`, picked by its `text` argument:
+/// `result-400` a complete result at `400`, `stray` a version refusal with a `null` id,
+/// `misnamed` one whose `requested` is another version, `ok-200` a well-formed refusal at `200`,
+/// and any other text a well-formed refusal at `400` listing [`REVISION`]. A text starting with
+/// `held` is answered only once [`release`] has been called for each such call.
+async fn refused_call(rec: &Recorder, body: &Value) -> Response {
+    let text = body["params"]["arguments"]["text"].as_str().unwrap_or_default();
+    let (mut id, mut status) = (body["id"].clone(), StatusCode::BAD_REQUEST);
+    let mut data = json!({ "supported": [REVISION], "requested": MODERN });
+    match text {
+        "result-400" => {
+            let result = json!({ "content": [], "resultType": "complete" });
+            return (
+                status,
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+            )
+                .into_response();
+        }
+        "stray" => id = Value::Null,
+        "misnamed" => data["requested"] = json!(REVISION),
+        "ok-200" => status = StatusCode::OK,
+        t if t.starts_with("held") => {
+            let waits = |s: &Seen| {
+                s.path == "/dual-call"
+                    && s.protocol.as_deref() == Some(MODERN)
+                    && s.params["arguments"]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("held"))
+            };
+            held(rec, waits).await;
+        }
+        _ => {}
+    }
+    let error = json!({ "code": -32022, "message": MARKER, "data": data });
+    (
+        status,
+        Json(json!({ "jsonrpc": "2.0", "id": id, "error": error })),
+    )
+        .into_response()
 }
 
 /// The tools `/tools` and `/rugpull` list. `echo` takes one short `text`; once `wider`, it also
