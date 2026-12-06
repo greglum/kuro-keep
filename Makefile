@@ -11,9 +11,9 @@ ARGS ?=
 PREVIEW_VALUES := deploy/helm/kurokeep/examples/preview-ingress.values.yaml
 BEDROCK_VALUES := deploy/helm/kurokeep/examples/bedrock-host-credentials.values.yaml
 
-.PHONY: check test test-rust bench-micro bench-load console-install test-console fmt fmt-check clippy check-docs check-shell test-probes helm-lint check-kubernetes compose-config audit deny docker-build quickstart demo
+.PHONY: check test test-rust bench-micro bench-load console-install test-console fmt fmt-check clippy check-rustdoc check-docs check-shell test-probes helm-lint check-kubernetes compose-config audit deny docker-build quickstart demo
 
-check: fmt-check clippy test-rust test-console check-docs check-shell
+check: fmt-check clippy check-rustdoc test-rust test-console check-docs check-shell
 
 test: test-rust test-console
 
@@ -25,6 +25,9 @@ fmt-check:
 
 clippy:
 	cargo clippy --workspace --all-targets --locked -- -D warnings
+
+check-rustdoc:
+	RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc --workspace --no-deps --locked
 
 test-rust:
 	bash scripts/test-rust.sh $(ARGS)

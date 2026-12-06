@@ -229,15 +229,30 @@ mod tests {
     async fn readyz_fails_in_single_acquire_timeout_when_pool_saturated() {
         let url = test_db_url("mw_health_readyz_pool");
         kernel::test_db::create_database(&url, true).await;
+        // The 200 ms acquire timeout would also bound the first connect, which
+        // can be slow on a busy runner. A lazy pool with `min_connections(1)`
+        // opens its one connection in a background task under sqlx's own
+        // long deadline, so only the readiness probe below runs under 200 ms.
         let pool = PgPoolOptions::new()
             .max_connections(1)
+            .min_connections(1)
+            .max_lifetime(None)
+            .idle_timeout(None)
             .acquire_timeout(Duration::from_millis(200))
-            .connect(&url)
-            .await
+            .connect_lazy(&url)
             .expect("pool");
         let dir = TempDir::new("kg-health-pool");
 
-        let held = pool.acquire().await.expect("hold");
+        let held = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(conn) = pool.try_acquire() {
+                    break conn;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pool opened its one connection");
         let started = Instant::now();
         let status = ready(State(test_kernel(pool.clone(), dir.path()))).await;
         let elapsed = started.elapsed();

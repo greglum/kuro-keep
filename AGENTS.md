@@ -32,7 +32,7 @@ Run fast targeted checks while iterating, then run full gates before finishing:
 - Focused Rust tests (Docker `pgvector` auto-managed): `make test-rust ARGS="-p <crate> <test>"`
 - Focused Console checks: `npm --prefix console run typecheck && npm --prefix console run lint && npm --prefix console test`
 - Docs link/path/env check: `make check-docs` (note: validates every backticked file path, `MW_*`/`KUROKEEP_*` var, and `make` target in `.md` files, plus image toolchain pins and the migration pointer)
-- Full required gate: `make check` (`fmt-check`, `clippy`, `test-rust`, `test-console`, `check-docs`, `check-shell`)
+- Full required gate: `make check` (`fmt-check`, `clippy`, `check-rustdoc`, `test-rust`, `test-console`, `check-docs`, `check-shell`)
 - Dependency changes (`Cargo.toml` / `Cargo.lock`): `make audit`
 - Deploy/packaging changes (`deploy/` or `scripts/`): `make check-shell && make test-probes && make check-kubernetes && make compose-config && make docker-build`
   (`make check-kubernetes` runs `make helm-lint` plus `kubeconform` checks (no cluster, but it downloads schemas) on the kustomization and Helm renders; it needs `kubectl`, `helm`, and `kubeconform`.)
