@@ -2,6 +2,8 @@
 //! hit outside the visibility filter, the operator's fixed filter or the app's `document_id` terms
 //! fails the search (a store that skipped a filter). Sources: docs/SEARCH.md, "Visibility".
 
+use std::cmp::Ordering;
+
 use serde_json::{Map, Value};
 
 use super::{Hit, filter::Checked, store::Plan};
@@ -98,16 +100,40 @@ fn satisfies(t: &Checked, v: Option<&Value>) -> bool {
     }
 }
 
-/// How two numbers compare: exactly when both are integers (f64 would round past 2^53), as
-/// floats otherwise. `None` when either is not a number.
-fn order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+/// Compare numbers without rounding integers to f64. `None` when either is not a number.
+fn order(a: &Value, b: &Value) -> Option<Ordering> {
     let int = |v: &Value| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from));
-    if !(a.is_number() && b.is_number()) {
-        return None;
-    }
     match (int(a), int(b)) {
         (Some(x), Some(y)) => Some(x.cmp(&y)),
-        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+        (Some(x), None) => cmp_int_f64(x, b.as_f64()?),
+        (None, Some(y)) => cmp_int_f64(y, a.as_f64()?).map(Ordering::reverse),
+        (None, None) => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+
+fn cmp_int_f64(x: i128, f: f64) -> Option<Ordering> {
+    const MIN_I128: f64 = -170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+    const MAX_I128_PLUS_ONE: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    if f < MIN_I128 {
+        return Some(Ordering::Greater);
+    }
+    if f >= MAX_I128_PLUS_ONE {
+        return Some(Ordering::Less);
+    }
+    let trunc = f.trunc();
+    match x.cmp(&(trunc as i128)) {
+        Ordering::Equal => trunc.partial_cmp(&f),
+        non_eq => Some(non_eq),
     }
 }
 
@@ -124,12 +150,15 @@ pub fn hit(
 ) -> Result<Hit, &'static str> {
     let f = &plan.corpus.fields;
     let document_id = text_of(checked(payload, &f.document, keys)?).ok_or("store hit has no document id")?;
-    if let Some((name, public, granted)) = plan.visibility() {
+    let restricted = if let Some((name, public, granted)) = plan.visibility() {
         let open = checked(payload, name, keys)?.and_then(Value::as_str) == Some(public);
         if !open && !granted.contains(&document_id) {
             return Err("store returned a document outside the visibility filter");
         }
-    }
+        !open
+    } else {
+        false
+    };
     // The fixed filter comes first in `terms` (`search::search`).
     let fixed = plan.corpus.fixed_filter.len();
     for (i, t) in plan.terms.iter().enumerate() {
@@ -155,6 +184,7 @@ pub fn hit(
     Ok(Hit {
         text: text.unwrap_or_default(),
         document_id,
+        restricted,
         title: f.title.as_ref().and_then(|t| text_of(lookup(payload, t))),
         source: f.source.as_ref().and_then(|s| text_of(lookup(payload, s))),
         chunk: None,
@@ -188,13 +218,18 @@ mod tests {
             json!({ "doc_id": "guide", "body": "maps", "visibility": "corpus", "year": 2024, "secret": "x" });
         let h = hit(&public, None, 0.5, &plan, Keys::Path).expect("public");
         assert_eq!((h.document_id.as_str(), h.text.as_str()), ("guide", "maps"));
+        assert!(!h.restricted);
         assert_eq!(
             h.metadata,
             json!({ "year": 2024 }).as_object().cloned().expect("map"),
             "declared metadata only"
         );
         let granted_hit = json!({ "doc_id": "salary-bands", "visibility": "restricted" });
-        assert!(hit(&granted_hit, None, 0.4, &plan, Keys::Path).is_ok());
+        assert!(
+            hit(&granted_hit, None, 0.4, &plan, Keys::Path)
+                .expect("granted hit")
+                .restricted
+        );
         let leaked = json!({ "doc_id": "other", "visibility": "restricted" });
         assert!(hit(&leaked, None, 0.4, &plan, Keys::Path).is_err());
         assert!(
@@ -222,14 +257,15 @@ mod tests {
             restricted: &[],
         };
         assert!(
-            hit(
+            !hit(
                 &json!({ "doc_id": "guide", "team": "field", "year": 2024 }),
                 None,
                 0.5,
                 &plan,
                 Keys::Path
             )
-            .is_ok()
+            .expect("all-corpus hit")
+            .restricted
         );
         // Integers compare exactly, past where f64 rounds.
         let big = Checked {
@@ -253,6 +289,49 @@ mod tests {
             json!({ "doc_id": "other", "team": "field" }),
         ] {
             assert!(hit(&bad, None, 0.5, &plan, Keys::Path).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mixed_numeric_terms_preserve_integer_precision_in_both_orders() {
+        use Ordering::{Equal, Greater, Less};
+        use filter::Op::{Eq, Gt, Gte, Lt, Lte};
+        let rows = [
+            (
+                json!(9_007_199_254_740_993_i64),
+                json!(9_007_199_254_740_992.0),
+                Greater,
+            ),
+            (
+                json!(-9_007_199_254_740_993_i64),
+                json!(-9_007_199_254_740_992.0),
+                Less,
+            ),
+            (json!(0), json!(-0.5), Greater),
+            (json!(0), json!(0.5), Less),
+            (json!(0), json!(-0.0), Equal),
+            (json!(-1), json!(-1.5), Greater),
+            (json!(i64::MAX), json!(9_223_372_036_854_775_808.0), Less),
+            (json!(u64::MAX), json!(18_446_744_073_709_551_616.0), Less),
+        ];
+        for (int, float, expected) in rows {
+            for (value, bound, want) in [(&int, &float, expected), (&float, &int, expected.reverse())] {
+                for (op, accepted) in [
+                    (Eq, want == Equal),
+                    (Gt, want == Greater),
+                    (Gte, want != Less),
+                    (Lt, want == Less),
+                    (Lte, want != Greater),
+                ] {
+                    let term = Checked {
+                        name: "n".into(),
+                        key: "n".into(),
+                        op,
+                        values: vec![bound.clone()],
+                    };
+                    assert_eq!(satisfies(&term, Some(value)), accepted, "{value} {op:?} {bound}");
+                }
+            }
         }
     }
 

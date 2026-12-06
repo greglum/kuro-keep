@@ -27,7 +27,10 @@ use call::{PREPARE_MAX, charged, parse, prepare, read, url_with, validate_filter
 use std::time::Duration;
 
 use axum::response::Response;
-use kernel::{ApiError, ApiResult, Code, authz::authorize};
+use kernel::{
+    ApiError, ApiResult, Code,
+    authz::{Operation, authorize},
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -36,7 +39,7 @@ use uuid::Uuid;
 use super::{
     Found,
     config::{self, StoreCorpus, Visibility},
-    execute::corpus_scope,
+    execute::{corpus_scope, revalidate_search_access},
     filter::Checked,
     store::{self, Plan, StoreWire},
     view,
@@ -149,6 +152,15 @@ pub(super) struct Ready {
     pub wire: StoreWire,
     pub corpus: Box<StoreCorpus>,
     pub otel: crate::telemetry::record::SearchSpanCtx,
+    pub auth: AuthCtx,
+}
+
+pub(super) struct AuthCtx {
+    pub app: String,
+    pub principal: Uuid,
+    pub resource: String,
+    pub op: Operation,
+    pub connection: String,
 }
 
 impl Ready {
@@ -174,7 +186,6 @@ pub fn max_query_chars(protocol: Protocol) -> Option<usize> {
 pub(super) async fn run(
     state: &State,
     ask: &Ask<'_>,
-    connection: &str,
     r: Ready,
     row: &mut OpenRow,
     telemetry_owned: &mut bool,
@@ -217,7 +228,13 @@ pub(super) async fn run(
         return Err(changed());
     }
     if corpus_scope(&mut tx, ask, &r.corpus.id).await? != r.restricted
-        || store::resolve(&mut tx, connection, state.kernel.config.dev_fixture_providers).await? != r.wire
+        || store::resolve(
+            &mut tx,
+            &r.auth.connection,
+            state.kernel.config.dev_fixture_providers,
+        )
+        .await?
+            != r.wire
     {
         return Err(changed());
     }
@@ -308,7 +325,7 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
     let settled = finish.transition.as_ref().and_then(|t| t.settled.as_ref());
     if !finish.confirmed {
         r.otel
-            .record_managed(&state.telemetry, None, settled, Some(Code::Unavailable.as_str()));
+            .record_managed(&state.telemetry, None, None, Some(Code::Unavailable.as_str()));
         requests::finish(db, &state.metrics, id, Code::Unavailable.as_str()).await;
         return Err(ApiError::new(Code::Unavailable).request(id));
     }
@@ -322,6 +339,25 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
             return Err(e);
         }
     };
+    let used_restricted = super::restricted_documents(&hits);
+    if let Err(e) = revalidate_search_access(
+        db,
+        &r.auth.app,
+        r.auth.principal,
+        &r.auth.resource,
+        r.auth.op,
+        r.revision,
+        &r.corpus.id,
+        Some((&r.auth.connection, &r.wire, config.dev_fixture_providers)),
+        Some(&used_restricted),
+    )
+    .await
+    {
+        r.otel
+            .record_managed(&state.telemetry, None, settled, Some(e.code.as_str()));
+        requests::finish(db, &state.metrics, id, e.code.as_str()).await;
+        return Err(e.request(id));
+    }
     r.otel
         .record_managed(&state.telemetry, Some(hits.len()), settled, None);
     requests::finish(db, &state.metrics, id, "ok").await;
