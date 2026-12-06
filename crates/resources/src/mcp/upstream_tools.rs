@@ -5,13 +5,19 @@
 //! an app grant and a user or group grant name that tool. Callers check the `mcp.call` scope
 //! first. Served text is the pinned copy, never live upstream text. A name is matched whole
 //! against `upstream__<upstream_id>__<tool_name>`, never split. `tools/list` pages by that name in
-//! byte order: the cursor is the last name of the page before.
+//! byte order: the cursor is the last name of the page before. A stored definition over its exact
+//! 64 KiB schema or 8 KiB annotations cap, numbers written out in full, is never served: SQL
+//! first leaves out any past twice those sizes as `jsonb::text` (128 KiB and 16 KiB), and
+//! `Pinned::fits_caps` then drops the rest in `page` and `resolve`, so a listed tool can be called.
 
 use kernel::api_key::ApiKeyAuth;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, types::Json};
 
-use super::schema_check::{MAX_SQL_ANNOTATIONS_TEXT_BYTES, MAX_SQL_SCHEMA_TEXT_BYTES};
+use super::schema_check::{
+    MAX_SCHEMA_BYTES, MAX_SQL_ANNOTATIONS_TEXT_BYTES, MAX_SQL_SCHEMA_TEXT_BYTES, check_annotations,
+    fits_expanded_bytes,
+};
 use crate::mcp_upstreams::Settings;
 
 /// The prefix of every upstream tool name on `/mcp`.
@@ -40,6 +46,15 @@ impl Pinned {
         format!("{PREFIX}{}__{}", self.upstream_id, self.tool_name)
     }
 
+    /// Whether the definition is within its exact size caps, as a sync would have had to be.
+    fn fits_caps(&self) -> bool {
+        fits_expanded_bytes(&self.input_schema.0, MAX_SCHEMA_BYTES)
+            && self
+                .annotations
+                .as_ref()
+                .is_none_or(|a| check_annotations(&a.0).is_ok())
+    }
+
     pub fn listed(&self) -> Value {
         let mut tool = json!({
             "name": self.name(),
@@ -53,7 +68,7 @@ impl Pinned {
     }
 }
 
-// `AUTHORIZED` writes these caps as literals, so a change to either must change the SQL too.
+// `AUTHORIZED` writes these read caps as literals, so a change to either must change the SQL too.
 const _: () = assert!(MAX_SQL_SCHEMA_TEXT_BYTES == 131_072);
 const _: () = assert!(MAX_SQL_ANNOTATIONS_TEXT_BYTES == 16_384);
 
@@ -116,19 +131,30 @@ pub(crate) fn valid_cursor(cursor: &str) -> bool {
 }
 
 /// One page of the upstream tools this key may call now, after `after`, and the cursor of the
-/// next page if there is one.
+/// next page if there is one. A tool over its size caps is skipped, and the page is filled from
+/// the rows after it, so a page is full whenever more tools follow.
 pub(crate) async fn page(
     conn: &mut PgConnection,
     key: &ApiKeyAuth,
     after: Option<&str>,
 ) -> Result<(Vec<Pinned>, Option<String>), sqlx::Error> {
-    let mut rows = authorized(conn, key, None, after, PAGE as i64 + 1, None).await?;
-    if rows.len() <= PAGE {
-        return Ok((rows, None));
+    let ask = PAGE as i64 + 1;
+    let mut cursor = after.map(str::to_owned);
+    let mut out: Vec<Pinned> = Vec::new();
+    loop {
+        let batch = authorized(conn, key, None, cursor.as_deref(), ask, None).await?;
+        let (raw, last_raw) = (batch.len(), batch.last().map(Pinned::name));
+        out.extend(batch.into_iter().filter(Pinned::fits_caps));
+        if out.len() > PAGE {
+            out.truncate(PAGE);
+            let next = out.last().map(Pinned::name);
+            return Ok((out, next));
+        }
+        match last_raw {
+            Some(last) if raw > PAGE => cursor = Some(last),
+            _ => return Ok((out, None)),
+        }
     }
-    rows.truncate(PAGE);
-    let next = rows.last().map(Pinned::name);
-    Ok((rows, next))
 }
 
 /// The one tool `name` names for this key, or `None`. Upstream ids hold no `_`, so two rows can
@@ -141,7 +167,7 @@ pub(crate) async fn resolve(
 ) -> Result<Option<Pinned>, sqlx::Error> {
     let mut rows = authorized(conn, key, Some(name), None, 2, settings).await?;
     Ok(match rows.len() {
-        1 => rows.pop(),
+        1 => rows.pop().filter(Pinned::fits_caps),
         _ => None,
     })
 }

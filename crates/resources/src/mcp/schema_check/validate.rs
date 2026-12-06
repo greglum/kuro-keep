@@ -72,8 +72,8 @@ fn check_size(schema: &Value) -> Result<(), String> {
 
 /// Whether `value` takes at most `max_bytes` as compact JSON and also once PostgreSQL has written
 /// every number in scientific notation out in full (`1e70000` becomes 70,001 digits). The second
-/// count is an upper bound: each such number adds its exponent's worth of digits and no fewer
-/// than it will. A value deeper or larger than a schema may be does not fit.
+/// count is exact for each such number: it is the length PostgreSQL's `numeric` output gives. A
+/// value deeper or larger than a schema may be does not fit.
 pub(crate) fn fits_expanded_bytes(value: &Value, max_bytes: usize) -> bool {
     let mut cap = Cap(max_bytes);
     if serde_json::to_writer(&mut cap, value).is_err() {
@@ -105,21 +105,41 @@ fn expansion(v: &Value, depth: usize, budget: &mut usize) -> Option<usize> {
     }
 }
 
-/// The extra bytes one number's text takes once written out in full: zero unless it has an
-/// exponent. The bound is sign, mantissa, one digit per power of ten, and a decimal point and `0`.
+/// The extra bytes one number's text takes once PostgreSQL's `numeric` output writes it out in
+/// full: zero unless it has an exponent, and never less than zero. The output has the number's
+/// integer digits, then a `.` and `dscale` digits when `dscale` is above zero, where `dscale` is
+/// the fraction digits the text has minus its exponent. A zero has one integer digit and no sign.
 fn number_expansion(text: &str) -> Option<usize> {
     let Some((mantissa, exp)) = text.split_once(['e', 'E']) else {
         return Some(0);
     };
-    let (sign, mantissa) = match mantissa.strip_prefix('-') {
-        Some(rest) => (1usize, rest),
-        None => (0, mantissa),
+    let (neg, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa),
     };
-    let exp = usize::try_from(exp.parse::<i64>().ok()?.unsigned_abs()).ok()?;
-    let expanded = sign
-        .checked_add(mantissa.len())?
-        .checked_add(exp)?
-        .checked_add(2)?;
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let exp: i64 = exp.parse().ok()?;
+    let dscale = i64::try_from(frac.len()).ok()?.checked_sub(exp)?.max(0);
+    let leading_zeros = int.bytes().chain(frac.bytes()).take_while(|&b| b == b'0').count();
+    let (sign_bytes, int_bytes) = if leading_zeros == int.len() + frac.len() {
+        (0usize, 1usize)
+    } else {
+        let msd = i64::try_from(int.len())
+            .ok()?
+            .checked_sub(1)?
+            .checked_sub(i64::try_from(leading_zeros).ok()?)?
+            .checked_add(exp)?;
+        let digits = match msd >= 0 {
+            true => usize::try_from(msd.checked_add(1)?).ok()?,
+            false => 1,
+        };
+        (usize::from(neg), digits)
+    };
+    let frac_bytes = match dscale > 0 {
+        true => usize::try_from(dscale).ok()?.checked_add(1)?,
+        false => 0,
+    };
+    let expanded = sign_bytes.checked_add(int_bytes)?.checked_add(frac_bytes)?;
     Some(expanded.saturating_sub(text.len()))
 }
 

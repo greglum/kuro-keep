@@ -35,7 +35,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -239,14 +239,15 @@ async fn answer(
             ok(json!({ "tools": [plain("sync"), plain("malformed")] }))
         }
         ("big-schema" | "big-notes", _) => {
-            let mut big = tool("big", "big");
-            big["inputSchema"] =
-                serde_json::from_str(r#"{"type":"number","minimum":1e70000}"#).unwrap_or_default();
-            if case == "big-notes" {
-                big["inputSchema"] = json!({ "type": "object" });
-                big["annotations"] = serde_json::from_str(r#"{"a":1e9000}"#).unwrap_or_default();
-            }
-            ok(json!({ "tools": [big] }))
+            // Raw text, so the number reaches the client as written without a number type here.
+            let (schema, notes) = match case.as_str() {
+                "big-schema" => (r#"{"type":"number","minimum":1e70000}"#, ""),
+                _ => (r#"{"type":"object"}"#, r#","annotations":{"a":1e9000}"#),
+            };
+            let id = serde_json::to_string(&body["id"]).unwrap_or_default();
+            let tool = format!(r#"{{"name":"big","description":"big","inputSchema":{schema}{notes}}}"#);
+            let raw = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{tool}]}}}}"#);
+            return ([(CONTENT_TYPE, "application/json")], raw).into_response();
         }
         ("rugpull", _) => {
             let called = rec

@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    ANNOTATIONS_TOO_LARGE, MAX_ANNOTATIONS_BYTES, TOO_MUCH, Work, check, check_annotations, check_within,
+    ANNOTATIONS_TOO_LARGE, MAX_ANNOTATIONS_BYTES, SCHEMA_TOO_LARGE, TOO_MUCH, Work, check, check_annotations,
+    check_within,
     decimal::{Dec, same},
     fits_expanded_bytes, validate_schema,
 };
@@ -283,10 +284,24 @@ fn the_size_boundary_is_exact() {
     let text = |n: usize| json!({ "d": "x".repeat(n) });
     assert!(fits_expanded_bytes(&text(92), 100));
     assert!(!fits_expanded_bytes(&text(93), 100));
-    // `[1e100]` is 7 bytes compact and 105 bytes once the number is written out.
+    // `[1e100]` is 7 bytes compact and 103 once the number is written out as 101 digits.
     let exp = raw("[1e100]");
-    assert!(fits_expanded_bytes(&exp, 105));
-    assert!(!fits_expanded_bytes(&exp, 104));
+    assert!(fits_expanded_bytes(&exp, 103));
+    assert!(!fits_expanded_bytes(&exp, 102));
+    // Exact lengths of PostgreSQL's `numeric` output, each inside brackets. The compact text keeps
+    // `+` after `e`, so `1.50e2` and `0e1000` are 9 bytes and do not grow.
+    for (text, fits, len) in [
+        ("[-1e-400]", true, 405),
+        ("[0.001e-10]", true, 17),
+        ("[0e-10]", true, 14),
+        ("[-0e-10]", true, 14),
+        ("[1.50e2]", true, 9),
+        ("[0e1000]", true, 9),
+    ] {
+        let v = raw(text);
+        assert!(fits_expanded_bytes(&v, len), "{text} fits {len}");
+        assert_eq!(fits_expanded_bytes(&v, len - 1), !fits, "{text} fits {}", len - 1);
+    }
 }
 
 #[test]
@@ -304,4 +319,22 @@ fn annotations_over_their_cap_are_rejected() {
     assert_eq!(check_annotations(&long), Err(ANNOTATIONS_TOO_LARGE.into()));
     let expanded = raw(r#"{"a":1e9000}"#);
     assert_eq!(check_annotations(&expanded), Err(ANNOTATIONS_TOO_LARGE.into()));
+}
+
+#[test]
+fn a_schema_whose_expanded_size_is_exactly_the_cap_passes() {
+    // `1e+40` (5 bytes) writes out as 41 digits, so the filler is sized to land on 65,536 bytes exactly.
+    let make = |n: usize| {
+        raw(&format!(
+            r#"{{"type":"number","minimum":1e40,"description":"{}"}}"#,
+            "x".repeat(n)
+        ))
+    };
+    let base = serde_json::to_string(&make(0)).expect("json").len() + 36;
+    let fit = make((64 << 10) - base);
+    assert_eq!(validate_schema(&fit), Ok(()));
+    assert_eq!(
+        validate_schema(&make((64 << 10) - base + 1)),
+        Err(SCHEMA_TOO_LARGE.into())
+    );
 }
