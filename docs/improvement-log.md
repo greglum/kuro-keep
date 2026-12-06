@@ -38,9 +38,9 @@ Canonical record for autonomous continuous improvement waves in this repository.
    - Merged in `874797887504a796c26b7faad23e85097c893ec6` (`https://github.com/greglum/kurokeep/pull/103`).
 4. **Wave 4 (Completed, PR #104 merged)**: `model.decide` output guardrails
    - Merged in `6f58641ea187896b9aac5d16db85de7f0a3fe8aa` (`https://github.com/greglum/kurokeep/pull/104`).
-5. **Wave 5 (Active): Shrink dev Rust build footprint and consolidate integration test binaries**
-   - Apply `Cargo.toml` dev profiles, consolidate 63 integration test binaries into 4 (`tests/it/main.rs`), namespace test DBs in `scripts/test-rust.sh`, and update `docs/ADAPTERS.md` and `docs/SQL.md`.
-6. **Wave 6: Prompt-cache positive `cache_write_micros_per_mtok` guard**
+5. **Wave 5 (Completed, PR #105 merged)**: Shrink dev Rust build footprint and consolidate integration test binaries
+   - Merged in `985279e644fdc9c211f204bd2f3959d528d1b37a` (`https://github.com/greglum/kurokeep/pull/105`).
+6. **Wave 6 (Active): Prompt-cache positive `cache_write_micros_per_mtok` guard**
    - Require `cache_write_micros_per_mtok > 0` for `forwards_breakpoints` (`crates/resources/src/model/cache.rs`) and reject explicit `0` on paid model saves (`crates/resources/src/connection/mod.rs`, `docs/RESOURCES-AND-ACCOUNTING.md`, `docs/MCP-AND-GATEWAY.md`).
 7. **Wave 7: `PolicyCache` generation hardening, consolidation, and batch hit recording**
    - Reject regressed DB generations in `PolicyCache::for_app_at` (`crates/resources/src/guardrails/cache.rs`), fold lockout and generation lookup into `check_lock_and_generation` (`crates/resources/src/guardrails/hits.rs`), consolidate `embed` and `/mcp` onto `PolicyCache`, delete dead pool-only helpers, and batch `guardrail_hits` inserts with `UNNEST`.
@@ -87,15 +87,18 @@ Canonical record for autonomous continuous improvement waves in this repository.
 - **Design check**: Passing `output_policies` and `principal_id` into `decide::run` and `own`, then reusing `evaluate_output_parts_with_policies` against `d.envelope()` and `contract::parse`, keeps billing settlement and schema validation unified without rewriting `decide`. Note: Wave 3 post-merge `main` workflows (`47694130961`, `47694130951`, `47694130946` on `8747978`) all passed before merge.
 - **Checks & Review**: Local `make check` (`504/504` Rust, `120/120` Console), `cargo doc -D warnings`, `check-invariants.sh`, focused `model_retrieve_and_decide_guardrails` (`2/2`) + `decide` (`4/4`), and `13/13` PR #104 checks passed. `gemini-4-neon-high` **Approve** (`0` blocking; applied `docs/DECISIONS.md` global-and-app scope wording and `docs/improvement-log.md` test-scope wording; skipped duplicate `audit` integration row per test economy since `crates/resources/src/guardrails/structured_json.rs` unit-tests `audit`).
 
-### Wave 5 (Active): Shrink dev Rust build footprint and consolidate integration test binaries
+### Wave 5 (Completed): Shrink dev Rust build footprint and consolidate integration test binaries
 
-- **Branch**: `wave-5/rust-build-footprint-and-test-consolidation` (from `origin/main` `6f58641ea187896b9aac5d16db85de7f0a3fe8aa`)
-- **Author**: Peer handoff commit `21a7725` cherry-picked cleanly as `aadb213` (non-Neon author), preserving Wave 4's `crates/server/tests/it/model_retrieve_and_decide_guardrails/mod.rs` and `crates/server/tests/it/model_retrieve_and_decide_guardrails/decide_guardrails.rs`.
-- **Scope & Design check**: `Cargo.toml` adds `[profile.dev]` (`debug = "line-tables-only"`, `[profile.dev.package."*"] debug = false`) and `[profile.dev-full]`; 63 integration test binaries consolidate into 4 (`crates/access/tests/it/main.rs`, `crates/releases/tests/it/main.rs`, `crates/resources/tests/it/main.rs`, `crates/server/tests/it/main.rs`) using `kernel::test_db::create_isolated_database`, `FSIZE_LOCK` around `crates/releases/tests/it/disk_full.rs`, and shared `crates/server/tests/it/fixtures.rs`; `scripts/test-rust.sh` namespaces per-binary DBs with `$CARGO_PKG_NAME` and sets `-c max_connections=300`; `docs/ADAPTERS.md` and `docs/SQL.md` reflect `--test it` paths. Cuts dev build footprint from ~18-25 GiB to 2.7 GiB per worktree (paired with `kache` APFS reflinks).
-- **Convention for Wave 6+**: Run focused suites with `--test it` and a module filter (for example `make test-rust ARGS="-p server --test it mcp_upstreams"`), and register new integration tests inside `tests/it/main.rs` rather than adding top-level integration binaries.
+- **PR**: `https://github.com/greglum/kurokeep/pull/105` (merged `985279e644fdc9c211f204bd2f3959d528d1b37a`, head `849ceee`, peer handoff `21a7725`).
+- **Scope & Convention**: Added `Cargo.toml` dev profiles (`line-tables-only`, dependency `debug = false`, `[profile.dev-full]`), consolidated 63 integration binaries into 4 `tests/it/main.rs` suites (`access`, `releases`, `resources`, `server`), namespaced test DBs with `$CARGO_PKG_NAME` + `max_connections=300` in `scripts/test-rust.sh`, and updated `docs/ADAPTERS.md` and `docs/SQL.md`. Cuts dev build footprint from ~18-25 GiB to 2.7 GiB per worktree. Wave 6+ suites run via `--test it <filter>` and add submodules under `tests/it/main.rs`.
+- **Checks & Review**: Local `make check` (`504/504` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-shell`, `check-invariants.sh`, focused `model_retrieve_and_decide_guardrails` (`2/2`), `13/13` PR #105 checks, and Wave 4 post-merge `main` workflows on `6f58641` all passed. `gemini-4-neon-high` **Approve** (`0` blocking; updated comments in `849ceee`, kept `[profile.dev-full]` dependency `debug = false`).
+
+### Wave 6 (Active): Require positive `cache_write_micros_per_mtok` for prompt breakpoints
+
+- **Branch**: `wave-6/cache-write-positive-guard` (from `origin/main` `985279e644fdc9c211f204bd2f3959d528d1b37a`)
+- **Author model**: `gpt-6.2-sol` (`666b11293ab647a493f424358415ba6f28a09212`)
+- **Design check**: Tightening `forwards_breakpoints` in `crates/resources/src/model/cache.rs` and save validation in `crates/resources/src/connection/mod.rs` (preserving `!priced` precedence over zero cache-write and keeping private keyless exemption) closes the zero-rate bypass without changing schema or client contracts.
 - **Acceptance condition**:
-  - `bash scripts/check-invariants.sh origin/main`, `make check-docs`, and `make check-shell` exit 0.
-  - `make test-rust ARGS="-p server --test it model_retrieve_and_decide_guardrails"` exits 0 (`2/2` passed).
-  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` exits 0 with Rust tests >= 504 passed, 0 failed, 0 ignored (zero dropped tests) and Console 120 passed, 0 failed.
-  - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` exits 0.
-- **Verification & Review**: PR `https://github.com/greglum/kurokeep/pull/105`; local `make check` (`504/504` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-shell`, `check-invariants.sh`, and focused `model_retrieve_and_decide_guardrails` (`2/2`) all exited 0. `gemini-4-neon-high` **Approve** (`0` blocking; updated `FSIZE_LOCK`, `scripts/test-rust.sh`, and `crates/access/tests/it/` comments; kept `[profile.dev-full]` dependency `debug = false` as intended).
+  - `make test-rust ARGS="-p resources --lib cache_tests"` and `make test-rust ARGS="-p resources --test it connection_pricing"` exit 0.
+  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` (`505` Rust, `120` Console), `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
+- **Verification / Review / Merge**: Pending full local checks, PR creation, CI run, and Gemini 4 Neon review.
