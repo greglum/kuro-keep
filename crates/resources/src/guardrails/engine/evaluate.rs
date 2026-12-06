@@ -1,6 +1,8 @@
 use regex_lite::Regex;
 
-use super::super::patterns::{card_re, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re};
+use super::super::patterns::{
+    TextHints, card_re, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re,
+};
 use super::{
     EvalOutcome, EvalStage, GuardrailAction, GuardrailRule, MAX_EVAL_BYTES, PiiKind, PolicySpec, RuleHit,
 };
@@ -92,6 +94,9 @@ pub fn evaluate_text_bounded(
         };
     }
     let mut text = input.to_owned();
+    // Scanned on first use by a built-in rule and cleared whenever a redaction rewrites `text`,
+    // since a replacement can add or join the bytes a later detector needs.
+    let mut hints: Option<TextHints> = None;
     let mut hits = Vec::new();
     let mut redacted = false;
     let overflow = |redacted: bool, hits: Vec<RuleHit>| EvalOutcome {
@@ -113,6 +118,12 @@ pub fn evaluate_text_bounded(
             match rule {
                 GuardrailRule::Pii { kinds } => {
                     for &kind in kinds {
+                        if !hints
+                            .get_or_insert_with(|| TextHints::scan(&text))
+                            .may_match_pii(kind)
+                        {
+                            continue;
+                        }
                         let res = match kind {
                             PiiKind::Ssn => apply_regex(ssn_re(), &mut text, redact, kind.tag(), max_bytes),
                             PiiKind::CreditCard => apply_credit_card(&mut text, redact, max_bytes),
@@ -133,6 +144,7 @@ pub fn evaluate_text_bounded(
                             policy_matched = true;
                             if redact {
                                 redacted = true;
+                                hints = None;
                             }
                             hits.push(RuleHit {
                                 policy_id: policy.id.clone(),
@@ -157,6 +169,7 @@ pub fn evaluate_text_bounded(
                             policy_matched = true;
                             if redact {
                                 redacted = true;
+                                hints = None;
                             }
                             hits.push(RuleHit {
                                 policy_id: policy.id.clone(),
@@ -168,6 +181,12 @@ pub fn evaluate_text_bounded(
                     }
                 }
                 GuardrailRule::PromptInjection => {
+                    if !hints
+                        .get_or_insert_with(|| TextHints::scan(&text))
+                        .may_match_injection()
+                    {
+                        continue;
+                    }
                     let Ok(count) = apply_regex(
                         injection_re(),
                         &mut text,
@@ -181,6 +200,7 @@ pub fn evaluate_text_bounded(
                         policy_matched = true;
                         if redact {
                             redacted = true;
+                            hints = None;
                         }
                         hits.push(RuleHit {
                             policy_id: policy.id.clone(),

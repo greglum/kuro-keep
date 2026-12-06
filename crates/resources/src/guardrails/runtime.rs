@@ -11,7 +11,7 @@ use super::{
         EvalStage, GuardrailAction, GuardrailRule, MAX_EVAL_BYTES, PiiKind, PolicySpec, RuleHit,
         evaluate_text_bounded,
     },
-    patterns::{card_re, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re},
+    patterns::{TextHints, card_re, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re},
     tool_json::{evaluate_immutable_text, evaluate_tool_arguments, evaluate_tool_definitions},
 };
 use crate::{
@@ -129,6 +129,7 @@ fn evaluate_cross_segment_system(policies: &[PolicySpec], system_segments: &[Str
         off += 2;
     }
     let crosses = |start: usize, end: usize| sep_offsets.iter().any(|&p| start < p + 2 && end > p);
+    let hints = TextHints::scan(&joined);
 
     for policy in policies {
         if !policy.enabled || !policy.stage.matches(EvalStage::Input) {
@@ -139,6 +140,9 @@ fn evaluate_cross_segment_system(policies: &[PolicySpec], system_segments: &[Str
             match rule {
                 GuardrailRule::Pii { kinds } => {
                     for &kind in kinds {
+                        if !hints.may_match_pii(kind) {
+                            continue;
+                        }
                         let count = match kind {
                             PiiKind::Ssn => count_cross_regex(ssn_re(), &joined, &crosses),
                             PiiKind::CreditCard => count_cross_card(&joined, &crosses),
@@ -172,6 +176,9 @@ fn evaluate_cross_segment_system(policies: &[PolicySpec], system_segments: &[Str
                     }
                 }
                 GuardrailRule::PromptInjection => {
+                    if !hints.may_match_injection() {
+                        continue;
+                    }
                     let count = count_cross_regex(injection_re(), &joined, &crosses);
                     if count > 0 {
                         policy_matched = true;
