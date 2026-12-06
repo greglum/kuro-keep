@@ -4,13 +4,14 @@
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
+import { count } from '../lib/format.ts';
 import { useLoad } from '../lib/hooks.ts';
 import { idleStream, streamThreadTurn, type StreamState } from '../lib/stream.ts';
 import type { AppResource, ThreadDetail } from '../lib/types.ts';
 import { SubmitButton, submitOnModEnter, Time } from '../components/Controls.tsx';
 import { Loading, Show } from '../components/State.tsx';
-import { positiveInt } from './calls.ts';
 import { MaxTokens, ModelSelect } from './GeneratePanel.tsx';
+import { clampTokens, exceedsInputChars, modelLimits } from './modelLimits.ts';
 import { StopButton, StreamView } from './StreamView.tsx';
 import { resolveBranch, shouldShowThreadStream } from './threadTree.ts';
 
@@ -37,6 +38,7 @@ export function ThreadView({
 }: ThreadViewProps) {
   const [turnModelChoice, setTurnModelChoice] = useState<{ threadId: string; model: string } | null>(null);
   const [maxTokens, setMaxTokens] = useState('512');
+  const [draftError, setDraftError] = useState('');
   const [branchParentId, setBranchParentId] = useState<string | null>(null);
   const [stream, setStream] = useState<StreamState>(idleStream);
   const [streamThreadId, setStreamThreadId] = useState<string>(threadId);
@@ -61,6 +63,7 @@ export function ThreadView({
     setStreamThreadId(threadId);
     setStream(idleStream);
     setStreamNotice('');
+    setDraftError('');
   }, [threadId]);
 
   const [detailLoad, reloadDetail] = useLoad<ThreadDetail>(`thread-detail:id:${threadId}`, (signal) =>
@@ -75,7 +78,15 @@ export function ThreadView({
       ? turnModelChoice.model
       : (detail?.default_model ?? '');
   const activeModel = models.some((m) => m.id === chosenModel) ? chosenModel : (models[0]?.id ?? '');
+  const limits = modelLimits(models.find((m) => m.id === activeModel));
+  const { minTokens, maxTokens: tokenMax, maxInputChars } = limits;
   const busy = stream.phase === 'streaming';
+  useEffect(() => {
+    setMaxTokens((current) => {
+      const next = String(clampTokens(current, { minTokens, maxTokens: tokenMax }));
+      return next === current ? current : next;
+    });
+  }, [minTokens, tokenMax]);
 
   const sendTurn = async () => {
     const tid = selectedIdRef.current;
@@ -83,11 +94,16 @@ export function ThreadView({
     const submittedRaw = tid ? (draftsRef.current[tid] ?? '') : '';
     const text = submittedRaw.trim();
     if (!tid || tid !== threadId || !text || busy || ctrlRef.current) return;
+    if (exceedsInputChars([text], maxInputChars)) {
+      setDraftError(`A message can be at most ${count(maxInputChars)} characters.`);
+      return;
+    }
     const ctrl = new AbortController();
     ctrlRef.current = ctrl;
     setStreamThreadId(tid);
     setStreamNotice('');
-    const tokens = positiveInt(maxTokens, 512, 16, 4096);
+    setDraftError('');
+    const tokens = clampTokens(maxTokens, limits);
     const finalState = await streamThreadTurn(
       tid,
       {
@@ -213,21 +229,29 @@ export function ThreadView({
                   <textarea
                     rows={4}
                     required
-                    maxLength={20000}
+                    maxLength={maxInputChars}
                     value={draft}
-                    onInput={(e) => onDraftChange(threadId, e.currentTarget.value)}
+                    onInput={(e) => {
+                      if (draftError) setDraftError('');
+                      onDraftChange(threadId, e.currentTarget.value);
+                    }}
                     onKeyDown={submitOnModEnter}
                     aria-describedby="thread-msg-keys"
                   />
                   <small id="thread-msg-keys">Ctrl+Enter or Command+Enter sends the turn.</small>
                 </label>
+                {draftError && (
+                  <p class="field-error" role="alert">
+                    {draftError}
+                  </p>
+                )}
                 <div class="form-row">
                   <ModelSelect
                     models={models}
                     value={activeModel}
                     onChange={(next) => setTurnModelChoice({ threadId: loaded.id, model: next })}
                   />
-                  <MaxTokens value={maxTokens} onInput={setMaxTokens} />
+                  <MaxTokens value={maxTokens} onInput={setMaxTokens} min={minTokens} max={tokenMax} />
                 </div>
                 <div class="form-actions">
                   <SubmitButton busy={busy} disabled={!draft.trim()}>

@@ -26,7 +26,7 @@ import { Page, Section } from '../components/Page.tsx';
 import { Announce, ErrorNotice, Loading, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActivateButton } from './ActivateButton.tsx';
-import { allowanceWarning, summarizeGateway, type GatewayOverviewSummary } from './overviewSummary.ts';
+import { allowanceWarning, LIST_LIMIT, summarizeGateway, type GatewayOverviewSummary } from './overviewSummary.ts';
 import { loadReleases, readyRelease, type ReleaseList } from './releaseStatus.ts';
 import { loadUsage } from './Usage.tsx';
 import { resourceHref } from './catalog.ts';
@@ -62,11 +62,11 @@ export function OverviewView() {
   const [spend, reloadSpend] = useLoad('ov-spend', loadUsage);
   const [gateway, reloadGateway] = useLoad('ov-gateway', async (signal) => {
     const [keys, routes, prompts, policies, locks, breakdown] = await Promise.all([
-      request<{ items: ApiKey[] }>('/admin/api-keys', { signal, query: { include_revoked: 'false', limit: 200 } }),
-      request<{ items: ModelRoute[] }>('/admin/routes', { signal, query: { limit: 200 } }),
-      request<{ items: PromptSummary[] }>('/admin/prompts', { signal, query: { limit: 200 } }),
-      request<{ items: GuardrailPolicy[] }>('/admin/guardrails', { signal, query: { limit: 200 } }),
-      request<{ items: GuardrailLock[] }>('/admin/guardrails/locks', { signal, query: { limit: 200 } }),
+      request<{ items: ApiKey[] }>('/admin/api-keys', { signal, query: { include_revoked: 'false', limit: LIST_LIMIT } }),
+      request<{ items: ModelRoute[] }>('/admin/routes', { signal, query: { limit: LIST_LIMIT } }),
+      request<{ items: PromptSummary[] }>('/admin/prompts', { signal, query: { limit: LIST_LIMIT } }),
+      request<{ items: GuardrailPolicy[] }>('/admin/guardrails', { signal, query: { limit: LIST_LIMIT } }),
+      request<{ items: GuardrailLock[] }>('/admin/guardrails/locks', { signal, query: { limit: LIST_LIMIT } }),
       request<UsageBreakdown>('/admin/usage/breakdown', { signal, query: { days: 30 } }),
     ]);
     return {
@@ -227,7 +227,8 @@ function NeedsYou({
       <li key="guardrail-locks" class="attention-alert">
         <span>
           <strong>
-            {count(n)} active guardrail {n === 1 ? 'lockout' : 'lockouts'}
+            {count(n)}{gateway.data.locksCapped && '+'} active guardrail{' '}
+            {n === 1 && !gateway.data.locksCapped ? 'lockout' : 'lockouts'}
           </strong>{' '}
           blocking model calls after repeated policy hits.
         </span>
@@ -276,35 +277,35 @@ function GatewaySummary({ gateway, reload }: { gateway: Load<GatewayOverviewSumm
               {
                 id: 'keys',
                 area: 'Virtual API keys',
-                detail: `${count(s.activeKeys)} active (${count(s.totalKeys)} shown)`,
+                detail: `${count(s.activeKeys)} active (${s.keysCapped ? `first ${LIST_LIMIT} shown` : `${count(s.totalKeys)} shown`})`,
                 to: href('access', 'keys'),
                 linkLabel: 'Manage keys',
               },
               {
                 id: 'routing',
                 area: 'Model routing aliases',
-                detail: `${count(s.enabledRoutes)} enabled (${count(s.totalRoutes)} shown)`,
+                detail: `${count(s.enabledRoutes)} enabled (${s.routesCapped ? `first ${LIST_LIMIT} shown` : `${count(s.totalRoutes)} shown`})`,
                 to: href('resources', 'routing'),
                 linkLabel: 'Configure routes',
               },
               {
                 id: 'prompts',
                 area: 'Prompt registry',
-                detail: `${count(s.enabledPrompts)} enabled (${count(s.totalPrompts)} shown)`,
+                detail: `${count(s.enabledPrompts)} enabled (${s.promptsCapped ? `first ${LIST_LIMIT} shown` : `${count(s.totalPrompts)} shown`})`,
                 to: href('resources', 'prompts'),
                 linkLabel: 'Manage prompts',
               },
               {
                 id: 'guardrails',
                 area: 'Guardrails and lockouts',
-                detail: `${count(s.enabledGuardrails)} enabled · ${count(s.activeLocks)} active ${s.activeLocks === 1 ? 'lockout' : 'lockouts'}`,
+                detail: `${count(s.enabledGuardrails)}${s.guardrailsCapped ? '+' : ''} enabled · ${count(s.activeLocks)}${s.locksCapped ? '+' : ''} active ${s.activeLocks === 1 && !s.locksCapped ? 'lockout' : 'lockouts'}`,
                 to: href('operations', 'guardrails'),
                 linkLabel: 'Inspect guardrails',
               },
               {
                 id: 'usage',
                 area: '30-day governed traffic',
-                detail: `${count(s.requests30d)} ${s.requests30d === 1 ? 'request' : 'requests'} · ${dollars(s.costMicros30d)} charged · ${count(s.guardrailEvents30d)} guardrail ${s.guardrailEvents30d === 1 ? 'hit' : 'hits'}`,
+                detail: `${count(s.requests30d)} ${s.requests30d === 1 ? 'request' : 'requests'} · ${dollars(s.costMicros30d)} charged · ${count(s.guardrailEvents30d)} guardrail ${s.guardrailEvents30d === 1 ? 'hit' : 'hits'}${s.guardrailHitsTruncated ? ' (top 100 groups)' : ''}`,
                 to: href('operations', 'usage'),
                 linkLabel: 'Usage breakdown',
               },

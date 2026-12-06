@@ -44,9 +44,9 @@ Canonical record for autonomous continuous improvement waves in this repository.
    - Merged in `db4bb537e3d0739fe584efa94ff48179c3be0e9f` (`https://github.com/greglum/kurokeep/pull/106`).
 7. **Wave 7 (Completed, PR #107 merged)**: `PolicyCache` generation hardening, consolidation, and batch hit recording
    - Merged in `71fbf90bcd8e64f93f11a5838c3d553013163f2e` (`https://github.com/greglum/kurokeep/pull/107`).
-8. **Wave 8 (Active): Allocation-free guardrail prefilter (`TextHints`)**
-   - Add sound ASCII byte prefilters for built-in PII and prompt-injection regexes (`crates/resources/src/guardrails/patterns.rs`, `crates/resources/src/guardrails/engine/evaluate.rs`, `crates/resources/src/guardrails/runtime.rs`) with 3-run matched before/after microbenchmarks.
-9. **Wave 9: Console and Workbench UX fixes**
+8. **Wave 8 (Completed, PR #108 merged)**: Allocation-free guardrail prefilter (`TextHints`)
+   - Merged in `3444befdedaf256b22438cd4d848def3afb064b1` (`https://github.com/greglum/kurokeep/pull/108`).
+9. **Wave 9 (Active): Console and Workbench UX fixes**
    - Read Workbench `max_tokens` and `max_input_chars` from `capabilities['model.generate']`, show `held_cost_micros` on Usage, read 30-day totals from `breakdown.summary`, guard pending toggle clicks on Prompts and Guardrails, and add explicit cap notices on bounded admin views.
 10. **Wave 10+: Fresh codebase discovery sweeps and Neon advisor reviews**
    - Continue fresh discovery and targeted PRs until 3 consecutive waves with Gemini 4 Neon find no improvement worth a PR.
@@ -64,57 +64,22 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Wave History
 
-### Wave 1 (Completed): Close egress mutants, fix E2E console setup, and clear audit/rustdoc warnings
+| Wave | PR & Merge SHA | Author | Outcome, Checks & Gemini 4 Neon Review |
+| --- | --- | --- | --- |
+| 1 | `https://github.com/greglum/kurokeep/pull/101` (`50bbfa05`) | `claude-opus-5-5` | Closed all 4 `kurokeep-egress` mutants (`75 caught, 0 missed`), pinned E2E `.nvmrc` Node + `npm ci`, bumped yanked `pin-project-lite` (`0.2.19`), cleared 6 rustdoc warnings. `501/501` Rust, `120/120` Console, `13/13` PR checks, main green. Neon **Approve** (2 nits fixed). |
+| 2 | `https://github.com/greglum/kurokeep/pull/102` (`c655e8a1`) | `gpt-6.2-sol` | Carried `principals.off` and `guardrail_locks.active` across DR UUID changes via `(issuer, subject)` + plain-UUID fallback; kept pre-2014/2020 snapshot SQL safe. `502/502` Rust, `120/120` Console, probes/k8s, `13/13` PR checks, main green. Neon **Approve** (2 doc fixes; skipped synthetic legacy lock JSON test). |
+| 3 | `https://github.com/greglum/kurokeep/pull/103` (`87479788`) | `gpt-6.2-sol` | Made `mcp_upstream.tools_sync` success audit atomic inside `store::save`'s Postgres transaction. `503/503` Rust, `120/120` Console, `13/13` PR checks, main green. Neon **Approve** (skipped redundant unit DB re-query). |
+| 4 | `https://github.com/greglum/kurokeep/pull/104` (`6f58641e`) | `gpt-6.2-sol` | Applied output guardrails to `model.decide` against `d.envelope()`, preserving billing settlement and `422` `field: guardrail`. `504/504` Rust, `120/120` Console, `13/13` PR checks, main green. Neon **Approve** (2 doc fixes; skipped duplicate `audit` integration row). |
+| 5 | `https://github.com/greglum/kurokeep/pull/105` (`985279e6`) | Peer `21a7725` | Added `[profile.dev]` `line-tables-only`, consolidated 63 integration binaries into 4 `tests/it/main.rs` suites (`--test it <filter>`), namespaced `$CARGO_PKG_NAME` DBs (`max_connections=300`), cut build footprint ~18-25 GiB -> 2.7 GiB. `504/504` Rust (16 suites), `120/120` Console, `13/13` PR checks, main green. Neon **Approve** (comment updates; kept `dev-full` dep `debug = false`). |
+| 6 | `https://github.com/greglum/kurokeep/pull/106` (`db4bb537`) | `gpt-6.2-sol` | Required `cache_write_micros_per_mtok > 0` for `forwards_breakpoints`, rejected explicit `0` on paid saves while preserving `!priced` precedence and private keyless exemption. `505/505` Rust, `120/120` Console, `13/13` PR checks, main green. Neon **Approve** (2 doc/comment fixes; left `check_priced_users` unchanged). |
+| 7 | `https://github.com/greglum/kurokeep/pull/107` (`71fbf90b`) | `gpt-6.2-sol` | Rejected regressed generations in `PolicyCache::for_app_at`, coalesced `check_lock_and_generation`, consolidated `embed`/MCP onto `PolicyCache`, deleted dead pool-only helpers, batched `guardrail_hits` via `UNNEST`. `506/506` Rust, `120/120` Console, probes/k8s, `13/13` PR checks, main green. Neon **Approve** (trimmed Wave 8 note). |
+| 8 | `https://github.com/greglum/kurokeep/pull/108` (`3444befd`) | `claude-opus-5-5` | Added allocation-free `TextHints` ASCII prefilters (`11.64x` clean p50: `41,708 -> 3,583 ns`; `2.38x` redact p50: `28,750 -> 12,083 ns`; `7.46x` tool JSON p50). `509/509` Rust, `120/120` Console, `gitleaks` `0` leaks (`concat!` on test literals), `13/13` PR checks. Neon **Approve** (`0` blocking; fixed test literals + log wording; kept eager cross-segment scan). |
 
-- **PR**: `https://github.com/greglum/kurokeep/pull/101` (merged `50bbfa05d18b53b02d18a2c57f154ae33276b2e3`, head `60ed25f`, author `claude-opus-5-5`).
-- **Checks & Review**: `make check` (`501/501` Rust, `120/120` Console), `cargo doc -D warnings`, `make audit`, `make deny`, `make test-probes`, `make compose-config`, `make check-kubernetes`, `cargo mutants` (`75 caught, 5 unviable, 0 missed`), `13/13` PR checks, and post-merge `main` workflows (`47690633546`, `47690633568`, `47690633563`) all passed. `gemini-4-neon-high` **Approve**; both non-blocking nits fixed in `60ed25f`. Learned `gh` lacks `workflow` scope and PR #74 is superseded by PR #77.
+### Wave 9 (Active): Console and Workbench UX fixes
 
-### Wave 2 (Completed): Carry operator demotions and guardrail lockouts across DR principal UUID changes
-
-- **PR**: `https://github.com/greglum/kurokeep/pull/102` (merged `c655e8a1eb34c954bf7fe47ac7a3b326b9cae9f2`, head `40bed6f45d26511071c1fda849875c532aad9816`, author `gpt-6.2-sol` + doc updates in `40bed6f`).
-- **Design check**: Patching `deploy/host/revocations-read.sql` and `deploy/host/revocations-apply.sql` to carry `(issuer, subject)` with plain-UUID fallback for legacy snapshots is simpler than redesigning the snapshot format. Pre-2014/pre-2020 restored-copy compatibility comes from querying only `principals` and `apps` before checking `has_locks`.
-- **Checks & Review**: `principal_disable_recovery` (`6/6`), `revocation_recovery` (`4/4`), `make check` (`502/502` Rust, `120/120` Console), `cargo doc -D warnings`, `make test-probes`, `make compose-config`, `make check-kubernetes`, `13/13` PR #102 checks, and post-merge `main` workflows (`47692508109`, `47692508139`, `47692508133` on `c655e8a1`) all passed. `gemini-4-neon-high` **Approve** (`0` blocking; applied `docs/RECOVERY.md` and `docs/improvement-log.md` notes, skipped legacy lock JSON test without `'i'`/`'s'` per test economy).
-
-### Wave 3 (Completed): Audit `mcp_upstream.tools_sync` atomically inside `store::save`
-
-- **PR**: `https://github.com/greglum/kurokeep/pull/103` (merged `874797887504a796c26b7faad23e85097c893ec6`, head `c3d2e2a`, author `gpt-6.2-sol`).
-- **Design check**: Moving `audit::record` for `mcp_upstream.tools_sync` inside `store::save`'s transaction preserves error-path auditing and discovery flow without rewriting sync storage.
-- **Checks & Review**: `mcp_discovery` (`5/5`), `mcp_upstreams` (`8/8`), `make check` (`503/503` Rust, `120/120` Console), `cargo doc -D warnings`, `check-invariants.sh`, and `13/13` PR #103 checks all passed. `gemini-4-neon-high` **Approve** (`0` blocking; skipped redundant unit DB re-query in `crates/resources/src/mcp_discovery/tests.rs` per test economy since integration suites cover committed pins and revision hints).
-
-### Wave 4 (Completed): Apply output guardrails to `model.decide` responses
-
-- **PR**: `https://github.com/greglum/kurokeep/pull/104` (merged `6f58641ea187896b9aac5d16db85de7f0a3fe8aa`, head `b96547d08ec83b0fdc486c1e51817a542e7b0a4b`, author `gpt-6.2-sol` + doc updates in `b96547d`).
-- **Design check**: Passing `output_policies` and `principal_id` into `decide::run` and `own`, then reusing `evaluate_output_parts_with_policies` against `d.envelope()` and `contract::parse`, keeps billing settlement and schema validation unified without rewriting `decide`. Note: Wave 3 post-merge `main` workflows (`47694130961`, `47694130951`, `47694130946` on `8747978`) all passed before merge.
-- **Checks & Review**: Local `make check` (`504/504` Rust, `120/120` Console), `cargo doc -D warnings`, `check-invariants.sh`, focused `model_retrieve_and_decide_guardrails` (`2/2`) + `decide` (`4/4`), and `13/13` PR #104 checks passed. `gemini-4-neon-high` **Approve** (`0` blocking; applied `docs/DECISIONS.md` global-and-app scope wording and `docs/improvement-log.md` test-scope wording; skipped duplicate `audit` integration row per test economy since `crates/resources/src/guardrails/structured_json.rs` unit-tests `audit`).
-
-### Wave 5 (Completed): Shrink dev Rust build footprint and consolidate integration test binaries
-
-- **PR**: `https://github.com/greglum/kurokeep/pull/105` (merged `985279e644fdc9c211f204bd2f3959d528d1b37a`, head `849ceee`, peer handoff `21a7725`).
-- **Scope & Convention**: Added `Cargo.toml` dev profiles (`line-tables-only`, dependency `debug = false`, `[profile.dev-full]`), consolidated 63 integration binaries into 4 `tests/it/main.rs` suites (`access`, `releases`, `resources`, `server`), namespaced test DBs with `$CARGO_PKG_NAME` + `max_connections=300` in `scripts/test-rust.sh`, and updated `docs/ADAPTERS.md` and `docs/SQL.md`. Cuts dev build footprint from ~18-25 GiB to 2.7 GiB per worktree. Wave 6+ suites run via `--test it <filter>` and add submodules under `tests/it/main.rs`.
-- **Checks & Review**: Local `make check` (`504/504` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-shell`, `check-invariants.sh`, focused `model_retrieve_and_decide_guardrails` (`2/2`), `13/13` PR #105 checks, and Wave 4 post-merge `main` workflows on `6f58641` all passed. `gemini-4-neon-high` **Approve** (`0` blocking; updated comments in `849ceee`, kept `[profile.dev-full]` dependency `debug = false`).
-
-### Wave 6 (Completed): Require positive `cache_write_micros_per_mtok` for prompt breakpoints
-
-- **PR**: `https://github.com/greglum/kurokeep/pull/106` (merged `db4bb537e3d0739fe584efa94ff48179c3be0e9f`, head `76583e5`, author `gpt-6.2-sol`).
-- **Design check**: Tightening `forwards_breakpoints` in `crates/resources/src/model/cache.rs` and save validation in `crates/resources/src/connection/mod.rs` (preserving `!priced` precedence over zero cache-write and keeping private keyless exemption) closed the zero-rate bypass without changing schema or client contracts.
-- **Checks & Review**: Local `make check` (`505/505` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-invariants.sh`, `cache_tests` (`5/5`), `connection_pricing` (`6/6`), `13/13` PR #106 checks, and Wave 5 post-merge `main` workflows on `985279e` all passed. `gemini-4-neon-high` **Approve** (`0` blocking; fixed `docs/MCP-AND-GATEWAY.md` colon and `crates/resources/src/gateway_dispatch.rs` doc comment in `76583e5`; kept `check_priced_users` unchanged because `pricing_exempt` applies only to `OpenaiCompatible` and `forwards_breakpoints` enforces `rate > 0` at runtime).
-
-### Wave 7 (Completed): Harden `PolicyCache` generation checks, consolidate uncached callers, and batch guardrail hits
-
-- **PR**: `https://github.com/greglum/kurokeep/pull/107` (merged `71fbf90bcd8e64f93f11a5838c3d553013163f2e`, head `493d9ee`, author `gpt-6.2-sol`).
-- **Design check**: Propagating regressed generations before warm lookups in `PolicyCache::for_app_at`, coalescing lockout + generation into `check_lock_and_generation`, routing `embed` and MCP callers onto `PolicyCache` (removing dead pool-only helpers in `crates/resources/src/guardrails/prepared.rs`), and batching `guardrail_hits` via `UNNEST` removed duplicate DB queries and dead code cleanly.
-- **Checks & Review**: Local `make check` (`506/506` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-shell`, `test-probes`, `compose-config`, `check-kubernetes`, `check-invariants.sh`, `13/13` PR #107 checks, and Wave 6 post-merge `main` workflows on `db4bb53` all passed. `gemini-4-neon-high` **Approve** (`0` blocking; trimmed already-done `prepare_texts` note from Wave 8 backlog, kept `prepare_or_recheck_texts_cached` name to avoid churn).
-
-### Wave 8 (Active): Skip built-in guardrail regexes with allocation-free `TextHints` prefilters
-
-- **Branch**: `wave-8/guardrail-text-hints-prefilter` (from `origin/main` `71fbf90bcd8e64f93f11a5838c3d553013163f2e`)
-- **Author model**: `claude-opus-5-5` (`4924ff4`, plus compile-time `concat!` on synthetic test keys for `gitleaks`)
-- **Design check**: Scanning lazily on the first built-in rule in `evaluate_text_bounded` (invalidating `TextHints` on every redaction) and once per joined system prompt in `evaluate_cross_segment_system` avoids regex overhead on clean traffic without changing any matching rule semantics or allocation behavior.
-- **Benchmark medians (3 matched runs of `make bench-micro ARGS="--iters 5000 --json"`)**:
-  - `guardrails_text_clean`: p50 `41,708 -> 3,583 ns` (`11.64x`), mean `41,967.3 -> 3,649.5 ns` (`11.50x`).
-  - `guardrails_text_redact`: p50 `28,750 -> 12,083 ns` (`2.38x`), mean `28,813.1 -> 12,383.2 ns` (`2.33x`).
-  - `guardrails_tool_json`: p50 `19,583 -> 2,625 ns` (`7.46x`), mean `19,595.2 -> 2,633.4 ns` (`7.44x`).
-  - `guardrails_compile_and_eval`: p50 `42,917 -> 7,000 ns` (`6.13x`), mean `43,074.6 -> 7,012.3 ns` (`6.14x`).
+- **Branch**: `wave-9/console-and-workbench-ux-fixes` (from `origin/main` `3444befdedaf256b22438cd4d848def3afb064b1`)
+- **Author models**: `grok-4.7` (`1966a6b`), `claude-sonnet-5-5` (`dd73893`), `gpt-6.2-sol` (`67c2013`)
+- **Design check**: Reading `max_tokens` and `max_input_chars` from `capabilities['model.generate']`, avoiding mid-keystroke token clamping, showing `held_cost_micros` and conditional summary notices in Usage, reading 30-day totals from `breakdown.summary`, adding cap notices with pluralization fixes, and guarding pending toggle clicks extends existing views without rewriting the Console stack.
 - **Acceptance condition**:
-  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` (Rust > 506 passed, 0 failed, 0 ignored; Console 120 passed, 0 failed), `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make check-docs`, `gitleaks git`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
-- **Verification & Review**: PR `https://github.com/greglum/kurokeep/pull/108`; local `make check` (`509/509` Rust across 16 suites on pre-`concat!` code, re-verified `fmt-check`, `clippy`, `guardrails::patterns`, `120/120` Console unchanged), `cargo doc -D warnings`, `check-docs`, `check-invariants.sh`, and `gitleaks git` (`0` leaks) all exited 0. `gemini-4-neon-high` **Approve** (`0` blocking; fixed `gitleaks` synthetic key test literal with `concat!` and updated `docs/improvement-log.md` wording; kept eager `TextHints::scan(&joined)` in `evaluate_cross_segment_system` as sound and cheap).
+  - `npm --prefix console run typecheck`, `npm --prefix console run lint`, `npm --prefix console test` (`126/126`), `npm --prefix console run build` (`<= 1024 KB`), `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` (`509/509` Rust, `126/126` Console), `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make check-docs`, `gitleaks git`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
+- **Verification / Review / Merge**: Pending full local checks, PR creation, CI run, and Gemini 4 Neon review.

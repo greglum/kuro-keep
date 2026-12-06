@@ -193,76 +193,83 @@ export function PromptsView({ nav }: { nav: JSX.Element }) {
                 <p>No prompts created yet.</p>
               </Empty>
             ) : (
-              <DataTable
-                label="Prompts table"
-                rows={page.items}
-                rowKey={(p) => p.id}
-                columns={[
-                  {
-                    label: 'Prompt',
-                    head: true,
-                    wrap: true,
-                    cell: (p) => (
-                      <>
-                        {p.display_name} <code class="dim">{p.id}</code>
-                      </>
-                    ),
-                  },
-                  { label: 'Scope', cell: (p) => p.app_id ?? <span class="dim">Global</span> },
-                  { label: 'Version', cell: (p) => <span class="badge">v{p.current_version}</span> },
-                  {
-                    label: 'Variables',
-                    wrap: true,
-                    cell: (p) =>
-                      p.variables.length ? p.variables.map((v) => v.name).join(', ') : <span class="dim">None</span>,
-                  },
-                  { label: 'Default model', cell: (p) => p.default_model ?? <span class="dim">Caller</span> },
-                  {
-                    label: 'Status',
-                    cell: (p) => (
-                      <StatusBadge enabled={p.enabled} />
-                    ),
-                  },
-                  {
-                    label: 'Actions',
-                    actions: true,
-                    hiddenLabel: true,
-                    cell: (p) => (
-                      <span class="actions">
-                        <button
-                          type="button"
-                          class="button button-small"
-                          aria-pressed={selectedId === p.id}
-                          onClick={() => selectPrompt(selectedId === p.id ? null : p.id)}
-                        >
-                          {selectedId === p.id ? 'Close' : 'Inspect / Edit'}
-                          <span class="visually-hidden"> {p.id}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="button button-small"
-                          onClick={() => void togglePrompt({ pid: p.id, enabled: !p.enabled })}
-                        >
-                          {p.enabled ? 'Disable' : 'Enable'}
-                          <span class="visually-hidden"> {p.id}</span>
-                        </button>
-                        <InlineConfirm
-                          label={
-                            <>
-                              Delete<span class="visually-hidden"> {p.id}</span>
-                            </>
-                          }
-                          confirm="Delete prompt"
-                          busy={deleteState.status === 'pending'}
-                          onConfirm={() => void deletePrompt(p.id)}
-                        >
-                          Deletes {p.id} and all revisions.
-                        </InlineConfirm>
-                      </span>
-                    ),
-                  },
-                ]}
-              />
+              <>
+                {page.items.length >= 200 && <p class="small dim">Showing the first 200 prompts (the endpoint limit).</p>}
+                <DataTable
+                  label="Prompts table"
+                  rows={page.items}
+                  rowKey={(p) => p.id}
+                  columns={[
+                    {
+                      label: 'Prompt',
+                      head: true,
+                      wrap: true,
+                      cell: (p) => (
+                        <>
+                          {p.display_name} <code class="dim">{p.id}</code>
+                        </>
+                      ),
+                    },
+                    { label: 'Scope', cell: (p) => p.app_id ?? <span class="dim">Global</span> },
+                    { label: 'Version', cell: (p) => <span class="badge">v{p.current_version}</span> },
+                    {
+                      label: 'Variables',
+                      wrap: true,
+                      cell: (p) =>
+                        p.variables.length ? p.variables.map((v) => v.name).join(', ') : <span class="dim">None</span>,
+                    },
+                    { label: 'Default model', cell: (p) => p.default_model ?? <span class="dim">Caller</span> },
+                    {
+                      label: 'Status',
+                      cell: (p) => (
+                        <StatusBadge enabled={p.enabled} />
+                      ),
+                    },
+                    {
+                      label: 'Actions',
+                      actions: true,
+                      hiddenLabel: true,
+                      cell: (p) => (
+                        <span class="actions">
+                          <button
+                            type="button"
+                            class="button button-small"
+                            aria-pressed={selectedId === p.id}
+                            onClick={() => selectPrompt(selectedId === p.id ? null : p.id)}
+                          >
+                            {selectedId === p.id ? 'Close' : 'Inspect / Edit'}
+                            <span class="visually-hidden"> {p.id}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="button button-small"
+                            aria-disabled={toggleState.status === 'pending' || undefined}
+                            onClick={() => {
+                              if (toggleState.status === 'pending') return;
+                              void togglePrompt({ pid: p.id, enabled: !p.enabled });
+                            }}
+                          >
+                            {p.enabled ? 'Disable' : 'Enable'}
+                            <span class="visually-hidden"> {p.id}</span>
+                          </button>
+                          <InlineConfirm
+                            label={
+                              <>
+                                Delete<span class="visually-hidden"> {p.id}</span>
+                              </>
+                            }
+                            confirm="Delete prompt"
+                            busy={deleteState.status === 'pending'}
+                            onConfirm={() => void deletePrompt(p.id)}
+                          >
+                            Deletes {p.id} and all revisions.
+                          </InlineConfirm>
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
+              </>
             )
           }
         </Show>

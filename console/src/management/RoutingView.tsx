@@ -92,68 +92,71 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                 <p>No model routes configured yet.</p>
               </Empty>
             ) : (
-              <DataTable
-                label="Model routes table"
-                rows={page.items}
-                rowKey={(r) => r.id}
-                columns={[
-                  {
-                    label: 'Alias',
-                    head: true,
-                    cell: (r) => (
-                      <>
-                        <code>{r.id}</code> <span class="dim">({r.display_name})</span>
-                      </>
-                    ),
-                  },
-                  { label: 'App scope', cell: (r) => r.app_id ?? <span class="dim">All apps</span> },
-                  { label: 'Strategy', cell: (r) => r.strategy },
-                  {
-                    label: 'Targets',
-                    wrap: true,
-                    cell: (r) =>
-                      r.targets
-                        .map((t) => (r.strategy === 'weighted' ? `${t.resource_id} (${t.weight})` : t.resource_id))
-                        .join(' → '),
-                  },
-                  {
-                    label: 'Status',
-                    cell: (r) => <StatusBadge enabled={r.enabled} />,
-                  },
-                  {
-                    label: 'Actions',
-                    actions: true,
-                    hiddenLabel: true,
-                    cell: (r) => (
-                      <span class="actions">
-                        <button
-                          type="button"
-                          class="button button-small"
-                          aria-disabled={toggleState.status === 'pending' || undefined}
-                          onClick={() => {
-                            if (toggleState.status !== 'pending') void toggleRoute(r);
-                          }}
-                        >
-                          {r.enabled ? 'Disable' : 'Enable'}
-                          <span class="visually-hidden"> {r.id}</span>
-                        </button>{' '}
-                        <InlineConfirm
-                          label={
-                            <>
-                              Delete<span class="visually-hidden"> {r.id}</span>
-                            </>
-                          }
-                          confirm="Delete route"
-                          busy={deleteState.status === 'pending'}
-                          onConfirm={() => void deleteRoute(r.id)}
-                        >
-                          Clients targeting model <code>{r.id}</code> will stop resolving to this alias.
-                        </InlineConfirm>
-                      </span>
-                    ),
-                  },
-                ]}
-              />
+              <>
+                {page.items.length >= 200 && <p class="small dim">Showing the first 200 model routes (the endpoint limit).</p>}
+                <DataTable
+                  label="Model routes table"
+                  rows={page.items}
+                  rowKey={(r) => r.id}
+                  columns={[
+                    {
+                      label: 'Alias',
+                      head: true,
+                      cell: (r) => (
+                        <>
+                          <code>{r.id}</code> <span class="dim">({r.display_name})</span>
+                        </>
+                      ),
+                    },
+                    { label: 'App scope', cell: (r) => r.app_id ?? <span class="dim">All apps</span> },
+                    { label: 'Strategy', cell: (r) => r.strategy },
+                    {
+                      label: 'Targets',
+                      wrap: true,
+                      cell: (r) =>
+                        r.targets
+                          .map((t) => (r.strategy === 'weighted' ? `${t.resource_id} (${t.weight})` : t.resource_id))
+                          .join(' → '),
+                    },
+                    {
+                      label: 'Status',
+                      cell: (r) => <StatusBadge enabled={r.enabled} />,
+                    },
+                    {
+                      label: 'Actions',
+                      actions: true,
+                      hiddenLabel: true,
+                      cell: (r) => (
+                        <span class="actions">
+                          <button
+                            type="button"
+                            class="button button-small"
+                            aria-disabled={toggleState.status === 'pending' || undefined}
+                            onClick={() => {
+                              if (toggleState.status !== 'pending') void toggleRoute(r);
+                            }}
+                          >
+                            {r.enabled ? 'Disable' : 'Enable'}
+                            <span class="visually-hidden"> {r.id}</span>
+                          </button>{' '}
+                          <InlineConfirm
+                            label={
+                              <>
+                                Delete<span class="visually-hidden"> {r.id}</span>
+                              </>
+                            }
+                            confirm="Delete route"
+                            busy={deleteState.status === 'pending'}
+                            onConfirm={() => void deleteRoute(r.id)}
+                          >
+                            Clients targeting model <code>{r.id}</code> will stop resolving to this alias.
+                          </InlineConfirm>
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
+              </>
             )
           }
         </Show>

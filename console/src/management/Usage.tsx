@@ -13,7 +13,7 @@ import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { FormActions } from '../components/Controls.tsx';
 import { budgetBody, exactDollars, MAX_COST_DOLLARS } from './accountingBody.ts';
-import { tokensUsed } from './overviewSummary.ts';
+import { heldCostLabel, tokensUsed } from './overviewSummary.ts';
 import { PrincipalBudgets } from './PrincipalBudgets.tsx';
 
 const of = (used: string, limit: string | null) => (limit == null ? `${used} (no limit)` : `${used} of ${limit}`);
@@ -64,8 +64,18 @@ export function UsagePanel() {
                     { label: 'App', head: true, cell: (r) => r.app_id },
                     {
                       label: 'Charged',
-                      cell: (r) =>
-                        of(dollars(r.settled_cost_micros), r.cost_limit_micros == null ? null : dollars(r.cost_limit_micros)),
+                      cell: (r) => {
+                        const held = heldCostLabel(r.held_cost_micros);
+                        return (
+                          <>
+                            {of(
+                              dollars(r.settled_cost_micros),
+                              r.cost_limit_micros == null ? null : dollars(r.cost_limit_micros),
+                            )}
+                            {held && <span class="dim"> ({held})</span>}
+                          </>
+                        );
+                      },
                     },
                     {
                       label: 'Tokens',
@@ -183,11 +193,18 @@ export function UsagePanel() {
                   <p>No governed resource calls recorded in the last {data.window_days} days.</p>
                 </Empty>
               ) : (
-                <DataTable
-                  label="Usage by model table"
-                  rows={data.by_model}
-                  rowKey={(r) => `${r.resource_id}:${r.operation}`}
-                  columns={[
+                <>
+                  {data.by_model.length >= 100 && (
+                    <p class="small dim">
+                      Showing the top 100 resource operations.
+                      {data.summary && ' The summary above covers the full window.'}
+                    </p>
+                  )}
+                  <DataTable
+                    label="Usage by model table"
+                    rows={data.by_model}
+                    rowKey={(r) => `${r.resource_id}:${r.operation}`}
+                    columns={[
                     { label: 'Resource', head: true, cell: (r) => r.resource_id },
                     { label: 'Operation', cell: (r) => r.operation },
                     { label: 'Requests', cell: (r) => count(r.requests) },
@@ -198,6 +215,7 @@ export function UsagePanel() {
                     { label: 'Charged', cell: (r) => dollars(r.cost_micros) },
                   ]}
                 />
+                </>
               )}
             </>
           )}
@@ -237,11 +255,13 @@ export function UsagePanel() {
                 <p>No virtual API keys issued.</p>
               </Empty>
             ) : (
-              <DataTable
-                label="Usage by API key table"
-                rows={data.by_key}
-                rowKey={(r) => r.key_id}
-                columns={[
+              <>
+                {data.by_key.length >= 100 && <p class="small dim">Showing the top 100 API keys.</p>}
+                <DataTable
+                  label="Usage by API key table"
+                  rows={data.by_key}
+                  rowKey={(r) => r.key_id}
+                  columns={[
                   {
                     label: 'Key',
                     head: true,
@@ -260,6 +280,7 @@ export function UsagePanel() {
                   { label: 'Charged', cell: (r) => dollars(r.cost_micros) },
                 ]}
               />
+              </>
             )
           }
         </Show>

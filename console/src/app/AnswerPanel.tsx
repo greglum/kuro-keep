@@ -7,6 +7,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError } from '../lib/api.ts';
+import { count } from '../lib/format.ts';
 import { factsText } from '../lib/sqlResult.ts';
 import type { AppResource, SqlResult, VectorResult } from '../lib/types.ts';
 import { Empty, ErrorNotice, RequestId } from '../components/State.tsx';
@@ -15,6 +16,7 @@ import { positiveInt, readParams, runSearch, runSql } from './calls.ts';
 import { sqlChoices, SqlChoiceFields, SqlTable, type SqlChoice } from './SqlPanel.tsx';
 import { corpusChoices, CorpusSelect, Matches, type CorpusChoice } from './SearchPanel.tsx';
 import { MaxTokens, ModelSelect, modelChoices } from './GeneratePanel.tsx';
+import { clampTokens, exceedsInputChars, modelLimits } from './modelLimits.ts';
 import { StopButton, StreamView } from './StreamView.tsx';
 import { useStream } from './useStream.ts';
 
@@ -74,6 +76,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       </Empty>
     );
   const selectedModel = models.some((m) => m.id === model) ? model : (models[0]?.id ?? '');
+  const limits = modelLimits(models.find((m) => m.id === selectedModel));
 
   const go = async (form: FormData) => {
     if (running) return;
@@ -82,8 +85,13 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
       setProblem('Enter a question.');
       return;
     }
+    if (exceedsInputChars([question], limits.maxInputChars)) {
+      setProblem(`A question can be at most ${count(limits.maxInputChars)} characters.`);
+      return;
+    }
     const k = positiveInt(form.get('k'), 5, 1, 10);
-    const maxTokens = positiveInt(form.get('max_tokens'), 512, 16, 4096);
+    const rawMax = form.get('max_tokens');
+    const maxTokens = clampTokens(typeof rawMax === 'string' ? rawMax : undefined, limits);
     let params = {};
     if (useSql && activeSql) {
       const r = readParams(form, activeSql.op.params, 'a-');
@@ -167,7 +175,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
             name="question"
             rows={3}
             required
-            maxLength={2000}
+            maxLength={Math.min(2000, limits.maxInputChars)}
             onInput={() => {
               if (problem) setProblem('');
             }}
@@ -197,7 +205,7 @@ export function AnswerPanel({ resources }: { resources: AppResource[] }) {
         </div>
         <div class="form-row">
           <ModelSelect models={models} value={selectedModel} onChange={setModel} />
-          <MaxTokens />
+          <MaxTokens key={`${limits.minTokens}-${limits.maxTokens}`} min={limits.minTokens} max={limits.maxTokens} />
         </div>
         {problem && (
           <p class="field-error" role="alert">
