@@ -5,9 +5,11 @@
 //! declared `$schema` must name a dialect in which those keywords mean what they are checked as.
 //! The values of `enum`, `const` and `required` count toward the size and depth caps too.
 
+use std::io::{Error as IoError, Write};
+
 use serde_json::Value;
 
-use super::{MAX_DEPTH, MAX_NODES, decimal::Dec, escape};
+use super::{MAX_DEPTH, MAX_NODES, MAX_SCHEMA_BYTES, decimal::Dec, escape};
 
 /// Keywords that describe a schema without constraining a value.
 const ANNOTATIONS: [&str; 9] = [
@@ -39,8 +41,31 @@ const TYPES: [&str; 7] = [
 
 /// `Err` names the first keyword that cannot be checked, as a JSON pointer into the schema.
 pub(crate) fn validate_schema(schema: &Value) -> Result<(), String> {
+    check_size(schema)?;
     let mut budget = MAX_NODES;
     node(schema, "", 0, &mut budget)
+}
+
+struct Cap(usize);
+
+impl Write for Cap {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(buf.len())
+            .ok_or_else(|| IoError::other("too large"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bound the serialized schema size after database decoding (such as expanded `jsonb` numbers).
+fn check_size(schema: &Value) -> Result<(), String> {
+    serde_json::to_writer(Cap(MAX_SCHEMA_BYTES), schema)
+        .map_err(|_| "inputSchema: exceeds the 64 KiB size limit".to_owned())
 }
 
 /// The names `type` allows: one known name, or a non-empty array of distinct ones (so at most 7).
