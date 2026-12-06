@@ -85,11 +85,11 @@ Known limits, by design for now:
   `reasoning_micros_per_mtok` overrides on top of base input/output rates. Reservations and
   unresolved holds price conservatively at the highest applicable input/output rate, while settled
   calls bill each provider-reported cache and reasoning subset at its configured rate.
-  `POST /v1/messages` forwards `cache_control` breakpoints only to a model resource whose
-  pricing sets `cache_write_micros_per_mtok`; each failover target is checked on its own. A
-  resource without that rate gets no breakpoints, because its cache writes would bill at the
-  plain input rate while Anthropic charges more. Set the rate (Anthropic's 5 minute write price,
-  1.25x input) to turn prompt caching on. Every forwarded breakpoint uses the default 5 minute
+  `POST /v1/messages` forwards `cache_control` breakpoints only to model resources with a
+  positive `cache_write_micros_per_mtok`. It checks each failover target on its own. Saves for
+  inline Bedrock and models with non-exempt connections reject an explicit `0` cache-write rate.
+  Omitting the rate bills any cache writes at the input rate. Set the rate (Anthropic's 5 minute
+  write price, 1.25x input) to turn prompt caching on. Every forwarded breakpoint uses the default 5 minute
   cache: a `ttl` of `"1h"` is sent as 5 minutes, since one cache-write rate cannot price
   Anthropic's dearer 1 hour writes.
 

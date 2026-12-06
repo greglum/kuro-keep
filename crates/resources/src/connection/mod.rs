@@ -87,19 +87,27 @@ pub async fn load(conn: &mut sqlx::PgConnection, id: &str) -> Result<Option<Row>
         .await
 }
 
-/// Check a model resource's connection when a revision is saved: it exists, serves every
-/// capability the resource declares, and the resource is priced unless the connection is
-/// exempt. An inline Bedrock resource is always priced. The row is read `FOR SHARE`, so a
-/// connection edit (which holds `FOR UPDATE`) waits for this transaction, and this one waits
-/// for it: neither can unprice the other.
+/// Check that a saved model revision's connection exists and serves every declared capability.
+/// Inline Bedrock and non-exempt connections require base pricing above zero and a positive
+/// cache-write rate when set. The row is read `FOR SHARE`, so a connection edit (which holds
+/// `FOR UPDATE`) waits for this transaction, and this one waits for it.
 pub async fn check_resource(
     conn: &mut sqlx::PgConnection,
     model: &ModelConfig,
     capabilities: &[String],
 ) -> Result<(), ApiError> {
+    let priced = model.priced();
+    let zero_cache_write = model
+        .pricing
+        .is_some_and(|pricing| pricing.cache_write_micros_per_mtok == Some(0));
     let Some(id) = &model.connection else {
-        if model.provider == Some(ProviderKind::Bedrock) && !model.priced() {
-            return Err(bad(BEDROCK_PRICING));
+        if model.provider == Some(ProviderKind::Bedrock) {
+            if !priced {
+                return Err(bad(BEDROCK_PRICING));
+            }
+            if zero_cache_write {
+                return Err(bad(CACHE_WRITE_PRICING));
+            }
         }
         return Ok(());
     };
@@ -115,8 +123,11 @@ pub async fn check_resource(
         }
     }
     crate::capabilities::check_flags(model, Shape::of(model, Some(&row))).map_err(bad)?;
-    if !model.priced() && !pricing_exempt(&row.settings()).await {
-        return Err(bad(PRICING_RULE));
+    if (!priced || zero_cache_write) && !pricing_exempt(&row.settings()).await {
+        if !priced {
+            return Err(bad(PRICING_RULE));
+        }
+        return Err(bad(CACHE_WRITE_PRICING));
     }
     Ok(())
 }
@@ -137,6 +148,8 @@ pub async fn pricing_exempt(s: &Settings) -> bool {
 const PRICING_RULE: &str = "a model resource needs pricing above zero unless its connection allows private networks, \
      sends no credential and reaches only private addresses";
 const BEDROCK_PRICING: &str = "a bedrock model resource needs pricing above zero";
+const CACHE_WRITE_PRICING: &str =
+    "cache_write_micros_per_mtok must be above zero when set; omit it to bill cache writes at the input rate";
 /// Shown to the caller when admission refuses an unpriced paid call. Fixed text.
 const UNPRICED_CALL: &str = "This model resource has no pricing and its connection is not a private, keyless one. An operator must set pricing.";
 

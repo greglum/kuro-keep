@@ -109,22 +109,31 @@ fn breakpoints_reach_the_anthropic_wire_body_on_the_same_blocks() {
         json!([{ "type": "text", "text": "and now?", "cache_control": mark }])
     );
 
-    // A resource without a cache-write rate gets no breakpoint and the bytes sent before
-    // breakpoints were forwarded, so its cache writes never bill at the plain input rate.
-    for pricing in [
-        None,
-        Some(Pricing {
+    let mut unmarked = body.clone();
+    for pointer in [
+        "/tools/1",
+        "/system/0",
+        "/messages/2/content/0/content/0",
+        "/messages/2/content/1",
+    ] {
+        let block = unmarked
+            .pointer_mut(pointer)
+            .and_then(Value::as_object_mut)
+            .expect("marked block");
+        assert!(block.remove("cache_control").is_some());
+    }
+    let unmarked_wire = wire(parse(unmarked).expect("valid"));
+
+    for pricing in [None, Some(None), Some(Some(0))] {
+        let pricing = pricing.map(|cache_write_micros_per_mtok| Pricing {
             input_micros_per_mtok: 1,
             output_micros_per_mtok: 1,
             cache_read_micros_per_mtok: Some(1),
-            cache_write_micros_per_mtok: None,
+            cache_write_micros_per_mtok,
             reasoning_micros_per_mtok: None,
-        }),
-    ] {
+        });
         let b = wire_for(parse(body.clone()).expect("valid"), pricing.as_ref());
-        assert!(!b.to_string().contains("cache_control"), "{b}");
-        assert_eq!(b["system"], "You are a coding agent.\nToday is Friday.");
-        assert_eq!(b["messages"][3]["content"], "and now?");
+        assert_eq!(b, unmarked_wire, "{pricing:?}");
     }
 }
 
