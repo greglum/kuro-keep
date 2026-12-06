@@ -150,6 +150,11 @@ test('summarizeGateway counts active keys, enabled resources, active locks, and 
     requests30d: 20,
     costMicros30d: 1500,
     guardrailEvents30d: 5,
+    keysCapped: false,
+    routesCapped: false,
+    promptsCapped: false,
+    guardrailsCapped: false,
+    locksCapped: false,
     guardrailHitsTruncated: false,
   });
 
@@ -183,6 +188,36 @@ test('summarizeGateway counts active keys, enabled resources, active locks, and 
   );
   assert.equal(truncated.guardrailHitsTruncated, true);
   assert.equal(truncated.guardrailEvents30d, 100);
+});
+
+test('summarizeGateway flags each list that reached its 200-row request limit', () => {
+  const many = <T>(n: number, item: T): T[] => Array.from({ length: n }, () => item);
+  const breakdown: UsageBreakdown = { window_days: 30, by_model: [], by_key: [], guardrail_hits: [] };
+  const key = { id: 'k', name: 'k', key_prefix: 'kkp_aaaa1111', principal_id: 'u1', app_id: 'a', scopes: [], created_at: '', revoked_at: null, expires_at: null } as ApiKey;
+  const route = { id: 'r', enabled: true } as ModelRoute;
+  const prompt = { id: 'p', enabled: true } as PromptSummary;
+  const policy = { id: 'g', enabled: true } as GuardrailPolicy;
+  const lock = { id: 'l', cleared_at: null } as GuardrailLock;
+  const at = (n: number) =>
+    summarizeGateway({
+      keys: many(n, key),
+      routes: many(n, route),
+      prompts: many(n, prompt),
+      policies: many(n, policy),
+      locks: many(n, lock),
+      breakdown,
+    });
+
+  const full = at(200);
+  assert.deepEqual(
+    [full.keysCapped, full.routesCapped, full.promptsCapped, full.guardrailsCapped, full.locksCapped],
+    [true, true, true, true, true],
+  );
+  const under = at(199);
+  assert.deepEqual(
+    [under.keysCapped, under.routesCapped, under.promptsCapped, under.guardrailsCapped, under.locksCapped],
+    [false, false, false, false, false],
+  );
 });
 
 test('heldCostLabel names a safe hold and refuses an unsafe one', () => {

@@ -356,75 +356,78 @@ export function ApiKeysView({ options }: { options: Options }) {
                 <p>No API keys have been issued yet.</p>
               </Empty>
             ) : (
-              <DataTable
-                label="API keys table"
-                rows={page.items}
-                rowKey={(k) => k.id}
-                columns={[
-                  {
-                    label: 'Name',
-                    head: true,
-                    wrap: true,
-                    cell: (k) => (
-                      <>
-                        {k.name}{' '}
-                        <code>{k.key_prefix}</code>
-                      </>
-                    ),
-                  },
-                  {
-                    label: 'App',
-                    cell: (k) => k.app_id,
-                  },
-                  {
-                    label: 'Person',
-                    wrap: true,
-                    cell: (k) => ownerLabel(k, options, many),
-                  },
-                  {
-                    label: 'Scopes',
-                    cell: (k) => k.scopes.join(', '),
-                  },
-                  {
-                    label: 'Limits',
-                    cell: (k) => limitsLabel(k),
-                  },
-                  {
-                    label: 'Last used',
-                    cell: (k) => (k.last_used_at ? <Time value={k.last_used_at} /> : <span class="dim">Never</span>),
-                  },
-                  {
-                    label: 'Status',
-                    cell: (k) => {
-                      const status = apiKeyStatus(k);
-                      const cls = status === 'Active' ? 'badge badge-ok' : 'badge';
-                      return <span class={cls}>{status}</span>;
-                    },
-                  },
-                  {
-                    label: 'Actions',
-                    actions: true,
-                    hiddenLabel: true,
-                    cell: (k) =>
-                      k.revoked_at ? null : (
-                        <span class="actions">
-                          <InlineConfirm
-                            label={
-                              <>
-                                Revoke<span class="visually-hidden"> {k.name}</span>
-                              </>
-                            }
-                            confirm="Revoke key"
-                            busy={revokeState.status === 'pending'}
-                            onConfirm={() => void revokeKey(k.id)}
-                          >
-                            Calls using {k.key_prefix} stop immediately.
-                          </InlineConfirm>
-                        </span>
+              <>
+                {page.items.length >= 200 && <p class="small dim">Showing the first 200 API keys (the endpoint limit).</p>}
+                <DataTable
+                  label="API keys table"
+                  rows={page.items}
+                  rowKey={(k) => k.id}
+                  columns={[
+                    {
+                      label: 'Name',
+                      head: true,
+                      wrap: true,
+                      cell: (k) => (
+                        <>
+                          {k.name}{' '}
+                          <code>{k.key_prefix}</code>
+                        </>
                       ),
-                  },
-                ]}
-              />
+                    },
+                    {
+                      label: 'App',
+                      cell: (k) => k.app_id,
+                    },
+                    {
+                      label: 'Person',
+                      wrap: true,
+                      cell: (k) => ownerLabel(k, options, many),
+                    },
+                    {
+                      label: 'Scopes',
+                      cell: (k) => k.scopes.join(', '),
+                    },
+                    {
+                      label: 'Limits',
+                      cell: (k) => limitsLabel(k),
+                    },
+                    {
+                      label: 'Last used',
+                      cell: (k) => (k.last_used_at ? <Time value={k.last_used_at} /> : <span class="dim">Never</span>),
+                    },
+                    {
+                      label: 'Status',
+                      cell: (k) => {
+                        const status = apiKeyStatus(k);
+                        const cls = status === 'Active' ? 'badge badge-ok' : 'badge';
+                        return <span class={cls}>{status}</span>;
+                      },
+                    },
+                    {
+                      label: 'Actions',
+                      actions: true,
+                      hiddenLabel: true,
+                      cell: (k) =>
+                        k.revoked_at ? null : (
+                          <span class="actions">
+                            <InlineConfirm
+                              label={
+                                <>
+                                  Revoke<span class="visually-hidden"> {k.name}</span>
+                                </>
+                              }
+                              confirm="Revoke key"
+                              busy={revokeState.status === 'pending'}
+                              onConfirm={() => void revokeKey(k.id)}
+                            >
+                              Calls using {k.key_prefix} stop immediately.
+                            </InlineConfirm>
+                          </span>
+                        ),
+                    },
+                  ]}
+                />
+              </>
             )
           }
         </Show>

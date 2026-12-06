@@ -5,6 +5,9 @@ import type { ApiKey, GuardrailLock, GuardrailPolicy, ModelRoute, PromptSummary,
 import { exactDollars } from './accountingBody.ts';
 import { apiKeyStatus } from './apiKeyBody.ts';
 
+/** The `limit` Overview asks every admin list for. */
+export const LIST_LIMIT = 200;
+
 export interface GatewayOverviewInput {
   keys: ApiKey[];
   routes: ModelRoute[];
@@ -27,6 +30,12 @@ export interface GatewayOverviewSummary {
   requests30d: number;
   costMicros30d: number;
   guardrailEvents30d: number;
+  /** True when a list reached its 200-row request limit, so its counts may be lower bounds. */
+  keysCapped: boolean;
+  routesCapped: boolean;
+  promptsCapped: boolean;
+  guardrailsCapped: boolean;
+  locksCapped: boolean;
   /** True when the hit table stopped at its 100-row cap. */
   guardrailHitsTruncated: boolean;
 }
@@ -69,6 +78,11 @@ export function summarizeGateway(input: GatewayOverviewInput, nowMs: number = Da
     requests30d,
     costMicros30d,
     guardrailEvents30d,
+    keysCapped: input.keys.length >= LIST_LIMIT,
+    routesCapped: input.routes.length >= LIST_LIMIT,
+    promptsCapped: input.prompts.length >= LIST_LIMIT,
+    guardrailsCapped: input.policies.length >= LIST_LIMIT,
+    locksCapped: input.locks.length >= LIST_LIMIT,
     guardrailHitsTruncated: input.breakdown.guardrail_hits.length >= 100,
   };
 }
