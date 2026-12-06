@@ -14,7 +14,7 @@ import { McpUpstreamsView } from './McpUpstreamsView.tsx';
 import { PromptsView } from './PromptsView.tsx';
 import { RoutingView } from './RoutingView.tsx';
 import { ResourceCard } from './ResourceCard.tsx';
-import { ResourceForm } from './ResourceForm.tsx';
+import { VectorResourceForm } from './VectorResourceForm.tsx';
 import { SqlResourceForm } from './SqlResourceForm.tsx';
 import { ConnectionsFailed, ModelResourceForm } from './ModelResourceForm.tsx';
 import { GROUPS, groupFor, type Group } from './catalog.ts';
@@ -143,9 +143,8 @@ function GroupList({ group }: { group: Group }) {
         ) : group.kind === 'sql' ? (
           <SqlResourceForm key={added} onDone={onAdded} />
         ) : (
-          <ResourceForm
+          <VectorResourceForm
             key={added}
-            kind={group.kind}
             connections={catalog.status === 'ok' ? catalog.data.connections : []}
             onDone={onAdded}
           />

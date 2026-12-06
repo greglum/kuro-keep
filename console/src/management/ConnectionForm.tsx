@@ -168,8 +168,7 @@ export function ConnectionForm({
                   aria-describedby={spec.keyNote ? `${formId}-key-note` : undefined}
                 />
                 <small>
-                  Where the server reads the key: <code>env:KUROKEEP_CONN_&lt;NAME&gt;</code> (legacy{' '}
-                  <code>env:KUROGATE_CONN_*</code> / <code>env:MW_CONN_*</code> also work) or a <code>file:</code> path in its connections directory.
+                  Where the server reads the key: <code>env:KUROKEEP_CONN_&lt;NAME&gt;</code> (or <code>env:MW_CONN_*</code>) or a <code>file:</code> path in its connections directory.
                   {current && (
                     <>
                       {' '}

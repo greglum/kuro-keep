@@ -236,21 +236,28 @@ pub(super) async fn assert_mcp_protocol(h: &Harness, key_full_id: &str, tok_full
             .iter()
             .any(|r| r["uri"] == sql_uri)
     );
-    for read_uri in [&sql_uri, &legacy_sql_uri] {
-        let (_, _, v) = h
-            .mcp(
-                &h.app_host,
-                &tok_full,
-                json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": { "uri": read_uri } }),
-            )
-            .await;
-        let read_text = v["result"]["contents"][0]["text"].as_str().expect("text");
-        assert!(read_text.contains("lookup_item"));
-        assert!(
-            !read_text.contains("SELECT id, region"),
-            "must never leak SQL body"
-        );
-    }
+    let (_, _, v) = h
+        .mcp(
+            &h.app_host,
+            &tok_full,
+            json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": { "uri": sql_uri } }),
+        )
+        .await;
+    let read_text = v["result"]["contents"][0]["text"].as_str().expect("text");
+    assert!(read_text.contains("lookup_item"));
+    assert!(
+        !read_text.contains("SELECT id, region"),
+        "must never leak SQL body"
+    );
+
+    let (_, _, v) = h
+        .mcp(
+            &h.app_host,
+            &tok_full,
+            json!({ "jsonrpc": "2.0", "id": 13, "method": "resources/read", "params": { "uri": legacy_sql_uri } }),
+        )
+        .await;
+    assert_eq!(v["error"]["code"], -32602);
 
     crate::modern::assert_modern_mcp(h, &tok_full, &tok_gen).await;
 }

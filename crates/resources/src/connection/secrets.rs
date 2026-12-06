@@ -1,7 +1,7 @@
 //! Connection credential scope. A connection sends its credential to an operator-chosen host,
 //! so a reference must not reach the control database URL, the OIDC client secret or any other
 //! host secret: environment references must be `env:KUROKEEP_CONN_*` (or legacy
-//! `env:KUROGATE_CONN_*` / `env:MW_CONN_*`), and file references must name
+//! `env:MW_CONN_*`), and file references must name
 //! a regular file of at most 16 KiB (`kernel::secret::MAX_FILE_BYTES`) inside
 //! `connection_secrets_dir`. Trimming follows `kernel::secret::trimmed`; only the path rules
 //! differ: host secrets follow symlinks (secret mounts can be links), connection secrets never.
@@ -31,9 +31,9 @@ use rustix::{
 };
 
 pub const ENV_PREFIX: &str = "KUROKEEP_CONN_";
-const ENV_PREFIXES: &[&str] = &[ENV_PREFIX, "KUROGATE_CONN_", "MW_CONN_"];
+const ENV_PREFIXES: &[&str] = &[ENV_PREFIX, "MW_CONN_"];
 
-const OUT_OF_SCOPE: &str = "connection secrets must be env:KUROKEEP_CONN_* (or legacy env:KUROGATE_CONN_* / env:MW_CONN_*) or a file inside connection_secrets_dir";
+const OUT_OF_SCOPE: &str = "connection secrets must be env:KUROKEEP_CONN_* (or legacy env:MW_CONN_*) or a file inside connection_secrets_dir";
 const NOT_A_SMALL_FILE: &str =
     "connection secret files must be regular files of at most 16 KiB, with no symlink in the path";
 const UNREADABLE: &str = "connection credential file is unreadable";
@@ -187,17 +187,15 @@ mod tests {
     fn the_lexical_scope_is_kurokeep_or_legacy_conn_env_or_the_directory() {
         let dir = Path::new("/etc/middleware/connections");
         assert!(in_scope(&r("env:KUROKEEP_CONN_OPENAI"), dir));
-        assert!(in_scope(&r("env:KUROGATE_CONN_OPENAI"), dir));
         assert!(in_scope(&r("env:MW_CONN_OPENAI"), dir));
         assert!(in_scope(&r("file:/etc/middleware/connections/openai"), dir));
         assert!(in_scope(&r("file:/etc/middleware/connections/team/openai"), dir));
         for bad in [
             "env:DATABASE_URL",
             "env:KUROKEEP_CONN_",
-            "env:KUROGATE_CONN_",
+            "env:KUROGATE_CONN_OPENAI",
             "env:MW_CONN_",
             "env:KUROKEEP_OTHER",
-            "env:KUROGATE_OTHER",
             "file:/etc/middleware/connections",
             "file:/etc/middleware/connections/",
             "file:/etc/middleware/connections-other/x",

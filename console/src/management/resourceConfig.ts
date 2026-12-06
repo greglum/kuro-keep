@@ -5,11 +5,11 @@
  */
 
 /**
- * A database reference: `env:KUROKEEP_<NAME>` (or legacy `env:KUROGATE_<NAME>` / `env:MW_<NAME>`)
+ * A database reference: `env:KUROKEEP_<NAME>` (or `env:MW_<NAME>`)
  * or `file:/path`, never the value. The server also limits files to /run/secrets and the connection
  * secrets directory (docs/SQL.md).
  */
-export const REF = /^(env:(?:KUROKEEP|KUROGATE|MW)_[A-Za-z0-9_]+|file:\/\S+)$/;
+export const REF = /^(env:(?:KUROKEEP|MW)_[A-Za-z0-9_]+|file:\/\S+)$/;
 /** Stores whose corpora need `vector_field`; Qdrant and Weaviate take it only for a named vector. */
 const NEEDS_VECTOR_FIELD: ReadonlySet<string> = new Set(['opensearch', 'elasticsearch', 'milvus', 'redis']);
 /** A placeholder collection per store where the generic name would not save. */
@@ -52,7 +52,7 @@ export function storeTemplate(protocol: string | undefined): Record<string, unkn
 export function withDatabaseRef(config: Record<string, unknown>, typed: string, currentRef: string | undefined): string {
   const v = typed.trim();
   if (v && !REF.test(v))
-    return 'The database connection must be a reference such as env:KUROKEEP_<NAME> (legacy env:KUROGATE_<NAME> and env:MW_<NAME> also work) or file:/run/secrets/name, not a value.';
+    return 'The database connection must be a reference such as env:KUROKEEP_<NAME> (or env:MW_<NAME>) or file:/run/secrets/name, not a value.';
   if (v) config['database_url'] = v;
   else if (currentRef) config['database_url'] = currentRef;
   else return 'The database connection needs a reference.';
@@ -73,7 +73,7 @@ export interface ResourceInput {
   clearWriterRef?: boolean;
 }
 
-/** The config to save from the generic resource form, or the first problem with it. */
+/** The config to save from the search resource form, or the first problem with it. */
 export function resourceConfig(input: ResourceInput): { config: Record<string, unknown> } | { problem: string } {
   let config: unknown;
   try {
@@ -102,7 +102,7 @@ export function resourceConfig(input: ResourceInput): { config: Record<string, u
     if (writer && !REF.test(writer)) {
       return {
         problem:
-          'The writer database connection must be a reference such as env:KUROKEEP_<NAME> (legacy env:KUROGATE_<NAME> and env:MW_<NAME> also work) or file:/run/secrets/name, not a value.',
+          'The writer database connection must be a reference such as env:KUROKEEP_<NAME> (or env:MW_<NAME>) or file:/run/secrets/name, not a value.',
       };
     }
     if (writer) cfg['writer_database_url'] = writer;

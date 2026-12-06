@@ -27,7 +27,7 @@ pub struct Config {
     /// The only directory whose files a connection may use as a credential (`file:` refs).
     /// Connections reach operator-chosen hosts, so their secrets are scoped away from the
     /// control database and OIDC secrets. Environment refs must be `env:KUROKEEP_CONN_*`
-    /// (with legacy `env:KUROGATE_CONN_*` / `env:MW_CONN_*` compatibility aliases).
+    /// (with the `env:MW_CONN_*` compatibility alias).
     #[serde(default = "default_connection_secrets_dir")]
     pub connection_secrets_dir: PathBuf,
     pub origins: Vec<OriginConfig>,
@@ -233,13 +233,13 @@ mod tests {
         toml::from_str(
             r#"
             listen = "127.0.0.1:8080"
-            database_url = "env:KUROGATE_DATABASE_URL"
+            database_url = "env:KUROKEEP_DATABASE_URL"
             artifacts_dir = "/tmp/artifacts"
             staging_dir = "/tmp/staging"
             console_dir = "/tmp/console"
             [oidc]
             issuer = "https://issuer.example.test"
-            client_id = "kurogate"
+            client_id = "kurokeep"
             [[origins]]
             host = "console.localhost"
             kind = "management"

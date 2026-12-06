@@ -132,7 +132,6 @@ pub async fn messages(
         Err(e) => return anthropic_error(ApiError::internal(e)),
     };
     let raw_input_hash = sha256_hex(hash_bytes);
-    let estimated_input_tokens = parsed.estimated_input_tokens();
     let has_tool_history = parsed.has_tool_history();
     let mut dispatch = GatewayDispatchInput {
         model: parsed.model,
@@ -148,7 +147,6 @@ pub async fn messages(
         max_tokens: parsed.max_tokens,
         stream: parsed.stream,
         raw_input_hash,
-        estimated_input_tokens,
         has_tool_history,
     };
 
@@ -160,6 +158,7 @@ pub async fn messages(
             target_model,
             route_id,
             output_policies,
+            estimated_input_tokens,
         } => {
             let msg_id = format!("msg_{}", req_id.simple());
             if dispatch.stream {
@@ -168,7 +167,7 @@ pub async fn messages(
                     pending,
                     id: msg_id,
                     model: dispatch.model,
-                    input_tokens: dispatch.estimated_input_tokens.max(0),
+                    input_tokens: estimated_input_tokens.max(0),
                     db: state.kernel.db.clone(),
                     metrics: state.metrics.clone(),
                     request_id: req_id,

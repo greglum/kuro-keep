@@ -100,9 +100,7 @@ struct KeyRow {
 
 fn parse_raw_token(token: &str) -> Option<(&str, &str)> {
     let (prefix, secret) = token.split_once('.')?;
-    let suffix = prefix
-        .strip_prefix("kkp_")
-        .or_else(|| prefix.strip_prefix("kgk_"))?;
+    let suffix = prefix.strip_prefix("kkp_")?;
     let prefix_ok = suffix.len() == 8
         && suffix
             .bytes()
@@ -174,7 +172,7 @@ fn mcp_origin_allowed(headers: &HeaderMap, public_url: &str) -> bool {
             .is_ok_and(|o| o.trim_end_matches('/') == public_url.trim_end_matches('/'))
 }
 
-/// Authenticate `Authorization: Bearer kkp_...` (or legacy `kgk_...`) on `/v1/*` and `/mcp`
+/// Authenticate `Authorization: Bearer kkp_...` on `/v1/*` and `/mcp`
 /// requests, plus `x-api-key` on Anthropic `/v1/messages`, enforcing origin binding and RPM caps.
 pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Request, next: Next) -> Response {
     let Some(surface) = classify_path(req.uri().path()) else {
@@ -382,6 +380,11 @@ mod tests {
         }
         assert!(buckets.take(key_id, 5, 5, t0).is_err());
         assert!(buckets.take(key_id, 5, 5, t0 + Duration::from_secs(13)).is_ok());
+    }
+
+    #[test]
+    fn parse_raw_token_rejects_legacy_prefix() {
+        assert!(parse_raw_token("kgk_abcdefgh.secret_token_1234567890").is_none());
     }
 
     #[test]

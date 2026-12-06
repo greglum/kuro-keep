@@ -308,10 +308,7 @@ async fn read_resource(state: &State, key: &ApiKeyAuth, params: &Value) -> Resul
         .get("uri")
         .and_then(|v| v.as_str())
         .ok_or_else(|| RpcErr::invalid_params("params.uri is required."))?;
-    let Some(path) = uri
-        .strip_prefix("kurokeep://")
-        .or_else(|| uri.strip_prefix("kurogate://"))
-    else {
+    let Some(path) = uri.strip_prefix("kurokeep://") else {
         return Err(RpcErr::invalid_params("URI must use kurokeep:// scheme."));
     };
     let parts: Vec<&str> = path.split('/').collect();

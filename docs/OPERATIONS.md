@@ -36,6 +36,18 @@ Hosts can poll any OCI container registry (GHCR or Quay) using `deploy/host/pull
 | Promote that copy to live | on the host: `bash /srv/middleware/current/host/recovery.sh promote <stamp>` | RECOVERY.md, restore step 6 |
 | Turn held paid resources back on (promote schedules it) | on the host: `bash /srv/middleware/current/host/recovery.sh reenable <stamp>` | RECOVERY.md, restore step 8 |
 
+## Upgrading an existing Compose host
+
+1. Disable and stop `kurogate-update.timer`. Confirm no run of `kurogate-update.service`
+   is still in progress before changing any settings.
+2. Manually verify the signature for the new image digest. Prepare a copy of `site.env`
+   with the equivalent `KUROKEEP_*` settings and rename the old exported host settings.
+   Promote the verified digest with the new `deploy/promote.sh`, passing the edited copy
+   with `--site-env` so the promotion can stage it. Keep the old timer disabled throughout.
+3. Install the new service and `kurokeep-update.timer`. Check that the new service uses the
+   same signature verification and dry-run settings as the old one, then enable the new timer
+   if this host uses automatic updates.
+
 ## Host layout
 
 `/srv/middleware` is the encrypted data volume: `site.env` (hostnames, ACME contact, backup
@@ -107,7 +119,7 @@ fails at once; nothing clears the lock by hand). Before anything live changes it
 checks the target platform (`MW_PLATFORM`, defaulting to the host architecture), stages config and
 site.env as `*.next`, and runs the new image's `kurokeep check-config` (site.env gets the
 `REPLACE-` and `BACKUP_REGION` checks). If the image's schema label (`io.kurokeep.schema` or legacy
-`io.kurogate.schema` / `io.middleware.schema`) differs from the running image's, it takes a recovery set first and
+`io.middleware.schema`) differs from the running image's, it takes a recovery set with the running release's backup tools and
 stops if that fails. Then it swaps config, site.env, `.env` and `current` (keeping `*.prev`), waits
 for health, recreates Caddy when the Caddyfile changed, and checks `/readyz` and `x-mw-release`
 through Caddy. An image change must not change the active frontend release; if the header
