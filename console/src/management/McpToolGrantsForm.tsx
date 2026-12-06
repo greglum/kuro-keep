@@ -135,7 +135,15 @@ export function McpToolGrantsForm({
           <label class="field">
             <span>{current.label}</span>
             {useManual ? (
-              <input key={`${kind}:manual`} name="target_id" type="text" required placeholder={current.placeholder} />
+              <input
+                key={`${kind}:manual`}
+                name="target_id"
+                type="text"
+                required
+                autocomplete="off"
+                spellcheck={false}
+                placeholder={current.placeholder}
+              />
             ) : (
               <select key={kind} name="target_id" required disabled={holders[kind].length === 0}>
                 <option value="">{`Choose from ${current.many}`}</option>
@@ -173,17 +181,15 @@ export function McpToolGrantsForm({
               ) : list.truncated ? (
                 <p class="small">{`Only the first ${list.items.length} ${current.many} are listed.`}</p>
               ) : null}
-              {(list.truncated || manualId || list.items.length > 0) && (
-                <p class="small">
-                  <button
-                    type="button"
-                    class="button button-small button-quiet"
-                    onClick={() => setManualId((v) => !v)}
-                  >
-                    {manualId ? `Choose from loaded ${current.many}` : 'Enter ID manually'}
-                  </button>
-                </p>
-              )}
+              <p class="small">
+                <button
+                  type="button"
+                  class="button button-small button-quiet"
+                  onClick={() => setManualId((v) => !v)}
+                >
+                  {manualId ? `Choose from loaded ${current.many}` : 'Enter ID manually'}
+                </button>
+              </p>
             </>
           )}
         </Show>

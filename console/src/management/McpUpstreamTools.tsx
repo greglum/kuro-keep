@@ -92,6 +92,8 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
     reloadTools,
   );
   const syncRef = useRef<HTMLButtonElement>(null);
+  const bulkBarRef = useRef<HTMLDivElement>(null);
+  const bulkBarHadFocusRef = useRef(false);
   const [selection, setSelection] = useState<Selection>(new Map());
   const [bulk, runBulk] = useAction(
     (chosen: McpPinnedTool[]) =>
@@ -118,14 +120,30 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
   }, [tools, u.updated_at]);
 
   useEffect(() => {
-    if (
-      bulk.status === 'ok' &&
-      eligible.length === 0 &&
-      (document.activeElement === null || document.activeElement === document.body)
-    ) {
-      syncRef.current?.focus();
+    const onFocusIn = (e: FocusEvent) => {
+      bulkBarHadFocusRef.current = bulkBarRef.current?.contains(e.target as Node | null) ?? false;
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (!bulkBarRef.current?.contains(e.target as Node | null)) {
+        bulkBarHadFocusRef.current = false;
+      }
+    };
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (eligible.length === 0 && bulkBarHadFocusRef.current) {
+      bulkBarHadFocusRef.current = false;
+      if (document.activeElement === null || document.activeElement === document.body) {
+        syncRef.current?.focus();
+      }
     }
-  }, [bulk, eligible.length]);
+  }, [eligible.length]);
   const tick = (t: McpPinnedTool, on: boolean) => {
     const next = new Map(selection);
     if (on) next.set(t.tool_name, reviewOf(t));
@@ -173,14 +191,22 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
         )}
       />
       <ActionStatus state={approval} pending="Saving approval" />
-      <ActionStatus state={bulk} pending="Approving tools" success={({ approved }) => <p>Approved {approved} tools.</p>} />
+      <ActionStatus
+        state={bulk}
+        pending="Approving tools"
+        success={({ approved }) => (
+          <p>
+            Approved {approved} {approved === 1 ? 'tool' : 'tools'}.
+          </p>
+        )}
+      />
       {pinned.some((t) => t.upstream_updated_at !== u.updated_at) && (
         <button type="button" class="button button-small" onClick={onChanged}>
           Refresh upstream for approval
         </button>
       )}
       {eligible.length > 0 && (
-        <div class="actions">
+        <div ref={bulkBarRef} class="actions">
           <button
             type="button"
             class="button button-small"
