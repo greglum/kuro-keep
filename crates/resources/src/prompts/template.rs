@@ -41,7 +41,7 @@ pub fn is_valid_var_name(name: &str) -> bool {
 
 pub fn extract_placeholders(template: &str) -> ApiResult<Vec<String>> {
     let mut names = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::<&str>::new();
     let mut cursor = 0usize;
 
     while cursor < template.len() {
@@ -73,7 +73,7 @@ pub fn extract_placeholders(template: &str) -> ApiResult<Vec<String>> {
                         "Invalid placeholder name '{name}'; use [A-Za-z_][A-Za-z0-9_]*."
                     )));
                 }
-                if seen.insert(name.to_owned()) {
+                if seen.insert(name) {
                     names.push(name.to_owned());
                 }
                 cursor += o + 2 + close_rel + 2;
@@ -173,15 +173,40 @@ fn push_bounded(out: &mut String, written_chars: &mut usize, seg: &str, max_char
     Ok(())
 }
 
+#[cfg(test)]
 pub fn render_template(
     template: &str,
     vars: &[PromptVariable],
     values: &Map<String, Value>,
     max_chars: usize,
 ) -> ApiResult<String> {
+    render_template_with_limit(template, vars, values, 0, max_chars).map(|(out, _)| out)
+}
+
+pub(super) fn render_template_with_limit(
+    template: &str,
+    vars: &[PromptVariable],
+    values: &Map<String, Value>,
+    already_written: usize,
+    max_chars: usize,
+) -> ApiResult<(String, usize)> {
+    if !template.contains("{{") {
+        if template.contains("}}") {
+            return Err(ApiError::validation("Unmatched '}}' in prompt template."));
+        }
+        let chars = template.chars().count();
+        if already_written.saturating_add(chars) > max_chars {
+            return Err(ApiError::validation(format!(
+                "Rendered prompt exceeds {max_chars} characters."
+            )));
+        }
+        return Ok((template.to_owned(), already_written + chars));
+    }
+
     let var_map: HashMap<&str, &PromptVariable> = vars.iter().map(|v| (v.name.as_str(), v)).collect();
-    let mut out = String::with_capacity(template.len().min(max_chars.saturating_mul(4)));
-    let mut written_chars = 0usize;
+    let available_bytes = max_chars.saturating_sub(already_written).saturating_mul(4);
+    let mut out = String::with_capacity(template.len().min(available_bytes));
+    let mut written_chars = already_written;
     let mut cursor = 0usize;
 
     while cursor < template.len() {
@@ -245,7 +270,7 @@ pub fn render_template(
         cursor += open + 2 + close + 2;
     }
 
-    Ok(out)
+    Ok((out, written_chars))
 }
 
 #[cfg(test)]
@@ -253,6 +278,50 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn extracts_unique_placeholders_in_order() {
+        let names = extract_placeholders("{{ topic }} {{name}} {{topic}} {{ count }} {{ name }}")
+            .expect("valid placeholders");
+        assert_eq!(names, ["topic", "name", "count"]);
+    }
+
+    #[test]
+    fn plain_templates_validate_braces_and_count_characters() {
+        let values = Map::new();
+        assert_eq!(
+            render_template("café", &[], &values, 4).expect("four characters"),
+            "café"
+        );
+        for (template, expected) in [
+            ("café }}", "Unmatched '}}' in prompt template."),
+            ("café", "Rendered prompt exceeds 3 characters."),
+        ] {
+            let err = render_template(template, &[], &values, 3).expect_err("invalid plain template");
+            assert_eq!(err.message.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn rendering_counts_both_templates_against_one_limit() {
+        let mut values = Map::new();
+        values.insert("name".into(), json!("é"));
+        let (_, system_chars) =
+            render_template_with_limit("Hi", &[], &values, 0, 4).expect("system template");
+        for template in ["{{name}}!", "é!"] {
+            assert_eq!(
+                render_template_with_limit(template, &[], &values, system_chars, 4)
+                    .expect("both templates fit"),
+                ("é!".to_owned(), 4)
+            );
+            let err = render_template_with_limit(template, &[], &values, system_chars, 3)
+                .expect_err("combined limit");
+            assert_eq!(
+                err.message.as_deref(),
+                Some("Rendered prompt exceeds 3 characters.")
+            );
+        }
+    }
 
     #[test]
     fn extracts_and_renders_with_defaults_and_scalars() {
