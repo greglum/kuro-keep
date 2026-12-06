@@ -57,10 +57,12 @@ into a staging directory, verified, made read-only, then renamed into
 `validated` write fails after the rename, the server reads the row again. Already `validated`
 (the reply was lost after the commit): the upload succeeds. In every other case the upload
 fails and the server leaves the placed files alone, because a newer upload could own that path.
-Still `staged` or unreadable: files and row both stay, and the row keeps the release id claimed,
-so a new upload with that id answers `409 conflict` until the next server start removes the files
-and rejects the row; after that start the id can be uploaded again. Already `rejected`: a server
-start already removed the files and freed the id. Activation is `UPDATE apps SET active_release = $new, release_version = release_version + 1
+Still `staged`: files and row both stay, and the row keeps the release id claimed, so a new
+upload with that id answers `409 conflict` until the next server start removes the files and
+rejects the row; after that start the id can be uploaded again. Unreadable: the row may be either
+`staged` (handled as above at the next start) or already `validated` (the commit landed, so the
+release stays with its files and the id stays taken). Already `rejected`: a server start already
+removed the files and freed the id. Activation is `UPDATE apps SET active_release = $new, release_version = release_version + 1
 WHERE id = $app AND release_version = $expected`; a stale `expected` returns `409 conflict`.
 The same transaction stamps the release: `activated_at` keeps its first activation (what lets
 `/_r/<release>/` serve), and `last_activated_at` moves on every activation, rollbacks included.
