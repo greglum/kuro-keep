@@ -1,9 +1,12 @@
-//! The Streamable HTTP exchange with one upstream: `initialize`, the `initialized` notification,
-//! then `tools/list` until it gives no cursor, or one `tools/call` once the caller has checked
-//! again that it may still send it (`crate::mcp::upstream_call`). Every request is a `POST` to the
-//! registered URL over the egress-pinned provider client (no redirects, retries or proxy). There is no `GET`
-//! stream, no resumption and no legacy HTTP+SSE fallback, whose endpoint the upstream chooses.
-//! The client offers no capabilities, so requests the upstream sends back are not answered.
+//! The Streamable HTTP exchange with one upstream. Discovery first sends `server/discover` at
+//! MCP `2026-07-28` and classifies the answer (`negotiate`). A modern upstream is then asked for
+//! `tools/list` with per-request `_meta` and mirrored headers and no session. A legacy one gets
+//! `initialize`, the `initialized` notification, then `tools/list` until it gives no cursor.
+//! A proxied `tools/call` uses the legacy handshake alone, once the caller has checked again that
+//! it may still send it (`crate::mcp::upstream_call`). Every request is a `POST` to the
+//! registered URL over the egress-pinned provider client (no redirects, retries or proxy). There
+//! is no `GET` stream, no resumption and no legacy HTTP+SSE fallback, whose endpoint the upstream
+//! chooses. The client offers no capabilities, so requests the upstream sends back are not answered.
 
 use std::{collections::HashSet, path::Path, time::Duration};
 
@@ -14,6 +17,7 @@ use tokio::time::Instant;
 use super::{
     Failure,
     answer::{self, Tool},
+    negotiate::{self, Era, HEADER_METHOD, MODERN},
 };
 use crate::{
     egress::Reach,
@@ -22,9 +26,10 @@ use crate::{
     model::{AuthHeader, auth, read_capped},
 };
 
-/// The revision offered: the one docs/ROADMAP.md targets for upstream servers. An upstream may
-/// answer an earlier Streamable HTTP revision; `initialize` and `tools/list` are the same in all.
+/// The legacy revision offered: the one docs/ROADMAP.md targets for upstream servers. An upstream
+/// may answer an earlier Streamable HTTP revision; `initialize` and `tools/list` are the same in all.
 const REVISION: &str = "2025-11-25";
+/// Legacy revisions accepted, most preferred first.
 const REVISIONS: [&str; 3] = [REVISION, "2025-06-18", PROTOCOL_VERSION];
 
 const HEADER_SESSION: &str = "mcp-session-id";
@@ -50,6 +55,9 @@ pub(crate) struct Upstream {
     url: String,
     /// Set once the upstream has agreed to it.
     revision: Option<&'static str>,
+    /// Requests carry modern `_meta` and headers: while probing, and after a modern answer.
+    modern: bool,
+    /// A legacy session, kept for this exchange only. Never set in modern mode.
     session: Option<HeaderValue>,
     bytes_left: usize,
     last_id: u64,
@@ -70,14 +78,15 @@ impl Upstream {
             credential,
             url: settings.endpoint_url.clone(),
             revision: None,
+            modern: false,
             session: None,
             bytes_left: MAX_BYTES,
             last_id: 0,
         })
     }
 
-    /// `deadline` covers the whole exchange, so an upstream that trickles its answers cannot hold
-    /// it longer.
+    /// `deadline` covers the whole exchange, probe and fallback included, so an upstream that
+    /// trickles its answers cannot hold it longer.
     pub async fn discover(self, deadline: Instant) -> Result<Found, Failure> {
         tokio::time::timeout_at(deadline, self.exchange())
             .await
@@ -102,7 +111,10 @@ impl Upstream {
     }
 
     async fn exchange(mut self) -> Result<Found, Failure> {
-        let revision = self.initialize().await?;
+        let revision = match self.probe().await? {
+            Era::Modern => MODERN,
+            Era::Legacy(offer) => self.handshake(offer).await?,
+        };
         let (pages, tools) = self.list().await?;
         if let Some((_, value)) = &self.credential
             && answer::mentions(&tools, value)
@@ -116,10 +128,36 @@ impl Upstream {
         })
     }
 
-    /// `initialize` and the `initialized` notification. Sends no tool call.
+    /// `server/discover` at [`MODERN`], classified before any fallback. Only a status that can
+    /// say which era the upstream speaks (200, 400 or 404) has its body read, within the byte limit.
+    async fn probe(&mut self) -> Result<Era, Failure> {
+        self.modern = true;
+        let id = self.next_id();
+        let params = json!({ "_meta": negotiate::meta() });
+        let body = json!({ "jsonrpc": "2.0", "id": id, "method": "server/discover", "params": params });
+        let resp = self.send(&body).await?;
+        let status = resp.status().as_u16();
+        if !negotiate::readable(status) {
+            return Err(Failure::Http);
+        }
+        let (media, bytes) = self.read(resp).await?;
+        let era = negotiate::classify(status, media.as_deref(), &bytes, id, &REVISIONS);
+        self.modern = matches!(era, Ok(Era::Modern));
+        if self.modern {
+            self.revision = Some(MODERN);
+        }
+        era
+    }
+
+    /// `initialize` offering [`REVISION`], and the `initialized` notification. Sends no tool call.
     pub async fn initialize(&mut self) -> Result<&'static str, Failure> {
+        self.handshake(REVISION).await
+    }
+
+    async fn handshake(&mut self, offer: &'static str) -> Result<&'static str, Failure> {
+        self.modern = false;
         let params = json!({
-            "protocolVersion": REVISION,
+            "protocolVersion": offer,
             "capabilities": {},
             "clientInfo": { "name": "kurokeep", "version": env!("CARGO_PKG_VERSION") },
         });
@@ -146,6 +184,7 @@ impl Upstream {
         let mut params = json!({});
         for page in 1..=MAX_PAGES {
             let (_, result) = self.call("tools/list", params).await?;
+            negotiate::complete(&result, !self.modern)?;
             let listed = result["tools"].as_array().ok_or(Failure::Malformed)?;
             if tools.len() + listed.len() > MAX_TOOLS {
                 return Err(Failure::Limit);
@@ -170,22 +209,22 @@ impl Upstream {
         Err(Failure::Limit)
     }
 
-    /// One JSON-RPC request, and the result in the answer that carries its id.
-    async fn call(&mut self, method: &str, params: Value) -> Result<(HeaderMap, Value), Failure> {
+    fn next_id(&mut self) -> u64 {
         self.last_id += 1;
-        let id = self.last_id;
+        self.last_id
+    }
+
+    /// One JSON-RPC request, and the result in the answer that carries its id. In modern mode the
+    /// params carry the per-request `_meta`.
+    async fn call(&mut self, method: &str, mut params: Value) -> Result<(HeaderMap, Value), Failure> {
+        let id = self.next_id();
+        if self.modern {
+            params["_meta"] = negotiate::meta();
+        }
         let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let resp = self.post(&body).await?;
         let headers = resp.headers().clone();
-        let media = headers
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            .map(|v| v.trim().to_ascii_lowercase());
-        let bytes = read_capped(resp, self.bytes_left)
-            .await
-            .map_err(|_| Failure::Unreadable)?;
-        self.bytes_left -= bytes.len();
+        let (media, bytes) = self.read(resp).await?;
         let result = match media.as_deref() {
             Some("application/json") => answer::json(&bytes, id)?,
             Some("text/event-stream") => answer::event_stream(&bytes, id)?,
@@ -194,17 +233,48 @@ impl Upstream {
         Ok((headers, result))
     }
 
+    /// The media type and body of an answer, charged to the one byte limit of this exchange.
+    async fn read(&mut self, resp: reqwest::Response) -> Result<(Option<String>, Vec<u8>), Failure> {
+        let media = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(|v| v.trim().to_ascii_lowercase());
+        let bytes = read_capped(resp, self.bytes_left)
+            .await
+            .map_err(|_| Failure::Unreadable)?;
+        self.bytes_left -= bytes.len();
+        Ok((media, bytes))
+    }
+
+    /// Send, and refuse any status other than success.
     async fn post(&self, body: &Value) -> Result<reqwest::Response, Failure> {
+        let resp = self.send(body).await?;
+        if !resp.status().is_success() {
+            return Err(Failure::Http);
+        }
+        Ok(resp)
+    }
+
+    /// Send with the headers of the current mode: in modern mode the revision and `Mcp-Method`
+    /// mirrored from the body and never a session; in legacy mode the agreed revision and session.
+    async fn send(&self, body: &Value) -> Result<reqwest::Response, Failure> {
         let mut req = auth::post(&self.http, &self.url, self.credential.as_ref(), body)
             .map_err(|_| Failure::NotConnected)?
             .header(ACCEPT, "application/json, text/event-stream");
-        if let Some(revision) = self.revision {
-            req = req.header(HEADER_PROTOCOL, revision);
+        if self.modern {
+            let method = body["method"].as_str().unwrap_or_default();
+            req = req.header(HEADER_PROTOCOL, MODERN).header(HEADER_METHOD, method);
+        } else {
+            if let Some(revision) = self.revision {
+                req = req.header(HEADER_PROTOCOL, revision);
+            }
+            if let Some(session) = &self.session {
+                req = req.header(HEADER_SESSION, session.clone());
+            }
         }
-        if let Some(session) = &self.session {
-            req = req.header(HEADER_SESSION, session.clone());
-        }
-        auth::send(req).await.map_err(|e| match e.no_charge_proof {
+        auth::send_any(req).await.map_err(|e| match e.no_charge_proof {
             true => Failure::NotConnected,
             false => Failure::Http,
         })

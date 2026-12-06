@@ -155,6 +155,7 @@ pub async fn create(
         model: assembled.model,
         system: assembled.raw_system,
         system_segments: assembled.system_segments,
+        cache: Default::default(),
         chain_guard,
         messages: assembled.messages,
         tools: assembled.tools,

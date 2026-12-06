@@ -89,9 +89,17 @@ pub fn with_trace(
     req
 }
 
+/// Send, and answer the response whatever its status. Only for a protocol that must classify
+/// an error status by its body (the MCP upstream version probe); the caller bounds the read.
+pub(crate) async fn send_any(
+    req: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, super::ProviderError> {
+    req.send().await.map_err(super::send_error)
+}
+
 /// Send, then refuse a non-success status (ambiguous: the request arrived).
 pub async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, super::ProviderError> {
-    let resp = req.send().await.map_err(super::send_error)?;
+    let resp = send_any(req).await?;
     if !resp.status().is_success() {
         return Err(super::status_error(resp.status()));
     }

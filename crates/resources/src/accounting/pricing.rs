@@ -327,6 +327,7 @@ mod tests {
             tool_choice: None,
             parallel_tool_calls: None,
             trace: None,
+            cache: Default::default(),
         };
         let base_est = super::chat_input_tokens(None, &base_req.messages, &base_req.tools, None, None);
         let base_bound = super::request_input_bound(&base_req);
