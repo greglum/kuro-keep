@@ -1,5 +1,5 @@
-//! The exchange against the fixture upstream, without a database. Routes, authorization and audit
-//! are covered by `mcp_upstreams` in the server tests.
+//! The exchange against the fixture upstream and the sync transaction against PostgreSQL.
+//! Routes and authorization are covered by `mcp_upstreams` in the server tests.
 
 #[allow(dead_code)]
 #[path = "../../../fixtures/src/mcp.rs"]
@@ -9,7 +9,13 @@ mod serve;
 
 use std::{path::Path, time::Duration};
 
-use super::{Failure, answer, client};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{Call, Failure, Mode, answer, client, load, store};
 use crate::mcp_upstreams::Settings;
 
 /// Discovery with a bearer credential in `dir`.
@@ -24,6 +30,119 @@ async fn discover(dir: &Path, url: String, allow_private_network: bool) -> Resul
     let limit = Duration::from_secs(1);
     let upstream = client::Upstream::new(&settings, dir, limit).await?;
     upstream.discover(tokio::time::Instant::now() + limit).await
+}
+
+#[tokio::test]
+async fn sync_rolls_back_pins_and_revision_when_success_audit_fails() {
+    let base = std::env::var("MW_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_resources_lib".into());
+    let actor = Uuid::new_v4();
+    let url = kernel::test_db::create_isolated_database(&base, &format!("mw_sync_{}", actor.simple())).await;
+    let db = PgPool::connect(&url).await.expect("connect to isolated database");
+    kernel::MIGRATOR.run(&db).await.expect("migrations");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO principals (id, issuer, subject) VALUES ('{actor}', 'https://issuer.test', 'operator');
+         INSERT INTO mcp_upstreams (id, display_name, endpoint_url, created_by, negotiated_protocol_version)
+           VALUES ('up-a', 'A', 'https://upstream.test/mcp', '{actor}', '2025-11-25');
+         INSERT INTO mcp_upstream_tools (upstream_id, tool_name, input_schema, definition_sha256, approved,
+                                        approved_sha256, approved_by, approved_at)
+           VALUES ('up-a', 'changed', '{{}}', 'old-hash', true, 'old-hash', '{actor}', now()),
+                  ('up-a', 'gone', '{{}}', 'gone-hash', true, 'gone-hash', '{actor}', now());
+         CREATE FUNCTION reject_sync_success() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'test sync audit failure'; END;
+         $$;
+         CREATE TRIGGER reject_sync_success BEFORE INSERT ON audit_events FOR EACH ROW
+           WHEN (NEW.action = 'mcp_upstream.tools_sync' AND NEW.outcome = 'success')
+           EXECUTE FUNCTION reject_sync_success()"
+    )))
+    .execute(&db)
+    .await
+    .expect("seed pins and failing audit trigger");
+
+    let snapshot = "SELECT negotiated_protocol_version,
+                           (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.tool_name)
+                              FROM mcp_upstream_tools t WHERE t.upstream_id = u.id)
+                      FROM mcp_upstreams u WHERE u.id = 'up-a'";
+    let before: (String, Value) = sqlx::query_as(snapshot)
+        .fetch_one(&db)
+        .await
+        .expect("original state");
+    let row = load(&db, "up-a").await.expect("load").expect("upstream");
+    let found = client::Found {
+        revision: "2026-07-28",
+        pages: 2,
+        tools: ["changed", "added"]
+            .into_iter()
+            .map(|name| {
+                answer::Tool::read(&json!({"name": name, "inputSchema": {"type": "object"}})).expect("tool")
+            })
+            .collect(),
+    };
+    let call = Call {
+        actor,
+        request: Uuid::new_v4(),
+        id: row.id.clone(),
+        mode: Mode::Sync,
+        gone: CancellationToken::new(),
+    };
+    let shutdown = CancellationToken::new();
+    let failed = store::save(
+        &db,
+        &row,
+        &found,
+        &call,
+        &shutdown,
+        Instant::now(),
+        &mut json!({}),
+    )
+    .await;
+    assert_eq!(
+        failed.expect_err("audit insert must fail the sync").code,
+        kernel::Code::Internal
+    );
+    let after: (String, Value) = sqlx::query_as(snapshot)
+        .fetch_one(&db)
+        .await
+        .expect("rolled back state");
+    assert_eq!(after, before);
+
+    sqlx::query("DROP TRIGGER reject_sync_success ON audit_events")
+        .execute(&db)
+        .await
+        .expect("allow success audits");
+    let counts = store::save(
+        &db,
+        &row,
+        &found,
+        &call,
+        &shutdown,
+        Instant::now(),
+        &mut json!({}),
+    )
+    .await
+    .expect("retry without trigger");
+    assert_eq!(
+        counts,
+        json!({"added": 1, "changed": 1, "removed": 1, "unapproved": 2})
+    );
+    let events: Vec<(Value, Value)> = sqlx::query_as(
+        "SELECT detail - 'elapsed_ms', detail -> 'elapsed_ms' FROM audit_events
+          WHERE action = 'mcp_upstream.tools_sync' AND outcome = 'success' AND target_kind = 'mcp_upstream'
+            AND target_id = 'up-a' AND actor_principal = $1 AND request_id = $2",
+    )
+    .bind(call.actor)
+    .bind(call.request)
+    .fetch_all(&db)
+    .await
+    .expect("successful sync audit");
+    let [(detail, elapsed_ms)] = events.as_slice() else {
+        panic!("expected one success audit, got {events:?}");
+    };
+    assert!(elapsed_ms.is_u64());
+    assert_eq!(
+        *detail,
+        json!({"pages": 2, "tools": 2, "added": 1, "changed": 1, "removed": 1, "unapproved": 2})
+    );
 }
 
 #[tokio::test]

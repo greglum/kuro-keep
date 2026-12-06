@@ -42,6 +42,7 @@ use crate::{
 };
 
 const TARGET: &str = "mcp_upstream";
+const SYNC_ACTION: &str = "mcp_upstream.tools_sync";
 
 /// What the exchange is for: a read-only preview, or a sync that pins the tools.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,7 +168,14 @@ impl Call {
     fn action(&self) -> &'static str {
         match self.mode {
             Mode::Discover => "mcp_upstream.discover",
-            Mode::Sync => "mcp_upstream.tools_sync",
+            Mode::Sync => SYNC_ACTION,
+        }
+    }
+
+    async fn cancellation_reason(&self, shutdown: &CancellationToken) -> &'static str {
+        tokio::select! {
+            () = shutdown.cancelled() => "shutdown",
+            () = self.gone.cancelled() => "caller_gone",
         }
     }
 }
@@ -177,13 +185,10 @@ async fn own(state: &State, call: &Call) -> ApiResult<Json<Value>> {
     let db = &state.kernel.db;
     let started = Instant::now();
     let mut detail = json!({});
-    let result = tokio::select! {
-        found = run(state, call, &mut detail) => found,
-        () = state.shutdown.cancelled() => Err(stop(&mut detail, Code::Unavailable, "shutdown")),
-        () = call.gone.cancelled() => Err(stop(&mut detail, Code::Unavailable, "caller_gone")),
-    };
+    let result = run(state, call, started, &mut detail).await;
     detail["elapsed_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     match result {
+        Ok(v) if call.mode == Mode::Sync => Ok(Json(v)),
         Ok(v) => {
             let write = audit::record(db, call.success(call.action(), detail));
             tokio::time::timeout(AUDIT_LIMIT, write)
@@ -203,24 +208,32 @@ async fn own(state: &State, call: &Call) -> ApiResult<Json<Value>> {
     }
 }
 
-async fn run(state: &State, call: &Call, detail: &mut Value) -> ApiResult<Value> {
+async fn run(state: &State, call: &Call, started: Instant, detail: &mut Value) -> ApiResult<Value> {
     let limit = Duration::from_secs(state.kernel.config.limits.model_timeout_secs.min(MAX_SECS));
     let deadline = Instant::now() + limit;
-    let prepared = tokio::time::timeout_at(deadline, prepare(state, call, limit, detail)).await;
-    let (upstream, row) = prepared.unwrap_or_else(|_| Err(stop(detail, Code::Unavailable, "timeout")))?;
-    let found = upstream.discover(deadline).await.map_err(|f| failed(detail, f))?;
+    let exchange = async {
+        let prepared = tokio::time::timeout_at(deadline, prepare(state, call, limit, detail)).await;
+        let (upstream, row) = prepared.unwrap_or_else(|_| Err(stop(detail, Code::Unavailable, "timeout")))?;
+        let found = upstream.discover(deadline).await.map_err(|f| failed(detail, f))?;
+        Ok::<_, ApiError>((row, found))
+    };
+    let (row, found) = tokio::select! {
+        ready = exchange => ready?,
+        reason = call.cancellation_reason(&state.shutdown) => return Err(stop(detail, Code::Unavailable, reason)),
+    };
     detail["pages"] = json!(found.pages);
     detail["tools"] = json!(found.tools.len());
     if call.mode == Mode::Sync {
-        let counts = store::save(&state.kernel.db, &row, found.revision, &found.tools)
-            .await
-            .map_err(|e| match e.code {
-                Code::Conflict => stop(detail, Code::Conflict, "changed"),
-                _ => e,
-            })?;
-        for (k, v) in counts.as_object().into_iter().flatten() {
-            detail[k] = v.clone();
-        }
+        let counts = store::save(
+            &state.kernel.db,
+            &row,
+            &found,
+            call,
+            &state.shutdown,
+            started,
+            detail,
+        )
+        .await?;
         return Ok(
             json!({ "id": call.id, "protocol_version": found.revision, "pages": found.pages, "sync": counts }),
         );
