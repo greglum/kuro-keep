@@ -8,7 +8,6 @@ use serde_json::Value;
 
 use super::tools::{AnthropicTool, AnthropicToolChoice, ParsedTools, parse_tools_and_choice};
 use crate::{
-    accounting::chat_input_tokens,
     capabilities::{
         ProviderOptions,
         provider_options::{AnthropicOptions, Thinking},
@@ -121,16 +120,6 @@ pub(super) struct ParsedMessages {
 impl ParsedMessages {
     pub(super) fn has_tool_history(&self) -> bool {
         Message::has_tool_history(&self.messages)
-    }
-
-    pub(super) fn estimated_input_tokens(&self) -> i64 {
-        chat_input_tokens(
-            self.system.as_deref(),
-            &self.messages,
-            &self.tools,
-            self.tool_choice.as_ref(),
-            None,
-        )
     }
 }
 
