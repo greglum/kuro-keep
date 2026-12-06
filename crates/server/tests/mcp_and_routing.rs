@@ -316,6 +316,26 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
             .any(|k| k["key_id"] == key_full_id && k["requests"].as_i64().unwrap_or(0) >= 3)
     );
 
+    // Give the four simple gauges distinct values (2 keys, 1 route, 3 prompts, 4 threads) so a
+    // mixed-up column in their shared query fails. The disabled prompt must not count.
+    sqlx::query(
+        "INSERT INTO prompts (id, display_name, current_version, enabled)
+         VALUES ('metrics-a', 'A', 1, true), ('metrics-b', 'B', 1, true), ('metrics-off', 'Off', 1, false)",
+    )
+    .execute(&h.db)
+    .await
+    .expect("seed prompts");
+    for i in 0..4 {
+        sqlx::query("INSERT INTO threads (id, app_id, principal_id, title) VALUES ($1, $2, $3, $4)")
+            .bind(Uuid::new_v4())
+            .bind(&h.app_id)
+            .bind(h.user_id)
+            .bind(format!("metrics {i}"))
+            .execute(&h.db)
+            .await
+            .expect("seed thread");
+    }
+
     let (s, hdrs, raw) = h.admin_raw(Method::GET, "/api/v1/admin/metrics", None).await;
     assert_eq!(s, StatusCode::OK);
     let ct = hdrs
@@ -339,11 +359,19 @@ async fn model_failover_routing_governed_mcp_and_metrics_work_end_to_end() {
         "kurokeep_retained_requests{",
         "kurokeep_retained_tokens{",
         "kurokeep_retained_cost_micros{",
-        "kurokeep_active_api_keys 2",
-        "kurokeep_enabled_routes 1",
-        "kurokeep_enabled_prompts 1",
     ] {
         assert!(metrics.contains(needle), "missing {needle} in:\n{metrics}");
+    }
+    for (name, value) in [
+        ("kurokeep_active_api_keys", 2),
+        ("kurokeep_enabled_routes", 1),
+        ("kurokeep_enabled_prompts", 3),
+        ("kurokeep_stored_threads", 4),
+    ] {
+        assert!(
+            metrics.lines().any(|l| l == format!("{name} {value}")),
+            "want {name} {value} in:\n{metrics}"
+        );
     }
 
     // Route update + delete lifecycle.
