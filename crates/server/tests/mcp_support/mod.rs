@@ -381,8 +381,19 @@ impl Harness {
     }
 
     pub async fn mcp(&self, host: &str, token: &str, body: Value) -> (StatusCode, HeaderMap, Value) {
+        self.mcp_with(host, token, &[], body).await
+    }
+
+    /// `POST /mcp` with extra headers (modern mirrors, `Origin`); a repeated name is sent twice.
+    pub async fn mcp_with(
+        &self,
+        host: &str,
+        token: &str,
+        extra: &[(&str, &str)],
+        body: Value,
+    ) -> (StatusCode, HeaderMap, Value) {
         let (s, hdrs, bytes) = self
-            .bearer(Method::POST, host, "/mcp", Some(token), Some(body))
+            .bearer_with_headers(Method::POST, host, "/mcp", Some(token), extra, Some(body))
             .await;
         let val = if bytes.is_empty() {
             Value::Null

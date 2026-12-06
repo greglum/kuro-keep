@@ -1,4 +1,4 @@
-//! Governed Streamable HTTP MCP server (`POST /mcp`, MCP protocol 2025-03-26).
+//! Governed Streamable HTTP MCP server (`POST /mcp`, MCP protocols 2025-03-26 and 2026-07-28).
 //! Authenticates virtual API keys (`ApiKeyAuth`) and exposes only app+user+scope-authorized
 //! tools, prompts, and sanitized resource metadata, plus approved and granted upstream MCP tools
 //! (`upstream__*`, `upstream_call`).
@@ -9,18 +9,19 @@ pub mod tools;
 mod upstream_call;
 mod upstream_result;
 mod upstream_tools;
+mod wire;
 
 use axum::{
-    Json,
     body::Bytes,
     extract::State as AxState,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use kernel::{ApiError, ApiResult, api_key::ApiKeyAuth, context::RequestCtx, id::is_valid_id};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tools::RpcErr;
+use wire::Era;
 
 use crate::{
     app_api::{decode_revision, granted_resources},
@@ -29,9 +30,8 @@ use crate::{
     state::State,
 };
 
-pub(crate) const PROTOCOL_VERSION: &str = "2025-03-26";
+pub(crate) use wire::{HEADER_PROTOCOL, LEGACY_VERSION as PROTOCOL_VERSION};
 pub(crate) const UPSTREAM_CALLS: usize = upstream_call::MAX_CONCURRENT;
-pub(crate) const HEADER_PROTOCOL: &str = "mcp-protocol-version";
 
 #[derive(Deserialize)]
 struct RpcRequest {
@@ -50,28 +50,6 @@ fn parse_request(body: &[u8]) -> Option<RpcRequest> {
     serde_json::from_str(raw).ok()
 }
 
-fn rpc_ok(id: Value, result: Value) -> Response {
-    (
-        StatusCode::OK,
-        [(HEADER_PROTOCOL, PROTOCOL_VERSION)],
-        Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
-    )
-        .into_response()
-}
-
-fn rpc_err(id: Value, err: RpcErr) -> Response {
-    (
-        StatusCode::OK,
-        [(HEADER_PROTOCOL, PROTOCOL_VERSION)],
-        Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": err.code, "message": err.message },
-        })),
-    )
-        .into_response()
-}
-
 fn api_to_rpc(e: ApiError) -> RpcErr {
     match e.code {
         kernel::Code::Forbidden | kernel::Code::AppContextMismatch => {
@@ -84,27 +62,29 @@ fn api_to_rpc(e: ApiError) -> RpcErr {
     }
 }
 
-/// `POST /mcp`: JSON-RPC 2.0 Streamable HTTP endpoint for governed agent access.
+/// `POST /mcp`: JSON-RPC 2.0 Streamable HTTP endpoint for governed agent access, serving the
+/// legacy and modern wire formats ([`wire`]) over the same authorization and execution paths.
 pub async fn handle(
     AxState(state): AxState<State>,
     ctx: RequestCtx,
     key: ApiKeyAuth,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let req = match parse_request(&body) {
-        Some(r) => r,
-        None => {
-            return rpc_err(
-                Value::Null,
-                RpcErr {
-                    code: -32700,
-                    message: "Parse error".into(),
-                },
-            );
-        }
+    let Some(req) = parse_request(&body) else {
+        return wire::err(
+            Era::Legacy,
+            Value::Null,
+            RpcErr {
+                code: -32700,
+                message: "Parse error".into(),
+            },
+        );
     };
+    let era = wire::classify(&headers, &req.params);
     if req.jsonrpc != "2.0" || req.method.is_empty() {
-        return rpc_err(
+        return wire::err(
+            era,
             req.id.unwrap_or(Value::Null),
             RpcErr {
                 code: -32600,
@@ -112,100 +92,106 @@ pub async fn handle(
             },
         );
     }
-
-    if req.id.is_none() || req.method.starts_with("notifications/") {
+    let notification = match era {
+        Era::Legacy => req.id.is_none() || req.method.starts_with("notifications/"),
+        Era::Modern => req.id.is_none(),
+    };
+    if notification {
         return (StatusCode::ACCEPTED, [(HEADER_PROTOCOL, PROTOCOL_VERSION)]).into_response();
     }
     let id = req.id.unwrap_or(Value::Null);
+    if era == Era::Modern
+        && let Err(refusal) = wire::check_modern(&headers, &req.method, &req.params)
+    {
+        return refusal.into_response(id);
+    }
 
-    match req.method.as_str() {
-        "initialize" => rpc_ok(
-            id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "prompts": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false },
+    let outcome = match (era, req.method.as_str()) {
+        (Era::Legacy, "initialize") => Some(Ok(wire::legacy_initialize())),
+        (Era::Legacy, "ping") => Some(Ok(json!({}))),
+        (Era::Modern, "server/discover") => Some(Ok(wire::discover())),
+        (_, method) => dispatch(&state, &ctx, &key, method, &req.params).await,
+    };
+    match outcome {
+        Some(Ok(result)) => wire::ok(era, id, &req.method, result),
+        Some(Err(e)) => wire::err(era, id, e),
+        None => {
+            let message = match era {
+                Era::Legacy => format!("Method not found: {}", req.method),
+                Era::Modern => "Method not found".into(),
+            };
+            wire::err(
+                era,
+                id,
+                RpcErr {
+                    code: -32601,
+                    message,
                 },
-                "serverInfo": {
-                    "name": "kurokeep",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-            }),
-        ),
-        "ping" => rpc_ok(id, json!({})),
-        method @ ("tools/list" | "tools/call" | "prompts/list" | "prompts/get" | "resources/list"
-        | "resources/read") => {
-            match has_current_app_access(&state, key.principal.id, &key.app_id).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return rpc_err(
-                        id,
-                        RpcErr::forbidden("You do not have access to this application."),
-                    );
-                }
-                Err(e) => return rpc_err(id, api_to_rpc(e)),
-            }
-            match method {
-                "tools/list" => {
-                    let cursor = match req.params.get("cursor") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(c)) => Some(c.as_str()),
-                        Some(_) => return rpc_err(id, RpcErr::invalid_params("Invalid cursor.")),
-                    };
-                    match tools::list_tools(&state, &key, cursor).await {
-                        Ok((list, None)) => rpc_ok(id, json!({ "tools": list })),
-                        Ok((list, Some(next))) => rpc_ok(id, json!({ "tools": list, "nextCursor": next })),
-                        Err(e) => rpc_err(id, api_to_rpc(e)),
-                    }
-                }
-                "tools/call" => {
-                    let Some(name) = req.params.get("name").and_then(|v| v.as_str()) else {
-                        return rpc_err(id, RpcErr::invalid_params("params.name is required."));
-                    };
-                    let args = match req.params.get("arguments") {
-                        None | Some(Value::Null) => Map::new(),
-                        Some(Value::Object(m)) => m.clone(),
-                        Some(_) => {
-                            return rpc_err(
-                                id,
-                                RpcErr::invalid_params("params.arguments must be an object."),
-                            );
-                        }
-                    };
-                    match tools::call_tool(&state, &ctx, &key, name, args).await {
-                        Ok(res) => rpc_ok(id, res),
-                        Err(e) => rpc_err(id, e),
-                    }
-                }
-                "prompts/list" => match list_prompts(&state, &key.app_id).await {
-                    Ok(list) => rpc_ok(id, json!({ "prompts": list })),
-                    Err(e) => rpc_err(id, api_to_rpc(e)),
-                },
-                "prompts/get" => match get_prompt(&state, &key.app_id, &req.params).await {
-                    Ok(res) => rpc_ok(id, res),
-                    Err(e) => rpc_err(id, e),
-                },
-                "resources/list" => match list_resources(&state, &key).await {
-                    Ok(list) => rpc_ok(id, json!({ "resources": list })),
-                    Err(e) => rpc_err(id, api_to_rpc(e)),
-                },
-                "resources/read" => match read_resource(&state, &key, &req.params).await {
-                    Ok(res) => rpc_ok(id, res),
-                    Err(e) => rpc_err(id, e),
-                },
-                _ => unreachable!(),
+            )
+        }
+    }
+}
+
+/// Run one governed business method for an app-bound key. `None` when the method is not one.
+async fn dispatch(
+    state: &State,
+    ctx: &RequestCtx,
+    key: &ApiKeyAuth,
+    method: &str,
+    params: &Value,
+) -> Option<Result<Value, RpcErr>> {
+    if !matches!(
+        method,
+        "tools/list" | "tools/call" | "prompts/list" | "prompts/get" | "resources/list" | "resources/read"
+    ) {
+        return None;
+    }
+    match has_current_app_access(state, key.principal.id, &key.app_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Some(Err(RpcErr::forbidden(
+                "You do not have access to this application.",
+            )));
+        }
+        Err(e) => return Some(Err(api_to_rpc(e))),
+    }
+    Some(match method {
+        "tools/list" => {
+            let cursor = match params.get("cursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(c)) => Some(c.as_str()),
+                Some(_) => return Some(Err(RpcErr::invalid_params("Invalid cursor."))),
+            };
+            match tools::list_tools(state, key, cursor).await {
+                Ok((list, None)) => Ok(json!({ "tools": list })),
+                Ok((list, Some(next))) => Ok(json!({ "tools": list, "nextCursor": next })),
+                Err(e) => Err(api_to_rpc(e)),
             }
         }
-        _ => rpc_err(
-            id,
-            RpcErr {
-                code: -32601,
-                message: format!("Method not found: {}", req.method),
-            },
-        ),
-    }
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return Some(Err(RpcErr::invalid_params("params.name is required.")));
+            };
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => Map::new(),
+                Some(Value::Object(m)) => m.clone(),
+                Some(_) => {
+                    return Some(Err(RpcErr::invalid_params("params.arguments must be an object.")));
+                }
+            };
+            tools::call_tool(state, ctx, key, name, args).await
+        }
+        "prompts/list" => list_prompts(state, &key.app_id)
+            .await
+            .map(|list| json!({ "prompts": list }))
+            .map_err(api_to_rpc),
+        "prompts/get" => get_prompt(state, &key.app_id, params).await,
+        "resources/list" => list_resources(state, key)
+            .await
+            .map(|list| json!({ "resources": list }))
+            .map_err(api_to_rpc),
+        _ => read_resource(state, key, params).await,
+    })
 }
 
 async fn has_current_app_access(state: &State, principal_id: uuid::Uuid, app_id: &str) -> ApiResult<bool> {

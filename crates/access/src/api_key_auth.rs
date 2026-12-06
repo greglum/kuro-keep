@@ -161,6 +161,19 @@ fn extract_gateway_token(headers: &HeaderMap, surface: GatewaySurface) -> Result
     }
 }
 
+/// MCP Streamable HTTP must refuse a present, invalid `Origin` (DNS rebinding). One header
+/// naming this origin's public URL passes; no header passes, since non-browser clients send none.
+fn mcp_origin_allowed(headers: &HeaderMap, public_url: &str) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = values.next() else {
+        return true;
+    };
+    values.next().is_none()
+        && first
+            .to_str()
+            .is_ok_and(|o| o.trim_end_matches('/') == public_url.trim_end_matches('/'))
+}
+
 /// Authenticate `Authorization: Bearer kkp_...` (or legacy `kgk_...`) on `/v1/*` and `/mcp`
 /// requests, plus `x-api-key` on Anthropic `/v1/messages`, enforcing origin binding and RPM caps.
 pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Request, next: Next) -> Response {
@@ -183,6 +196,15 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             "invalid_request_error",
             "not_found",
             "Not found.",
+        );
+    }
+    if surface == GatewaySurface::Mcp && !mcp_origin_allowed(req.headers(), &ctx.origin.public_url) {
+        return gateway_err(
+            surface,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "origin_not_allowed",
+            "Origin not allowed.",
         );
     }
     let (token, prefix) = match extract_gateway_token(req.headers(), surface) {

@@ -1,0 +1,290 @@
+//! Modern MCP (`2026-07-28`) on the same `POST /mcp` and key as the legacy flow: per-request
+//! metadata, mirrored headers, refusals before dispatch, and the Origin check.
+
+use axum::http::StatusCode;
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use serde_json::{Value, json};
+
+use crate::mcp_support::Harness;
+
+const MODERN: &str = "2026-07-28";
+
+/// Label, request headers, body, expected HTTP status, expected JSON-RPC code.
+type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, Value, StatusCode, i64);
+
+/// A modern request body for `method` with `params` plus the required `_meta`.
+fn body(id: i64, method: &str, mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": MODERN,
+        "io.modelcontextprotocol/clientInfo": { "name": "test-client", "version": "1.0.0" },
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+}
+
+async fn sent(h: &Harness, tok: &str, headers: &[(&str, &str)], body: Value) -> (StatusCode, Value) {
+    let (s, _, v) = h.mcp_with(&h.app_host, tok, headers, body).await;
+    (s, v)
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn request_rows(h: &Harness) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM resource_requests")
+        .fetch_one(&h.db)
+        .await
+        .expect("count requests")
+}
+
+pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str) {
+    let sql_tool = format!("sql__{}__lookup_item", h.sql_res_id);
+    let model_tool = format!("model__{}", h.good_model_id);
+    let sql_uri = format!("kurokeep://sql/{}", h.sql_res_id);
+    let v_hdr = ("mcp-protocol-version", MODERN);
+
+    // Discovery, then a legacy call on the same key: each request keeps its own era.
+    let (s, hdrs, v) = h
+        .mcp_with(
+            &h.app_host,
+            tok_full,
+            &[v_hdr, ("mcp-method", "server/discover")],
+            body(20, "server/discover", json!({})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "discover: {v}");
+    assert_eq!(
+        hdrs.get("mcp-protocol-version").and_then(|x| x.to_str().ok()),
+        Some(MODERN)
+    );
+    let r = &v["result"];
+    assert_eq!(r["supportedVersions"], json!([MODERN]));
+    assert_eq!(
+        (&r["resultType"], &r["ttlMs"], &r["cacheScope"]),
+        (&json!("complete"), &json!(0), &json!("private"))
+    );
+    assert_eq!(
+        r["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "kurokeep"
+    );
+
+    // A negotiated-down legacy client sends the legacy version header; it stays legacy.
+    let (s, v) = sent(
+        h,
+        tok_full,
+        &[("mcp-protocol-version", "2025-03-26")],
+        json!({ "jsonrpc": "2.0", "id": 21, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        v["result"].get("resultType").is_none(),
+        "legacy result shape: {v}"
+    );
+    assert!(names(&v).contains(&sql_tool));
+
+    // Direct modern call with no discovery first.
+    let (s, v) = sent(
+        h,
+        tok_full,
+        &[v_hdr, ("mcp-method", "tools/call"), ("mcp-name", &sql_tool)],
+        body(
+            22,
+            "tools/call",
+            json!({ "name": sql_tool, "arguments": { "region": "north" } }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "modern call: {v}");
+    assert_eq!(v["id"], 22);
+    assert_eq!(
+        (&v["result"]["resultType"], &v["result"]["isError"]),
+        (&json!("complete"), &json!(false))
+    );
+    assert_eq!(
+        v["result"]["structuredContent"]["rows"],
+        json!([[1, "north", 42]])
+    );
+    assert!(
+        v["result"].get("ttlMs").is_none(),
+        "tool results carry no cache hints"
+    );
+
+    // Scoped visibility is unchanged in the modern era.
+    let (_, v) = sent(
+        h,
+        tok_gen,
+        &[v_hdr, ("mcp-method", "tools/list")],
+        body(23, "tools/list", json!({})),
+    )
+    .await;
+    assert_eq!(v["result"]["ttlMs"], 0);
+    let gen_names = names(&v);
+    assert!(gen_names.contains(&model_tool) && !gen_names.contains(&sql_tool));
+
+    // A URI outside the header-safe set travels in the Base64 sentinel form.
+    let encoded = format!("=?base64?{}?=", B64.encode(&sql_uri));
+    let (s, v) = sent(
+        h,
+        tok_full,
+        &[v_hdr, ("mcp-method", "resources/read"), ("mcp-name", &encoded)],
+        body(24, "resources/read", json!({ "uri": sql_uri })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "sentinel read: {v}");
+    assert_eq!(v["result"]["cacheScope"], "private");
+
+    // Refusals happen before any dispatch or reservation, preserve the id, and echo no values.
+    let dispatches = h.rec.total();
+    let rows = request_rows(h).await;
+    let call = |id| {
+        body(
+            id,
+            "tools/call",
+            json!({ "name": model_tool, "arguments": { "prompt": "never sent" } }),
+        )
+    };
+    let mut no_caps = call(30);
+    no_caps["params"]["_meta"]
+        .as_object_mut()
+        .expect("meta")
+        .remove("io.modelcontextprotocol/clientCapabilities");
+    let mut future = call(31);
+    future["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "name mismatch",
+            vec![v_hdr, ("mcp-method", "tools/call"), ("mcp-name", &sql_tool)],
+            call(32),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            "repeated name",
+            vec![
+                v_hdr,
+                ("mcp-method", "tools/call"),
+                ("mcp-name", &model_tool),
+                ("mcp-name", &model_tool),
+            ],
+            call(33),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            "method mismatch",
+            vec![v_hdr, ("mcp-method", "tools/list"), ("mcp-name", &model_tool)],
+            call(34),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            "no version header",
+            vec![("mcp-method", "tools/call"), ("mcp-name", &model_tool)],
+            call(35),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            "version mismatch",
+            vec![
+                ("mcp-protocol-version", "2099-01-01"),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", &model_tool),
+            ],
+            call(36),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            "no capabilities",
+            vec![v_hdr, ("mcp-method", "tools/call"), ("mcp-name", &model_tool)],
+            no_caps,
+            StatusCode::BAD_REQUEST,
+            -32602,
+        ),
+        (
+            "unsupported version",
+            vec![
+                ("mcp-protocol-version", "2099-01-01"),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", &model_tool),
+            ],
+            future,
+            StatusCode::BAD_REQUEST,
+            -32022,
+        ),
+        (
+            "uri mismatch",
+            vec![
+                v_hdr,
+                ("mcp-method", "resources/read"),
+                ("mcp-name", "kurokeep://sql/other"),
+            ],
+            body(37, "resources/read", json!({ "uri": sql_uri })),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            "modern initialize",
+            vec![v_hdr, ("mcp-method", "initialize")],
+            body(38, "initialize", json!({})),
+            StatusCode::NOT_FOUND,
+            -32601,
+        ),
+        (
+            "modern ping",
+            vec![v_hdr, ("mcp-method", "ping")],
+            body(39, "ping", json!({})),
+            StatusCode::NOT_FOUND,
+            -32601,
+        ),
+    ];
+    for (label, headers, req, status, code) in cases {
+        let id = req["id"].clone();
+        let (s, v) = sent(h, tok_full, &headers, req).await;
+        assert_eq!(
+            (s, &v["error"]["code"], &v["id"]),
+            (status, &json!(code), &id),
+            "{label}: {v}"
+        );
+        let message = v["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            !message.contains("never sent") && !message.contains(&model_tool),
+            "{label} echoed a value: {v}"
+        );
+        if code == -32022 {
+            assert_eq!(
+                v["error"]["data"],
+                json!({ "requested": "2099-01-01", "supported": [MODERN] })
+            );
+        }
+    }
+    assert_eq!(
+        h.rec.total(),
+        dispatches,
+        "a refused request reached the provider"
+    );
+    assert_eq!(
+        request_rows(h).await,
+        rows,
+        "a refused request opened a request row"
+    );
+
+    // A present Origin must name this origin (DNS rebinding); either era.
+    let ping = json!({ "jsonrpc": "2.0", "id": 40, "method": "ping" });
+    let same = format!("http://{}", h.app_host);
+    for (origin, status) in [
+        ("http://evil.example", StatusCode::FORBIDDEN),
+        (same.as_str(), StatusCode::OK),
+    ] {
+        let (s, v) = sent(h, tok_full, &[("origin", origin)], ping.clone()).await;
+        assert_eq!(s, status, "origin {origin}: {v}");
+    }
+}

@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod mcp_support;
+#[path = "mcp_and_routing/modern.rs"]
+mod modern;
 #[path = "mcp_and_routing/protocol.rs"]
 mod protocol;
 

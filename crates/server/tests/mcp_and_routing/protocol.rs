@@ -251,4 +251,6 @@ pub(super) async fn assert_mcp_protocol(h: &Harness, key_full_id: &str, tok_full
             "must never leak SQL body"
         );
     }
+
+    crate::modern::assert_modern_mcp(h, &tok_full, &tok_gen).await;
 }

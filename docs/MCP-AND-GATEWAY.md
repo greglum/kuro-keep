@@ -107,7 +107,12 @@ Key protocol and security guarantees:
 
 ## 3. Governed Streamable HTTP MCP Server (`/mcp`)
 
-Kurokeep exposes `POST /mcp` using the Streamable HTTP transport (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0). Preview origins always answer `404`; management and app origins require a valid bearer key (`kkp_...` or legacy `kgk_...`).
+Kurokeep exposes `POST /mcp` using the Streamable HTTP transport (JSON-RPC 2.0, single JSON responses, no sessions). Preview origins always answer `404`; management and app origins require a valid bearer key (`kkp_...` or legacy `kgk_...`). A present `Origin` header that is not the origin's public URL answers `403` before the key is checked.
+
+Each request picks one of two protocol versions:
+
+- **`2025-03-26`** (legacy): `initialize` (with or without params) returns `2025-03-26`, then `notifications/initialized` (`202`), `ping`, and the methods below, as before. A request without MCP headers is legacy.
+- **`2026-07-28`** (modern): `server/discover` or any method below, with no handshake. A request is modern if `params._meta` has an `io.modelcontextprotocol/` key, `Mcp-Method` or `Mcp-Name` is sent, or `MCP-Protocol-Version` names a non-legacy version. It needs `_meta` `protocolVersion` and an object `clientCapabilities`, plus `MCP-Protocol-Version`, `Mcp-Method`, and, for `tools/call`, `prompts/get`, and `resources/read`, `Mcp-Name` (plain or `=?base64?...?=`). Checks run in this order, before any tool, query, or spend: a missing or repeated header is `400 -32020`; bad `_meta` is `400 -32602`; a header that differs from the body is `400 -32020`; an unsupported version is `400 -32022` with `data.requested` and `data.supported`. Modern `initialize`, `ping`, and unknown methods are `404 -32601`. Results carry `resultType: "complete"` and server identity in `_meta`; discovery, lists, and `resources/read` add `ttlMs: 0` and `cacheScope: "private"`. No method needs a client capability, so `-32021` is not used. `Mcp-Param-*` headers are not checked yet.
 
 Tools, prompts, and resources are filtered by **both** the key's scopes and the principal/app three-way grants:
 
