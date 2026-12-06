@@ -42,10 +42,10 @@ Canonical record for autonomous continuous improvement waves in this repository.
    - Merged in `985279e644fdc9c211f204bd2f3959d528d1b37a` (`https://github.com/greglum/kurokeep/pull/105`).
 6. **Wave 6 (Completed, PR #106 merged)**: Prompt-cache positive `cache_write_micros_per_mtok` guard
    - Merged in `db4bb537e3d0739fe584efa94ff48179c3be0e9f` (`https://github.com/greglum/kurokeep/pull/106`).
-7. **Wave 7 (Active): `PolicyCache` generation hardening, consolidation, and batch hit recording**
-   - Reject regressed DB generations in `PolicyCache::for_app_at` (`crates/resources/src/guardrails/cache.rs`), fold lockout and generation lookup into `check_lock_and_generation` (`crates/resources/src/guardrails/hits.rs`), consolidate `embed` and `/mcp` onto `PolicyCache`, delete dead pool-only helpers, and batch `guardrail_hits` inserts with `UNNEST`.
-8. **Wave 8: Allocation-free guardrail prefilter (`TextHints`)**
-   - Add sound ASCII byte prefilters for built-in PII and prompt-injection regexes (`crates/resources/src/guardrails/patterns.rs`, `crates/resources/src/guardrails/engine/evaluate.rs`, `crates/resources/src/guardrails/runtime.rs`) with before/after microbenchmarks and inline `prepare_texts` in `crates/resources/src/guardrails/prepared.rs`.
+7. **Wave 7 (Completed, PR #107 merged)**: `PolicyCache` generation hardening, consolidation, and batch hit recording
+   - Merged in `71fbf90bcd8e64f93f11a5838c3d553013163f2e` (`https://github.com/greglum/kurokeep/pull/107`).
+8. **Wave 8 (Active): Allocation-free guardrail prefilter (`TextHints`)**
+   - Add sound ASCII byte prefilters for built-in PII and prompt-injection regexes (`crates/resources/src/guardrails/patterns.rs`, `crates/resources/src/guardrails/engine/evaluate.rs`, `crates/resources/src/guardrails/runtime.rs`) with 3-run matched before/after microbenchmarks.
 9. **Wave 9: Console and Workbench UX fixes**
    - Read Workbench `max_tokens` and `max_input_chars` from `capabilities['model.generate']`, show `held_cost_micros` on Usage, read 30-day totals from `breakdown.summary`, guard pending toggle clicks on Prompts and Guardrails, and add explicit cap notices on bounded admin views.
 10. **Wave 10+: Fresh codebase discovery sweeps and Neon advisor reviews**
@@ -99,11 +99,22 @@ Canonical record for autonomous continuous improvement waves in this repository.
 - **Design check**: Tightening `forwards_breakpoints` in `crates/resources/src/model/cache.rs` and save validation in `crates/resources/src/connection/mod.rs` (preserving `!priced` precedence over zero cache-write and keeping private keyless exemption) closed the zero-rate bypass without changing schema or client contracts.
 - **Checks & Review**: Local `make check` (`505/505` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-invariants.sh`, `cache_tests` (`5/5`), `connection_pricing` (`6/6`), `13/13` PR #106 checks, and Wave 5 post-merge `main` workflows on `985279e` all passed. `gemini-4-neon-high` **Approve** (`0` blocking; fixed `docs/MCP-AND-GATEWAY.md` colon and `crates/resources/src/gateway_dispatch.rs` doc comment in `76583e5`; kept `check_priced_users` unchanged because `pricing_exempt` applies only to `OpenaiCompatible` and `forwards_breakpoints` enforces `rate > 0` at runtime).
 
-### Wave 7 (Active): Harden `PolicyCache` generation checks, consolidate uncached callers, and batch guardrail hits
+### Wave 7 (Completed): Harden `PolicyCache` generation checks, consolidate uncached callers, and batch guardrail hits
 
-- **Branch**: `wave-7/policy-cache-hardening-and-batch-hits` (from `origin/main` `db4bb537e3d0739fe584efa94ff48179c3be0e9f`)
-- **Author model**: `gpt-6.2-sol` (`0a7ce00dbe2a4b058812f4ee2e7db158e1092663`, net -24 lines)
-- **Design check**: Propagating regressed generations before warm lookups in `PolicyCache::for_app_at`, sharing refreshed snapshots across queued cold loads, coalescing lockout + generation checks into `check_lock_and_generation`, routing `embed` and MCP callers onto `PolicyCache` (removing dead pool-only helpers), updating `deploy/host/revocations-read.sql`, and batching `guardrail_hits` with `UNNEST` eliminates duplicate DB queries and dead code without rewriting the guardrail engine.
+- **PR**: `https://github.com/greglum/kurokeep/pull/107` (merged `71fbf90bcd8e64f93f11a5838c3d553013163f2e`, head `493d9ee`, author `gpt-6.2-sol`).
+- **Design check**: Propagating regressed generations before warm lookups in `PolicyCache::for_app_at`, coalescing lockout + generation into `check_lock_and_generation`, routing `embed` and MCP callers onto `PolicyCache` (removing dead pool-only helpers in `crates/resources/src/guardrails/prepared.rs`), and batching `guardrail_hits` via `UNNEST` removed duplicate DB queries and dead code cleanly.
+- **Checks & Review**: Local `make check` (`506/506` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-shell`, `test-probes`, `compose-config`, `check-kubernetes`, `check-invariants.sh`, `13/13` PR #107 checks, and Wave 6 post-merge `main` workflows on `db4bb53` all passed. `gemini-4-neon-high` **Approve** (`0` blocking; trimmed already-done `prepare_texts` note from Wave 8 backlog, kept `prepare_or_recheck_texts_cached` name to avoid churn).
+
+### Wave 8 (Active): Skip built-in guardrail regexes with allocation-free `TextHints` prefilters
+
+- **Branch**: `wave-8/guardrail-text-hints-prefilter` (from `origin/main` `71fbf90bcd8e64f93f11a5838c3d553013163f2e`)
+- **Author model**: `claude-opus-5-5` (`4924ff4`, plus compile-time `concat!` on synthetic test keys for `gitleaks`)
+- **Design check**: Scanning lazily on the first built-in rule in `evaluate_text_bounded` (invalidating `TextHints` on every redaction) and once per joined system prompt in `evaluate_cross_segment_system` avoids regex overhead on clean traffic without changing any matching rule semantics or allocation behavior.
+- **Benchmark medians (3 matched runs of `make bench-micro ARGS="--iters 5000 --json"`)**:
+  - `guardrails_text_clean`: p50 `41,708 -> 3,583 ns` (`11.64x`), mean `41,967.3 -> 3,649.5 ns` (`11.50x`).
+  - `guardrails_text_redact`: p50 `28,750 -> 12,083 ns` (`2.38x`), mean `28,813.1 -> 12,383.2 ns` (`2.33x`).
+  - `guardrails_tool_json`: p50 `19,583 -> 2,625 ns` (`7.46x`), mean `19,595.2 -> 2,633.4 ns` (`7.44x`).
+  - `guardrails_compile_and_eval`: p50 `42,917 -> 7,000 ns` (`6.13x`), mean `43,074.6 -> 7,012.3 ns` (`6.14x`).
 - **Acceptance condition**:
-  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` (`506` Rust, `120` Console), `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make test-probes`, `make compose-config`, `make check-kubernetes`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
-- **Verification / Review / Merge**: Pending full local checks, PR creation, CI run, and Gemini 4 Neon review.
+  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` (Rust > 506 passed, 0 failed, 0 ignored; Console 120 passed, 0 failed), `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make check-docs`, `gitleaks git`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
+- **Verification & Review**: PR `https://github.com/greglum/kurokeep/pull/108`; local `make check` (`509/509` Rust across 16 suites on pre-`concat!` code, re-verified `fmt-check`, `clippy`, `guardrails::patterns`, `120/120` Console unchanged), `cargo doc -D warnings`, `check-docs`, `check-invariants.sh`, and `gitleaks git` (`0` leaks) all exited 0. `gemini-4-neon-high` **Approve** (`0` blocking; fixed `gitleaks` synthetic key test literal with `concat!` and updated `docs/improvement-log.md` wording; kept eager `TextHints::scan(&joined)` in `evaluate_cross_segment_system` as sound and cheap).
