@@ -10,8 +10,8 @@
 //!    the caller's key), and the authorization, the pin and the registration checked once more.
 //!    When sync last saw the upstream speak `2026-07-28`, `tools/call` is then sent as one modern
 //!    request with no handshake. Only a `400` version refusal to that very request, naming
-//!    `2026-07-28` and listing a legacy revision, alone in its body and with no repeated key,
-//!    leads to a fallback. The checks run again before each legacy request: `initialize`,
+//!    `2026-07-28` and listing a legacy revision, sent as one JSON object (never an event
+//!    stream) with no repeated key, leads to a fallback. The checks run again before each legacy request: `initialize`,
 //!    `notifications/initialized` and `tools/call`. A grant, key,
 //!    principal or approval revoked, or an upstream turned off or changed, while the upstream
 //!    answered stops the call before anything more is sent. Any other answer to a modern call

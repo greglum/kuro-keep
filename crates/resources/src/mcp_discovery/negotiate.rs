@@ -106,12 +106,13 @@ pub(super) enum Called {
 
 /// Classify the answer to the modern `tools/call` request `id`. Unlike [`classify`], this
 /// treats any doubt as "the tool may have run". Only one answer leads to the legacy path: the
-/// spec's version refusal, a `400` with a `-32022` error that carries this request's id, names
-/// [`MODERN`] in `data.requested`, and lists a revision of `legacy` in `data.supported`, alone in
-/// its body and read the same by any parser ([`unambiguous`]). Every
-/// other answer is a failure and is never sent again: a `200` error, `-32601` and `-32602`
-/// included, since it may come from a tool that ran; a `400` that holds a result or another
-/// error; a `-32022` that is not ours or names another version; and any `404`.
+/// spec's version refusal, a `400` with an `application/json` body holding a `-32022` error
+/// that carries this request's id, names [`MODERN`] in `data.requested`, and lists a revision
+/// of `legacy` among the first 32 entries (`MAX_SUPPORTED`) of `data.supported`, read the same by
+/// any parser ([`unambiguous`]). Every other answer is a failure and is never sent again: a
+/// `200` error, `-32601` and `-32602` included, since it may come from a tool that ran; any
+/// event stream, which may hold a result beside the refusal; a `400` that holds a result or
+/// another error; a `-32022` that is not ours or names another version; and any `404`.
 pub(super) fn called(
     status: u16,
     media: Option<&str>,
@@ -156,16 +157,17 @@ pub(super) fn called(
     }
 }
 
-/// Whether a version refusal is beyond doubt: the only answer in its body (one JSON object, or
-/// one answer in an event stream that ends between events), with no key repeated in the
-/// envelope, `error` or `error.data`, and `data.supported` an array of strings only. A body
-/// that a parser keeping the first copy of a key, or reading another event, would read
-/// otherwise may hide a result, so it is never resent.
+/// Whether a version refusal is beyond doubt: one plain JSON object (never an event stream,
+/// which may hold a result beside it), with no key repeated in the envelope, `error` or
+/// `error.data`, and `data.supported` an array of strings only. A body that a parser keeping
+/// the first copy of a key would read otherwise may hide a result, so it is never resent.
 fn unambiguous(media: Option<&str>, bytes: &[u8], data: &Value) -> bool {
     let strings = data["supported"]
         .as_array()
         .is_some_and(|l| l.iter().all(Value::is_string));
-    strings && answer::sole_response(media, bytes).is_some_and(|raw| !repeats_along(&raw, &["error", "data"]))
+    let json = media == Some("application/json");
+    let raw = std::str::from_utf8(bytes);
+    strings && json && raw.is_ok_and(|raw| !repeats_along(raw, &["error", "data"]))
 }
 
 /// A `DiscoverResult`: complete, offering [`MODERN`], with tools.

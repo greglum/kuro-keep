@@ -13,8 +13,8 @@ use super::{MARKER, MODERN, REVISION, Recorder, Seen, held};
 /// The answer of `/dual-call` to a modern `tools/call`, picked by its `text` argument:
 /// `result-400` a complete result at `400`, `stray` a version refusal with a `null` id,
 /// `misnamed` one whose `requested` is another version, `ok-200` a well-formed refusal at `200`,
-/// `repeated-id` one that names another id first and this one last, `stream-both` an event stream
-/// with a refusal and then a result, `odd-supported` one whose `supported` also lists a number,
+/// `repeated-id` one that names another id first and this one last, `stream-refusal` a
+/// well-formed refusal sent as an event stream, `odd-supported` one whose `supported` also lists a number,
 /// and any other text a well-formed refusal at `400` listing [`REVISION`]. A text starting with
 /// `held` is answered only once [`release`](super::release) has been called for each such call.
 pub(super) async fn refused_call(rec: &Recorder, body: &Value) -> Response {
@@ -35,12 +35,10 @@ pub(super) async fn refused_call(rec: &Recorder, body: &Value) -> Response {
             let raw = format!(r#"{{"jsonrpc":"2.0","id":999,"id":{id},"error":{error}}}"#);
             return (status, [(CONTENT_TYPE, "application/json")], raw).into_response();
         }
-        "stream-both" => {
+        "stream-refusal" => {
             let error = json!({ "code": -32022, "message": MARKER, "data": data });
             let refusal = json!({ "jsonrpc": "2.0", "id": id, "error": error });
-            let result = json!({ "content": [], "resultType": "complete" });
-            let result = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-            let stream = format!("data: {refusal}\n\ndata: {result}\n\n");
+            let stream = format!("data: {refusal}\n\n");
             return (status, [(CONTENT_TYPE, "text/event-stream")], stream).into_response();
         }
         "odd-supported" => data["supported"] = json!([REVISION, 7]),

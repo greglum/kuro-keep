@@ -1,4 +1,4 @@
-//! The one fallback from a modern `tools/call`: only a `400` version refusal to that very
+//! The one fallback from a modern `tools/call`: only a `400` JSON version refusal to that very
 //! request, naming `2026-07-28` and listing a legacy revision, leads to `initialize`. Any other
 //! answer may mean the tool ran, so nothing more is sent. Access that ends while the modern call
 //! is out stops the call before the handshake.
@@ -47,7 +47,7 @@ async fn mcp_upstream_modern_call_falls_back_only_on_its_own_version_refusal() {
     let before = handshakes(&rec);
 
     // A result at `400`, a refusal with a `null` id, one naming another version, one at `200`,
-    // one with a repeated `id`, a stream with a refusal and then a result, and one whose
+    // one with a repeated `id`, a well-formed refusal sent as an event stream, and one whose
     // `supported` lists a number: each is sent once and fails, with no handshake.
     let ambiguous = [
         "result-400",
@@ -55,7 +55,7 @@ async fn mcp_upstream_modern_call_falls_back_only_on_its_own_version_refusal() {
         "misnamed",
         "ok-200",
         "repeated-id",
-        "stream-both",
+        "stream-refusal",
         "odd-supported",
     ];
     for (n, text) in ambiguous.into_iter().enumerate() {

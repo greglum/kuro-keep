@@ -153,44 +153,11 @@ pub(super) fn is_response(media: Option<&str>, bytes: &[u8]) -> bool {
 
 /// The first message in an event stream that is not a notification or request.
 fn streamed(bytes: &[u8]) -> Result<Map<String, Value>, Failure> {
-    for data in events(bytes)?.0 {
-        let m = message(data.as_bytes())?;
-        if !m.contains_key("method") {
-            return Ok(m);
-        }
-    }
-    Err(Failure::Malformed)
-}
-
-/// The raw text of the one JSON-RPC answer in a body of `media`: all of a JSON body, or the one
-/// event of a stream that is not a notification or request. `None` for a stream with no answer
-/// or more than one, one that ends inside an event, or one with an event that is not an object.
-pub(super) fn sole_response(media: Option<&str>, bytes: &[u8]) -> Option<String> {
-    match media {
-        Some("application/json") => std::str::from_utf8(bytes).ok().map(str::to_owned),
-        Some("text/event-stream") => {
-            let (events, ended) = events(bytes).ok()?;
-            let mut found = None;
-            for data in events {
-                let m = message(data.as_bytes()).ok()?;
-                if !m.contains_key("method") && found.replace(data).is_some() {
-                    return None;
-                }
-            }
-            found.filter(|_| ended)
-        }
-        _ => None,
-    }
-}
-
-/// The `data` of each complete event in a stream, in order, and whether the stream ended between
-/// events rather than inside one. Empty priming events are skipped.
-fn events(bytes: &[u8]) -> Result<(Vec<String>, bool), Failure> {
     let text = std::str::from_utf8(bytes).map_err(|_| Failure::Malformed)?;
-    let (mut events, mut data) = (Vec::new(), String::new());
+    let mut data = String::new();
     for line in text.split_inclusive('\n') {
         let Some(line) = line.strip_suffix('\n') else {
-            return Ok((events, false));
+            break;
         };
         let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(part) = line.strip_prefix("data:") {
@@ -199,10 +166,14 @@ fn events(bytes: &[u8]) -> Result<(Vec<String>, bool), Failure> {
             }
             data.push_str(part.strip_prefix(' ').unwrap_or(part));
         } else if line.is_empty() && !data.is_empty() {
-            events.push(std::mem::take(&mut data));
+            let m = message(data.as_bytes())?;
+            if !m.contains_key("method") {
+                return Ok(m);
+            }
+            data.clear();
         }
     }
-    Ok((events, data.is_empty()))
+    Err(Failure::Malformed)
 }
 
 /// One JSON object, with the depth and reserved-key checks made before it is parsed.
