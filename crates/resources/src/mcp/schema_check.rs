@@ -15,15 +15,36 @@ mod validate;
 use serde_json::{Map, Value};
 
 use decimal::{Dec, same};
-pub(crate) use validate::validate_schema;
 use validate::{count, number, type_names};
+pub(crate) use validate::{fits_expanded_bytes, validate_schema};
 
 const MAX_DEPTH: usize = 32;
 const MAX_NODES: usize = 20_000;
-const MAX_SCHEMA_BYTES: usize = 64 << 10;
+/// The most bytes a pinned `inputSchema` may take, counting every number as PostgreSQL writes it.
+pub(crate) const MAX_SCHEMA_BYTES: usize = 64 << 10;
+/// The same cap for a pinned tool's annotations.
+pub(crate) const MAX_ANNOTATIONS_BYTES: usize = 8 << 10;
+/// The most `jsonb::text` bytes of a stored schema the database may read or send. It is 128 KiB,
+/// not 64 KiB, because PostgreSQL adds a space after each colon and comma, so a valid schema of
+/// at most 64 KiB compact JSON can pass 64 KiB as `::text` and stay well under 128 KiB. A `jsonb`
+/// number with a huge exponent writes out far more digits, and this stops it before
+/// `jsonb_pretty` or the wire carries it.
+pub(crate) const MAX_SQL_SCHEMA_TEXT_BYTES: usize = 131_072;
+/// The same SQL cap for annotations: twice their 8 KiB limit.
+pub(crate) const MAX_SQL_ANNOTATIONS_TEXT_BYTES: usize = 16_384;
+pub(crate) const SCHEMA_TOO_LARGE: &str = "inputSchema: exceeds the 64 KiB size limit";
+pub(crate) const ANNOTATIONS_TOO_LARGE: &str = "annotations: exceeds the 8 KiB size limit";
 /// Units of comparison work per call: one per value visited, plus one per 64 bytes of text read.
 const MAX_WORK: usize = 1_000_000;
 const TOO_MUCH: &str = "arguments: too much to check against the tool schema";
+
+/// `Err` unless the annotations fit their cap, counting numbers as PostgreSQL writes them out.
+pub(crate) fn check_annotations(annotations: &Value) -> Result<(), String> {
+    match fits_expanded_bytes(annotations, MAX_ANNOTATIONS_BYTES) {
+        true => Ok(()),
+        false => Err(ANNOTATIONS_TOO_LARGE.to_owned()),
+    }
+}
 
 /// `Err` names the first failing place as a JSON pointer, with a fixed reason.
 pub(crate) fn check(schema: &Value, args: &Value) -> Result<(), String> {

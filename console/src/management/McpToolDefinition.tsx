@@ -40,9 +40,15 @@ export function McpToolDefinition({ t }: { t: McpPinnedTool }) {
         )}
       </dl>
       <p class="small">Input schema</p>
-      <pre class="code-block">{t.input_schema_json}</pre>
+      {t.input_schema_json == null ? (
+        <p class="dim">Omitted: expanded schema exceeds 64 KiB.</p>
+      ) : (
+        <pre class="code-block">{t.input_schema_json}</pre>
+      )}
       <p class="small">Annotations</p>
-      {t.annotations_json == null ? (
+      {t.annotations_omitted ? (
+        <p class="dim">Omitted: expanded annotations exceed 8 KiB.</p>
+      ) : t.annotations_json == null ? (
         <p class="dim">None</p>
       ) : (
         <pre class="code-block">{t.annotations_json}</pre>
