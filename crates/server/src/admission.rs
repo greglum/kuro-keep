@@ -359,18 +359,31 @@ mod tests {
         let router =
             crate::wrap_origin_layers(crate::health::router(), kernel, slots).expect("wrap_origin_layers");
 
-        // 1. Unknown host still fails origin resolution (421 unknown_origin) before admission.
-        let (su, _, bu) = send(
+        // 1. Unknown host still fails origin resolution (421 unknown_origin) before admission,
+        // returning a matching x-mw-request-id header and omitting traceparent.
+        let (su, hu, bu) = send(
             &router,
             Request::builder()
                 .uri("/healthz")
                 .header(header::HOST, "unknown.localhost")
+                .header(
+                    "traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                )
                 .body(Body::empty())
                 .expect("req"),
         )
         .await;
         assert_eq!(su, StatusCode::MISDIRECTED_REQUEST);
-        assert_eq!(json_body(&bu)["error"]["code"], "unknown_origin");
+        let unknown_body = json_body(&bu);
+        assert_eq!(unknown_body["error"]["code"], "unknown_origin");
+        let unknown_rid = hu
+            .get("x-mw-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("421 x-mw-request-id");
+        assert!(sqlx::types::Uuid::parse_str(unknown_rid).is_ok());
+        assert_eq!(unknown_body["error"]["request_id"], unknown_rid);
+        assert!(hu.get("traceparent").is_none(), "421 must omit traceparent");
 
         // 2. Credential-free probe on management origin returns 200 ok with request id + headers
         // and touches neither database nor filesystem.

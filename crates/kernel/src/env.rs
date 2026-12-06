@@ -55,6 +55,17 @@ pub fn runtime_env_with(lookup: impl FnMut(&str) -> Result<String, VarError>) ->
     env_var_chain_with(&["KUROKEEP_ENV", "MW_ENV", "MIDDLEWARE_ENV"], lookup)
 }
 
+/// Resolve the test database URL (`KUROKEEP_TEST_DATABASE_URL` > `MW_TEST_DATABASE_URL` > `default`).
+pub fn test_database_url(default: &str) -> String {
+    test_database_url_with(default, |k| std::env::var(k))
+}
+
+/// Injectable-lookup variant of [`test_database_url`] for deterministic unit tests.
+pub fn test_database_url_with(default: &str, lookup: impl FnMut(&str) -> Result<String, VarError>) -> String {
+    env_var_chain_with(&["KUROKEEP_TEST_DATABASE_URL", "MW_TEST_DATABASE_URL"], lookup)
+        .unwrap_or_else(|| default.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -163,6 +174,31 @@ mod tests {
             Some("production".into())
         );
         assert_eq!(runtime_env_with(lookup_from(&[])), None);
+
+        assert_eq!(
+            test_database_url_with(
+                "postgres://default",
+                lookup_from(&[
+                    ("KUROKEEP_TEST_DATABASE_URL", "postgres://kurokeep"),
+                    ("MW_TEST_DATABASE_URL", "postgres://mw"),
+                ]),
+            ),
+            "postgres://kurokeep"
+        );
+        assert_eq!(
+            test_database_url_with(
+                "postgres://default",
+                lookup_from(&[
+                    ("KUROKEEP_TEST_DATABASE_URL", "   "),
+                    ("MW_TEST_DATABASE_URL", "postgres://mw"),
+                ]),
+            ),
+            "postgres://mw"
+        );
+        assert_eq!(
+            test_database_url_with("postgres://default", lookup_from(&[])),
+            "postgres://default"
+        );
     }
 
     #[cfg(unix)]

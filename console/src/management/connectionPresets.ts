@@ -11,6 +11,8 @@ import shared from './connectionPresets.json' with { type: 'json' };
 
 export type PresetId = ConnectionPreset | 'generic' | 'bedrock';
 
+export type RegionEndpoint = 'region_only' | 'optional_override';
+
 export interface PresetSpec {
   id: PresetId;
   label: string;
@@ -19,8 +21,8 @@ export interface PresetSpec {
   preset: ConnectionPreset | null;
   /** Filled in by the server when base_url is left empty. */
   defaultBaseUrl?: string;
-  /** Bedrock takes a region and nothing else. */
-  regionOnly?: boolean;
+  /** Region-based AWS protocols: region only (`bedrock`) or region with an optional endpoint override (`bedrock_kb`). */
+  regionEndpoint?: RegionEndpoint;
   /** Show the API version field (Azure OpenAI's dated API, Anthropic's `anthropic-version`). */
   apiVersion?: boolean;
   /** Stored by the server when the API version is left empty. */
@@ -52,6 +54,7 @@ interface ServerPreset {
   protocol: ConnectionProtocol;
   default_base_url?: string;
   default_api_version?: string;
+  region_endpoint?: RegionEndpoint;
   auth: AuthKind[];
   default_header?: string;
   generate: boolean;
@@ -73,6 +76,7 @@ function server(id: ConnectionPreset) {
     embed: s.embed,
     ...(s.default_base_url ? { defaultBaseUrl: s.default_base_url } : {}),
     ...(s.default_api_version ? { defaultApiVersion: s.default_api_version } : {}),
+    ...(s.region_endpoint ? { regionEndpoint: s.region_endpoint } : {}),
     ...(s.default_header ? { defaultHeader: s.default_header } : {}),
   };
 }
@@ -233,10 +237,10 @@ export const PRESETS: PresetSpec[] = [
   {
     ...server('bedrock_kb'),
     label: 'Amazon Bedrock Knowledge Bases',
-    regionOnly: true,
     defaultAuth: 'none',
     search: true,
-    hint: 'Retrieves chunks from an existing knowledge base. Requests use the server host role and the selected region.',
+    urlPlaceholder: 'https://bedrock-agent-runtime.us-west-2.amazonaws.com',
+    hint: 'Retrieves chunks from an existing knowledge base. Requests use the server host role and the selected region, with an optional VPC or FIPS endpoint override.',
   },
   {
     ...server('vertex_ai_search'),
@@ -253,7 +257,7 @@ export const PRESETS: PresetSpec[] = [
     label: 'Amazon Bedrock',
     protocol: 'bedrock',
     preset: null,
-    regionOnly: true,
+    regionEndpoint: 'region_only',
     auth: ['none'],
     defaultAuth: 'none',
     generate: true,

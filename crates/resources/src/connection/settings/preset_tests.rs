@@ -38,12 +38,19 @@ fn presets_narrow_capabilities() {
 /// The console reads its preset defaults from this file; they must be the server's.
 #[test]
 fn console_presets_match_server_rules() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum RegionEndpoint {
+        RegionOnly,
+        OptionalOverride,
+    }
     #[derive(serde::Deserialize)]
     struct Shared {
         preset: Preset,
         protocol: Protocol,
         default_base_url: Option<String>,
         default_api_version: Option<String>,
+        region_endpoint: Option<RegionEndpoint>,
         auth: Vec<AuthKind>,
         default_header: Option<String>,
         generate: bool,
@@ -69,7 +76,13 @@ fn console_presets_match_server_rules() {
             Protocol::AzureAiSearch => Some(crate::search::managed::azure::API_VERSION),
             _ => None,
         };
+        let expected_region = match r.protocol {
+            Protocol::Bedrock => Some(RegionEndpoint::RegionOnly),
+            Protocol::BedrockKb => Some(RegionEndpoint::OptionalOverride),
+            _ => None,
+        };
         assert_eq!(s.protocol, r.protocol, "{p:?} protocol");
+        assert_eq!(s.region_endpoint, expected_region, "{p:?} region_endpoint");
         assert_eq!(
             s.default_base_url.as_deref(),
             r.default_base_url,
@@ -86,6 +99,104 @@ fn console_presets_match_server_rules() {
             "{p:?}"
         );
     }
+
+    // Exhaustive over Protocol so any new regional protocol must be classified and verified against
+    // server validation and Console metadata.
+    let all_protocols = [
+        Protocol::OpenaiCompatible,
+        Protocol::Bedrock,
+        Protocol::Anthropic,
+        Protocol::Gemini,
+        Protocol::Cohere,
+        Protocol::Qdrant,
+        Protocol::Opensearch,
+        Protocol::Elasticsearch,
+        Protocol::Chroma,
+        Protocol::Weaviate,
+        Protocol::Milvus,
+        Protocol::Pinecone,
+        Protocol::Redis,
+        Protocol::AzureAiSearch,
+        Protocol::BedrockKb,
+        Protocol::VertexAiSearch,
+    ];
+    for protocol in all_protocols {
+        let mode = match protocol {
+            Protocol::Bedrock => Some(RegionEndpoint::RegionOnly),
+            Protocol::BedrockKb => Some(RegionEndpoint::OptionalOverride),
+            Protocol::OpenaiCompatible
+            | Protocol::Anthropic
+            | Protocol::Gemini
+            | Protocol::Cohere
+            | Protocol::Qdrant
+            | Protocol::Opensearch
+            | Protocol::Elasticsearch
+            | Protocol::Chroma
+            | Protocol::Weaviate
+            | Protocol::Milvus
+            | Protocol::Pinecone
+            | Protocol::Redis
+            | Protocol::AzureAiSearch
+            | Protocol::VertexAiSearch => None,
+        };
+        let mut reg = Settings {
+            protocol,
+            preset: (protocol == Protocol::BedrockKb).then_some(Preset::BedrockKb),
+            base_url: None,
+            region: Some("us-west-2".into()),
+            api_version: None,
+            auth: Auth::default(),
+            allow_private_network: false,
+        };
+        match mode {
+            Some(RegionEndpoint::RegionOnly) => {
+                reg.clone().normalize().expect("region-only accepts region");
+                let mut with_url = reg.clone();
+                with_url.base_url = Some("https://bedrock-runtime.us-west-2.amazonaws.com".into());
+                assert!(with_url.normalize().is_err(), "{protocol:?} rejects base_url");
+                let mut with_priv = reg;
+                with_priv.allow_private_network = true;
+                assert!(
+                    with_priv.normalize().is_err(),
+                    "{protocol:?} rejects allow_private_network"
+                );
+            }
+            Some(RegionEndpoint::OptionalOverride) => {
+                reg.clone()
+                    .normalize()
+                    .expect("optional-override accepts region only");
+                let mut priv_no_url = reg.clone();
+                priv_no_url.allow_private_network = true;
+                assert!(
+                    priv_no_url.normalize().is_err(),
+                    "{protocol:?} rejects allow_private_network without base_url"
+                );
+                let mut with_url = reg.clone();
+                with_url.base_url = Some("https://bedrock-agent-runtime.us-west-2.amazonaws.com".into());
+                with_url
+                    .normalize()
+                    .expect("optional-override accepts public override");
+                let mut with_vpc = reg;
+                with_vpc.base_url =
+                    Some("https://vpce-1234.bedrock-agent-runtime.us-west-2.vpce.amazonaws.com".into());
+                with_vpc.allow_private_network = true;
+                with_vpc
+                    .normalize()
+                    .expect("optional-override accepts private override with base_url");
+            }
+            None => {
+                assert!(
+                    reg.normalize().is_err(),
+                    "{protocol:?} requires base_url, not region"
+                );
+            }
+        }
+    }
+    let presets_ts = include_str!("../../../../../console/src/management/connectionPresets.ts");
+    assert!(
+        presets_ts.contains("protocol: 'bedrock'") && presets_ts.contains("regionEndpoint: 'region_only'"),
+        "console plain bedrock entry must declare regionEndpoint: 'region_only'"
+    );
 }
 
 #[test]
