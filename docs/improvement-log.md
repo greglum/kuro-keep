@@ -16,8 +16,8 @@ Canonical record for autonomous continuous improvement waves in this repository.
 ## Open Pull Requests at Baseline
 
 - **PR #74** (`https://github.com/greglum/kurokeep/pull/74`, branch `wave-49/hot-path-perf`, base `9364761`, state `OPEN`, mergeable `CONFLICTING`):
-  - Original commit work (`crates/resources/src/guardrails/cache.rs`, `crates/resources/src/routing/authz_parity_tests.rs`, and hot-path cache/routing integration) was already landed on `main` in commit `cc44fc5` (`wave-49/hot-path-perf-integrated`) before PR #100.
-  - Left untouched by this automation (closing existing PRs is outside merge authority). Waves 1 through 3 avoid PR #74's file list until the Gemini 4 Neon advisor settles how later waves treat it.
+  - Original commit work (`crates/resources/src/guardrails/cache.rs`, `crates/resources/src/routing/authz_parity_tests.rs`, and hot-path cache/routing integration) was superseded by PR #77 (`99d6da1` / `cc44fc5`, `wave-49/hot-path-perf-integrated`, "Continues PR #74 on current main") already merged into `main`.
+  - Gemini 4 Neon verified every file in PR #74 (`11` identical in `cc44fc5`, `8` upgraded in `cc44fc5` with DB-backed policy generations, `state.rs` carrying the identical cache field plus merged `main` changes) and ruled PR #74 superseded. Left open for a human to close; later waves may edit `crates/resources/src/decide/mod.rs` and `crates/resources/src/guardrails/`.
 
 ## Required Check Commands
 
@@ -51,23 +51,27 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Decision Log
 
-- **PR #74 handling**: Left PR #74 (`https://github.com/greglum/kurokeep/pull/74`) untouched because closing existing PRs is outside merge authority. Waves 1 through 3 avoid files touched by PR #74. Asked Gemini 4 Neon during Wave 1 review whether later waves should treat PR #74 as superseded (`cc44fc5` already merged on `main`) or continue skipping its file list.
+- **PR #74 handling**: Left PR #74 (`https://github.com/greglum/kurokeep/pull/74`) open because closing existing PRs is outside merge authority. Gemini 4 Neon reviewed `cc44fc5` against PR #74 (`0dcb8f9`) and advised treating PR #74 as superseded by merged PR #77 (`99d6da1` / `cc44fc5`) so Waves 4+ can proceed on `crates/resources/src/decide/mod.rs` and `crates/resources/src/guardrails/`. Verified in source/git history and adopted.
 - **GitHub workflow scope**: The local `gh` OAuth token carries `'gist', 'read:org', 'repo'` scopes without `workflow`, so pushing `.github/workflows/nightly.yml` fails with `refusing to allow an OAuth App to create or update workflow`. Dropped `.github/workflows/nightly.yml` from Wave 1 because `scripts/e2e-local.sh` installs `console` dependencies automatically when missing or stale; optional `cache: npm` tuning in `.github/workflows/nightly.yml` is logged as an open item for a human with `gh auth refresh -h github.com -s workflow`.
 - **Branching and review policy**: Every wave branches fresh from `origin/main` with one cohesive theme per PR, passes all local gates, receives a fresh independent Gemini 4 Neon review (where Neon did not author the commit), and merges into `main` only after required GitHub CI passes.
 
 ## Open Items Requiring Human Scope or Action
 
+- Close superseded PR #74 (`https://github.com/greglum/kurokeep/pull/74`, superseded by merged PR #77 `99d6da1` / `cc44fc5`).
 - Optional `.github/workflows/nightly.yml` speed-up (`cache: npm` in `setup-node` plus explicit `npm --prefix console ci`): requires `workflow` OAuth scope (`gh auth refresh -h github.com -s workflow`).
 
 ## Wave History
 
 ### Wave 1 (Active): Close egress mutants, fix E2E console setup, and clear audit/rustdoc warnings
 
-- **Branch**: `wave-1/fix-ci-egress-mutants-audit-rustdoc` (from `origin/main` `498586774061cc18843bccedeed0166de7618359`)
-- **Author model**: `claude-opus-5-5` (plus parent progress log; `.github/workflows/nightly.yml` excluded due to token scope)
+- **PR**: `https://github.com/greglum/kurokeep/pull/101` (`wave-1/fix-ci-egress-mutants-audit-rustdoc` from `origin/main` `498586774061cc18843bccedeed0166de7618359`)
+- **Author model**: `claude-opus-5-5` (plus parent progress log and non-blocking review fixes; `.github/workflows/nightly.yml` excluded due to token scope)
 - **Acceptance condition**:
   - `cargo mutants --in-place --file crates/egress/src/lib.rs --package kurokeep-egress --cargo-arg=--locked --cargo-arg=--lib` exits 0 with 0 missed mutants.
   - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` exits 0 (`fmt-check`, `clippy`, `check-rustdoc`, `test-rust`, `test-console`, `check-docs`, `check-shell`).
   - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` exits 0 with 0 warnings.
   - `make audit`, `make deny`, `actionlint -shellcheck=shellcheck`, `make test-probes`, `make compose-config`, `make check-kubernetes`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
-- **Verification / Review / Merge**: Pending PR creation, CI run, and Gemini 4 Neon review.
+- **Verification**:
+  - Prior full tree (`f2dda16`): `make check` exit 0 (75 Rust suites: 501/501; Console 120/120), `make audit` exit 0, `make deny` exit 0, `make test-probes` exit 0, `make compose-config` exit 0, `make check-kubernetes` exit 0, `cargo mutants` exit 0 (80 tested: 75 caught, 5 unviable, 0 missed).
+  - Updated review-fix head: `make fmt-check`, `make clippy`, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make test-rust ARGS="-p kurokeep-egress"`, `make check-docs`, and `bash scripts/check-invariants.sh origin/main` (re-verified before push to PR #101).
+- **Review**: `gemini-4-neon-high` reviewed `55f7946` and returned **Approve** (0 blocking findings, 2 non-blocking doc/hint nits, both applied). GitHub PR #101 CI checks running before merge.

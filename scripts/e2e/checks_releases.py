@@ -118,7 +118,7 @@ def _build_console(release: str) -> Path:
     out = WORK / f"dist-workbench-{release}"
     expect(
         (MW / "console/node_modules/.bin/tsc").exists(),
-        "console build: console/node_modules is missing; run `npm --prefix console ci` first",
+        "console build: console/node_modules is missing; run `npm --prefix console ci --ignore-scripts --no-audit --no-fund` first",
     )
     env = {**os.environ, "CONSOLE_RELEASE_BASE": f"/_r/{release}/"}
     # Build with the same node that run.py resolved (scripts/e2e-local.sh pins it to console/.nvmrc).

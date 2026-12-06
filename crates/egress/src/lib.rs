@@ -181,8 +181,8 @@ pub fn is_private(ip: IpAddr) -> bool {
 const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether `raw`'s host is a private IP literal or a name that resolves, now, only to private
-/// addresses. Any public address, an unparsable URL, a DNS failure or a lookup slower than
-/// `LOOKUP_TIMEOUT` is `false`: the answer fails closed.
+/// addresses. Any public address, a non-HTTP(S) scheme, an unparsable URL, a DNS failure or a
+/// lookup slower than `LOOKUP_TIMEOUT` is `false`: the answer fails closed.
 pub async fn private_only(raw: &str) -> bool {
     let Ok(url) = Url::parse(raw) else {
         return false;
