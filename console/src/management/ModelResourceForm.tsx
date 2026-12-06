@@ -7,11 +7,9 @@
  * for inline Bedrock. For a host name the server decides on save, and its refusal shows as is.
  */
 import { useState } from 'preact/hooks';
-import { request } from '../lib/api.ts';
-import { useAction } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { Connection, Resource } from '../lib/types.ts';
-import { NewResourceIdentity, ResourceFormEnd } from './ResourceFormParts.tsx';
+import { NewResourceIdentity, ResourceFormEnd, useResourceSave } from './ResourceFormParts.tsx';
 import { presetOf, supports } from './connectionPresets.ts';
 import { modelSettings } from './catalog.ts';
 import { pricingRule, type PricingRule } from './pricingRule.ts';
@@ -72,13 +70,7 @@ export function ModelResourceForm({
   const [problem, setProblem] = useState('');
   const [decide, setDecide] = useState(() => draftOf(m.decide?.output));
   const [tried, setTried] = useState(false);
-  const [state, run] = useAction(
-    (body: Record<string, unknown>) => {
-      const path = existing ? `/admin/resources/${encodeURIComponent(existing.id)}/revisions` : '/admin/resources';
-      return request<Resource>(path, { method: 'POST', body });
-    },
-    (r) => onDone(r.current_revision),
-  );
+  const [state, save] = useResourceSave(existing, onDone);
   const formId = existing ? `mrev-${existing.id}` : `mnew-${capability}`;
   const usable = connections.filter((c) => caps.every((cap) => supports(c, cap)));
   const chosen = usable.find((c) => c.id === connId);
@@ -100,11 +92,7 @@ export function ModelResourceForm({
     });
     if ('problem' in built) return setProblem(built.problem);
     setProblem('');
-    void run(
-      existing
-        ? { config: built.config, expected_revision: existing.current_revision }
-        : { id: text(f, 'id'), kind: 'model', display_name: text(f, 'display_name'), config: built.config },
-    );
+    void save(built.config, { kind: 'model', id: text(f, 'id'), display_name: text(f, 'display_name') });
   };
 
   return (
