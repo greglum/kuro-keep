@@ -129,8 +129,7 @@ setup and credential limits: [SEARCH-MANAGED.md](SEARCH-MANAGED.md). Corpus mapp
 ## Credentials
 
 A connection sends its credential to an operator-chosen host, so its reference is scoped away
-from the host's other secrets. `secret` must be `env:KUROKEEP_CONN_<NAME>` (legacy
-`env:KUROGATE_CONN_<NAME>` and `env:MW_CONN_<NAME>` are retained as compatibility aliases) or `file:` a path inside
+from the host's other secrets. `secret` must be `env:KUROKEEP_CONN_<NAME>` or `env:MW_CONN_<NAME>`, or a `file:` reference inside
 `connection_secrets_dir` (deployment config, default `/etc/middleware/connections`; keep it apart
 from `/run/secrets`). Create and patch refuse any other reference, and a file that already
 exists must be a regular file of at most 16 KiB with no symlink anywhere on its path below the

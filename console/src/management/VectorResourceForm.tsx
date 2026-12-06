@@ -2,8 +2,8 @@
  * Create a search (vector) resource or a new revision of one. It keeps its vectors in pgvector (a
  * database reference, an optional writer reference and a schema) or in a vector store reached
  * through a search connection, with its corpora mapped in the settings. The server derives the
- * operations from the config. A database connection is a reference (`env:KUROKEEP_<NAME>`, legacy
- * `env:KUROGATE_<NAME>` / `env:MW_<NAME>`, or `file:/path`) inside the config; the console never
+ * operations from the config. A database connection is a reference (`env:KUROKEEP_<NAME>`,
+ * `env:MW_<NAME>`, or `file:/path`) inside the config; the console never
  * receives a credential value, and a blank field on a revision keeps the current reference.
  */
 import { useState } from 'preact/hooks';
@@ -179,8 +179,8 @@ export function VectorResourceForm({
               required={!existing}
             />
             <small>
-              A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (legacy{' '}
-              <code>env:KUROGATE_*</code> / <code>env:MW_*</code> also work) or a <code>file:</code> path.
+              A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (or{' '}
+              <code>env:MW_*</code>) or a <code>file:</code> path.
               {current && (
                 <>
                   {' '}
@@ -200,8 +200,8 @@ export function VectorResourceForm({
                 placeholder="env:KUROKEEP_VECTOR_WRITER or file:/run/secrets/vector-writer"
               />
               <small>
-                Optional writable PostgreSQL role for runtime document ingestion (<code>env:KUROKEEP_&lt;NAME&gt;</code>, legacy{' '}
-                <code>env:KUROGATE_*</code> / <code>env:MW_*</code>, or <code>file:</code>). Search queries always use the read connection.
+                Optional writable PostgreSQL role for runtime document ingestion (<code>env:KUROKEEP_&lt;NAME&gt;</code>,{' '}
+                <code>env:MW_*</code>, or <code>file:</code>). Search queries always use the read connection.
                 {currentWriter && (
                   <>
                     {' '}
