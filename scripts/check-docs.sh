@@ -126,7 +126,9 @@ def vars_in(text, path, lineno):
             if name != env_prefix:
                 report(path, lineno, "var", name + ("*" if prefix else ""), check_var(name, prefix))
 
-mds = sorted(f for f in files if f.endswith(".md"))
+# Append-only historical logs legitimately reference files from past releases and waves.
+HISTORICAL_LOGS = {"CHANGELOG.md", "docs/improvement-log.md"}
+mds = sorted(f for f in files if f.endswith(".md") and f not in HISTORICAL_LOGS)
 for md in mds:
     base = os.path.dirname(os.path.join(mw, md))
     lines = open(os.path.join(mw, md), encoding="utf-8").read().split("\n")

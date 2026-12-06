@@ -2,8 +2,7 @@
 
 Running Kurokeep on one host with Docker Compose. The scripts are the procedure; this page
 says which to run and what they guarantee. Hostnames here are placeholders. Restore and the
-three kinds of rollback are in [RECOVERY.md](RECOVERY.md); the contract is
-[ARCHITECTURE.md](ARCHITECTURE.md). `deploy/promote.sh` and `deploy/host/apply-release.sh`
+three kinds of rollback are in [RECOVERY.md](RECOVERY.md). `deploy/promote.sh` and `deploy/host/apply-release.sh`
 handle explicit digest promotions, and `deploy/host/pull-update.sh` automates digest-pinned OCI
 registry polling via `deploy/host/kurokeep-update.timer`. One host is not highly available.
 
@@ -59,7 +58,7 @@ proxy, init and backup files extracted from that image), `current ->` the active
 the stack at boot; Compose restarts a failing container at most five times.
 
 At shutdown its `compose stop` runs under systemd's default 90 s stop timeout, while the
-middleware may take up to its 70 s stop grace and PostgreSQL up to 60 s after it. If systemd
+middleware may take up to its 80 s stop grace and PostgreSQL up to 60 s after it. If systemd
 times out it kills only the `compose` client; dockerd keeps stopping each container within its own
 grace, and PostgreSQL recovers from its WAL if it is cut short. Set `TimeoutStopSec=150` in your
 host systemd unit definition at the next planned instance rebuild.
@@ -130,7 +129,7 @@ RECOVERY.md. `bash deploy/host/tests/apply-release-probe.sh` checks these failur
 with stub `docker` and `curl` (`MW_ROOT`, which production never sets). `promote.sh` repeats both
 checks through public DNS and renews its 15-minute roles while it waits.
 
-Two servers never run at once: Compose stops the old container (70 s `stop_grace_period`) before
+Two servers never run at once: Compose stops the old container (80 s `stop_grace_period`) before
 it starts the new one, and the Kubernetes manifest uses `Recreate`. Startup clears staging and
 closes every `staged` row, so never start a second `serve` against the same `data/`. A console
 upload still arriving or extracting when a promotion restarts the server is lost and must be sent
@@ -212,7 +211,7 @@ release; do not copy the set off by hand as root.
   authorization and forwarding headers and truncates client addresses.
 - Disk: `df -h /srv/middleware /`. Below `min_free_disk_bytes` the middleware refuses paid work.
   With the production config an upload needs 3 GiB free to start receiving and 5 GiB to start
-  extracting; plan for 6 GiB. Concurrent uploads reserve more ([RELEASES.md](RELEASES.md)).
+  extracting; plan for 6 GiB. Concurrent uploads reserve more (`crates/releases/src/upload.rs`).
   Validated releases keep their files until retired, and the hourly prune removes a retired
   release's files only `retention_days` (30) after it is retired. To free space now after
   `503 storage_pressure`: retire the release, then remove `data/artifacts/<app>/<release>/` by
@@ -229,8 +228,7 @@ release; do not copy the set off by hand as root.
 - No container can reach the instance metadata service: the host drops forwarded traffic to it
   (`metadata_guard`) and the hop limit is 1. Host scripts use the instance role. Bedrock models and
   Knowledge Bases need host-vended, Bedrock-only credentials: set `KUROKEEP_AWS_CREDENTIALS_DIR` and
-  `KUROKEEP_AWS_EC2_METADATA_DISABLED=true` in `site.env` and follow
-  [EGRESS.md](EGRESS.md#host-vended-aws-credentials). Write the config file before the stack starts.
+  `KUROKEEP_AWS_EC2_METADATA_DISABLED=true` in `site.env` (see `crates/resources/src/model/bedrock.rs`). Write the config file before the stack starts.
 
 ## OpenTelemetry GenAI export
 
