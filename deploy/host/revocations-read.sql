@@ -46,7 +46,8 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
   -- A key expired on live is left out, so the copy revokes it even if its snapshot row had a later expiry.
   UNION ALL SELECT 'api_keys.active', id::text FROM api_keys
     WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
-  UNION ALL SELECT 'principals.off', id::text FROM principals WHERE NOT is_operator
+  UNION ALL SELECT 'principals.off', jsonb_build_object('p', id, 'i', issuer, 's', subject)::text
+    FROM principals WHERE NOT is_operator
   -- Read through to_jsonb so a live database from before 1002_principal_disabled lists none. The
   -- sign-in identity goes with each, since the copy may hold it under another id or not at all.
   UNION ALL SELECT 'principals.disabled', jsonb_build_object('p', j -> 'id', 'i', j -> 'issuer',
@@ -89,7 +90,9 @@ SELECT format('INSERT INTO pg_temp.live VALUES (%L, %L);', t, k) FROM (
       false, false, ''))) AS r
   -- Active as the server judges it (check_lock in crates/resources/src/guardrails/hits.rs).
   UNION ALL SELECT 'guardrail_locks.active',
-         jsonb_build_object('id', id, 'o', policy_id, 'a', app_id, 'p', principal_id, 'why', reason,
-                            'u', locked_until, 'n', created_at)::text
-    FROM guardrail_locks WHERE cleared_at IS NULL AND locked_until > now()
+         jsonb_build_object('id', l.id, 'o', l.policy_id, 'a', l.app_id, 'p', l.principal_id,
+                            'i', pr.issuer, 's', pr.subject, 'why', l.reason,
+                            'u', l.locked_until, 'n', l.created_at)::text
+    FROM guardrail_locks l JOIN principals pr ON pr.id = l.principal_id
+    WHERE l.cleared_at IS NULL AND l.locked_until > now()
 ) s;

@@ -1,9 +1,10 @@
-//! Recovery revocation SQL (`deploy/host/revocations-{read,apply}.sql`) for disabled principals:
+//! Recovery revocation SQL (`deploy/host/revocations-{read,apply}.sql`) for principal restrictions:
 //! a principal disabled on live after the backup ends disabled in the restored copy, matched by
 //! its sign-in identity, and a disable in the copy is never lost to a later enable on live. A
 //! disabled identity the copy lacks is added disabled. A live database from before migration 1002
 //! still reads, and a copy from before 1002 refuses rather than drop a live disable. A copy left
 //! with no enabled operator warns, and the `bootstrap-operator` CLI enables one again.
+//! Operator demotions and active locks also survive a change of principal UUID.
 
 use std::sync::Arc;
 
@@ -217,6 +218,76 @@ async fn principal_disable_matches_the_sign_in_identity_and_adds_a_missing_one()
     assert!(summary.contains("2 principal(s) disabled"), "{summary}");
     let again = apply(&db, &live).await.expect("apply again");
     assert!(again.contains("0 principal(s) disabled"), "{again}");
+}
+
+#[tokio::test]
+async fn operator_demotion_and_active_lock_survive_a_different_principal_id() {
+    let db = database("demotion_and_lock", false).await;
+    let (pid, copy_id, legacy_id, lock_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    add_principal(&db, &pid.to_string()).await;
+    exec(
+        &db,
+        &format!(
+            "INSERT INTO apps (id, display_name) VALUES ('rec-app', 'Recovery');
+             INSERT INTO guardrail_policies (id, display_name, stage, action, rules)
+               VALUES ('rec-policy', 'Recovery', 'both', 'block', '[]');
+             INSERT INTO guardrail_locks (id, policy_id, app_id, principal_id, reason, locked_until)
+               VALUES ('{lock_id}', 'rec-policy', 'rec-app', '{pid}', 'live lock', now() + interval '1 day')"
+        ),
+    )
+    .await;
+    let live_expiry: String = sqlx::query_scalar("SELECT locked_until::text FROM guardrail_locks")
+        .fetch_one(&db)
+        .await
+        .expect("live lock expiry");
+    let mut live = read(&db).await;
+    live.push(format!(
+        "INSERT INTO pg_temp.live VALUES ('principals.off', '{legacy_id}')"
+    ));
+
+    // The copy holds the live identity under another UUID and a cleared copy of the same lock.
+    // The old UUID still exists under another identity, so the lock has two possible matches.
+    exec(
+        &db,
+        &format!(
+            "UPDATE principals SET subject = 'old-subject', is_operator = true;
+             INSERT INTO principals (id, issuer, subject, is_operator) VALUES
+               ('{copy_id}', 'http://localhost:9090', 'sub-{pid}', true),
+               ('{legacy_id}', 'http://localhost:9090', 'legacy-subject', true);
+             UPDATE guardrail_locks SET cleared_at = now(), cleared_by = '{pid}', reason = 'copy lock',
+                                       locked_until = now() - interval '1 day'"
+        ),
+    )
+    .await;
+
+    for (demoted, carried) in [(3, 1), (0, 0)] {
+        let summary = apply(&db, &live).await.expect("apply");
+        assert!(
+            summary.contains(&format!("{demoted} operator(s) demoted")),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!("{carried} guardrail lock(s) carried over")),
+            "{summary}"
+        );
+        let operator: bool = sqlx::query_scalar("SELECT is_operator FROM principals WHERE id = $1")
+            .bind(copy_id)
+            .fetch_one(&db)
+            .await
+            .expect("restored operator flag");
+        assert!(!operator);
+        let locks: Vec<(Uuid, Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, principal_id, locked_until::text, reason, cleared_by FROM guardrail_locks
+              WHERE cleared_at IS NULL AND locked_until > now()",
+        )
+        .fetch_all(&db)
+        .await
+        .expect("restored active locks");
+        assert_eq!(
+            locks,
+            [(lock_id, copy_id, live_expiry.clone(), "live lock".into(), None)]
+        );
+    }
 }
 
 #[tokio::test]
