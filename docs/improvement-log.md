@@ -48,10 +48,12 @@ Canonical record for autonomous continuous improvement waves in this repository.
    - Merged in `3444befdedaf256b22438cd4d848def3afb064b1` (`https://github.com/greglum/kurokeep/pull/108`).
 9. **Wave 9 (Completed, PR #109 merged)**: Console and Workbench UX fixes
    - Merged in `35467451ff7189158c247ee9430a1cc75304df8f` (`https://github.com/greglum/kurokeep/pull/109`).
-10. **Wave 10 (Active): Confirm ledger settlement and release across all paid owners**
-    - Require confirmed `paid_operations` terminal states via `#[must_use]` `FinishOutcome` and `ReleaseOutcome` across `embed`, `decide`, `search::managed`, `generate_owner`, and `paid::release`, fix retry-after-commit telemetry, and fail closed with `503` `unavailable` instead of reporting success or triggering unsafe gateway failover.
-11. **Wave 11+: Remaining verified correctness, security, deploy, and Console waves**
-    - Continue fresh discovery and targeted PRs until 3 consecutive waves with Gemini 4 Neon find no improvement worth a PR.
+10. **Wave 10 (Completed, PR #110 merged)**: Confirm ledger settlement and release across all paid owners
+    - Merged in `97baada7b167ed5c2498d9d0b3b5129d3f49b0ee` (`https://github.com/greglum/kurokeep/pull/110`).
+11. **Wave 11 (Active): Fail-closed search authorization revalidation and hit precision**
+    - Revalidate resource, revision, connection, corpus, and returned restricted-document grants across pgvector, vector store, and managed search tiers (settling managed billing before post-answer refusal), and fix mixed integer/float comparison precision in `crates/resources/src/search/hit_check.rs`.
+12. **Wave 12+: Neon-vetted correctness, accounting, deploy, and Console waves**
+    - Queue: R4+R6 Gemini usage pairing and missing provider usage preservation; R3 managed search cancellation and shutdown; D6 atomic `releases.state = 'validated'` and `release.upload` audit (plus `crates/resources/src/ingest/settle.rs` `finished.changed` check noted in Neon PR #110 review); D3+D5 host promotion and rollback secret/marker safety; D4+D2 host DR `?dbname=` guard and S3 backup cap; C1-C4 Console and Workbench parity (`D1` deferred). Continue until 3 consecutive waves with Gemini 4 Neon find no improvement worth a PR.
 
 ## Decision Log
 
@@ -77,12 +79,13 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 7 | `https://github.com/greglum/kurokeep/pull/107` (`71fbf90b`) | `gpt-6.2-sol` | Rejected regressed generations in `PolicyCache::for_app_at`, coalesced `check_lock_and_generation`, consolidated `embed`/MCP onto `PolicyCache`, deleted dead pool-only helpers, batched `guardrail_hits` via `UNNEST`. `506/506` Rust, `120/120` Console, probes/k8s, `13/13` PR checks, main green. Neon **Approve** (trimmed Wave 8 note). |
 | 8 | `https://github.com/greglum/kurokeep/pull/108` (`3444befd`) | `claude-opus-5-5` | Added allocation-free `TextHints` ASCII prefilters (`11.64x` clean p50: `41,708 -> 3,583 ns`; `2.38x` redact p50: `28,750 -> 12,083 ns`; `7.46x` tool JSON p50). `509/509` Rust, `120/120` Console, `gitleaks` `0` leaks (`concat!` on test literals), `13/13` PR checks. Neon **Approve** (`0` blocking; fixed test literals + log wording; kept eager cross-segment scan). |
 | 9 | `https://github.com/greglum/kurokeep/pull/109` (`35467451`) | `grok-4.7`, `claude-sonnet-5-5`, `gpt-6.2-sol` | Read Workbench `max_tokens`/`max_input_chars` from `capabilities['model.generate']`, removed mid-keystroke token clamping, showed `held_cost_micros` and conditional summary notice in Usage, read 30d totals from `breakdown.summary`, added cap notices and pending toggle guards. `509/509` Rust, `126/126` Console, `500 KB` bundle, `13/13` PR checks, main green. Neon **Approve**. |
+| 10 | `https://github.com/greglum/kurokeep/pull/110` (`97baada7`) | `gpt-6.2-sol` | Replaced unconfirmed `ledger::finish_and_record` with `#[must_use]` `FinishOutcome` and `ReleaseOutcome`, retried transient lookup errors, enforced fail-closed `503` `unavailable` across `embed`, `decide`, `search::managed`, `generate_owner`, and `paid::release`, fixed retry-after-commit telemetry, and blocked unsafe gateway failover. `261/261` local `resources` tests, `13/13` PR checks (full workspace + Console), main green. Neon **Approve** (non-blocking nits; `search::managed` telemetry nit folded into Wave 11). |
 
-### Wave 10 (Active): Confirm ledger settlement and release across all paid owners
+### Wave 11 (Active): Fail-closed search authorization revalidation and hit precision
 
-- **Branch**: `wave-10/confirm-ledger-settlement-and-release` (from `origin/main` `35467451ff7189158c247ee9430a1cc75304df8f`)
+- **Branch**: `wave-11/search-authz-revalidation-and-hit-precision` (from `origin/main` `97baada7b167ed5c2498d9d0b3b5129d3f49b0ee`)
 - **Author model**: `gpt-6.2-sol`
-- **Design check**: Returning `#[must_use]` `FinishOutcome` from `ledger::finish_and_record` and `ReleaseOutcome` from `paid::release`, `paid::dispatch`, and `paid::intend` removes the unconfirmed wrapper and enforces fail-closed confirmation in `embed`, `decide`, `search::managed`, `generate_owner`, and `telemetry::record` without changing SQL schema or retention rules.
+- **Design check**: Tracking `restricted: bool` on `Hit` avoids changing any store or managed adapter signature, one `REPEATABLE READ READ ONLY` `revalidate_search_access` helper with `ORDER BY document_id COLLATE "C"` covers all three search tiers without false conflicts on unrelated document grants, managed search commits confirmed billing before post-answer refusal, and `cmp_int_f64` preserves exact integer ordering against `f64`.
 - **Acceptance condition**:
-  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check`, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make check-docs`, `bash scripts/check-invariants.sh origin/main`, and `gitleaks git` all exit 0; new `ledger_confirmation`, `ledger::tests`, and `telemetry::record::tests` regressions pass.
-- **Verification / Review / Merge**: Pending full local checks, PR creation, CI run, and Gemini 4 Neon review.
+  - `make fmt-check`, `make clippy`, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make check-docs`, `make check-shell`, `bash scripts/check-invariants.sh origin/main`, `gitleaks git`, full `resources` Rust test suite (`make test-rust ARGS="-p resources --locked"`, or `heavy-job -- make check` when the shared lock is free), and all required PR CI checks exit 0.
+- **Verification / Review / Merge**: Pending verification, PR creation, CI run, and Gemini 4 Neon review.

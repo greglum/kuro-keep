@@ -174,6 +174,13 @@ async fn invalid_managed_filters_fail_with_422_before_db_transaction() {
             restricted: Vec::new(),
             corpus: Box::new(corpus),
             wire: wire(protocol, ""),
+            auth: super::AuthCtx {
+                app: ask.app.into(),
+                principal: ask.principal,
+                resource: ask.resource.into(),
+                op: ask.op,
+                connection: "unused-connection".into(),
+            },
             otel: crate::telemetry::record::SearchSpanCtx::new(
                 &ask,
                 &ctx.trace,
@@ -184,7 +191,7 @@ async fn invalid_managed_filters_fail_with_422_before_db_transaction() {
         };
         let mut row = OpenRow::new(&state, id);
         let mut owned = false;
-        let err = run(&state, &ask, "unused-connection", ready, &mut row, &mut owned)
+        let err = run(&state, &ask, ready, &mut row, &mut owned)
             .await
             .err()
             .expect("refused");

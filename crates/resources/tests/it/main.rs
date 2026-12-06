@@ -21,6 +21,7 @@ mod openai_conformance;
 mod paid;
 mod paid_failures;
 mod paid_limits;
+mod search_authz_revalidation;
 mod search_conformance;
 mod search_managed;
 mod sql_admin;

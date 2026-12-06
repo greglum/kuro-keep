@@ -23,6 +23,7 @@ pub(super) enum Target {
     Store {
         wire: store::StoreWire,
         corpus: Box<config::StoreCorpus>,
+        connection: String,
     },
 }
 
@@ -60,7 +61,10 @@ pub(super) async fn search(
     let restricted = corpus_scope(&mut tx, ask, &b.corpus).await?;
     // A store connection is read here, before anything is reserved: disabled is `503`.
     let store_wire = match &vcfg.connection {
-        Some(id) => Some(store::resolve(&mut tx, id, state.kernel.config.dev_fixture_providers).await?),
+        Some(id) => Some((
+            id.clone(),
+            store::resolve(&mut tx, id, state.kernel.config.dev_fixture_providers).await?,
+        )),
         None => None,
     };
     tx.commit().await?;
@@ -89,13 +93,8 @@ pub(super) async fn search(
                 let Client::Pool(pool) = state.client(ask.resource, rev, &admitted.config).await? else {
                     return Err(ApiError::internal("vector resource built a non-pool client"));
                 };
-                crate::ingest::store::check_store_readable(
-                    &state.kernel.db,
-                    &pool,
-                    schema,
-                    ask.resource,
-                )
-                .await?;
+                crate::ingest::store::check_store_readable(&state.kernel.db, &pool, schema, ask.resource)
+                    .await?;
                 let meta = pgvector::corpus_meta(&pool, schema, &b.corpus)
                     .await?
                     .ok_or_else(|| ApiError::new(Code::NotFound))?;
@@ -106,7 +105,7 @@ pub(super) async fn search(
                     pgvector::declared(),
                 )
             }
-            (None, Some(wire)) => {
+            (None, Some((connection, wire))) => {
                 if ask.op == Operation::VectorSearch {
                     return Err(ApiError::new(Code::UnsupportedCapability)
                         .fix("Search this store with POST /_mw/api/v1/search/{resource}/query."));
@@ -124,7 +123,15 @@ pub(super) async fn search(
                     false => Some(vector_tier::store_meta(&corpus)?),
                 };
                 let corpus = Box::new(corpus);
-                (Target::Store { wire, corpus }, meta, declared)
+                (
+                    Target::Store {
+                        wire,
+                        corpus,
+                        connection,
+                    },
+                    meta,
+                    declared,
+                )
             }
             _ => return Err(ApiError::internal("vector resource has neither form")),
         };
@@ -158,7 +165,10 @@ pub(super) async fn search(
             });
         }
         // The idempotency hash covers the request's own terms, not the operator's fixed filter.
-        let filter_key: Vec<_> = terms.iter().map(|t| (&t.name, t.op.as_str(), &t.values)).collect();
+        let filter_key: Vec<_> = terms
+            .iter()
+            .map(|t| (&t.name, t.op.as_str(), &t.values))
+            .collect();
         let input_hash = sha256_hex(format!(
             "{}\n{}\n{}\n{}\n{}\n{}",
             ask.op.as_str(),
@@ -169,12 +179,7 @@ pub(super) async fn search(
             b.query
         ));
         if let Target::Store { corpus, .. } = &target {
-            let all_corpus = corpus.visibility == config::Visibility::AllCorpus;
-            if !all_corpus && restricted.len() > store::MAX_RESTRICTED {
-                return Err(ApiError::new(Code::Unavailable).fix(
-                    "You hold more restricted-document grants on this corpus than a store search can send; ask an operator.",
-                ));
-            }
+            check_store_grant_count(corpus, &restricted)?;
             // Checked on save; checked again so a stored revision cannot widen what it sends.
             let fixed = filter::check(&corpus.fixed_filter, &declared, "/fixed_filter")
                 .map_err(|_| ApiError::internal("stored fixed filter fails its rules"))?;
@@ -182,7 +187,14 @@ pub(super) async fn search(
         }
 
         match (target, meta) {
-            (Target::Store { wire, corpus }, None) => {
+            (
+                Target::Store {
+                    wire,
+                    corpus,
+                    connection,
+                },
+                None,
+            ) => {
                 let price = vcfg
                     .micros_per_query
                     .ok_or_else(|| ApiError::internal("managed search resource has no price"))?;
@@ -206,23 +218,26 @@ pub(super) async fn search(
                     otel,
                     wire,
                     corpus,
+                    auth: managed::AuthCtx {
+                        app: ask.app.to_owned(),
+                        principal: ask.principal,
+                        resource: ask.resource.to_owned(),
+                        op: ask.op,
+                        connection,
+                    },
                 };
-                let connection = vcfg
-                    .connection
-                    .as_deref()
-                    .ok_or_else(|| ApiError::internal("managed search resource has no connection"))?;
-                managed::run(state, ask, connection, ready, &mut row, &mut telemetry_owned).await
+                managed::run(state, ask, ready, &mut row, &mut telemetry_owned).await
             }
             (target, Some(meta)) => {
                 let ready = vector_tier::Ready {
                     key,
                     queue,
+                    revision: rev,
                     corpus: b.corpus,
                     query: b.query,
                     k: b.k,
                     terms,
                     input_hash,
-                    restricted,
                     target,
                     meta,
                 };
@@ -261,10 +276,29 @@ pub(super) async fn search(
     result
 }
 
-/// Verify app and principal access to the corpus and return its sorted restricted-document grants.
+pub(super) fn check_store_grant_count(corpus: &config::StoreCorpus, restricted: &[String]) -> ApiResult<()> {
+    if corpus.visibility != config::Visibility::AllCorpus && restricted.len() > store::MAX_RESTRICTED {
+        return Err(ApiError::new(Code::Unavailable).fix(
+            "You hold more restricted-document grants on this corpus than a store search can send; ask an operator.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn corpus_scope(
     conn: &mut sqlx::PgConnection,
     ask: &Ask<'_>,
+    corpus: &str,
+) -> ApiResult<Vec<String>> {
+    corpus_scope_for(conn, ask.app, ask.principal, ask.resource, corpus).await
+}
+
+/// Verify app and principal access to the corpus and return its sorted restricted-document grants.
+pub(super) async fn corpus_scope_for(
+    conn: &mut sqlx::PgConnection,
+    app: &str,
+    principal: uuid::Uuid,
+    resource: &str,
     corpus: &str,
 ) -> ApiResult<Vec<String>> {
     let granted: bool = sqlx::query_scalar(
@@ -274,9 +308,9 @@ pub(super) async fn corpus_scope(
                               JOIN group_corpus_grants gc ON gc.group_id = gm.group_id
                              WHERE gm.principal_id = $2 AND gc.resource_id = $3 AND gc.corpus = $4))",
     )
-    .bind(ask.app)
-    .bind(ask.principal)
-    .bind(ask.resource)
+    .bind(app)
+    .bind(principal)
+    .bind(resource)
     .bind(corpus)
     .fetch_one(&mut *conn)
     .await?;
@@ -285,12 +319,57 @@ pub(super) async fn corpus_scope(
             .field("/corpus")
             .fix("Ask an operator for app and user corpus grants on this corpus."));
     }
+    // Match Rust's string order for the grant lookup, regardless of the database locale.
     Ok(sqlx::query_scalar(
-        "SELECT document_id FROM document_grants WHERE principal_id = $1 AND resource_id = $2 AND corpus = $3 ORDER BY document_id",
+        "SELECT document_id FROM document_grants WHERE principal_id = $1 AND resource_id = $2 AND corpus = $3 ORDER BY document_id COLLATE \"C\"",
     )
-    .bind(ask.principal)
-    .bind(ask.resource)
+    .bind(principal)
+    .bind(resource)
     .bind(corpus)
     .fetch_all(conn)
     .await?)
+}
+
+/// Check current search access and the plan's dependencies in one read snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn revalidate_search_access(
+    db: &sqlx::PgPool,
+    app: &str,
+    principal: uuid::Uuid,
+    resource: &str,
+    op: Operation,
+    revision: i32,
+    corpus: &str,
+    store: Option<(&str, &store::StoreWire, bool)>,
+    returned_restricted: Option<&[&str]>,
+) -> ApiResult<Vec<String>> {
+    let mut tx = db
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let snap = kernel::authz::authorize(&mut tx, principal, app, resource, op).await?;
+    let changed =
+        || ApiError::new(Code::Conflict).fix("The search resource or its access changed. Retry the request.");
+    if snap.resource_revision != revision {
+        return Err(changed());
+    }
+    if let Some((connection, wire, fixtures)) = store
+        && store::resolve(&mut tx, connection, fixtures).await? != *wire
+    {
+        return Err(changed());
+    }
+    let live_restricted = corpus_scope_for(&mut tx, app, principal, resource, corpus).await?;
+    if let Some(used_docs) = returned_restricted
+        && used_docs.iter().any(|doc_id| {
+            live_restricted
+                .binary_search_by(|d| d.as_str().cmp(*doc_id))
+                .is_err()
+        })
+    {
+        return Err(ApiError::with_message(
+            Code::Conflict,
+            "Document authorization changed during search; retry the query.",
+        ));
+    }
+    tx.commit().await?;
+    Ok(live_restricted)
 }

@@ -57,7 +57,7 @@ pub struct StoreWire {
 pub async fn resolve(conn: &mut sqlx::PgConnection, id: &str, fixtures: bool) -> ApiResult<StoreWire> {
     let row = connection::load(conn, id)
         .await?
-        .ok_or_else(|| ApiError::internal("vector resource names a missing connection"))?;
+        .ok_or_else(|| ApiError::new(Code::Unavailable))?;
     if !row.enabled || !row.protocol.is_store() {
         return Err(ApiError::new(Code::Unavailable));
     }

@@ -143,6 +143,7 @@ pub async fn rank(pool: &PgPool, r: Rank<'_>) -> ApiResult<Ranked> {
             Hit {
                 text,
                 document_id: id,
+                restricted: vis != "corpus",
                 title: Some(title),
                 source: Some(source_ref),
                 chunk: Some(ord),

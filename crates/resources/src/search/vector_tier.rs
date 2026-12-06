@@ -5,7 +5,13 @@ use axum::response::Response;
 use kernel::{ApiError, ApiResult, Code, authz::Operation};
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::{Found, Target, config, filter::Checked, pgvector, pgvector::CorpusMeta, store, view};
+use super::{
+    Found, Target, config,
+    execute::{check_store_grant_count, revalidate_search_access},
+    filter::Checked,
+    pgvector::{self, CorpusMeta},
+    store, view,
+};
 use crate::{
     accounting::{IdemKey, text_tokens},
     config::ModelConfig,
@@ -20,6 +26,7 @@ use crate::{
 pub(super) struct Ready {
     pub key: IdemKey,
     pub queue: OwnedSemaphorePermit,
+    pub revision: i32,
     pub corpus: String,
     pub query: String,
     pub k: u32,
@@ -27,7 +34,6 @@ pub(super) struct Ready {
     pub terms: Vec<Checked>,
     /// The request's idempotency input hash.
     pub input_hash: String,
-    pub restricted: Vec<String>,
     pub target: Target,
     pub meta: CorpusMeta,
 }
@@ -101,6 +107,26 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
     let Some(qvec) = embedded.result.vectors.first() else {
         return Err(ApiError::new(Code::UpstreamFailed));
     };
+    let store = match &r.target {
+        Target::Pgvector { .. } => None,
+        Target::Store { wire, connection, .. } => Some((
+            connection.as_str(),
+            wire,
+            state.kernel.config.dev_fixture_providers,
+        )),
+    };
+    let fresh_restricted = revalidate_search_access(
+        db,
+        ask.app,
+        ask.principal,
+        ask.resource,
+        ask.op,
+        r.revision,
+        &r.corpus,
+        store,
+        None,
+    )
+    .await?;
     let (hits, adapter, score_order, all_corpus) = match &r.target {
         Target::Pgvector { pool, schema } => {
             let documents = pgvector::allowed_documents(&r.terms);
@@ -136,13 +162,14 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
             .await?;
             (ranked.hits, "pgvector", "higher_is_better", false)
         }
-        Target::Store { wire, corpus } => {
+        Target::Store { wire, corpus, .. } => {
+            check_store_grant_count(corpus, &fresh_restricted)?;
             let plan = store::Plan {
                 corpus,
                 vector: qvec,
                 k: r.k,
                 terms: &r.terms,
-                restricted: &r.restricted,
+                restricted: &fresh_restricted,
             };
             let timeout = std::time::Duration::from_millis(limits.sql_timeout_ms);
             let secrets = &state.kernel.config.connection_secrets_dir;
@@ -156,6 +183,19 @@ pub(super) async fn run(state: &State, ask: &Ask<'_>, r: Ready) -> ApiResult<Res
             )
         }
     };
+    let used_restricted = store.map(|_| super::restricted_documents(&hits));
+    revalidate_search_access(
+        db,
+        ask.app,
+        ask.principal,
+        ask.resource,
+        ask.op,
+        r.revision,
+        &r.corpus,
+        store,
+        used_restricted.as_deref(),
+    )
+    .await?;
     Ok(Ok(Found {
         request_id: id,
         corpus: r.corpus,

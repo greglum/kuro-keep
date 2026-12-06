@@ -58,12 +58,20 @@ use filter::Term;
 pub struct Hit {
     pub text: String,
     pub document_id: String,
+    pub(super) restricted: bool,
     pub title: Option<String>,
     pub source: Option<String>,
     /// pgvector's chunk number; stores keep chunks as their own records.
     pub chunk: Option<i32>,
     pub score: f64,
     pub metadata: Map<String, Value>,
+}
+
+fn restricted_documents(hits: &[Hit]) -> Vec<&str> {
+    hits.iter()
+        .filter(|h| h.restricted)
+        .map(|h| h.document_id.as_str())
+        .collect()
 }
 
 /// `search.query` request body.
