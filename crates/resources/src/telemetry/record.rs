@@ -30,20 +30,33 @@ pub(super) fn cap_span_str(s: &str) -> String {
 /// Billing outcome passed into GenAI telemetry so OTLP settled state and cost reflect committed
 /// PostgreSQL transitions rather than proposed terminals.
 pub enum BillingCommit<'a> {
-    ReleasedNoCharge,
+    ReleasedNoCharge {
+        confirmed: bool,
+    },
     FromLedger {
         proposed: &'a Terminal,
         transition: Option<&'a Transition>,
+        confirmed: bool,
         provider_usage: Option<(i64, i64)>,
     },
 }
 
 fn billing_fields(c: &BillingCommit<'_>) -> (&'static str, Option<i64>, Option<i64>, Option<i64>) {
     match c {
-        BillingCommit::ReleasedNoCharge => ("released_no_charge", None, None, None),
+        BillingCommit::ReleasedNoCharge { confirmed } => (
+            if *confirmed {
+                "released_no_charge"
+            } else {
+                "uncommitted"
+            },
+            None,
+            None,
+            None,
+        ),
         BillingCommit::FromLedger {
             proposed,
             transition,
+            confirmed,
             provider_usage,
         } => {
             if let Some(tr) = transition
@@ -58,12 +71,10 @@ fn billing_fields(c: &BillingCommit<'_>) -> (&'static str, Option<i64>, Option<i
                     cost,
                 );
             }
-            let state = match transition {
-                Some(tr) if tr.changed => match proposed {
-                    Terminal::Settled { .. } => "uncommitted",
-                    _ => proposed.state(),
-                },
-                _ => "uncommitted",
+            let state = if *confirmed {
+                proposed.state()
+            } else {
+                "uncommitted"
             };
             let valid_usage = provider_usage.filter(|(i, o)| *i >= 0 && *o >= 0);
             let (inp, out) = match (valid_usage, proposed) {
@@ -117,12 +128,13 @@ pub struct ModelObservation<'a> {
 }
 
 impl Telemetry {
-    /// Record an early `released_no_charge` chat failure before streaming starts.
+    /// Record an early chat failure and whether the hold was released.
     pub fn record_chat_drop(
         &self,
         ticket: &crate::paid::Ticket,
         timer: &ChatTimer,
         error_code: &'static str,
+        released_confirmed: bool,
     ) {
         self.record_ticket_outcome(
             ticket,
@@ -133,7 +145,9 @@ impl Telemetry {
             timer.start_ns,
             timer.started.elapsed().as_secs_f64(),
             None,
-            BillingCommit::ReleasedNoCharge,
+            BillingCommit::ReleasedNoCharge {
+                confirmed: released_confirmed,
+            },
             None,
             Some(error_code),
         );
@@ -327,5 +341,44 @@ impl Telemetry {
             attributes: attrs,
             error_code: rec.error_code,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_telemetry_requires_confirmation() {
+        for (confirmed, state) in [(true, "released_no_charge"), (false, "uncommitted")] {
+            assert_eq!(
+                billing_fields(&BillingCommit::ReleasedNoCharge { confirmed }),
+                (state, None, None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn settlement_retry_reports_confirmed_state_without_recording_cost_again() {
+        let proposed = Terminal::Settled {
+            input: 7,
+            output: 3,
+            cost: Some(20),
+        };
+        let unchanged = Transition {
+            changed: false,
+            settled: None,
+        };
+        for (confirmed, state) in [(true, "settled"), (false, "uncommitted")] {
+            assert_eq!(
+                billing_fields(&BillingCommit::FromLedger {
+                    proposed: &proposed,
+                    transition: Some(&unchanged),
+                    confirmed,
+                    provider_usage: Some((7, 3)),
+                }),
+                (state, Some(7), Some(3), None)
+            );
+        }
     }
 }

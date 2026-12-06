@@ -255,15 +255,15 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
     let protocol = r.wire.protocol;
     let _queue = r.queue;
     if gone.is_cancelled() {
-        let code = paid::release(&state, id, Code::Unavailable, "client_disconnect").await;
+        let released = paid::release(&state, id, Code::Unavailable, "client_disconnect").await;
         r.otel
-            .record_managed(&state.telemetry, None, None, Some(code.as_str()));
-        return Err(ApiError::new(code));
+            .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
+        return Err(ApiError::new(released.code));
     }
-    if let Err(code) = paid::intend(&state, id).await {
+    if let Err(released) = paid::intend(&state, id).await {
         r.otel
-            .record_managed(&state.telemetry, None, None, Some(code.as_str()));
-        return Err(ApiError::new(code));
+            .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
+        return Err(ApiError::new(released.code));
     }
     let plan = Plan {
         corpus: &r.corpus,
@@ -304,8 +304,14 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
         Ok(_) => charged(r.price),
         Err(f) => f.terminal(r.price),
     };
-    let tr = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
-    let settled = tr.as_ref().and_then(|t| t.settled.as_ref());
+    let finish = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
+    let settled = finish.transition.as_ref().and_then(|t| t.settled.as_ref());
+    if !finish.confirmed {
+        r.otel
+            .record_managed(&state.telemetry, None, settled, Some(Code::Unavailable.as_str()));
+        requests::finish(db, &state.metrics, id, Code::Unavailable.as_str()).await;
+        return Err(ApiError::new(Code::Unavailable).request(id));
+    }
     let hits = match outcome {
         Ok(hits) => hits,
         Err(f) => {

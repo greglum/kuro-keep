@@ -16,6 +16,7 @@ mod corpus_ingestion_retention;
 mod corpus_ingestion_safety;
 mod decide;
 mod gemini_conformance;
+mod ledger_confirmation;
 mod openai_conformance;
 mod paid;
 mod paid_failures;
