@@ -88,7 +88,6 @@ pub async fn chat_completions(
         Ok(b) => sha256_hex(b),
         Err(e) => return openai_error(ApiError::internal(e)),
     };
-    let estimated_input_tokens = parsed.estimated_input_tokens();
     let has_tool_history = parsed.has_tool_history();
     let include_usage = parsed.include_usage;
     let mut dispatch = GatewayDispatchInput {
@@ -105,7 +104,6 @@ pub async fn chat_completions(
         max_tokens: parsed.max_tokens,
         stream: parsed.stream,
         raw_input_hash,
-        estimated_input_tokens,
         has_tool_history,
     };
 
@@ -117,6 +115,7 @@ pub async fn chat_completions(
             target_model,
             route_id,
             output_policies,
+            ..
         } => {
             let cmpl_id = format!("chatcmpl-{}", req_id.simple());
             let created = time::OffsetDateTime::now_utc().unix_timestamp();

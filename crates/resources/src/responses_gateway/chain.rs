@@ -9,7 +9,6 @@ use uuid::Uuid;
 
 use super::parse::{NormalizedItem, ParsedRequest, bad, item_to_json, parse_stored_items};
 use crate::{
-    accounting::chat_input_tokens,
     model::{Message, ResponseFormat, Role, tools::MAX_TOOLS},
     openai_gateway::tools::ToolPairingValidator,
     state::State,
@@ -61,7 +60,6 @@ pub(crate) struct AssembledTurn {
     pub turn_item_refs: Vec<TurnItemRef>,
     pub signature_origins: Vec<(Range<usize>, String)>,
     pub raw_input_items: Value,
-    pub estimated_input_tokens: i64,
     pub has_tool_history: bool,
 }
 
@@ -387,13 +385,6 @@ pub(super) fn assemble_turn(
         ));
     }
 
-    let estimated_input_tokens = chat_input_tokens(
-        raw_system.as_deref(),
-        &messages,
-        &parsed.tools,
-        parsed.tool_choice.as_ref(),
-        parsed.response_format.as_ref(),
-    );
     let has_tool_history = Message::has_tool_history(&messages);
 
     Ok(AssembledTurn {
@@ -415,7 +406,6 @@ pub(super) fn assemble_turn(
         turn_item_refs,
         signature_origins,
         raw_input_items,
-        estimated_input_tokens,
         has_tool_history,
     })
 }

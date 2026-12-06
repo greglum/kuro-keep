@@ -53,7 +53,6 @@ pub(crate) struct GatewayDispatchInput {
     pub max_tokens: u32,
     pub stream: bool,
     pub raw_input_hash: String,
-    pub estimated_input_tokens: i64,
     pub has_tool_history: bool,
 }
 
@@ -85,6 +84,8 @@ pub(crate) enum DispatchResult {
         target_model: String,
         route_id: Option<String>,
         output_policies: Arc<[PolicySpec]>,
+        /// Post-redaction estimate that every target attempt reserved against.
+        estimated_input_tokens: i64,
     },
     Duplicate(Response),
     Refused(ApiError),
@@ -109,6 +110,7 @@ struct Target<'a> {
     route_scope: Option<&'a str>,
     failover_from: Option<Uuid>,
     idem_key: Option<&'a IdemKey>,
+    input_tokens: i64,
 }
 
 async fn try_target(
@@ -125,13 +127,14 @@ async fn try_target(
         route_scope,
         failover_from,
         idem_key,
+        input_tokens,
     } = target;
     let ask = Ask::for_api_key(ctx, key, target_model, Operation::ModelGenerate);
     let spec = Spec {
         resource: target_model,
         op: Operation::ModelGenerate,
         input_hash: input.raw_input_hash.clone(),
-        input_tokens: input.estimated_input_tokens,
+        input_tokens,
         max_tokens: input.max_tokens,
         idempotency_scope: route_scope,
         failover_from,
@@ -337,7 +340,8 @@ pub(crate) async fn execute(
         }
         Err(e) => return DispatchResult::Refused(refuse(e).await),
     }
-    input.estimated_input_tokens = chat_input_tokens(
+    // Estimate once after redaction; every failover target reserves against the same count.
+    let estimated_input_tokens = chat_input_tokens(
         input.system.as_deref(),
         &input.messages,
         &input.tools,
@@ -373,6 +377,7 @@ pub(crate) async fn execute(
                 route_scope: route_scope.as_deref(),
                 failover_from,
                 idem_key: idem_key.as_ref(),
+                input_tokens: estimated_input_tokens,
             },
             &mut pending_hits,
         )
@@ -386,6 +391,7 @@ pub(crate) async fn execute(
                     target_model: target_model.clone(),
                     route_id: plan.route_id,
                     output_policies,
+                    estimated_input_tokens,
                 };
             }
             TargetAttempt::Duplicate(resp) => return DispatchResult::Duplicate(resp),
