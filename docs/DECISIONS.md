@@ -91,7 +91,7 @@ Numbers in `enum` compare by value: an answer of `1.0` matches a member `1`.
 
 The paid lifecycle is generate's: admission authorizes `model.decide`, reserves (the estimate
 counts the system instruction and the resource's output cap), persists dispatch intent, then
-settles with the provider's usage when the stream ends normally. App output guardrail policies
+settles with the provider's usage when the stream ends normally. Global and app output guardrail policies
 apply to answers that match the decision contract. A redacted answer must still match the stored
 contract.
 
