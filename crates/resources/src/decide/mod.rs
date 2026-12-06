@@ -20,6 +20,8 @@ pub mod schema;
 
 pub use contract::DecideModel;
 
+use std::sync::Arc;
+
 use axum::{
     Json,
     body::Bytes,
@@ -38,11 +40,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::sleep_until};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::{
     accounting::{chat_tokens, request_input_bound},
+    guardrails::{engine::PolicySpec, runtime::evaluate_output_parts_with_policies},
     ledger::{self, End, Terminal},
-    model::{GenerateRequest, Native, ProviderEvent},
+    model::{GenerateRequest, Native, ProviderEvent, ResponseFormat, ResponseSchema},
     paid::{self, Spec, Ticket},
     requests::{self, Ask},
     state::State,
@@ -145,6 +149,7 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         Ok(p) => p,
         Err(duplicate) => return Ok(duplicate),
     };
+    let output_policies = pending_hits.output_policies.clone();
     parsed.input = texts.remove(0);
     if parsed.context.is_some() {
         parsed.context = texts.into_iter().next();
@@ -180,7 +185,7 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
         Err(duplicate) => return Ok(*duplicate),
     };
     let id = ticket.request_id;
-    let (result, terminal, native) = run(state, ticket, parsed).await?;
+    let (result, terminal, native) = run(state, ticket, parsed, ask.principal, output_policies).await?;
     let mut usage = terminal.usage();
     let mut body = json!({ "request_id": id, "result": result });
     if let Some(n) = native.to_json() {
@@ -194,13 +199,19 @@ async fn decide(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes)
 }
 
 /// Spawn the owner and wait for it. Dropping this future cancels the owner only before dispatch.
-async fn run(state: &State, t: Ticket, body: DecideBody) -> ApiResult<(Value, Terminal, Native)> {
+async fn run(
+    state: &State,
+    t: Ticket,
+    body: DecideBody,
+    principal_id: Uuid,
+    output_policies: Arc<[PolicySpec]>,
+) -> ApiResult<(Value, Terminal, Native)> {
     let gone = CancellationToken::new();
     let _caller = gone.clone().drop_guard();
     let (otx, orx) = oneshot::channel();
     let st = state.clone();
     state.tracker.spawn(async move {
-        let _ = otx.send(own(st, t, body, gone).await);
+        let _ = otx.send(own(st, t, body, principal_id, output_policies, gone).await);
     });
     orx.await
         .map_err(|_| ApiError::internal("decide owner ended without a result"))?
@@ -210,6 +221,8 @@ async fn own(
     state: State,
     t: Ticket,
     body: DecideBody,
+    principal_id: Uuid,
+    output_policies: Arc<[PolicySpec]>,
     gone: CancellationToken,
 ) -> ApiResult<(Value, Terminal, Native)> {
     let db = &state.kernel.db;
@@ -247,7 +260,7 @@ async fn own(
         messages: contract::user_message(&body.input, body.context.as_deref()),
         max_tokens: req_max_tokens,
         request_hash: t.request_hash.clone(),
-        response_format: Some(crate::model::ResponseFormat::JsonSchema(d.response_schema())),
+        response_format: Some(ResponseFormat::JsonSchema(d.response_schema())),
         provider_options: None,
         tools: Vec::new(),
         tool_choice: None,
@@ -273,31 +286,52 @@ async fn own(
         transition: tr.as_ref(),
         provider_usage: usage,
     };
-    let code = match end {
+    let rejected = |msg: String| ("content_filter", ApiError::validation(msg).field("guardrail"));
+    let failure = |code: Code| (code.as_str(), ApiError::new(code));
+    let result = match end {
         End::Done => match text.as_deref().and_then(|text| contract::parse(&d, text)) {
+            Some(result) if output_policies.is_empty() => Ok(result),
             Some(result) => {
-                requests::finish_native(db, &state.metrics, id, "ok", native_finish).await;
-                state.telemetry.record_ticket_outcome(
-                    &t,
-                    &span_trace,
-                    "decide",
-                    &d.model,
-                    Some(req_max_tokens),
-                    start_ns,
-                    started.elapsed().as_secs_f64(),
+                let envelope_json = json!({ "result": result }).to_string();
+                let fmt = ResponseFormat::JsonSchema(ResponseSchema {
+                    name: "decision".to_owned(),
+                    description: None,
+                    strict: false,
+                    schema: d.envelope(),
+                });
+                match evaluate_output_parts_with_policies(
+                    db,
+                    &state.metrics,
+                    id,
+                    &t.app_id,
+                    principal_id,
                     None,
-                    commit(),
-                    native.normalized(),
-                    None,
-                );
-                return Ok((result, terminal, native));
+                    &output_policies,
+                    &envelope_json,
+                    &[],
+                    Some(&fmt),
+                )
+                .await
+                {
+                    Ok(Ok((safe_json, _))) => contract::parse(&d, &safe_json).ok_or_else(|| {
+                        rejected("Structured response violated a guardrail policy and could not be redacted without breaking the decision contract.".into())
+                    }),
+                    Ok(Err(msg)) => Err(rejected(msg)),
+                    Err(e) => Err((e.code.as_str(), e)),
+                }
             }
-            None => Code::DecisionInvalid,
+            None => Err((
+                Code::DecisionInvalid.as_str(),
+                ApiError::new(Code::DecisionInvalid).fix(
+                    "The answer was charged but did not match the output contract; retry, or ask an operator to raise decide.max_tokens or simplify the contract.",
+                ),
+            )),
         },
-        End::Shutdown => Code::Unavailable,
-        _ => Code::UpstreamFailed,
+        End::Shutdown => Err(failure(Code::Unavailable)),
+        _ => Err(failure(Code::UpstreamFailed)),
     };
-    requests::finish_native(db, &state.metrics, id, code.as_str(), native_finish).await;
+    let error_code = result.as_ref().err().map(|(code, _)| *code);
+    requests::finish_native(db, &state.metrics, id, error_code.unwrap_or("ok"), native_finish).await;
     state.telemetry.record_ticket_outcome(
         &t,
         &span_trace,
@@ -309,15 +343,11 @@ async fn own(
         None,
         commit(),
         native.normalized(),
-        Some(code.as_str()),
+        error_code,
     );
-    let err = ApiError::new(code).request(id);
-    Err(match code {
-        Code::DecisionInvalid => err.fix(
-            "The answer was charged but did not match the output contract; retry, or ask an operator to raise decide.max_tokens or simplify the contract.",
-        ),
-        _ => err,
-    })
+    result
+        .map(|result| (result, terminal, native))
+        .map_err(|(_, err)| err.request(id))
 }
 
 /// Collect the answer text (`None` once it passes `MAX_ANSWER_BYTES`) and the last usage.

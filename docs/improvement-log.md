@@ -34,9 +34,9 @@ Canonical record for autonomous continuous improvement waves in this repository.
    - Merged in `50bbfa05d18b53b02d18a2c57f154ae33276b2e3` (`https://github.com/greglum/kurokeep/pull/101`).
 2. **Wave 2 (Completed, PR #102 merged)**: DR identity recovery for operator restrictions and lockouts
    - Merged in `c655e8a1eb34c954bf7fe47ac7a3b326b9cae9f2` (`https://github.com/greglum/kurokeep/pull/102`).
-3. **Wave 3 (Active): Atomic `mcp_upstream.tools_sync` success audit**
-   - Move `mcp_upstream.tools_sync` success audit inside `store::save`'s transaction (`crates/resources/src/mcp_discovery/store.rs`, `crates/resources/src/mcp_discovery/mod.rs`, `crates/resources/src/mcp_discovery/tests.rs`).
-4. **Wave 4: `model.decide` output guardrails**
+3. **Wave 3 (Completed, PR #103 merged)**: Atomic `mcp_upstream.tools_sync` success audit
+   - Merged in `874797887504a796c26b7faad23e85097c893ec6` (`https://github.com/greglum/kurokeep/pull/103`).
+4. **Wave 4 (Active): `model.decide` output guardrails**
    - Apply output guardrails against `d.envelope()` before returning `model.decide` responses while keeping billing settlement and `422 validation_failed` (`field: guardrail`) behavior intact (`crates/resources/src/decide/mod.rs`, `docs/DECISIONS.md`).
 5. **Wave 5: Prompt-cache positive `cache_write_micros_per_mtok` guard**
    - Require `cache_write_micros_per_mtok > 0` for `forwards_breakpoints` (`crates/resources/src/model/cache.rs`) and reject explicit `0` on paid model saves (`crates/resources/src/connection/mod.rs`, `docs/RESOURCES-AND-ACCOUNTING.md`, `docs/MCP-AND-GATEWAY.md`).
@@ -71,15 +71,21 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 - **PR**: `https://github.com/greglum/kurokeep/pull/102` (merged `c655e8a1eb34c954bf7fe47ac7a3b326b9cae9f2`, head `40bed6f45d26511071c1fda849875c532aad9816`, author `gpt-6.2-sol` + doc updates in `40bed6f`).
 - **Design check**: Patching `deploy/host/revocations-read.sql` and `deploy/host/revocations-apply.sql` to carry `(issuer, subject)` with plain-UUID fallback for legacy snapshots is simpler than redesigning the snapshot format. Pre-2014/pre-2020 restored-copy compatibility comes from querying only `principals` and `apps` before checking `has_locks`.
-- **Checks & Review**: `principal_disable_recovery` (`6/6`), `revocation_recovery` (`4/4`), `make check` (`502/502` Rust, `120/120` Console), `cargo doc -D warnings`, `make test-probes`, `make compose-config`, `make check-kubernetes`, and `13/13` PR #102 checks all passed. `gemini-4-neon-high` **Approve** (`0` blocking; applied `docs/RECOVERY.md` and `docs/improvement-log.md` notes, skipped legacy lock JSON test without `'i'`/`'s'` per test economy).
+- **Checks & Review**: `principal_disable_recovery` (`6/6`), `revocation_recovery` (`4/4`), `make check` (`502/502` Rust, `120/120` Console), `cargo doc -D warnings`, `make test-probes`, `make compose-config`, `make check-kubernetes`, `13/13` PR #102 checks, and post-merge `main` workflows (`47692508109`, `47692508139`, `47692508133` on `c655e8a1`) all passed. `gemini-4-neon-high` **Approve** (`0` blocking; applied `docs/RECOVERY.md` and `docs/improvement-log.md` notes, skipped legacy lock JSON test without `'i'`/`'s'` per test economy).
 
-### Wave 3 (Active): Audit `mcp_upstream.tools_sync` atomically inside `store::save`
+### Wave 3 (Completed): Audit `mcp_upstream.tools_sync` atomically inside `store::save`
 
-- **Branch**: `wave-3/atomic-mcp-sync-audit` (from `origin/main` `c655e8a1eb34c954bf7fe47ac7a3b326b9cae9f2`)
-- **Author model**: `gpt-6.2-sol` (MCP sync audit files from `3c3d1a4`)
-- **Design check (rebuild vs patch)**: Moving `audit::record` for `mcp_upstream.tools_sync` inside `store::save`'s transaction preserves error-path auditing and discovery flow without rewriting sync storage.
+- **PR**: `https://github.com/greglum/kurokeep/pull/103` (merged `874797887504a796c26b7faad23e85097c893ec6`, head `c3d2e2a`, author `gpt-6.2-sol`).
+- **Design check**: Moving `audit::record` for `mcp_upstream.tools_sync` inside `store::save`'s transaction preserves error-path auditing and discovery flow without rewriting sync storage.
+- **Checks & Review**: `mcp_discovery` (`5/5`), `mcp_upstreams` (`8/8`), `make check` (`503/503` Rust, `120/120` Console), `cargo doc -D warnings`, `check-invariants.sh`, and `13/13` PR #103 checks all passed. `gemini-4-neon-high` **Approve** (`0` blocking; skipped redundant unit DB re-query in `crates/resources/src/mcp_discovery/tests.rs` per test economy since integration suites cover committed pins and revision hints).
+
+### Wave 4 (Active): Apply output guardrails to `model.decide` responses
+
+- **Branch**: `wave-4/decide-output-guardrails` (from `origin/main` `874797887504a796c26b7faad23e85097c893ec6`)
+- **Author model**: `gpt-6.2-sol` (`44aefb6`, cherry-picked from `bddf3c5`)
+- **Design check (rebuild vs patch)**: Passing `output_policies` and `principal_id` into `decide::run` and `own`, then reusing `evaluate_output_parts_with_policies` against `d.envelope()` and `contract::parse`, keeps billing settlement and schema validation unified and is simpler than rewriting `decide`.
 - **Acceptance condition**:
-  - `make test-rust ARGS="-p resources mcp_discovery"` exits 0 (verifying a rolled-back `store::save` writes no `mcp_upstream.tools_sync` success audit while a committed sync writes both atomically).
-  - `make test-rust ARGS="-p server --test mcp_upstreams"` exits 0.
+  - `make test-rust ARGS="-p server --test model_retrieve_and_decide_guardrails"` exits 0 (proving `model.decide` output guardrails redact in-schema, block with `422 validation_failed` `field: guardrail`, and refuse redactions that break `d.envelope()`, while settling billing and recording `content_filter`; `audit` flows through `evaluate_structured_output`, unit-tested in `crates/resources/src/guardrails/structured_json.rs`).
+  - `make test-rust ARGS="-p resources --test decide"` exits 0.
   - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check`, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
-- **Verification / Review / Merge**: Pending local verification, PR creation, CI run, and Gemini 4 Neon review.
+- **Verification & Review**: PR `https://github.com/greglum/kurokeep/pull/104`; local `make check` (`504/504` Rust, `120/120` Console), `cargo doc -D warnings`, `check-invariants.sh`, and focused `model_retrieve_and_decide_guardrails` (`2/2`) + `decide` (`4/4`) all exited 0. `gemini-4-neon-high` **Approve** (`0` blocking; applied `docs/DECISIONS.md` global-and-app scope wording and `docs/improvement-log.md` test-scope wording; skipped adding a duplicate integration `audit` row per test economy because `crates/resources/src/guardrails/structured_json.rs` unit-tests `audit`).

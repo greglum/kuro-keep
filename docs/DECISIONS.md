@@ -91,11 +91,14 @@ Numbers in `enum` compare by value: an answer of `1.0` matches a member `1`.
 
 The paid lifecycle is generate's: admission authorizes `model.decide`, reserves (the estimate
 counts the system instruction and the resource's output cap), persists dispatch intent, then
-settles with the provider's usage when the stream ends normally. Then:
+settles with the provider's usage when the stream ends normally. Global and app output guardrail policies
+apply to answers that match the decision contract. A redacted answer must still match the stored
+contract.
 
 | Answer | Ledger | Request outcome | App response |
 | --- | --- | --- | --- |
-| Matches the contract | `settled` | `ok` | `200 {request_id, result, usage}` |
+| Passes guardrails and matches the contract, including after any redaction | `settled` | `ok` | `200 {request_id, result, usage}` |
+| Blocked by a guardrail or cannot be redacted within the contract | `settled` | `content_filter` | `422 validation_failed` with field `guardrail`, no model text |
 | JSON that does not match, not JSON, or over 64 KiB | `settled` (the provider charged) | `decision_invalid` | `422 decision_invalid`, no model text |
 | Ended normally without usage | `unresolved` (`no_usage`) | as above, by the answer | as above, `usage.state` is `unresolved` |
 | Provider failure after sending, deadline | `unresolved` | `upstream_failed` | `502 upstream_failed` |

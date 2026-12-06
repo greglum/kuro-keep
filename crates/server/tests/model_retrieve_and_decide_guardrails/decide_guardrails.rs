@@ -2,9 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
+use sqlx::types::Uuid;
 
-use super::{app_decide, unix_secs};
-use crate::gp_support::Harness;
+use super::{app_decide, app_decide_raw, register_capturing_decide_mock, unix_secs};
+use crate::gp_support::{Harness, json_of, setup};
 
 pub(super) async fn assert_decide_guardrails(h: Harness, seen: Arc<Mutex<Vec<Value>>>) {
     // 2. Decide input guardrails: pre-guardrail authz, PII redaction, retry dedup (1 hit, 0 lock), and zero-cost block.
@@ -199,4 +200,111 @@ pub(super) async fn assert_decide_guardrails(h: Harness, seen: Arc<Mutex<Vec<Val
         StatusCode::FORBIDDEN,
         "subsequent new key must be locked: {locked_v}"
     );
+}
+
+#[tokio::test]
+async fn decide_output_guardrails_preserve_contract_and_settle_usage() {
+    const MARKER: &str = "private-value";
+    let h = setup().await;
+    let seen = register_capturing_decide_mock(&h, MARKER).await;
+    let (status, body) = h
+        .admin(
+            Method::POST,
+            "/api/v1/admin/resources",
+            json!({
+                "id": "decide-json", "kind": "model", "display_name": "JSON Decision",
+                "config": {
+                    "connection": "decide-conn",
+                    "decide": {
+                        "model": "decide-json",
+                        "output": { "kind": "json", "schema": { "type": "string", "maxLength": 16 } }
+                    },
+                    "pricing": { "input_micros_per_mtok": 1000, "output_micros_per_mtok": 1000 }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for grant in [
+        json!({ "type": "app_resource", "app_id": h.app_id, "resource_id": "decide-json", "operation": "model.decide" }),
+        json!({ "type": "user_resource", "principal_id": h.user_id, "resource_id": "decide-json", "operation": "model.decide" }),
+    ] {
+        let (status, body) = h.admin(Method::POST, "/api/v1/admin/grants", grant).await;
+        assert!(status.is_success(), "{status}: {body}");
+    }
+    let rule = |replacement: &str| json!({ "kind": "regex", "name": "marker", "pattern": MARKER, "replacement": replacement });
+    let (status, body) = h
+        .admin(
+            Method::POST,
+            "/api/v1/admin/guardrails",
+            json!({
+                "id": "decide-output", "display_name": "Decide Output", "app_id": h.app_id,
+                "stage": "output", "action": "redact", "rules": [rule("masked")]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    for (case, patch, expected_result, action) in [
+        ("redact", None, Some("masked"), "redact"),
+        ("block", Some(json!({ "action": "block" })), None, "block"),
+        (
+            "too-long",
+            Some(json!({ "action": "redact", "rules": [rule("replacement-is-too-long")] })),
+            None,
+            "redact",
+        ),
+    ] {
+        if let Some(patch) = patch {
+            let (status, body) = h
+                .admin(Method::PATCH, "/api/v1/admin/guardrails/decide-output", patch)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (status, raw) = app_decide_raw(
+            &h,
+            "decide-json",
+            &format!("v1.{}.decide-output-{case}", unix_secs()),
+            json!({ "input": "Return a decision" }),
+        )
+        .await;
+        let body = json_of(&raw);
+        assert!(
+            !std::str::from_utf8(&raw).expect("UTF-8").contains(MARKER),
+            "{case}: {body}"
+        );
+        let (request_id, expected_outcome) = if let Some(expected) = expected_result {
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            assert_eq!(body["result"], expected);
+            (&body["request_id"], "ok")
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}: {body}");
+            assert_eq!(body["error"]["code"], "validation_failed");
+            assert_eq!(body["error"]["field"], "guardrail");
+            assert!(body.get("result").is_none(), "{case}: {body}");
+            (&body["error"]["request_id"], "content_filter")
+        };
+        let request_id: Uuid = request_id.as_str().expect("request id").parse().expect("UUID");
+
+        let hits: Vec<(String, String)> = sqlx::query_as(
+            "SELECT stage, action FROM guardrail_hits WHERE request_id = $1 AND policy_id = 'decide-output'",
+        )
+        .bind(request_id)
+        .fetch_all(&h.db)
+        .await
+        .expect("output hits");
+        assert_eq!(hits, [("output".to_owned(), action.to_owned())], "{case}");
+
+        let (outcome, billing_state): (String, String) = sqlx::query_as(
+            "SELECT r.outcome, p.state FROM resource_requests r
+             JOIN paid_operations p ON p.request_id = r.id WHERE r.id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(&h.db)
+        .await
+        .expect("request outcome and billing state");
+        assert_eq!(outcome, expected_outcome, "{case}");
+        assert_eq!(billing_state, "settled", "{case}");
+    }
+    assert_eq!(seen.lock().expect("lock").len(), 3);
 }
