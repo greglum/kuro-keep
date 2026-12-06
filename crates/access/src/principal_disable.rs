@@ -81,6 +81,8 @@ async fn set_disabled(
     let disabled_at: Option<Option<Value>> =
         sqlx::query_scalar(sql).bind(id).fetch_optional(&mut *tx).await?;
     let Some(disabled_at) = disabled_at else {
+        drop(tx);
+        refuse("not_found").await;
         return Err(ctx.err(Code::NotFound));
     };
     let sessions_ended = if disable {

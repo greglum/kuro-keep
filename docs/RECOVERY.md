@@ -103,7 +103,8 @@ failure removes the copy; `drill` removes it after the checks pass too.
    has (user-app, group-app, app-resource, user-resource, group-resource, corpus grants, group
    memberships, and removed groups), turn off each operator flag, app, resource and connection it
    has off, make protected each app it protects, deny private networks to each connection it
-   denies them, revoke each API key that is revoked or missing there, turn off or keep public each
+   denies them, revoke each API key that is revoked or missing there, disable each principal it
+   has disabled ([below](#disabled-principals)), turn off or keep public each
    upstream MCP server it has off or public, and turn off a restored upstream whose endpoint
    differs from live. Revoke MCP tool approvals unless the endpoint and hash still match and
    remove grants live no longer holds. Keep each guardrail lock active there
@@ -165,9 +166,7 @@ Then:
 A restore brings back the grants, publishers, operator flags and app settings as they were when
 the backup was taken, minus every revocation the live database shows (step 3, repeated in step 6).
 Grants added after the snapshot are not copied: restore is never an access rollback, and never a
-way to undo a grant change. Disabled principals are the exception for now: the revocation step
-does not yet carry `principals.disabled_at`, so a principal disabled after the snapshot is enabled
-in the copy. Disable them again (audit action `principal.disable`) before promoting. Lowered app budgets and changed header policies are not carried over
+way to undo a grant change. Lowered app budgets and changed header policies are not carried over
 either: set them again in the console after promoting.
 
 The comparison needs the live database. When it is lost or cannot be read, `drill`, `restore`,
@@ -182,6 +181,21 @@ shows it was later turned back on. Leave an app the backup
 has off as it is. A demoted operator who is still
 listed in the config's `bootstrap_operators` is made an operator again at the next start, so remove
 them from that list first.
+
+### Disabled principals
+
+A principal disabled on the live database is disabled in the copy too, with the live disable time.
+Disable wins: a principal the copy has disabled stays disabled even if live enabled it again since.
+Enable it in the console after promoting. A principal created after the backup is not in the copy,
+so there is nothing to carry.
+
+If the backup is older than migration 1002_principal_disabled, the copy cannot hold a disable.
+When live has disabled a principal the copy has, `drill`, `restore`, `promote` and `recover` fail
+and name each one. Restore a newer set, or accept that the principal gets back in until you
+disable it again: enable it on the live database first, in the console or, when the server is
+stopped, with `UPDATE principals SET disabled_at = NULL WHERE id = '<principal id>'` there, then
+disable it again in the console after promoting. That update writes no `principal.enable` audit
+event, so record the principal ID and the time.
 
 ### Guardrail locks
 

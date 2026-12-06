@@ -4,7 +4,12 @@
 -- membership) and turns off each operator flag, app, resource and connection the live database has
 -- off, makes protected each app the live database protects, and takes private-network access from
 -- each connection the live database denies it, so a restore never brings back access revoked after
--- its snapshot. It also revokes each API key the live database does not list as unrevoked. An app
+-- its snapshot. It also revokes each API key the live database does not list as unrevoked, and
+-- disables each principal the live database has disabled, keeping the live disable time. Disable
+-- wins: a principal disabled in the copy stays disabled even if live enabled it again, as an
+-- operator flag or app turned off in the copy stays off. If the copy cannot hold a live disable of a
+-- principal it has (a backup from before 1002_principal_disabled), this raises an error and changes
+-- nothing. An app
 -- keeps storing conversations only if it does so on live too, and takes the greater conversation
 -- generation of the two, so an opt-out stays in force and stored responses from before an off/on
 -- cycle stay fenced. An app missing on live stops storing and, if it was storing, moves to a new
@@ -26,6 +31,8 @@ DECLARE
   grp_grants bigint := 0;
   grp_rows bigint := 0;
   demoted_ops bigint := 0;
+  disabled_principals bigint := 0;
+  disables_unheld text;
   apps_off bigint := 0;
   res_off bigint := 0;
   conns_off bigint := 0;
@@ -100,6 +107,29 @@ BEGIN
     (SELECT n FROM ap_pv),
     (SELECT n FROM cn_pn)
   INTO legacy_grants, demoted_ops, apps_off, res_off, conns_off, apps_prot, conns_pub;
+
+  -- A separate statement from the principals UPDATE above, which may have changed these rows.
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'principals'::regclass
+               AND attname = 'disabled_at' AND NOT attisdropped) THEN
+    EXECUTE $disable$
+      WITH up AS (UPDATE principals x SET disabled_at = (l.k::jsonb ->> 'd')::timestamptz
+                    FROM pg_temp.live l
+                   WHERE l.t = 'principals.disabled' AND x.id::text = l.k::jsonb ->> 'p'
+                     AND x.disabled_at IS NULL
+                  RETURNING 1)
+      SELECT count(*) FROM up
+    $disable$
+    INTO disabled_principals;
+  ELSE
+    SELECT string_agg(l.k::jsonb ->> 'p', ', ') INTO disables_unheld
+      FROM pg_temp.live l JOIN principals x ON x.id::text = l.k::jsonb ->> 'p'
+     WHERE l.t = 'principals.disabled';
+    IF disables_unheld IS NOT NULL THEN
+      RAISE EXCEPTION 'the restored copy cannot hold principal(s) disabled on the live database, because the backup is older than principal disables (migration 1002): %',
+        disables_unheld
+        USING HINT = 'Restore a newer set, or enable these principals on the live database first and disable them again after promoting (docs/RECOVERY.md, "Disabled principals").';
+    END IF;
+  END IF;
 
   IF to_regclass('groups') IS NOT NULL THEN
     EXECUTE $grp$
@@ -274,10 +304,11 @@ BEGIN
   END IF;
 
   RETURN format(
-    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled, %s guardrail lock(s) carried over, %s MCP upstream(s) turned off or kept off private networks, %s MCP tool approval(s) revoked',
+    'revocations applied: %s grant(s) removed, %s group(s) removed, %s operator(s) demoted, %s principal(s) disabled, %s app(s), %s resource(s) and %s connection(s) turned off, %s app(s) protected, %s connection(s) kept off private networks, %s API key(s) revoked, %s app(s) with conversation storage reconciled, %s guardrail lock(s) carried over, %s MCP upstream(s) turned off or kept off private networks, %s MCP tool approval(s) revoked',
     legacy_grants + grp_grants + mcp_grants,
     grp_rows,
     demoted_ops,
+    disabled_principals,
     apps_off,
     res_off,
     conns_off,
