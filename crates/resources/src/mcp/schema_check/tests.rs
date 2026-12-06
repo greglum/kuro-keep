@@ -238,3 +238,21 @@ fn comparisons_count_toward_the_work_cap() {
         Some(TOO_MUCH)
     );
 }
+
+#[test]
+fn schemas_over_the_serialized_size_cap_are_rejected() {
+    let max = 64 << 10;
+    let fits = json!({ "type": "object", "description": "x".repeat(max - 40) });
+    assert_eq!(validate_schema(&fits), Ok(()));
+
+    let over_text = json!({ "type": "object", "description": "x".repeat(max) });
+    let want = "inputSchema: exceeds the 64 KiB size limit";
+    assert_eq!(validate_schema(&over_text), Err(want.into()));
+    assert_eq!(
+        check(&over_text, &json!({})),
+        Err(format!("the tool schema cannot be checked ({want})"))
+    );
+
+    let expanded_number = raw(&format!(r#"{{"type":"number","minimum":1{}}}"#, "0".repeat(max)));
+    assert_eq!(validate_schema(&expanded_number), Err(want.into()));
+}

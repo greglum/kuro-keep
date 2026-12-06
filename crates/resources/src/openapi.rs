@@ -16,6 +16,7 @@ use utoipa::OpenApi;
     crate::mcp_discovery::sync,
     crate::admin_mcp_tools::list,
     crate::admin_mcp_tools::approve,
+    crate::admin_mcp_tools::approve_many,
     crate::admin_mcp_grants::list,
     crate::admin_mcp_grants::grant,
     crate::admin_mcp_grants::revoke,

@@ -20,6 +20,7 @@ use validate::{count, number, type_names};
 
 const MAX_DEPTH: usize = 32;
 const MAX_NODES: usize = 20_000;
+const MAX_SCHEMA_BYTES: usize = 64 << 10;
 /// Units of comparison work per call: one per value visited, plus one per 64 bytes of text read.
 const MAX_WORK: usize = 1_000_000;
 const TOO_MUCH: &str = "arguments: too much to check against the tool schema";
