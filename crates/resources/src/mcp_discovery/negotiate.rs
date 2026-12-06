@@ -1,9 +1,9 @@
 //! Which protocol era an upstream speaks, read from its answer to one `server/discover` sent at
 //! MCP `2026-07-28` (modern). The answer is classified before any fallback, and only these lead
 //! to the legacy `initialize` handshake: HTTP 400 whose body is not a recognized modern error;
-//! HTTP 404 whose body is empty, not JSON-RPC, or a `-32601` error to this request; and HTTP 200
-//! with a `-32601` or `-32602` error to this request. Those are what servers without
-//! `server/discover` answer: Kurokeep's own `/mcp` gives 200 and `-32601`, the Python SDK's
+//! HTTP 404 whose body is empty, not a JSON-RPC answer at all, or a well-formed `-32601` error to
+//! this request; and HTTP 200 with a `-32601` or `-32602` error to this request. Those are what
+//! servers without `server/discover` answer: Kurokeep's own `/mcp` gives 200 and `-32601`, the Python SDK's
 //! stateless JSON mode 200 and `-32602`, and many others 404. A refused credential, a rate
 //! limit, a server error, a redirect, a transport failure or a malformed success stops the
 //! exchange instead: none of them says the upstream is legacy.
@@ -84,6 +84,9 @@ pub(super) fn classify(
                 ..
             }) => Ok(Era::Legacy(legacy[0])),
             Ok(_) => Err(Failure::Http),
+            // A JSON-RPC answer, even one to another request or with a broken error, is not
+            // what a missing route sends.
+            Err(_) if answer::is_response(media, bytes) => Err(Failure::Malformed),
             Err(_) => Ok(Era::Legacy(legacy[0])),
         },
         _ => Err(Failure::Http),

@@ -143,9 +143,9 @@ async fn the_probe_answer_decides_the_requests_that_follow() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Only HTTP 400 without a recognized modern error, HTTP 404 with an empty, non-JSON-RPC or
-/// `-32601` body, and HTTP 200 with `-32601` or `-32602` to this request lead to the legacy
-/// handshake. Every other answer stops the exchange.
+/// Only HTTP 400 without a recognized modern error, HTTP 404 with an empty or non-JSON-RPC body
+/// or a well-formed `-32601` to this request, and HTTP 200 with `-32601` or `-32602` to this
+/// request lead to the legacy handshake. Every other answer stops the exchange.
 #[test]
 fn only_a_legacy_answer_leads_to_initialize() {
     use super::negotiate::{Era, classify};
@@ -218,6 +218,14 @@ fn only_a_legacy_answer_leads_to_initialize() {
         ),
         (404, json, error("null", -32601), Err(Failure::Http)),
         (404, json, error("4", -32600), Err(Failure::Http)),
+        // A JSON-RPC answer that is not a well-formed one to this request is not a missing route.
+        (404, json, error("5", -32601), Err(Failure::Malformed)),
+        (
+            404,
+            json,
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601}}"#.to_owned(),
+            Err(Failure::Malformed),
+        ),
         (405, None, String::new(), Err(Failure::Http)),
         (405, json, error("4", -32601), Err(Failure::Http)),
         (429, None, String::new(), Err(Failure::Http)),

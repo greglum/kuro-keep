@@ -140,6 +140,17 @@ pub(super) fn reply(media: Option<&str>, bytes: &[u8], id: u64) -> Result<Reply,
     }
 }
 
+/// Whether a body of `media` holds a JSON-RPC answer at all, well-formed or not: a `jsonrpc`
+/// member with a `result` or an `error`. A web server's own JSON 404 page has none of these.
+pub(super) fn is_response(media: Option<&str>, bytes: &[u8]) -> bool {
+    let m = match media {
+        Some("application/json") => message(bytes),
+        Some("text/event-stream") => streamed(bytes),
+        _ => return false,
+    };
+    m.is_ok_and(|m| m.contains_key("jsonrpc") && (m.contains_key("result") || m.contains_key("error")))
+}
+
 /// The first message in an event stream that is not a notification or request.
 fn streamed(bytes: &[u8]) -> Result<Map<String, Value>, Failure> {
     let text = std::str::from_utf8(bytes).map_err(|_| Failure::Malformed)?;
