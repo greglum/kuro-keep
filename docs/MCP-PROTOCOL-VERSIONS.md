@@ -13,16 +13,17 @@
 
 A modern request needs `_meta` `protocolVersion` and an object `clientCapabilities`, plus `MCP-Protocol-Version`, `Mcp-Method`, and, for `tools/call`, `prompts/get`, and `resources/read`, `Mcp-Name` (plain or `=?base64?...?=`). Checks run in this order, before any tool, query, or spend:
 
-1. The body is a JSON-RPC request: `jsonrpc` is the string `"2.0"`, `method` is a non-empty string, and `id` is a string or an integer. Otherwise `400 -32600`. An absent `id` makes a notification (`202`); an explicit `null` is invalid.
+1. The body is a JSON-RPC request: `jsonrpc` is the string `"2.0"`, `method` is a non-empty string, and `id` is a string or an integer. Otherwise `400 -32600`. An absent `id` makes a notification (`202`); an explicit `null` is invalid. A modern error response omits `id` when the id is unknown or invalid, because the `2026-07-28` error schema allows a string, an integer, or no id, never `null`. This includes refusals from the key and admission middleware when the headers mark the request modern.
 2. A missing or repeated `MCP-Protocol-Version`, `Mcp-Method`, or `Mcp-Name` is `400 -32020`. So is an `Mcp-Name` on a method with no name field, such as `tools/list`.
 3. Bad `_meta` is `400 -32602`.
-4. A header that differs from the body is `400 -32020`.
+4. A header that differs from the body is `400 -32020`. So is an `Mcp-Name` whose body value (`params.name` or `params.uri`) is missing.
 5. A `_meta` version other than `2026-07-28` is `400 -32022`. `2025-03-26` is served only through `initialize`.
 
 Modern `initialize`, `ping`, and unknown methods are `404 -32601`. Refusals that are `-32002` in legacy are `-32602` in modern. Results carry `resultType: "complete"` and server identity in `_meta`; discovery, lists, and `resources/read` add `ttlMs: 0` and `cacheScope: "private"`. No method needs a client capability, so `-32021` is not used. `Mcp-Param-*` headers are not checked yet.
 
 ## Shared refusals
 
-- Valid JSON that is not a JSON-RPC request is `-32600` in both versions (legacy keeps HTTP `200`). Only a body that is not JSON is `-32700`. Legacy still echoes any `id` and treats `null` as absent.
+- Valid JSON that is not a JSON-RPC request is `-32600` in both versions (legacy keeps HTTP `200`). A body that is not JSON is `-32700`. Legacy still echoes any `id` and treats `null` as absent.
+- A request whose envelope, `params`, or `params._meta` repeats a key is refused before its era is read from the body, since a parser that keeps the first copy would read it differently. The era then comes from the headers alone. Without modern headers the answer is the old typed parser's `200 -32700` with `id: null`; with them it is `400 -32600` with no `id`. A body that is not JSON with modern headers is `400 -32700` with no `id`. Keys deeper than `params._meta`, such as tool arguments, are not checked.
 - A present `Origin` that is not the origin's public URL answers `403` with an empty body in both versions, before the key is checked. The `2025-11-25` and `2026-07-28` transports allow an empty body here, `2025-03-26` sets no body format, and `2026-07-28` forbids the `-32002` code.
 - A disabled app or a key used on the wrong app origin answers `403`. Legacy requests keep the `-32002` JSON-RPC body. Requests whose headers mark them modern get an empty `403`. A request marked modern only by its body gets the legacy body; it lacks the required headers, so it is never a valid modern request.

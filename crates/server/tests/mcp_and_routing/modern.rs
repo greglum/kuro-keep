@@ -12,6 +12,15 @@ const LEGACY: &str = "2025-03-26";
 
 /// Label, request headers, body, expected HTTP status, expected JSON-RPC code.
 type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, Value, StatusCode, i64);
+/// Label, request headers, raw body, expected HTTP status, JSON-RPC code, and `id` member.
+type RawCase<'a> = (
+    &'a str,
+    &'a [(&'a str, &'a str)],
+    String,
+    StatusCode,
+    i64,
+    Option<Value>,
+);
 
 /// A modern request body for `method` with `params` plus the required `_meta`.
 fn body(id: i64, method: &str, mut params: Value) -> Value {
@@ -258,6 +267,13 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
             -32020,
         ),
         (
+            "name header without a body name",
+            vec![v_hdr, ("mcp-method", "prompts/get"), ("mcp-name", "greeting")],
+            body(42, "prompts/get", json!({})),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
             "name on a method without a name field",
             vec![v_hdr, ("mcp-method", "tools/list"), ("mcp-name", "example")],
             list(40),
@@ -319,35 +335,74 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
             -32601,
         ),
     ];
+    // Every row runs before any assertion, so one run shows every failing row.
+    let mut failures = Vec::new();
     for (label, headers, req, status, code) in cases {
-        // An id MCP does not allow cannot be echoed.
+        // An id MCP does not allow cannot be echoed; a modern error then omits the member.
         let id = match &req["id"] {
-            id @ (Value::String(_) | Value::Number(_)) => id.clone(),
-            _ => Value::Null,
+            id @ (Value::String(_) | Value::Number(_)) => Some(id.clone()),
+            _ => None,
         };
         let (s, v) = sent(h, tok_full, &headers, req).await;
-        assert_eq!(
-            (s, &v["error"]["code"], &v["id"]),
-            (status, &json!(code), &id),
-            "{label}: {v}"
-        );
+        if (s, &v["error"]["code"], v.get("id")) != (status, &json!(code), id.as_ref()) {
+            failures.push(format!("{label}: {s} {v}"));
+        }
         let message = v["error"]["message"].as_str().unwrap_or("");
-        assert!(
-            !message.contains("never sent") && !message.contains(&model_tool),
-            "{label} echoed a value: {v}"
-        );
+        if message.contains("never sent") || message.contains(&model_tool) {
+            failures.push(format!("{label} echoed a value: {v}"));
+        }
         if code == -32022 {
             let requested = headers
                 .iter()
                 .find(|(k, _)| *k == "mcp-protocol-version")
                 .map(|(_, v)| *v);
-            assert_eq!(
-                v["error"]["data"],
-                json!({ "requested": requested, "supported": [MODERN, LEGACY] }),
-                "{label}"
-            );
+            if v["error"]["data"] != json!({ "requested": requested, "supported": [MODERN, LEGACY] }) {
+                failures.push(format!("{label} data: {v}"));
+            }
         }
     }
+    // A repeated envelope or `_meta` key is ambiguous, so it is refused before the era is read
+    // from the body. Legacy keeps the old typed parser's answer (`200 -32700`, `id: null`);
+    // modern headers get `400 -32600` with no `id`.
+    let modern_list = list(48).to_string();
+    let raw: [RawCase<'_>; 3] = [
+        (
+            "legacy repeated id",
+            &[],
+            r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}"#.to_owned(),
+            StatusCode::OK,
+            -32700,
+            Some(Value::Null),
+        ),
+        (
+            "modern repeated id",
+            &list_hdrs,
+            modern_list.replacen(r#""id":48"#, r#""id":48,"id":49"#, 1),
+            StatusCode::BAD_REQUEST,
+            -32600,
+            None,
+        ),
+        (
+            "modern repeated _meta",
+            &list_hdrs,
+            modern_list.replacen(r#""_meta":"#, r#""_meta":{},"_meta":"#, 1),
+            StatusCode::BAD_REQUEST,
+            -32600,
+            None,
+        ),
+    ];
+    for (label, headers, req, status, code, id) in raw {
+        let (s, _, v) = h.mcp_raw(&h.app_host, tok_full, headers, &req).await;
+        if (s, &v["error"]["code"], v.get("id")) != (status, &json!(code), id.as_ref()) {
+            failures.push(format!("{label}: {s} {v}"));
+        }
+    }
+    // A modern refusal from the key middleware also omits the id.
+    let (s, v) = sent(h, "kkp_not_a_key", &list_hdrs, list(49)).await;
+    if (s, &v["error"]["code"], v.get("id")) != (StatusCode::UNAUTHORIZED, &json!(-32001), None) {
+        failures.push(format!("modern 401: {s} {v}"));
+    }
+    assert!(failures.is_empty(), "refusals:\n{}", failures.join("\n"));
     assert_eq!(
         h.rec.total(),
         dispatches,

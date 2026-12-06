@@ -70,16 +70,12 @@ impl Refusal {
         }
     }
 
-    pub(crate) fn into_response(self, id: Value) -> Response {
+    pub(crate) fn into_response(self, era: Era, id: Option<Value>) -> Response {
         let mut error = json!({ "code": self.code, "message": self.message });
         if let Some(data) = self.data {
             error["data"] = data;
         }
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "jsonrpc": "2.0", "id": id, "error": error })),
-        )
-            .into_response()
+        (StatusCode::BAD_REQUEST, Json(error_body(era, id, error))).into_response()
     }
 }
 
@@ -183,7 +179,7 @@ pub(crate) fn check_modern(headers: &HeaderMap, method: &str, params: &Value) ->
         let body = params
             .get(field)
             .and_then(Value::as_str)
-            .ok_or_else(|| Refusal::invalid("params.name or params.uri is required."))?;
+            .ok_or_else(|| Refusal::mismatch("Header mismatch: Mcp-Name has no matching body value."))?;
         if decode_name(raw)? != body {
             return Err(Refusal::mismatch(
                 "Header mismatch: Mcp-Name does not match the body.",
@@ -272,25 +268,38 @@ pub(crate) fn ok(era: Era, id: Value, method: &str, mut result: Value) -> Respon
         .into_response()
 }
 
+/// A JSON-RPC error body. Legacy writes `id: null` when the id is unknown, as before. The
+/// `2026-07-28` error schema allows a string or integer id or none, never `null`, so modern
+/// omits it.
+fn error_body(era: Era, id: Option<Value>, error: Value) -> Value {
+    match (era, id) {
+        (Era::Legacy, id) => json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "error": error }),
+        (Era::Modern, Some(id)) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+        (Era::Modern, None) => json!({ "jsonrpc": "2.0", "error": error }),
+    }
+}
+
 /// A JSON-RPC error. Legacy answers keep HTTP 200 and their codes. A modern unknown method
-/// answers 404 and a modern invalid request 400. `2026-07-28` forbids emitting `-32002` (replaced by `-32602`), so a modern
+/// answers 404 and a modern invalid request or unreadable body 400. `2026-07-28` forbids emitting `-32002` (replaced by `-32602`), so a modern
 /// refusal of an ungranted or unknown target uses `-32602` with the same message.
-pub(crate) fn err(era: Era, id: Value, err: RpcErr) -> Response {
+pub(crate) fn err(era: Era, id: Option<Value>, err: RpcErr) -> Response {
     let (status, version, code) = match era {
         Era::Legacy => (StatusCode::OK, LEGACY_VERSION, err.code),
         Era::Modern if err.code == -32601 => (StatusCode::NOT_FOUND, MODERN_VERSION, err.code),
-        Era::Modern if err.code == -32600 => (StatusCode::BAD_REQUEST, MODERN_VERSION, err.code),
+        Era::Modern if matches!(err.code, -32600 | -32700) => {
+            (StatusCode::BAD_REQUEST, MODERN_VERSION, err.code)
+        }
         Era::Modern if err.code == -32002 => (StatusCode::OK, MODERN_VERSION, -32602),
         Era::Modern => (StatusCode::OK, MODERN_VERSION, err.code),
     };
     (
         status,
         [(HEADER_PROTOCOL, version)],
-        Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": code, "message": err.message },
-        })),
+        Json(error_body(
+            era,
+            id,
+            json!({ "code": code, "message": err.message }),
+        )),
     )
         .into_response()
 }

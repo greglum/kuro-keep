@@ -57,8 +57,11 @@ pub fn mcp_modern_headers(headers: &HeaderMap) -> bool {
 }
 
 /// Format a gateway refusal in the surface's wire protocol while preserving its HTTP status.
+/// `mcp_modern` ([`mcp_modern_headers`]) drops the unknown `id` from an MCP body: `2026-07-28`
+/// allows a string or integer id or none, never `null`. Legacy MCP keeps `id: null`.
 pub fn gateway_error_response(
     surface: GatewaySurface,
+    mcp_modern: bool,
     status: StatusCode,
     err_type: &str,
     code: &str,
@@ -103,7 +106,7 @@ pub fn gateway_error_response(
                 StatusCode::NOT_FOUND => -32601,
                 _ => -32603,
             };
-            json!({
+            let mut body = json!({
                 "jsonrpc": "2.0",
                 "id": null,
                 "error": {
@@ -111,7 +114,11 @@ pub fn gateway_error_response(
                     "message": message,
                     "data": { "code": code },
                 }
-            })
+            });
+            if mcp_modern && let Some(obj) = body.as_object_mut() {
+                obj.remove("id");
+            }
+            body
         }
     };
     (status, Json(body)).into_response()

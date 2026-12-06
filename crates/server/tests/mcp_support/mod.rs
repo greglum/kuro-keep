@@ -324,6 +324,20 @@ impl Harness {
         extra: &[(&str, &str)],
         body: Option<Value>,
     ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        self.bearer_raw(method, host, path, token, extra, body.map(|v| v.to_string()))
+            .await
+    }
+
+    /// A bearer request with a body sent byte for byte, such as JSON with a repeated key.
+    pub async fn bearer_raw(
+        &self,
+        method: Method,
+        host: &str,
+        path: &str,
+        token: Option<&str>,
+        extra: &[(&str, &str)],
+        body: Option<String>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
         let mut b = Request::builder()
             .method(method)
             .uri(path)
@@ -341,7 +355,7 @@ impl Harness {
         let req = match body {
             Some(v) => b
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(v.to_string())),
+                .body(Body::from(v)),
             None => b.body(Body::empty()),
         }
         .expect("bearer req");
@@ -392,8 +406,26 @@ impl Harness {
         extra: &[(&str, &str)],
         body: Value,
     ) -> (StatusCode, HeaderMap, Value) {
+        self.mcp_raw(host, token, extra, &body.to_string()).await
+    }
+
+    /// `POST /mcp` with a raw body, for JSON a `Value` cannot hold (a repeated key).
+    pub async fn mcp_raw(
+        &self,
+        host: &str,
+        token: &str,
+        extra: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, HeaderMap, Value) {
         let (s, hdrs, bytes) = self
-            .bearer_with_headers(Method::POST, host, "/mcp", Some(token), extra, Some(body))
+            .bearer_raw(
+                Method::POST,
+                host,
+                "/mcp",
+                Some(token),
+                extra,
+                Some(body.to_owned()),
+            )
             .await;
         let val = if bytes.is_empty() {
             Value::Null

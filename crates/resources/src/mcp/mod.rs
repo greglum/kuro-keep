@@ -4,6 +4,7 @@
 //! (`upstream__*`, `upstream_call`).
 
 mod model_tool;
+mod repeated_keys;
 pub(crate) mod schema_check;
 pub mod tools;
 mod upstream_call;
@@ -17,7 +18,12 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use kernel::{ApiError, ApiResult, api_key::ApiKeyAuth, context::RequestCtx, id::is_valid_id};
+use kernel::{
+    ApiError, ApiResult,
+    api_key::{ApiKeyAuth, mcp_modern_headers},
+    context::RequestCtx,
+    id::is_valid_id,
+};
 use serde_json::{Map, Value, json};
 use tools::RpcErr;
 use wire::Era;
@@ -34,10 +40,39 @@ pub(crate) const UPSTREAM_CALLS: usize = upstream_call::MAX_CONCURRENT;
 
 /// The body as JSON, if it is JSON. Depth and reserved `$serde_json::` keys are refused before
 /// `serde_json` reads it, as on the other JSON gateways. Structure is checked by the caller, so
-/// valid JSON that is not a JSON-RPC request is `-32600`, not `-32700`.
-fn parse_json(body: &[u8]) -> Option<Value> {
-    let raw = check_raw_json_body(body, MAX_RAW_JSON_DEPTH).ok()?;
-    serde_json::from_str(raw).ok()
+/// valid JSON that is not a JSON-RPC request is `-32600`, not `-32700`. An envelope with a
+/// repeated key is not read at all ([`repeated_keys`]).
+fn parse_json(body: &[u8]) -> Result<Value, Unreadable> {
+    let raw = check_raw_json_body(body, MAX_RAW_JSON_DEPTH).map_err(|_| Unreadable::NotJson)?;
+    let req: Value = serde_json::from_str(raw).map_err(|_| Unreadable::NotJson)?;
+    if req.is_object() && repeated_keys::has_repeated_key(raw) {
+        return Err(Unreadable::RepeatedKey);
+    }
+    Ok(req)
+}
+
+enum Unreadable {
+    NotJson,
+    RepeatedKey,
+}
+
+/// A body the handler cannot read. Its era comes from the headers alone, because the body is
+/// either not JSON or ambiguous. Legacy keeps the old parser's `-32700` with `id: null` for
+/// both; modern omits the id, with `-32700` for bad JSON and `-32600` for a repeated key.
+fn unreadable(headers: &HeaderMap, why: Unreadable) -> Response {
+    let (era, code, message) = match (mcp_modern_headers(headers), why) {
+        (false, _) => (Era::Legacy, -32700, "Parse error"),
+        (true, Unreadable::NotJson) => (Era::Modern, -32700, "Parse error"),
+        (true, Unreadable::RepeatedKey) => (Era::Modern, -32600, "Invalid Request"),
+    };
+    wire::err(
+        era,
+        None,
+        RpcErr {
+            code,
+            message: message.into(),
+        },
+    )
 }
 
 /// A JSON-RPC id as MCP allows it: a string or an integer.
@@ -45,7 +80,7 @@ fn valid_id(id: &Value) -> bool {
     id.is_string() || id.is_i64() || id.is_u64()
 }
 
-fn invalid_request(era: Era, id: Value) -> Response {
+fn invalid_request(era: Era, id: Option<Value>) -> Response {
     wire::err(
         era,
         id,
@@ -77,15 +112,9 @@ pub async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(req) = parse_json(&body) else {
-        return wire::err(
-            Era::Legacy,
-            Value::Null,
-            RpcErr {
-                code: -32700,
-                message: "Parse error".into(),
-            },
-        );
+    let req = match parse_json(&body) {
+        Ok(req) => req,
+        Err(why) => return unreadable(&headers, why),
     };
     let params = req.get("params").cloned().unwrap_or(Value::Null);
     let era = wire::classify(&headers, &params);
@@ -99,7 +128,7 @@ pub async fn handle(
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || method.is_empty() || !id_ok {
         let id = raw_id.filter(|id| era == Era::Legacy || valid_id(id));
-        return invalid_request(era, id.cloned().unwrap_or(Value::Null));
+        return invalid_request(era, id.cloned());
     }
     // `initialize` is exempt: the header is required only after it, and a newer client must be
     // able to negotiate down to `2025-03-26` there.
@@ -107,7 +136,7 @@ pub async fn handle(
         && method != "initialize"
         && let Err(refusal) = wire::check_legacy(&headers)
     {
-        return refusal.into_response(raw_id.cloned().unwrap_or(Value::Null));
+        return refusal.into_response(Era::Legacy, raw_id.cloned());
     }
     let id = raw_id.filter(|id| !id.is_null()).cloned();
     let notification = match era {
@@ -125,7 +154,7 @@ pub async fn handle(
     if era == Era::Modern
         && let Err(refusal) = wire::check_modern(&headers, method, &params)
     {
-        return refusal.into_response(id);
+        return refusal.into_response(Era::Modern, Some(id));
     }
 
     let outcome = match (era, method) {
@@ -136,7 +165,7 @@ pub async fn handle(
     };
     match outcome {
         Some(Ok(result)) => wire::ok(era, id, method, result),
-        Some(Err(e)) => wire::err(era, id, e),
+        Some(Err(e)) => wire::err(era, Some(id), e),
         None => {
             let message = match era {
                 Era::Legacy => format!("Method not found: {method}"),
@@ -144,7 +173,7 @@ pub async fn handle(
             };
             wire::err(
                 era,
-                id,
+                Some(id),
                 RpcErr {
                     code: -32601,
                     message,

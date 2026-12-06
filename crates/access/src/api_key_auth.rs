@@ -181,7 +181,14 @@ fn forbidden(surface: GatewaySurface, mcp_modern: bool, code: &str, message: &st
     if mcp_modern {
         return StatusCode::FORBIDDEN.into_response();
     }
-    gateway_err(surface, StatusCode::FORBIDDEN, "permission_error", code, message)
+    gateway_err(
+        surface,
+        false,
+        StatusCode::FORBIDDEN,
+        "permission_error",
+        code,
+        message,
+    )
 }
 
 /// Authenticate `Authorization: Bearer kkp_...` on `/v1/*` and `/mcp`
@@ -190,9 +197,11 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     let Some(surface) = classify_path(req.uri().path()) else {
         return next.run(req).await;
     };
+    let mcp_modern = surface == GatewaySurface::Mcp && mcp_modern_headers(req.headers());
     let Some(ctx) = req.extensions().get::<RequestCtx>().cloned() else {
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "internal",
@@ -202,6 +211,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     if ctx.origin.kind == OriginKind::Preview {
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "not_found",
@@ -214,12 +224,12 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     if surface == GatewaySurface::Mcp && !mcp_origin_allowed(req.headers(), &ctx.origin.public_url) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mcp_modern = surface == GatewaySurface::Mcp && mcp_modern_headers(req.headers());
     let (token, prefix) = match extract_gateway_token(req.headers(), surface) {
         Ok(pair) => pair,
         Err(msg) => {
             return gateway_err(
                 surface,
+                mcp_modern,
                 StatusCode::UNAUTHORIZED,
                 "authentication_error",
                 "invalid_api_key",
@@ -248,6 +258,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             tracing::warn!(error = %e, "api_key lookup failed");
             return gateway_err(
                 surface,
+                mcp_modern,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server_error",
                 "unavailable",
@@ -259,6 +270,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     let Some(row) = row else {
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_api_key",
@@ -273,6 +285,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             .await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_api_key",
@@ -284,6 +297,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         state.record_auth_failure(&row, prefix, ctx.id, "revoked").await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "api_key_revoked",
@@ -295,6 +309,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         state.record_auth_failure(&row, prefix, ctx.id, "expired").await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "api_key_expired",
@@ -308,6 +323,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             .await;
         return gateway_err(
             surface,
+            mcp_modern,
             StatusCode::FORBIDDEN,
             "permission_error",
             "principal_disabled",
@@ -344,6 +360,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     {
         let mut resp = gateway_err(
             surface,
+            mcp_modern,
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             "rate_limit_exceeded",
