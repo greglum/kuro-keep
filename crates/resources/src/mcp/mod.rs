@@ -97,7 +97,11 @@ pub async fn handle(
         Era::Modern => req.id.is_none(),
     };
     if notification {
-        return (StatusCode::ACCEPTED, [(HEADER_PROTOCOL, PROTOCOL_VERSION)]).into_response();
+        let version = match era {
+            Era::Legacy => PROTOCOL_VERSION,
+            Era::Modern => wire::MODERN_VERSION,
+        };
+        return (StatusCode::ACCEPTED, [(HEADER_PROTOCOL, version)]).into_response();
     }
     let id = req.id.unwrap_or(Value::Null);
     if era == Era::Modern

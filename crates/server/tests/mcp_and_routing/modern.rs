@@ -185,8 +185,8 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
             -32020,
         ),
         (
-            "no version header",
-            vec![("mcp-method", "tools/call"), ("mcp-name", &model_tool)],
+            "body metadata only, no headers",
+            vec![],
             call(35),
             StatusCode::BAD_REQUEST,
             -32020,
