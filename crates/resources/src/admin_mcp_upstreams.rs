@@ -184,9 +184,12 @@ pub async fn patch(
         if b.endpoint_url.is_some() || b.auth.is_some() || b.allow_private_network.is_some() {
             s.validate(dir).await?;
         }
+        // The revision hint was read through the old endpoint, credential and network policy,
+        // so a change to any of them makes it unknown again. A name or `enabled` patch keeps it.
         let sql = format!(
             "UPDATE mcp_upstreams SET display_name = $2, endpoint_url = $3, auth = $4, allow_private_network = $5,
-                    enabled = $6, updated_at = now()
+                    enabled = $6, updated_at = now(),
+                    negotiated_protocol_version = CASE WHEN $7 THEN NULL ELSE negotiated_protocol_version END
               WHERE id = $1 RETURNING {COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -196,6 +199,7 @@ pub async fn patch(
             .bind(sqlx::types::Json(&s.auth))
             .bind(s.allow_private_network)
             .bind(b.enabled.unwrap_or(current.enabled))
+            .bind(s != current.settings())
             .fetch_one(&mut *tx)
             .await?;
         let mut detail = json!({ "fields": changed });

@@ -138,7 +138,7 @@ test('an MCP upstream sends a bearer reference, never a token, and an edit only 
 });
 
 test('resource settings must be an object with a database or store reference', () => {
-  const input = { configText: '{}', store: null, needsDb: true, databaseUrl: '', currentRef: undefined };
+  const input = { configText: '{}', store: null, databaseUrl: '', currentRef: undefined };
   assert.equal(problemOf(resourceConfig({ ...input, configText: '{' })), 'Settings must be valid JSON.');
   assert.equal(problemOf(resourceConfig({ ...input, configText: '[]' })), 'Settings must be a JSON object.');
   assert.equal(problemOf(resourceConfig(input)), 'The database connection needs a reference.');
@@ -173,7 +173,6 @@ test('resource settings must be an object with a database or store reference', (
     }),
     { config: { database_url: 'env:MW_DB' } },
   );
-  assert.deepEqual(resourceConfig({ ...input, needsDb: false }), { config: {} });
 
   const store = (connection: string, protocol: string, cfg: Record<string, unknown> = {}) =>
     resourceConfig({

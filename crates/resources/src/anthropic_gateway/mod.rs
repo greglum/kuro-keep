@@ -3,8 +3,10 @@
 //! shares `gateway_dispatch` for route resolution, guardrails, admission, and failover,
 //! and formats responses and SSE streams in Anthropic's Messages wire envelope.
 
+mod cache;
 mod parse;
 mod stream;
+mod text;
 mod tools;
 
 use std::collections::VecDeque;
@@ -16,7 +18,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use kernel::{ApiError, Code, api_key::ApiKeyAuth, authz::Operation, context::RequestCtx, sha256_hex};
+use kernel::{ApiError, Code, api_key::ApiKeyAuth, authz::Operation, context::RequestCtx};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -115,28 +117,16 @@ pub async fn messages(
         Ok(p) => p,
         Err(e) => return anthropic_error(e),
     };
-    let hash_bytes = match serde_json::to_vec(&(
-        "anthropic.messages.v1",
-        anthropic_version,
-        &parsed.model,
-        &parsed.system,
-        &parsed.messages,
-        &parsed.tools,
-        &parsed.tool_choice,
-        parsed.parallel_tool_calls,
-        &parsed.provider_options,
-        parsed.max_tokens,
-        parsed.stream,
-    )) {
-        Ok(b) => b,
-        Err(e) => return anthropic_error(ApiError::internal(e)),
+    let raw_input_hash = match parse::request_hash(anthropic_version, &parsed) {
+        Ok(h) => h,
+        Err(e) => return anthropic_error(e),
     };
-    let raw_input_hash = sha256_hex(hash_bytes);
     let has_tool_history = parsed.has_tool_history();
     let mut dispatch = GatewayDispatchInput {
         model: parsed.model,
         system: parsed.system,
         system_segments: Vec::new(),
+        cache: parsed.cache,
         chain_guard: None,
         messages: parsed.messages,
         tools: parsed.tools,

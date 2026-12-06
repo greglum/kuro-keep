@@ -1,14 +1,11 @@
 //! Streaming SSE response builder for `POST /v1/messages`, wrapping
 //! `guardrails::output::guard_stream` and emitting Anthropic-named events.
 
-use std::{collections::VecDeque, convert::Infallible, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::VecDeque, convert::Infallible, pin::Pin, sync::Arc};
 
 use axum::{
     http::HeaderValue,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    response::{Response, sse::Event},
 };
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
@@ -24,6 +21,7 @@ use crate::{
     model::{ResponseFormat, StreamMsg, TokenBreakdown, tools::MAX_TOOLS},
     openai_gateway::stream::{attach_routing_headers, error_from_stream_code},
     process_metrics::ProcessMetrics,
+    sse::event as sse_event,
 };
 
 pub(super) fn map_stop_reason(reason: Option<&'static str>, saw_tool_calls: bool) -> &'static str {
@@ -59,10 +57,6 @@ pub(super) fn anthropic_usage_json(
         usage["cache_read_input_tokens"] = json!(cache_read);
     }
     usage
-}
-
-fn sse_event(name: &str, data: Value) -> Event {
-    Event::default().event(name).data(data.to_string())
 }
 
 fn sse_error_event(err_type: &str, message: &str) -> Event {
@@ -444,12 +438,9 @@ pub(super) fn stream_messages_response(p: StreamParams) -> Response {
             }
         }
     });
-    let mut resp = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response();
-    let h = resp.headers_mut();
-    h.insert("cache-control", HeaderValue::from_static("no-store"));
-    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    let mut resp = crate::sse::response(stream);
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
     attach_routing_headers(&mut resp, route_id.as_deref(), &target_model);
     resp
 }

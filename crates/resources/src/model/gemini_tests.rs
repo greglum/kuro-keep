@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn maps_parts_usage_and_a_clean_end() {
-    let mut d = Events::default();
+    let mut d = Events::new();
     let mut out = Vec::new();
     for line in [
         r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"},{"text":"plan","thought":true}]}}],"usageMetadata":{"promptTokenCount":5}}"#,
@@ -24,7 +24,7 @@ fn maps_parts_usage_and_a_clean_end() {
         ]
     );
     // A later usage with a smaller output count never lowers the bill.
-    let mut d = Events::default();
+    let mut d = Events::new();
     d.line(br#"data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":9}}"#);
     d.line(br#"data: {"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#);
     assert_eq!(
@@ -32,22 +32,22 @@ fn maps_parts_usage_and_a_clean_end() {
         vec![ProviderEvent::Usage { input: 5, output: 9 }, ProviderEvent::Done]
     );
     // No finish reason: the end adds nothing, so the caller records the stream as ended early.
-    let mut d = Events::default();
+    let mut d = Events::new();
     d.line(br#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]}}]}"#);
     assert!(d.end().is_empty());
     // Usage without both counts is no usage: the stream ends `Done` and stays unresolved.
-    let mut d = Events::default();
+    let mut d = Events::new();
     d.line(br#"data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":"x","candidatesTokenCount":1}}"#);
     assert!(matches!(d.end().as_slice(), [Ok(ProviderEvent::Done)]));
     // A thinking model that spent the cap on thoughts: no candidate count after the finish.
-    let mut d = Events::default();
+    let mut d = Events::new();
     d.line(br#"data: {"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":7,"thoughtsTokenCount":40}}"#);
     assert_eq!(
         d.end().into_iter().map(|r| r.expect("ok")).collect::<Vec<_>>(),
         vec![ProviderEvent::Usage { input: 7, output: 40 }, ProviderEvent::Done]
     );
     // Before any finish reason, a missing candidate count is still no usage.
-    let mut d = Events::default();
+    let mut d = Events::new();
     d.line(br#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]}}],"usageMetadata":{"promptTokenCount":7}}"#);
     d.line(br#"data: {"candidates":[{"finishReason":"STOP"}]}"#);
     assert!(matches!(d.end().as_slice(), [Ok(ProviderEvent::Done)]));
@@ -56,7 +56,7 @@ fn maps_parts_usage_and_a_clean_end() {
 #[test]
 fn a_blocked_prompt_finishes_as_a_content_filter_with_usage() {
     let run = |lines: &[&str]| -> Vec<_> {
-        let mut d = Events::default();
+        let mut d = Events::new();
         let mut out: Vec<_> = lines.iter().flat_map(|l| d.line(l.as_bytes())).collect();
         out.extend(d.end());
         out.into_iter().map(|r| r.expect("ok")).collect()
@@ -190,6 +190,7 @@ fn maps_function_declarations_parallel_order_and_thought_signatures() {
         }),
         parallel_tool_calls: None,
         trace: None,
+        cache: Default::default(),
     };
     let b = body(&req).expect("valid body");
     assert_eq!(b["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
@@ -269,6 +270,7 @@ fn request_body_sets_object_root_schema_for_json_object_format() {
         tool_choice: None,
         parallel_tool_calls: None,
         trace: None,
+        cache: Default::default(),
     };
     let payload = body(&req).expect("body");
     assert_eq!(

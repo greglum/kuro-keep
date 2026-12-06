@@ -4,6 +4,7 @@ use kernel::{ApiError, ApiResult};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::cache::{self, Plan};
 use crate::model::{ToolChoice, ToolDefinition, tools::validate_tools};
 
 #[derive(Deserialize)]
@@ -14,6 +15,8 @@ pub(super) struct AnthropicTool {
     #[serde(default)]
     description: Option<String>,
     input_schema: Value,
+    #[serde(default)]
+    cache_control: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -37,16 +40,21 @@ pub(super) fn parse_tools_and_choice(
     raw_tools: Option<Vec<AnthropicTool>>,
     raw_choice: Option<AnthropicToolChoice>,
     max_chars: usize,
+    plan: &mut Plan,
 ) -> ApiResult<ParsedTools> {
     let mut tools = Vec::new();
     if let Some(list) = raw_tools {
-        for t in list {
+        for (i, t) in list.into_iter().enumerate() {
             if let Some(kind) = t.kind.as_deref()
                 && kind != "custom"
             {
                 return Err(
                     ApiError::validation("Only tools with type 'custom' are supported.").field("tools"),
                 );
+            }
+            let pointer = || format!("/tools/{i}/cache_control");
+            if cache::parse(t.cache_control.as_ref()) {
+                plan.tool(i, &pointer())?;
             }
             tools.push(ToolDefinition {
                 name: t.name,

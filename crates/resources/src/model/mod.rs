@@ -6,6 +6,7 @@
 pub mod anthropic;
 pub(crate) mod auth;
 pub mod bedrock;
+pub mod cache;
 pub mod cohere;
 pub mod gemini;
 mod gemini_embed;
@@ -173,6 +174,9 @@ pub struct GenerateRequest {
     pub parallel_tool_calls: Option<bool>,
     /// W3C `traceparent`/`tracestate` forwarded to outbound HTTP providers when telemetry is active.
     pub trace: Option<kernel::trace_context::OutboundTrace>,
+    /// Anthropic prompt-cache breakpoints (`/v1/messages`); only Anthropic-native adapters send
+    /// them, and the gateway leaves them empty for a resource without a cache-write rate.
+    pub cache: cache::CacheBreakpoints,
 }
 
 /// A JSON Schema the answer must match. `strict` is OpenAI's strict mode, set only for schemas it

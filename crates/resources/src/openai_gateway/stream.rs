@@ -1,14 +1,11 @@
 //! Streaming SSE response builder for `/v1/chat/completions`, delegating output-guardrail
 //! buffering and evaluation to `guardrails::output::guard_stream`.
 
-use std::{collections::VecDeque, convert::Infallible, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::VecDeque, convert::Infallible, pin::Pin, sync::Arc};
 
 use axum::{
     http::HeaderValue,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    response::{Response, sse::Event},
 };
 use futures::{Stream, StreamExt};
 use kernel::{ApiError, Code};
@@ -325,12 +322,9 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
             }
         }
     });
-    let mut resp = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response();
-    let h = resp.headers_mut();
-    h.insert("cache-control", HeaderValue::from_static("no-store"));
-    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    let mut resp = crate::sse::response(stream);
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
     attach_routing_headers(&mut resp, route_id.as_deref(), &target_model);
     resp
 }

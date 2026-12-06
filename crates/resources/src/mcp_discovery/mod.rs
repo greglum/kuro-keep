@@ -212,7 +212,7 @@ async fn run(state: &State, call: &Call, detail: &mut Value) -> ApiResult<Value>
     detail["pages"] = json!(found.pages);
     detail["tools"] = json!(found.tools.len());
     if call.mode == Mode::Sync {
-        let counts = store::save(&state.kernel.db, &row, &found.tools)
+        let counts = store::save(&state.kernel.db, &row, found.revision, &found.tools)
             .await
             .map_err(|e| match e.code {
                 Code::Conflict => stop(detail, Code::Conflict, "changed"),

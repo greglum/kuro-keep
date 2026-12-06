@@ -19,7 +19,10 @@ use crate::{
         engine::PolicySpec,
         prepared::{PendingInputHits, check_duplicate_admitted, prepare_or_recheck_parts},
     },
-    model::{Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition},
+    model::{
+        Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition,
+        cache::{CacheBreakpoints, forwards_breakpoints, keep_system_marks},
+    },
     openai_gateway::stream::error_from_stream_code,
     paid::{self, Spec},
     requests::{self, Ask},
@@ -43,6 +46,9 @@ pub(crate) struct GatewayDispatchInput {
     pub model: String,
     pub system: Option<String>,
     pub system_segments: Vec<String>,
+    /// Prompt-cache breakpoints. System ones are byte offsets in `system`, which `execute` moves
+    /// into the redacted text after guardrails scanned it, exactly as without breakpoints.
+    pub cache: CacheBreakpoints,
     pub chain_guard: Option<ResponseChainGuard>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
@@ -57,6 +63,20 @@ pub(crate) struct GatewayDispatchInput {
 }
 
 impl GatewayDispatchInput {
+    /// The breakpoints one target receives: none for a resource without a cache-write rate.
+    /// Every target receives the same system text either way.
+    fn cache_for(&self, config: &crate::config::ResourceConfig) -> CacheBreakpoints {
+        let pricing = match config {
+            crate::config::ResourceConfig::Model(m) => m.pricing.as_ref(),
+            _ => None,
+        };
+        if forwards_breakpoints(pricing) {
+            self.cache.clone()
+        } else {
+            CacheBreakpoints::default()
+        }
+    }
+
     /// Message, system, tool, and schema characters, recounted because redaction can expand input.
     fn total_chars(&self, max_chars: usize) -> ApiResult<usize> {
         let tool_chars =
@@ -186,6 +206,7 @@ async fn try_target(
     if let Some(guard) = &input.chain_guard {
         guard.strip_foreign_signatures(target_model, &mut messages);
     }
+    let cache = input.cache_for(&admitted.config);
     let (_, mut rx) = generate::spawn_guarded_model_stream(
         state,
         ticket,
@@ -200,6 +221,7 @@ async fn try_target(
             tool_choice: input.tool_choice.clone(),
             parallel_tool_calls: input.parallel_tool_calls,
             response_format: input.response_format.clone(),
+            cache,
         },
         json!({}),
         if input.stream { generate::BUFFER } else { 64 },
@@ -306,6 +328,9 @@ pub(crate) async fn execute(
         }
     }
 
+    let unredacted_system = (!input.cache.system.is_empty())
+        .then(|| input.system.clone())
+        .flatten();
     let pending = match prepare_or_recheck_parts(
         &state.kernel.db,
         &state.metrics,
@@ -327,6 +352,9 @@ pub(crate) async fn execute(
 
     if !input.system_segments.is_empty() {
         input.system = Some(input.system_segments.join("\n\n"));
+    }
+    if let (Some(before), Some(after)) = (&unredacted_system, &input.system) {
+        input.cache.system = keep_system_marks(before, after, &input.cache.system);
     }
     let max_chars = state.kernel.config.limits.model_max_input_chars;
     match input.total_chars(max_chars) {

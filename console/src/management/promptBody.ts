@@ -31,7 +31,7 @@ export function extractPlaceholders(template: string): { ok: true; names: string
   return { ok: true, names };
 }
 
-export function parseTags(raw: string): { ok: true; tags: string[] } | { ok: false; error: string } {
+function parseTags(raw: string): { ok: true; tags: string[] } | { ok: false; error: string } {
   const seen = new Set<string>();
   const tags: string[] = [];
   for (const part of raw.split(',')) {
