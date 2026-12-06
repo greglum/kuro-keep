@@ -54,8 +54,9 @@ pub(crate) struct Found {
 pub(crate) enum ModernCall {
     /// The upstream's complete result, which is untrusted.
     Answered(Value),
-    /// Refused as a request the upstream does not speak; nothing ran. [`Upstream::handshake`]
-    /// with this revision, then [`Upstream::call_tool`], is the one fallback.
+    /// Refused as a request the upstream does not speak; nothing ran. [`Upstream::initialize`]
+    /// with this revision, [`Upstream::initialized`], then [`Upstream::call_tool`], is the one
+    /// fallback, with the caller's checks before each.
     Legacy(&'static str),
 }
 
@@ -104,7 +105,8 @@ impl Upstream {
             .unwrap_or(Err(Failure::Timeout))
     }
 
-    /// One `tools/call`, sent only after [`Self::initialize`] and the caller's own checks; the
+    /// One `tools/call`, sent only after [`Self::initialize`], [`Self::initialized`] and the
+    /// caller's own checks; the
     /// caller bounds both with one deadline. The result is the upstream's and untrusted; an answer
     /// that repeats the credential is refused, like a tool list that does.
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, Failure> {
@@ -187,16 +189,19 @@ impl Upstream {
         era
     }
 
-    /// `initialize` offering [`REVISION`], and the `initialized` notification. Sends no tool call.
-    pub async fn initialize(&mut self) -> Result<&'static str, Failure> {
-        self.handshake(REVISION).await
+    /// `initialize` offering `offer`, and the `initialized` notification. Sends no tool call.
+    async fn handshake(&mut self, offer: &'static str) -> Result<&'static str, Failure> {
+        let revision = self.initialize(Some(offer)).await?;
+        self.initialized().await?;
+        Ok(revision)
     }
 
-    /// `initialize` offering `offer`, and the `initialized` notification. Sends no tool call.
-    pub async fn handshake(&mut self, offer: &'static str) -> Result<&'static str, Failure> {
+    /// `initialize` offering `offer`, or [`REVISION`] when `None`, and nothing more: the caller
+    /// checks that it may go on before [`Self::initialized`].
+    pub async fn initialize(&mut self, offer: Option<&'static str>) -> Result<&'static str, Failure> {
         self.modern = false;
         let params = json!({
-            "protocolVersion": offer,
+            "protocolVersion": offer.unwrap_or(REVISION),
             "capabilities": {},
             "clientInfo": { "name": "kurokeep", "version": env!("CARGO_PKG_VERSION") },
         });
@@ -210,10 +215,18 @@ impl Upstream {
         }
         self.revision = Some(revision);
         self.session = session_id(&headers)?;
-        // Answered `202` without a body, which is never read.
+        Ok(revision)
+    }
+
+    /// The `initialized` notification that ends the handshake. Answered `202` without a body,
+    /// which is never read.
+    pub async fn initialized(&mut self) -> Result<(), Failure> {
+        if self.revision.is_none() || self.modern {
+            return Err(Failure::NotConnected);
+        }
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         self.post(&note).await?;
-        Ok(revision)
+        Ok(())
     }
 
     async fn list(&mut self) -> Result<(usize, Vec<Tool>), Failure> {

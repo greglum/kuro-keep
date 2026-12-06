@@ -23,7 +23,8 @@
 //! lists the same tools until its first `tools/call`, then `echo` with a wider schema. `/hold`
 //! lists them too, but answers each `initialize` only once [`release`] has been called as many
 //! times as `/hold` has been initialized, so a test can act while a call waits on its handshake.
-//! `/dual-call` lists them too, but refuses a modern `tools/call` ([`refused_call`]).
+//! `/dual-call` lists them too, but refuses a modern `tools/call` ([`refused_call`]), and holds
+//! the `initialize` that follows an `init-hold` call ([`refused::held_initialize`]).
 //! `/odd` lists `sync` and `malformed`, whose results do not fit `CallToolResult`. `/big-schema`
 //! and `/big-notes` list one tool whose schema or annotations are small as sent but write out far
 //! past their limits once a stored `1e70000` or `1e9000` is expanded to digits.
@@ -199,8 +200,10 @@ async fn answer(
             return refused_call(&rec, &body).await;
         }
         (_, "initialize") => {
-            if case == "hold" {
-                held(&rec, |s| s.path == "/hold" && s.method == "initialize").await;
+            match case.as_str() {
+                "hold" => held(&rec, |s| s.path == "/hold" && s.method == "initialize").await,
+                "dual-call" => refused::held_initialize(&rec).await,
+                _ => {}
             }
             let revision = if case == "old" { "2024-11-05" } else { REVISION };
             let result = json!({

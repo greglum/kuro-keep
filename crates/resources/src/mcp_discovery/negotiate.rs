@@ -14,6 +14,7 @@ use super::{
     Failure,
     answer::{self, Reply},
 };
+use crate::mcp::repeated_keys::repeats_along;
 
 /// The modern revision offered. Only this one is spoken in modern mode.
 pub(super) const MODERN: &str = "2026-07-28";
@@ -106,7 +107,8 @@ pub(super) enum Called {
 /// Classify the answer to the modern `tools/call` request `id`. Unlike [`classify`], this
 /// treats any doubt as "the tool may have run". Only one answer leads to the legacy path: the
 /// spec's version refusal, a `400` with a `-32022` error that carries this request's id, names
-/// [`MODERN`] in `data.requested`, and lists a revision of `legacy` in `data.supported`. Every
+/// [`MODERN`] in `data.requested`, and lists a revision of `legacy` in `data.supported`, alone in
+/// its body and read the same by any parser ([`unambiguous`]). Every
 /// other answer is a failure and is never sent again: a `200` error, `-32601` and `-32602`
 /// included, since it may come from a tool that ran; a `400` that holds a result or another
 /// error; a `-32022` that is not ours or names another version; and any `404`.
@@ -137,10 +139,12 @@ pub(super) fn called(
                 data,
                 own: true,
             }),
-        ) if data["requested"] == MODERN => match modern_error(UNSUPPORTED_VERSION, &data, legacy) {
-            Some(Ok(Era::Legacy(offer))) => Ok(Called::Legacy(offer)),
-            _ => Err(Failure::Revision),
-        },
+        ) if data["requested"] == MODERN && unambiguous(media, bytes, &data) => {
+            match modern_error(UNSUPPORTED_VERSION, &data, legacy) {
+                Some(Ok(Era::Legacy(offer))) => Ok(Called::Legacy(offer)),
+                _ => Err(Failure::Revision),
+            }
+        }
         (
             400,
             Ok(Reply::Error {
@@ -150,6 +154,18 @@ pub(super) fn called(
         ) => Err(Failure::Negotiation),
         _ => Err(Failure::Http),
     }
+}
+
+/// Whether a version refusal is beyond doubt: the only answer in its body (one JSON object, or
+/// one answer in an event stream that ends between events), with no key repeated in the
+/// envelope, `error` or `error.data`, and `data.supported` an array of strings only. A body
+/// that a parser keeping the first copy of a key, or reading another event, would read
+/// otherwise may hide a result, so it is never resent.
+fn unambiguous(media: Option<&str>, bytes: &[u8], data: &Value) -> bool {
+    let strings = data["supported"]
+        .as_array()
+        .is_some_and(|l| l.iter().all(Value::is_string));
+    strings && answer::sole_response(media, bytes).is_some_and(|raw| !repeats_along(&raw, &["error", "data"]))
 }
 
 /// A `DiscoverResult`: complete, offering [`MODERN`], with tools.

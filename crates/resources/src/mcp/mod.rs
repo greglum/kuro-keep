@@ -4,7 +4,7 @@
 //! (`upstream__*`, `upstream_call`).
 
 mod model_tool;
-mod repeated_keys;
+pub(crate) mod repeated_keys;
 pub(crate) mod schema_check;
 pub mod tools;
 mod upstream_call;

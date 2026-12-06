@@ -10,8 +10,9 @@
 //!    the caller's key), and the authorization, the pin and the registration checked once more.
 //!    When sync last saw the upstream speak `2026-07-28`, `tools/call` is then sent as one modern
 //!    request with no handshake. Only a `400` version refusal to that very request, naming
-//!    `2026-07-28` and listing a legacy revision, leads to a fallback: the checks run again before
-//!    `initialize` is sent, and again after it, before the legacy `tools/call`. A grant, key,
+//!    `2026-07-28` and listing a legacy revision, alone in its body and with no repeated key,
+//!    leads to a fallback. The checks run again before each legacy request: `initialize`,
+//!    `notifications/initialized` and `tools/call`. A grant, key,
 //!    principal or approval revoked, or an upstream turned off or changed, while the upstream
 //!    answered stops the call before anything more is sent. Any other answer to a modern call
 //!    may mean the tool ran, so it is never sent again, and the proxy never writes the hint.
@@ -222,9 +223,9 @@ async fn start(state: &State, ask: &Ask<'_>) -> Result<(), ApiError> {
 
 /// Validate the stored registration and read its credential; then, only while the key may still
 /// call the same pinned definition on the same registration, `tools/call`: modern when the
-/// stored hint says so, else after `initialize` and a second check. A modern version refusal is
-/// checked again before the fallback `initialize`, so a revoke committed while the modern call
-/// was out sends nothing more.
+/// stored hint says so, else after the legacy handshake. The checks run again before each legacy
+/// request (a fallback `initialize`, `notifications/initialized` and `tools/call`), so a revoke
+/// committed while an answer was awaited sends nothing more.
 /// One deadline and the client's one byte limit cover it all. A fixed reason on failure, never
 /// upstream text.
 async fn exchange(
@@ -244,7 +245,9 @@ async fn exchange(
         let mut upstream = Upstream::new(&settings, dir, limit)
             .await
             .map_err(|_| "credential")?;
-        still_allowed(state, key, name, pinned, &settings).await?;
+        let check = || still_allowed(state, key, name, pinned, &settings);
+        check().await?;
+        let mut offer = None;
         if stored.negotiated_protocol_version.as_deref() == Some(MODERN_VERSION) {
             match upstream
                 .call_tool_modern(&pinned.tool_name, args.clone())
@@ -252,15 +255,16 @@ async fn exchange(
                 .map_err(reason)?
             {
                 ModernCall::Answered(result) => return Ok(result),
-                ModernCall::Legacy(offer) => {
-                    still_allowed(state, key, name, pinned, &settings).await?;
-                    upstream.handshake(offer).await.map_err(reason)?
+                ModernCall::Legacy(revision) => {
+                    check().await?;
+                    offer = Some(revision);
                 }
-            };
-        } else {
-            upstream.initialize().await.map_err(reason)?;
+            }
         }
-        still_allowed(state, key, name, pinned, &settings).await?;
+        upstream.initialize(offer).await.map_err(reason)?;
+        check().await?;
+        upstream.initialized().await.map_err(reason)?;
+        check().await?;
         upstream.call_tool(&pinned.tool_name, args).await.map_err(reason)
     };
     tokio::time::timeout_at(deadline, run)

@@ -46,12 +46,19 @@ async fn mcp_upstream_modern_call_falls_back_only_on_its_own_version_refusal() {
     let (rec, key_id, token, name) = modern_hinted(&h, "r").await;
     let before = handshakes(&rec);
 
-    // A result at `400`, a refusal with a `null` id, one naming another version, and one at
-    // `200`: each is sent once and fails, with no handshake.
-    for (n, text) in ["result-400", "stray", "misnamed", "ok-200"]
-        .into_iter()
-        .enumerate()
-    {
+    // A result at `400`, a refusal with a `null` id, one naming another version, one at `200`,
+    // one with a repeated `id`, a stream with a refusal and then a result, and one whose
+    // `supported` lists a number: each is sent once and fails, with no handshake.
+    let ambiguous = [
+        "result-400",
+        "stray",
+        "misnamed",
+        "ok-200",
+        "repeated-id",
+        "stream-both",
+        "odd-supported",
+    ];
+    for (n, text) in ambiguous.into_iter().enumerate() {
         let v = call(&h, &token, &name, json!({ "text": text })).await;
         let error = &v["result"]["structuredContent"]["error"];
         assert_eq!(error["code"], "upstream_failed", "{text}: {v}");
@@ -65,36 +72,37 @@ async fn mcp_upstream_modern_call_falls_back_only_on_its_own_version_refusal() {
     let v = call(&h, &token, &name, json!({ "text": "held-ok" })).await;
     assert_eq!(v["result"]["content"][0]["text"], "held-ok", "{v}");
     let sent = tool_calls(&rec, PATH);
-    assert_eq!(sent.len(), 6, "{sent:?}");
-    assert_eq!(sent[4].protocol.as_deref(), Some(MODERN));
+    assert_eq!(sent.len(), 9, "{sent:?}");
+    assert_eq!(sent[7].protocol.as_deref(), Some(MODERN));
     assert_eq!(
-        sent[5].params,
+        sent[8].params,
         json!({ "name": "echo", "arguments": { "text": "held-ok" } })
     );
     assert_eq!(
-        (sent[5].mcp_method.as_deref(), sent[5].session.is_some()),
+        (sent[8].mcp_method.as_deref(), sent[8].session.is_some()),
         (None, true)
     );
     assert_eq!(handshakes(&rec), (before.0 + 1, before.1 + 1));
     finish(&h, &[&key_id]).await;
 }
 
-/// Wait until [`PATH`] has seen more than `before` modern tool calls, make `change`, and let the
-/// held refusal go.
-async fn when_refusing<F: std::future::Future<Output = ()>>(
+/// Wait until [`PATH`] has seen more than `before` requests of `method`, make `change`, and let
+/// the held answer go.
+async fn when_held<F: std::future::Future<Output = ()>>(
     rec: &fixture::Recorder,
+    method: &str,
     before: usize,
     change: F,
 ) {
     for _ in 0..500 {
-        if tool_calls(rec, PATH).len() > before {
+        if seen(rec, PATH, method) > before {
             change.await;
             fixture::release(rec);
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the modern call never reached the upstream");
+    panic!("no {method} reached the upstream");
 }
 
 #[tokio::test]
@@ -111,7 +119,7 @@ async fn mcp_upstream_access_ended_during_a_modern_call_sends_no_handshake() {
     };
     let (v, ()) = tokio::join!(
         call(&h, &token, &name, json!({ "text": "held-1" })),
-        when_refusing(&rec, before.0, disable)
+        when_held(&rec, "tools/call", before.0, disable)
     );
     assert_changed(&v);
     assert_eq!(
@@ -134,12 +142,36 @@ async fn mcp_upstream_access_ended_during_a_modern_call_sends_no_handshake() {
     };
     let (v, ()) = tokio::join!(
         call(&h, &token, &name, json!({ "text": "held-2" })),
-        when_refusing(&rec, before.0, revoke)
+        when_held(&rec, "tools/call", before.0, revoke)
     );
     assert_changed(&v);
     assert_eq!(
         (tool_calls(&rec, PATH).len(), handshakes(&rec)),
         (before.0 + 1, before.1)
+    );
+    finish(&h, &[]).await;
+}
+
+#[tokio::test]
+async fn mcp_upstream_access_ended_during_a_fallback_initialize_sends_nothing_more() {
+    let h = mcp_support::setup().await;
+    let (rec, key_id, token, name) = modern_hinted(&h, "i").await;
+
+    // The key is revoked while the fallback `initialize` waits for its answer.
+    let before = (tool_calls(&rec, PATH).len(), handshakes(&rec));
+    let revoke = async {
+        let path = format!("/api/v1/admin/api-keys/{key_id}/revoke");
+        let (s, v) = h.admin(Method::POST, &path, Some(json!({}))).await;
+        assert!(s.is_success(), "{v}");
+    };
+    let (v, ()) = tokio::join!(
+        call(&h, &token, &name, json!({ "text": "init-hold" })),
+        when_held(&rec, "initialize", before.1.0, revoke)
+    );
+    assert_changed(&v);
+    assert_eq!(
+        (tool_calls(&rec, PATH).len(), handshakes(&rec)),
+        (before.0 + 1, (before.1.0 + 1, before.1.1))
     );
     finish(&h, &[]).await;
 }
