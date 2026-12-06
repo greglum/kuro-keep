@@ -13,7 +13,7 @@ staging_dir = "/var/lib/middleware/staging"
 console_dir = "/app/console"
 console_base_path = "/"
 # Model provider connection credentials: file: refs must sit in this directory (and env: refs
-# must be KUROKEEP_CONN_*, or legacy KUROGATE_CONN_* / MW_CONN_*). Keep it apart from /run/secrets so a connection can never send the control
+# must be KUROKEEP_CONN_* or MW_CONN_*). Keep it apart from /run/secrets so a connection can never send the control
 # database URL or the OIDC secret to its endpoint.
 connection_secrets_dir = "/etc/middleware/connections"
 # dev_fixture_providers (the inline http_fixture test model provider) stays off in production;

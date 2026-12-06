@@ -58,7 +58,6 @@ build)
       --build-arg "OCI_VERSION=$ver" \
       --build-arg "OCI_SCHEMA=$schema" \
       --label "io.kurokeep.schema=$schema" \
-      --label "io.kurogate.schema=$schema" \
       --label "io.middleware.schema=$schema" \
       -t "$local_ref" .
 

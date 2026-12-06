@@ -164,7 +164,8 @@ impl Dialect for OpenAiDialect {
     }
 }
 
-/// Lines longer than this are refused rather than buffered without bound.
+/// Lines longer than this (newline excluded) are refused rather than buffered without bound or
+/// passed to a dialect.
 pub(super) const MAX_LINE: usize = 1 << 20;
 
 /// Most bytes one stream may carry: 4 KiB per output token (a chunk carries at least one, plus
@@ -220,6 +221,12 @@ pub fn events_with(resp: reqwest::Response, cap: usize, dialect: impl Dialect) -
                 return Some((item, r));
             }
             if let Some(pos) = r.buf.iter().position(|b| *b == b'\n') {
+                // `pos` is the line's length without its newline. Check it here so the limit
+                // holds however the transport split the bytes into chunks.
+                if pos > MAX_LINE {
+                    r.finished = true;
+                    return Some((Err(ProviderError::ambiguous("provider event too large")), r));
+                }
                 let line: Vec<u8> = r.buf.drain(..=pos).collect();
                 let items = r.dialect.line(&line);
                 r.pending.extend(items);
@@ -386,5 +393,60 @@ mod tests {
             .expect("over the cap fails");
         assert!(!err.no_charge_proof, "too large is ambiguous, never not_sent");
         assert!(stream_cap(u32::MAX) == 16 << 20 && stream_cap(16) > 64 << 10);
+
+        // The per-line limit holds for every chunk layout: a line of exactly MAX_LINE bytes is
+        // read, one byte more is refused before the dialect sees it, and earlier events keep
+        // their order.
+        let line = |len: usize| {
+            let envelope = r#"data: {"choices":[{"delta":{"content":""}}]}"#.len();
+            let text = "a".repeat(len - envelope);
+            (
+                format!(r#"data: {{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#),
+                text,
+            )
+        };
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n";
+        let done = "data: [DONE]\n";
+        type Layout = fn(&str, &str, &str) -> Vec<String>;
+        let layouts: [(&str, Layout); 3] = [
+            ("one chunk", |a, big, b| vec![format!("{a}{big}\n{b}")]),
+            ("line split across chunks", |a, big, b| {
+                let (head, tail) = big.split_at(big.len() / 2);
+                vec![format!("{a}{head}"), format!("{tail}\n{b}")]
+            }),
+            ("newline in the next chunk", |a, big, b| {
+                vec![format!("{a}{big}"), format!("\n{b}")]
+            }),
+        ];
+        for (name, layout) in layouts {
+            for len in [MAX_LINE, MAX_LINE + 1] {
+                let (big, text) = line(len);
+                assert_eq!(big.len(), len);
+                let chunks = layout(first, &big, done);
+                let cap: usize = chunks.iter().map(String::len).sum();
+                let body = reqwest::Body::wrap_stream(futures::stream::iter(
+                    chunks.into_iter().map(Ok::<_, std::io::Error>),
+                ));
+                let resp = reqwest::Response::from(axum::http::Response::new(body));
+                let out: Vec<_> = events(resp, cap).collect().await;
+                assert_eq!(
+                    out.first().and_then(|r| r.as_ref().ok()),
+                    Some(&ProviderEvent::Delta("hi".into())),
+                    "{name}, {len}"
+                );
+                if len == MAX_LINE {
+                    let rest: Vec<_> = out[1..].iter().map(|r| r.as_ref().ok()).collect();
+                    assert_eq!(
+                        rest,
+                        [Some(&ProviderEvent::Delta(text)), Some(&ProviderEvent::Done)],
+                        "{name}: a line at the limit is read"
+                    );
+                } else {
+                    assert_eq!(out.len(), 2, "{name}: nothing follows the refusal");
+                    let err = out[1].as_ref().expect_err("an over-limit line fails");
+                    assert!(!err.no_charge_proof, "{name}: too large is ambiguous");
+                }
+            }
+        }
     }
 }

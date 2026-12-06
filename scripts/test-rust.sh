@@ -11,8 +11,8 @@ for var in $(compgen -e | grep -v '^CARGO_HOME$' | grep -E '^(CARGO_|MW_|RUSTUP_
   unset "$var"
 done
 
-# The runner owns test database selection. Health tests also honor these renamed aliases.
-unset KUROKEEP_TEST_DATABASE_URL KUROGATE_TEST_DATABASE_URL
+# The runner owns test database selection. Clear the alternate URL used by server tests.
+unset KUROKEEP_TEST_DATABASE_URL
 
 IMAGE=$(sed -n 's/^ *image: *\(pgvector\/pgvector:[^ ]*@sha256:[0-9a-f]\{64\}\) *$/\1/p' "$ROOT/deploy/compose.yaml" | head -n 1)
 [[ -n $IMAGE ]] || { echo "test-rust: missing digest-pinned pgvector image in deploy/compose.yaml" >&2; exit 1; }

@@ -1,5 +1,5 @@
 //! Environment variable resolution with `KUROKEEP_*` primary names and
-//! `KUROGATE_*` / `MW_*` / `MIDDLEWARE_*` compatibility aliases.
+//! `MW_*` / `MIDDLEWARE_*` compatibility aliases.
 
 use std::{env::VarError, ffi::OsString, path::PathBuf};
 
@@ -45,17 +45,14 @@ pub fn env_path_chain_with(
     None
 }
 
-/// Resolve the deployment environment name (`KUROKEEP_ENV` > `KUROGATE_ENV` > `MW_ENV` > `MIDDLEWARE_ENV`).
+/// Resolve the deployment environment name (`KUROKEEP_ENV` > `MW_ENV` > `MIDDLEWARE_ENV`).
 pub fn runtime_env() -> Option<String> {
     runtime_env_with(|k| std::env::var(k))
 }
 
 /// Injectable-lookup variant of [`runtime_env`] for deterministic unit tests.
 pub fn runtime_env_with(lookup: impl FnMut(&str) -> Result<String, VarError>) -> Option<String> {
-    env_var_chain_with(
-        &["KUROKEEP_ENV", "KUROGATE_ENV", "MW_ENV", "MIDDLEWARE_ENV"],
-        lookup,
-    )
+    env_var_chain_with(&["KUROKEEP_ENV", "MW_ENV", "MIDDLEWARE_ENV"], lookup)
 }
 
 #[cfg(test)]
@@ -76,15 +73,9 @@ mod tests {
     fn env_var_respects_precedence_and_treats_blank_as_absent() {
         assert_eq!(
             env_var_chain_with(
-                &[
-                    "KUROKEEP_CONFIG",
-                    "KUROGATE_CONFIG",
-                    "MW_CONFIG",
-                    "MIDDLEWARE_CONFIG",
-                ],
+                &["KUROKEEP_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
                 lookup_from(&[
                     ("KUROKEEP_CONFIG", "/kurokeep.toml"),
-                    ("KUROGATE_CONFIG", "/primary.toml"),
                     ("MW_CONFIG", "/compat.toml"),
                     ("MIDDLEWARE_CONFIG", "/legacy.toml"),
                 ]),
@@ -94,21 +85,8 @@ mod tests {
 
         assert_eq!(
             env_var_chain_with(
-                &["KUROGATE_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
+                &["KUROKEEP_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
                 lookup_from(&[
-                    ("KUROGATE_CONFIG", "/primary.toml"),
-                    ("MW_CONFIG", "/compat.toml"),
-                    ("MIDDLEWARE_CONFIG", "/legacy.toml"),
-                ]),
-            ),
-            Some("/primary.toml".into())
-        );
-
-        assert_eq!(
-            env_var_chain_with(
-                &["KUROGATE_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
-                lookup_from(&[
-                    ("KUROGATE_CONFIG", "   "),
                     ("MW_CONFIG", "/compat.toml"),
                     ("MIDDLEWARE_CONFIG", "/legacy.toml"),
                 ]),
@@ -118,9 +96,21 @@ mod tests {
 
         assert_eq!(
             env_var_chain_with(
-                &["KUROGATE_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
+                &["KUROKEEP_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
                 lookup_from(&[
-                    ("KUROGATE_CONFIG", ""),
+                    ("KUROKEEP_CONFIG", "   "),
+                    ("MW_CONFIG", "/compat.toml"),
+                    ("MIDDLEWARE_CONFIG", "/legacy.toml"),
+                ]),
+            ),
+            Some("/compat.toml".into())
+        );
+
+        assert_eq!(
+            env_var_chain_with(
+                &["KUROKEEP_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
+                lookup_from(&[
+                    ("KUROKEEP_CONFIG", ""),
                     ("MW_CONFIG", "\t\n"),
                     ("MIDDLEWARE_CONFIG", "/legacy.toml"),
                 ]),
@@ -130,7 +120,7 @@ mod tests {
 
         assert_eq!(
             env_var_chain_with(
-                &["KUROGATE_CONFIG", "MW_CONFIG"],
+                &["KUROKEEP_CONFIG", "MW_CONFIG"],
                 lookup_from(&[("MIDDLEWARE_CONFIG", "/legacy.toml")]),
             ),
             None
@@ -147,31 +137,22 @@ mod tests {
     fn env_path_and_runtime_env_use_configured_fallback_order() {
         assert_eq!(
             env_path_chain_with(
-                &[
-                    "KUROKEEP_CONFIG",
-                    "KUROGATE_CONFIG",
-                    "MW_CONFIG",
-                    "MIDDLEWARE_CONFIG",
-                ],
+                &["KUROKEEP_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
                 lookup_os_from(&[
                     ("KUROKEEP_CONFIG", OsString::from("  \t")),
-                    ("KUROGATE_CONFIG", OsString::from("/etc/kurokeep/config.toml")),
+                    ("MW_CONFIG", OsString::from("/etc/kurokeep/config.toml")),
                 ]),
             ),
             Some(PathBuf::from("/etc/kurokeep/config.toml"))
         );
 
         assert_eq!(
-            runtime_env_with(lookup_from(&[
-                ("KUROKEEP_ENV", " "),
-                ("KUROGATE_ENV", "prod"),
-                ("MW_ENV", "staging"),
-            ])),
+            runtime_env_with(lookup_from(&[("KUROKEEP_ENV", "prod"), ("MW_ENV", "staging")])),
             Some("prod".into())
         );
         assert_eq!(
             runtime_env_with(lookup_from(&[
-                ("KUROGATE_ENV", " "),
+                ("KUROKEEP_ENV", " "),
                 ("MW_ENV", "staging"),
                 ("MIDDLEWARE_ENV", "prod"),
             ])),
@@ -195,9 +176,9 @@ mod tests {
         let expected = PathBuf::from(raw.clone());
         assert_eq!(
             env_path_chain_with(
-                &["KUROGATE_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
+                &["KUROKEEP_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"],
                 lookup_os_from(&[
-                    ("KUROGATE_CONFIG", raw),
+                    ("KUROKEEP_CONFIG", raw),
                     ("MW_CONFIG", OsString::from("/fallback.toml")),
                 ]),
             ),

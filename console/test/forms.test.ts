@@ -24,7 +24,7 @@ test('connection create body needs a secret reference', () => {
     form({ id: 'c', display_name: ' C ', secret: 'env:KUROKEEP_CONN_X', base_url: 'https://x/v1' }),
     'bearer',
   );
-  assert.deepEqual(ok, {
+  const expected = {
     id: 'c',
     display_name: 'C',
     protocol: openai.protocol,
@@ -32,22 +32,16 @@ test('connection create body needs a secret reference', () => {
     base_url: 'https://x/v1',
     auth: { kind: 'bearer', secret: 'env:KUROKEEP_CONN_X' },
     allow_private_network: false,
-  });
-  // Legacy KUROGATE_CONN_* and MW_CONN_* references remain supported for compatibility.
-  for (const secret of ['env:KUROGATE_CONN_X', 'env:MW_CONN_X']) {
-    assert.deepEqual(
-      createBody(openai, form({ id: 'c', display_name: 'C', secret, base_url: 'https://x/v1' }), 'bearer'),
-      {
-        id: 'c',
-        display_name: 'C',
-        protocol: openai.protocol,
-        ...(openai.preset ? { preset: openai.preset } : {}),
-        base_url: 'https://x/v1',
-        auth: { kind: 'bearer', secret },
-        allow_private_network: false,
-      },
-    );
-  }
+  };
+  assert.deepEqual(ok, expected);
+  assert.deepEqual(
+    createBody(openai, form({ id: 'c', display_name: 'C', secret: 'env:MW_CONN_X', base_url: 'https://x/v1' }), 'bearer'),
+    { ...expected, auth: { kind: 'bearer', secret: 'env:MW_CONN_X' } },
+  );
+  assert.match(
+    String(createBody(openai, form({ secret: 'env:KUROGATE_CONN_X' }), 'bearer')),
+    /needs a reference/,
+  );
   assert.match(String(createBody(openai, form({ secret: 'sk-live-123' }), 'bearer')), /needs a reference, not the key itself/);
   assert.equal(typeof createBody(openai, form({}), 'none'), 'object');
   const bedrock = createBody(presetById('bedrock'), form({ id: 'b', display_name: 'B', region: 'us-west-2' }), 'none');
@@ -152,9 +146,7 @@ test('resource settings must be an object with a database or store reference', (
   assert.deepEqual(resourceConfig({ ...input, databaseUrl: ' env:KUROKEEP_DB ' }), {
     config: { database_url: 'env:KUROKEEP_DB' },
   });
-  assert.deepEqual(resourceConfig({ ...input, databaseUrl: ' env:KUROGATE_DB ' }), {
-    config: { database_url: 'env:KUROGATE_DB' },
-  });
+  assert.match(problemOf(resourceConfig({ ...input, databaseUrl: ' env:KUROGATE_DB ' })), /must be a reference/);
   assert.deepEqual(resourceConfig({ ...input, databaseUrl: ' env:MW_DB ' }), { config: { database_url: 'env:MW_DB' } });
   assert.match(problemOf(resourceConfig({ ...input, databaseUrl: 'env:DATABASE_URL' })), /must be a reference/);
   assert.deepEqual(resourceConfig({ ...input, currentRef: 'file:/run/secrets/db' }), {

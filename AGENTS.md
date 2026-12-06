@@ -8,7 +8,7 @@ Canonical instructions for AI coding agents and contributors working in this rep
 2. **Fail-closed authorization**: Every HTTP route and resource call must pass origin resolution, session/CSRF or bearer API key checks, and capability authorization (`crates/kernel/src/authz.rs`).
 3. **Accounting and SSRF safety**: Paid model and managed search calls reserve microdollars idempotently with startup/shutdown reconciliation. Outbound connections check private-network allowlists before dialing (`crates/egress/src/lib.rs`).
 4. **No leaked secrets or mocks in prod**: Secrets use `file:` or `env:`. Test/dev doubles live strictly in `crates/fixtures` and never compile into production routes.
-5. **Preserve public contracts and migrations**: Check `docs/ARCHITECTURE.md`, `docs/HTTP-ROUTES.md`, `docs/HTTP-ROUTES-APP.md`, and `docs/RESOURCES-AND-ACCOUNTING.md` before changing routes, errors, or tables. Never rewrite existing SQL migrations under `migrations/`; append numbered files (`0xxx` kernel, `1xxx` access/releases, `2xxx` resources; currently up to `migrations/2025_guardrail_policy_generation.sql`).
+5. **Preserve public contracts and migrations**: Check `docs/ARCHITECTURE.md`, `docs/HTTP-ROUTES.md`, `docs/HTTP-ROUTES-APP.md`, and `docs/RESOURCES-AND-ACCOUNTING.md` before changing routes, errors, or tables. Never rewrite existing SQL migrations under `migrations/`; append numbered files (`0xxx` kernel, `1xxx` access/releases, `2xxx` resources; currently up to `migrations/2026_drop_redundant_thread_index.sql`).
 6. **Keep modules small and cross-stack parity intact**: Keep hand-written source files focused and under 20,000 bytes (5,000 tokens). Keep Console parity constants synced with Rust assertions (`console/src/management/connectionPresets.ts` and `console/src/management/decideContract.ts` against `crates/resources/src/decide/console_parity.rs`).
 
 ## Ownership map and security boundaries
@@ -31,7 +31,7 @@ Run fast targeted checks while iterating, then run full gates before finishing:
 - Format Rust: `make fmt`
 - Focused Rust tests (Docker `pgvector` auto-managed): `make test-rust ARGS="-p <crate> <test>"`
 - Focused Console checks: `npm --prefix console run typecheck && npm --prefix console run lint && npm --prefix console test`
-- Docs link/path/env check: `make check-docs` (note: validates every backticked file path, `MW_*`/`KUROGATE_*`/`KUROKEEP_*` var, and `make` target in `.md` files, plus image toolchain pins and the migration pointer)
+- Docs link/path/env check: `make check-docs` (note: validates every backticked file path, `MW_*`/`KUROKEEP_*` var, and `make` target in `.md` files, plus image toolchain pins and the migration pointer)
 - Full required gate: `make check` (`fmt-check`, `clippy`, `test-rust`, `test-console`, `check-docs`, `check-shell`)
 - Dependency changes (`Cargo.toml` / `Cargo.lock`): `make audit`
 - Deploy/packaging changes (`deploy/` or `scripts/`): `make check-shell && make test-probes && make check-kubernetes && make compose-config && make docker-build`

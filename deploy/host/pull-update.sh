@@ -6,7 +6,7 @@
 #
 #   pull-update.sh [<registry/repo:tag>] [<verify-host>]
 #
-# Inputs (env overrides site.env keys; legacy KUROGATE_* and MW_* env vars remain accepted):
+# Inputs (env overrides site.env keys; legacy MW_* env vars remain accepted):
 #   KUROKEEP_IMAGE_REF             tag or digest ref (site.env: IMAGE_REF)
 #   KUROKEEP_VERIFY_HOST           TLS verify host (site.env: VERIFY_HOST or CONSOLE_HOST)
 #   KUROKEEP_VERIFY_COSIGN         "1" to require Cosign verification before promote (site.env: KUROKEEP_VERIFY_COSIGN or VERIFY_COSIGN)
@@ -27,7 +27,16 @@ APPLY=${KUROKEEP_APPLY_RELEASE:-${MW_APPLY_RELEASE:-$HERE/apply-release.sh}}
 die() { echo "pull-update: $*" >&2; exit 1; }
 log() { echo "pull-update: $*"; }
 
+while IFS= read -r name; do
+  [[ -z $name ]] || die "retired environment variable $name is no longer supported; rename to KUROKEEP_*"
+done < <(compgen -e KUROGATE_ || true)
+
 [[ ! -f $ROOT/.env.failed ]] || die "$ROOT/.env.failed exists after a failed schema promotion; restore before polling"
+
+if [[ -r $ROOT/site.env ]]; then
+  retired_setting=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(KUROGATE_[A-Za-z0-9_]*)[[:space:]]*=.*/\2/p' "$ROOT/site.env" | head -n1 || true)
+  [[ -z $retired_setting ]] || die "retired site.env setting $retired_setting is no longer supported; rename to KUROKEEP_*"
+fi
 
 setting() {
   local val
@@ -41,7 +50,7 @@ setting() {
   printf '%s' "$val"
 }
 
-image_ref=${1:-${KUROKEEP_IMAGE_REF:-${KUROGATE_IMAGE_REF:-$(setting IMAGE_REF)}}}
+image_ref=${1:-${KUROKEEP_IMAGE_REF:-$(setting IMAGE_REF)}}
 verify_host=${2:-${KUROKEEP_VERIFY_HOST:-${MW_VERIFY_HOST:-$(setting VERIFY_HOST)}}}
 [[ -n $verify_host ]] || verify_host=$(setting CONSOLE_HOST)
 
@@ -101,15 +110,15 @@ if [[ -f $STATE/rejected ]] && grep -qxF "$target_image" "$STATE/rejected"; then
   die "$target_image is listed in $STATE/rejected; promote manually if intentional"
 fi
 
-verify_cosign=${KUROKEEP_VERIFY_COSIGN:-${KUROGATE_VERIFY_COSIGN:-$(setting KUROKEEP_VERIFY_COSIGN)}}
+verify_cosign=${KUROKEEP_VERIFY_COSIGN:-$(setting KUROKEEP_VERIFY_COSIGN)}
 [[ -n $verify_cosign ]] || verify_cosign=$(setting VERIFY_COSIGN)
 verify_cosign=${verify_cosign:-0}
 [[ $verify_cosign == 0 || $verify_cosign == 1 ]] || die "KUROKEEP_VERIFY_COSIGN must be 0 or 1, got: $verify_cosign"
 
-cosign_key=${KUROKEEP_COSIGN_KEY:-${KUROGATE_COSIGN_KEY:-$(setting KUROKEEP_COSIGN_KEY)}}
+cosign_key=${KUROKEEP_COSIGN_KEY:-$(setting KUROKEEP_COSIGN_KEY)}
 [[ -n $cosign_key ]] || cosign_key=$(setting COSIGN_KEY)
 
-dry_run=${KUROKEEP_DRY_RUN:-${KUROGATE_DRY_RUN:-$(setting KUROKEEP_DRY_RUN)}}
+dry_run=${KUROKEEP_DRY_RUN:-$(setting KUROKEEP_DRY_RUN)}
 [[ -n $dry_run ]] || dry_run=$(setting DRY_RUN)
 dry_run=${dry_run:-0}
 [[ $dry_run == 0 || $dry_run == 1 ]] || die "KUROKEEP_DRY_RUN must be 0 or 1, got: $dry_run"
@@ -120,9 +129,9 @@ if [[ $verify_cosign == 1 ]]; then
     cosign verify --key "$cosign_key" "$target_image" >/dev/null \
       || die "cosign key verification failed for $target_image"
   else
-    id_re=${KUROKEEP_COSIGN_IDENTITY_REGEXP:-${KUROGATE_COSIGN_IDENTITY_REGEXP:-${COSIGN_IDENTITY_REGEXP:-$(setting KUROKEEP_COSIGN_IDENTITY_REGEXP)}}}
+    id_re=${KUROKEEP_COSIGN_IDENTITY_REGEXP:-${COSIGN_IDENTITY_REGEXP:-$(setting KUROKEEP_COSIGN_IDENTITY_REGEXP)}}
     [[ -n $id_re ]] || id_re=$(setting COSIGN_IDENTITY_REGEXP)
-    issuer=${KUROKEEP_COSIGN_OIDC_ISSUER:-${KUROGATE_COSIGN_OIDC_ISSUER:-${COSIGN_OIDC_ISSUER:-$(setting KUROKEEP_COSIGN_OIDC_ISSUER)}}}
+    issuer=${KUROKEEP_COSIGN_OIDC_ISSUER:-${COSIGN_OIDC_ISSUER:-$(setting KUROKEEP_COSIGN_OIDC_ISSUER)}}
     [[ -n $issuer ]] || issuer=$(setting COSIGN_OIDC_ISSUER)
     [[ -n $id_re && -n $issuer ]] || die "KUROKEEP_VERIFY_COSIGN=1 requires KUROKEEP_COSIGN_KEY or identity+issuer"
     cosign verify \

@@ -201,7 +201,7 @@ that depend on its protocol. Corpus ids are 1-64 letters, digits, `-` or `_`.
 ## Runtime pgvector ingestion
 
 A pgvector resource may optionally declare `writer_database_url`, a secret reference
-(`env:KUROKEEP_*`, legacy `env:KUROGATE_*` / `env:MW_*` aliases, or `file:/path`) to a writable PostgreSQL role for the
+(`env:KUROKEEP_*`, `env:MW_*`, or `file:/path`) to a writable PostgreSQL role for the
 resource's vector schema. Search and listing routes never use `writer_database_url`; they always run on the read-only `database_url`.
 `writer_database_url` is checked under the same secret scope and reserved-secret rules as
 `database_url`, is refused on store resources, and is returned only as `{ref, set}`. Mutable

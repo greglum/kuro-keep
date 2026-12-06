@@ -18,7 +18,7 @@ Related contracts: [ARCHITECTURE.md](ARCHITECTURE.md), [CONFIGURATION.md](CONFIG
 
 `crates/server/src/telemetry.rs` configures `tracing_subscriber` with JSON output and `.with_current_span(true)`:
 
-- **Log level**: Resolved in order `KUROKEEP_LOG`, `KUROGATE_LOG`, `MW_LOG`, `RUST_LOG`, defaulting to `"info"`. Blank values fall through.
+- **Log level**: Resolved in order `KUROKEEP_LOG`, `MW_LOG`, `RUST_LOG`, defaulting to `"info"`. Blank values fall through.
 - **Request span (`http_request`)**: Created in `crates/kernel/src/context.rs` for recognized origins with `request_id`, `trace_id`, `span_id`, `parent_span_id`, `sampled`, `origin_kind`, `app_id`, `method`, `surface`, `status`, and `latency_ms`. Both `method` and `surface` are mapped to fixed `&'static str` sets to keep cardinality bounded.
 - **Access logs**: `access_log` in `crates/server/src/telemetry.rs` runs inside `resolve_origin` in `crates/server/src/main.rs`. `GET /healthz` logs at `DEBUG`; all other recognized-origin requests (including `503 overloaded` admission refusals) emit `INFO` `"request completed"` with `status`, `latency_ms`, `request_id`, `trace_id`, and `span_id`.
 - **Error correlation**: `crates/kernel/src/error.rs` includes `request_id`, `trace_id`, and `span_id` from the active task-local scopes in `ApiError::internal` and database pool unavailability warnings without changing the HTTP error body schema.

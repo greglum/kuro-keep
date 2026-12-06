@@ -8,7 +8,6 @@ use serde_json::Value;
 
 use super::tools::{AnthropicTool, AnthropicToolChoice, ParsedTools, parse_tools_and_choice};
 use crate::{
-    accounting::chat_input_tokens,
     capabilities::{
         ProviderOptions,
         provider_options::{AnthropicOptions, Thinking},
@@ -49,8 +48,14 @@ struct MessagesBody {
     thinking: Option<Thinking>,
     #[serde(default)]
     stream: bool,
-    #[serde(default, alias = "kurogate")]
+    #[serde(default)]
     kurokeep: Option<KurokeepExt>,
+    #[serde(
+        default,
+        rename = "kurogate",
+        deserialize_with = "crate::openai_gateway::parse::retired_prompt_field"
+    )]
+    retired_prompt: bool,
 }
 
 #[derive(Deserialize)]
@@ -121,16 +126,6 @@ pub(super) struct ParsedMessages {
 impl ParsedMessages {
     pub(super) fn has_tool_history(&self) -> bool {
         Message::has_tool_history(&self.messages)
-    }
-
-    pub(super) fn estimated_input_tokens(&self) -> i64 {
-        chat_input_tokens(
-            self.system.as_deref(),
-            &self.messages,
-            &self.tools,
-            self.tool_choice.as_ref(),
-            None,
-        )
     }
 }
 
@@ -357,7 +352,7 @@ pub(super) async fn parse_and_prepare(
     let raw_str = check_raw_json_body(body, MAX_RAW_JSON_DEPTH)?;
     let raw: MessagesBody =
         serde_json::from_str(raw_str).map_err(|_| ApiError::validation("Invalid JSON body for messages."))?;
-    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep).await?;
+    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep, raw.retired_prompt).await?;
     let (prompt_sys, prompt_usr, default_model, default_max) = match rendered {
         Some(p) => (p.system, p.user, p.default_model, p.default_max_tokens),
         None => (None, None, None, None),

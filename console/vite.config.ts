@@ -14,6 +14,7 @@ if (base !== './' && !/^\/_r\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/$/.test(base))
 export default defineConfig({
   base,
   plugins: [preact()],
-  // One chunk and no preload links, so the modulepreload polyfill would only add bytes.
+  // main.tsx imports one shell on demand. Vite preloads that shell's shared chunk with
+  // <link rel="modulepreload">, which every es2022 browser supports, so the polyfill would only add bytes.
   build: { target: 'es2022', sourcemap: false, modulePreload: { polyfill: false } },
 });

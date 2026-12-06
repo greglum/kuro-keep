@@ -42,7 +42,7 @@ pub fn check_addr(ip: IpAddr, allow_private: bool) -> Result<(), Refused> {
 
 fn check_v4(ip: Ipv4Addr, allow_private: bool) -> Result<(), Refused> {
     let [a, b, ..] = ip.octets();
-    if a == 0 || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast() || a >= 240 {
+    if a == 0 || ip.is_link_local() || ip.is_multicast() || a >= 240 {
         return Err(Refused("address is link-local, unspecified or reserved"));
     }
     let shared = a == 100 && (64..128).contains(&b);
@@ -197,7 +197,11 @@ pub async fn private_only(raw: &str) -> bool {
     match tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await {
         Ok(Ok(addrs)) => {
             let addrs: Vec<SocketAddr> = addrs.collect();
-            !addrs.is_empty() && addrs.iter().all(|a| is_private(a.ip()))
+            let exempt = Reach {
+                allow_private: true,
+                private_only: true,
+            };
+            exempt.check_all(&addrs).is_ok()
         }
         _ => false,
     }
