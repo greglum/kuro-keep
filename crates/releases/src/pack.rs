@@ -71,6 +71,10 @@ impl<'a, R: Read> VerifyReader<'a, R> {
             hasher: Sha256::new(),
         }
     }
+
+    fn finish(self) -> (u64, String) {
+        (self.inner.limit(), hex::encode(self.hasher.finalize()))
+    }
 }
 
 impl<R: Read> Read for VerifyReader<'_, R> {
@@ -205,18 +209,14 @@ fn write_archive_inner(
     .map_err(io)?;
     for (key, entry) in &manifest.files {
         let mut f = open_regular_under(root_fd, key).map_err(|e| format!("{key}: {e}"))?;
-        let digest = {
-            let mut reader = VerifyReader::new(&mut f, entry.size);
-            let append_res = tar.append_data(&mut header(entry.size), key, &mut reader);
-            match append_res {
-                Ok(()) if reader.inner.limit() == 0 => {}
-                Err(e) if reader.inner.limit() == 0 || e.raw_os_error().is_some() => {
-                    return Err(io(e));
-                }
-                _ => return Err(format!("{key} was truncated during packing")),
-            }
-            hex::encode(reader.hasher.finalize())
-        };
+        let mut reader = VerifyReader::new(&mut f, entry.size);
+        let append_res = tar.append_data(&mut header(entry.size), key, &mut reader);
+        let (remaining, digest) = reader.finish();
+        match append_res {
+            Ok(()) if remaining == 0 => {}
+            Err(e) if remaining == 0 || e.raw_os_error().is_some() => return Err(io(e)),
+            _ => return Err(format!("{key} was truncated during packing")),
+        }
         let mut extra = [0u8; 1];
         let grew = loop {
             match f.read(&mut extra) {

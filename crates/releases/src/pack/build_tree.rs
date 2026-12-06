@@ -29,27 +29,27 @@ fn child_key(rel: &str, name: &str) -> Result<String, String> {
     Ok(key)
 }
 
-fn check_file_type(key: &str, ft: fs::FileType) -> Result<bool, String> {
+enum EntryKind {
+    Dir,
+    File,
+}
+
+fn classify_entry(key: &str, ft: fs::FileType) -> Result<EntryKind, String> {
     if ft.is_symlink() {
         Err(format!("refusing symlink {key:?}"))
     } else if ft.is_dir() {
-        Ok(true)
+        Ok(EntryKind::Dir)
     } else if ft.is_file() {
-        Ok(false)
+        if key == MANIFEST_FILE {
+            return Err("the build already contains manifest.json at its root".into());
+        }
+        Ok(EntryKind::File)
     } else {
         Err(format!("refusing special file {key:?}"))
     }
 }
 
-fn record_file(
-    key: String,
-    open_file: impl FnOnce() -> Result<File, String>,
-    out: &mut BTreeMap<String, FileEntry>,
-) -> Result<(), String> {
-    if key == MANIFEST_FILE {
-        return Err("the build already contains manifest.json at its root".into());
-    }
-    let mut file = open_file()?;
+fn record_file(key: String, mut file: File, out: &mut BTreeMap<String, FileEntry>) -> Result<(), String> {
     let entry =
         hash_copy(&mut io::BufReader::new(&mut file), &mut io::sink()).map_err(|e| format!("{key}: {e}"))?;
     out.insert(key, entry);
@@ -79,6 +79,16 @@ pub(super) fn open_dir_root(dir: &Path) -> io::Result<DirRoot> {
     Ok(dir.to_path_buf())
 }
 
+fn validate_segment(seg: &str) -> io::Result<()> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid path segment",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn open_no_follow(root: &DirRoot, key: &str) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
@@ -86,6 +96,7 @@ fn open_no_follow(root: &DirRoot, key: &str) -> io::Result<File> {
     let mut cur: Option<rustix::fd::OwnedFd> = None;
     let mut parts = key.split('/').peekable();
     while let Some(seg) = parts.next() {
+        validate_segment(seg)?;
         let parent = cur.as_ref().unwrap_or(root);
         let is_dir = parts.peek().is_some();
         let flags = if is_dir {
@@ -107,6 +118,7 @@ fn open_no_follow(root: &DirRoot, key: &str) -> io::Result<File> {
 fn open_no_follow(root: &DirRoot, key: &str) -> io::Result<File> {
     let mut cur = root.to_path_buf();
     for seg in key.split('/') {
+        validate_segment(seg)?;
         cur.push(seg);
         if fs::symlink_metadata(&cur)?.file_type().is_symlink() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink refused"));
@@ -115,17 +127,11 @@ fn open_no_follow(root: &DirRoot, key: &str) -> io::Result<File> {
     File::open(&cur)
 }
 
-/// Open a regular file under `root` one segment at a time without following symlinks or blocking
-/// on FIFOs or devices.
+/// Open a regular file under `root` one segment at a time without following symlinks
+/// (and without blocking on FIFOs or devices on Unix).
 pub(super) fn open_regular_under(root: &DirRoot, key: &str) -> io::Result<File> {
     if key.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
-    }
-    if key.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid path segment",
-        ));
     }
     let file = open_no_follow(root, key)?;
     if !file.metadata()?.file_type().is_file() {
@@ -136,21 +142,18 @@ pub(super) fn open_regular_under(root: &DirRoot, key: &str) -> io::Result<File> 
 
 /// Walk the build directory in sorted order and record digests for every regular file.
 #[cfg(unix)]
-pub(super) fn walk(
-    root_fd: &DirRoot,
-    rel: &str,
-    out: &mut BTreeMap<String, FileEntry>,
-) -> Result<(), String> {
+pub(super) fn walk(dir: &DirRoot, rel: &str, out: &mut BTreeMap<String, FileEntry>) -> Result<(), String> {
     use rustix::{
         fd::{AsFd as _, OwnedFd},
         fs::{Dir, Mode, OFlags, openat},
         io::Errno,
     };
 
-    let dir_fd = root_fd.as_fd();
+    let dir_fd = dir.as_fd();
     let mut names = Vec::new();
-    let dir = Dir::read_from(dir_fd).map_err(|e| format!("cannot read directory: {}", io::Error::from(e)))?;
-    for entry in dir {
+    let entries =
+        Dir::read_from(dir_fd).map_err(|e| format!("cannot read directory: {}", io::Error::from(e)))?;
+    for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read directory: {}", io::Error::from(e)))?;
         let raw = entry.file_name().to_bytes();
         if raw != b"." && raw != b".." {
@@ -174,10 +177,9 @@ pub(super) fn walk(
         };
         let file = File::from(fd);
         let ft = file.metadata().map_err(|e| format!("{key}: {e}"))?.file_type();
-        if check_file_type(&key, ft)? {
-            walk(&OwnedFd::from(file), &key, out)?;
-        } else {
-            record_file(key, || Ok(file), out)?;
+        match classify_entry(&key, ft)? {
+            EntryKind::Dir => walk(&OwnedFd::from(file), &key, out)?,
+            EntryKind::File => record_file(key, file, out)?,
         }
     }
     Ok(())
@@ -203,14 +205,12 @@ pub(super) fn walk(root: &DirRoot, rel: &str, out: &mut BTreeMap<String, FileEnt
             .map_err(|_| "file names must be UTF-8".to_owned())?;
         let key = child_key(rel, &name)?;
         let ft = e.file_type().map_err(|e| e.to_string())?;
-        if check_file_type(&key, ft)? {
-            walk(root, &key, out)?;
-        } else {
-            record_file(
-                key.clone(),
-                || open_regular_under(root, &key).map_err(|e| format!("{key}: {e}")),
-                out,
-            )?;
+        match classify_entry(&key, ft)? {
+            EntryKind::Dir => walk(root, &key, out)?,
+            EntryKind::File => {
+                let file = open_regular_under(root, &key).map_err(|e| format!("{key}: {e}"))?;
+                record_file(key, file, out)?;
+            }
         }
     }
     Ok(())
