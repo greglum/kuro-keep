@@ -1,22 +1,16 @@
 /**
- * Create a resource or a new revision of one. The server takes `{id, kind, display_name, config}`
- * or `{config, expected_revision}` and derives the operations from the config. The database
- * connection is a reference (`env:KUROKEEP_<NAME>`, `env:MW_<NAME>`,
- * or `file:/path`) inside
- * the config; the console never
+ * Create a search (vector) resource or a new revision of one. It keeps its vectors in pgvector (a
+ * database reference, an optional writer reference and a schema) or in a vector store reached
+ * through a search connection, with its corpora mapped in the settings. The server derives the
+ * operations from the config. A database connection is a reference (`env:KUROKEEP_<NAME>`,
+ * `env:MW_<NAME>`, or `file:/path`) inside the config; the console never
  * receives a credential value, and a blank field on a revision keeps the current reference.
- * A search resource keeps its vectors in pgvector (a database reference and schema) or in a
- * vector store reached through a search connection, with its corpora mapped in the settings.
  */
 import { useState } from 'preact/hooks';
-import { request } from '../lib/api.ts';
-import { useAction } from '../lib/hooks.ts';
-import { credentialsOf, type Connection, type Resource, type ResourceKind } from '../lib/types.ts';
-import { NewResourceIdentity, ResourceFormEnd } from './ResourceFormParts.tsx';
+import { credentialsOf, type Connection, type Resource } from '../lib/types.ts';
+import { NewResourceIdentity, ResourceFormEnd, useResourceSave } from './ResourceFormParts.tsx';
 import { supports } from './connectionPresets.ts';
 import { MANAGED, resourceConfig, storeTemplate } from './resourceConfig.ts';
-
-const NEEDS_DB: Record<ResourceKind, boolean> = { sql: true, vector: true, model: false };
 
 /** The stored config with each `{ref, set}` view turned back into its reference string. */
 function editableConfig(r: Resource | undefined): Record<string, unknown> {
@@ -32,16 +26,14 @@ type Store = 'pgvector' | 'connection';
 const NO_CONNECTIONS: Connection[] = [];
 const templateFor = (p: string | undefined) => JSON.stringify(storeTemplate(p), null, 2);
 
-export function ResourceForm({
-  kind,
+export function VectorResourceForm({
   existing,
   connections = NO_CONNECTIONS,
   onDone,
   onCancel,
 }: {
-  kind: ResourceKind;
   existing?: Resource;
-  /** Search connections a vector resource may use. */
+  /** Search connections the resource may use. */
   connections?: Connection[];
   onDone: (revision: number) => void;
   onCancel?: () => void;
@@ -52,8 +44,7 @@ export function ResourceForm({
   const stores = connections.filter((c) => supports(c, 'search.query'));
   const [connId, setConnId] = useState(storedConnection);
   const protocol = stores.find((c) => c.id === connId)?.protocol;
-  const needsDb = NEEDS_DB[kind] && (kind !== 'vector' || store === 'pgvector');
-  const usesStore = kind === 'vector' && store === 'connection';
+  const usesStore = store === 'connection';
   const initial = JSON.stringify(usesStore && !existing ? storeTemplate(protocol) : editableConfig(existing), null, 2);
   // The settings text and the template it last showed: a new store resource follows the chosen
   // connection's template until the operator types, and typed settings are never replaced
@@ -73,19 +64,13 @@ export function ResourceForm({
   const offerTemplate =
     usesStore && !existing && configText !== shown.text && (shown.store !== store || shown.protocol !== protocol);
   const followTemplate = (nextStore: Store, nextConn: string) => {
-    if (existing || kind !== 'vector') return;
+    if (existing) return;
     const p = stores.find((c) => c.id === nextConn)?.protocol;
     const next = nextStore === 'connection' ? templateFor(p) : JSON.stringify(editableConfig(undefined), null, 2);
     if (configText === shown.text) show(next, nextStore, p);
   };
-  const [state, run] = useAction(
-    (body: Record<string, unknown>) => {
-      const path = existing ? `/admin/resources/${encodeURIComponent(existing.id)}/revisions` : '/admin/resources';
-      return request<Resource>(path, { method: 'POST', body });
-    },
-    (r) => onDone(r.current_revision),
-  );
-  const formId = existing ? `rev-${existing.id}` : `new-${kind}`;
+  const [state, save] = useResourceSave(existing, onDone);
+  const formId = existing ? `rev-${existing.id}` : 'new-vector';
   const current = existing ? credentialsOf(existing).find(([k]) => k === 'database_url')?.[1] : undefined;
   const currentWriter = existing ? credentialsOf(existing).find(([k]) => k === 'writer_database_url')?.[1] : undefined;
   const [clearWriter, setClearWriter] = useState(false);
@@ -95,27 +80,23 @@ export function ResourceForm({
     const built = resourceConfig({
       configText: String(f.get('config') || '{}'),
       store: usesStore ? { connection: String(f.get('connection') ?? ''), protocol } : null,
-      needsDb,
+      needsDb: !usesStore,
       databaseUrl: String(f.get('database_url') ?? ''),
       currentRef: current?.ref,
-      ...(kind === 'vector' && store === 'pgvector'
-        ? {
-            writerDatabaseUrl: String(f.get('writer_database_url') ?? ''),
-            currentWriterRef: currentWriter?.ref,
-            clearWriterRef: clearWriter,
-          }
-        : {}),
+      writerDatabaseUrl: String(f.get('writer_database_url') ?? ''),
+      currentWriterRef: currentWriter?.ref,
+      clearWriterRef: clearWriter,
     });
     if ('problem' in built) {
       setProblem(built.problem);
       return;
     }
     setProblem('');
-    void run(
-      existing
-        ? { config: built.config, expected_revision: existing.current_revision }
-        : { id: f.get('id'), kind, display_name: f.get('display_name'), config: built.config },
-    );
+    void save(built.config, {
+      kind: 'vector',
+      id: String(f.get('id') ?? ''),
+      display_name: String(f.get('display_name') ?? ''),
+    });
   };
 
   return (
@@ -128,35 +109,33 @@ export function ResourceForm({
       }}
     >
       {!existing && <NewResourceIdentity formId={formId} state={state} />}
-      {kind === 'vector' && (
-        <fieldset class="field">
-          <legend>Where the search runs</legend>
-          <label class="check">
-            <input
-              type="radio"
-              name="store"
-              checked={store === 'pgvector'}
-              onChange={() => {
-                setStore('pgvector');
-                followTemplate('pgvector', connId);
-              }}
-            />{' '}
-            pgvector in a PostgreSQL database, loaded by the middleware
-          </label>
-          <label class="check">
-            <input
-              type="radio"
-              name="store"
-              checked={store === 'connection'}
-              onChange={() => {
-                setStore('connection');
-                followTemplate('connection', connId);
-              }}
-            />{' '}
-            A search connection to a vector store or managed retrieval service
-          </label>
-        </fieldset>
-      )}
+      <fieldset class="field">
+        <legend>Where the search runs</legend>
+        <label class="check">
+          <input
+            type="radio"
+            name="store"
+            checked={store === 'pgvector'}
+            onChange={() => {
+              setStore('pgvector');
+              followTemplate('pgvector', connId);
+            }}
+          />{' '}
+          pgvector in a PostgreSQL database, loaded by the middleware
+        </label>
+        <label class="check">
+          <input
+            type="radio"
+            name="store"
+            checked={store === 'connection'}
+            onChange={() => {
+              setStore('connection');
+              followTemplate('connection', connId);
+            }}
+          />{' '}
+          A search connection to a vector store or managed retrieval service
+        </label>
+      </fieldset>
       {usesStore && (
         <label class="field">
           <span>Search connection</span>
@@ -187,60 +166,62 @@ export function ResourceForm({
           </small>
         </label>
       )}
-      {needsDb && (
-        <label class="field">
-          <span>Database connection{existing ? ' (optional)' : ''}</span>
-          <input
-            name="database_url"
-            type="text"
-            autocomplete="off"
-            spellcheck={false}
-            placeholder="env:KUROKEEP_NAME or file:/run/secrets/name"
-            required={!existing}
-          />
-          <small>
-            A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (or <code>env:MW_*</code>) or a <code>file:</code> path.
-            {current && (
-              <>
-                {' '}
-                Current: <code>{current.ref}</code> ({current.set ? 'resolves' : 'does not resolve'}). Leave blank to keep it.
-              </>
-            )}
-          </small>
-        </label>
-      )}
-      {kind === 'vector' && store === 'pgvector' && (
-        <div class="field">
+      {!usesStore && (
+        <>
           <label class="field">
-            <span>Writer database connection (optional)</span>
+            <span>Database connection{existing ? ' (optional)' : ''}</span>
             <input
-              name="writer_database_url"
+              name="database_url"
               type="text"
               autocomplete="off"
               spellcheck={false}
-              placeholder="env:KUROKEEP_VECTOR_WRITER or file:/run/secrets/vector-writer"
+              placeholder="env:KUROKEEP_NAME or file:/run/secrets/name"
+              required={!existing}
             />
             <small>
-              Optional writable PostgreSQL role for runtime document ingestion (<code>env:KUROKEEP_&lt;NAME&gt;</code>, <code>env:MW_*</code>, or <code>file:</code>). Search queries always use the read connection.
-              {currentWriter && (
+              A reference the server resolves, never the secret itself. Use <code>env:KUROKEEP_&lt;NAME&gt;</code> (or{' '}
+              <code>env:MW_*</code>) or a <code>file:</code> path.
+              {current && (
                 <>
                   {' '}
-                  Current: <code>{currentWriter.ref}</code> ({currentWriter.set ? 'resolves' : 'does not resolve'}). Leave blank to keep it.
+                  Current: <code>{current.ref}</code> ({current.set ? 'resolves' : 'does not resolve'}). Leave blank to keep it.
                 </>
               )}
             </small>
           </label>
-          {currentWriter && (
-            <label class="check">
+          <div class="field">
+            <label class="field">
+              <span>Writer database connection (optional)</span>
               <input
-                type="checkbox"
-                checked={clearWriter}
-                onChange={(e) => setClearWriter(e.currentTarget.checked)}
-              />{' '}
-              Remove writer database connection on this revision
+                name="writer_database_url"
+                type="text"
+                autocomplete="off"
+                spellcheck={false}
+                placeholder="env:KUROKEEP_VECTOR_WRITER or file:/run/secrets/vector-writer"
+              />
+              <small>
+                Optional writable PostgreSQL role for runtime document ingestion (<code>env:KUROKEEP_&lt;NAME&gt;</code>,{' '}
+                <code>env:MW_*</code>, or <code>file:</code>). Search queries always use the read connection.
+                {currentWriter && (
+                  <>
+                    {' '}
+                    Current: <code>{currentWriter.ref}</code> ({currentWriter.set ? 'resolves' : 'does not resolve'}). Leave blank to keep it.
+                  </>
+                )}
+              </small>
             </label>
-          )}
-        </div>
+            {currentWriter && (
+              <label class="check">
+                <input
+                  type="checkbox"
+                  checked={clearWriter}
+                  onChange={(e) => setClearWriter(e.currentTarget.checked)}
+                />{' '}
+                Remove writer database connection on this revision
+              </label>
+            )}
+          </div>
+        </>
       )}
       <label class="field">
         <span>Settings (JSON)</span>
