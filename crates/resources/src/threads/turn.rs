@@ -279,6 +279,7 @@ pub async fn turn(
         Some((&key, &expected_hash)),
         &mut branch.system_prompt,
         &mut [],
+        &[],
         &mut branch.messages,
         &mut [],
         None,

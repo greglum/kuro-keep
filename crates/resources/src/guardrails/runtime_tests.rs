@@ -49,6 +49,7 @@ fn tool_description_redaction_charges_original_length_before_messages() {
         &policies,
         &mut system,
         &mut [],
+        &[],
         &mut messages,
         &mut tools,
         None,
@@ -105,6 +106,7 @@ fn tool_call_ids_and_system_segments_are_evaluated_in_place() {
         &email_redact,
         &mut None,
         &mut segs,
+        &[],
         &mut messages,
         &mut [],
         None,
@@ -130,6 +132,7 @@ fn tool_call_ids_and_system_segments_are_evaluated_in_place() {
         &email_redact,
         &mut None,
         &mut [],
+        &[],
         &mut assistant_bad_id,
         &mut [],
         None,
@@ -151,6 +154,7 @@ fn tool_call_ids_and_system_segments_are_evaluated_in_place() {
         &email_redact,
         &mut None,
         &mut [],
+        &[],
         &mut tool_msg_bad_id,
         &mut [],
         None,
@@ -186,6 +190,7 @@ fn cross_segment_system_prompt_policies_catch_boundary_matches_without_double_co
         &secret_token_policy("blk", GuardrailAction::Block, r"secret\s+token"),
         &mut None,
         &mut segs,
+        &[],
         &mut msgs,
         &mut [],
         None,
@@ -200,6 +205,7 @@ fn cross_segment_system_prompt_policies_catch_boundary_matches_without_double_co
         &secret_token_policy("red", GuardrailAction::Redact, r"secret\s+token"),
         &mut None,
         &mut segs,
+        &[],
         &mut msgs,
         &mut [],
         None,
@@ -217,6 +223,7 @@ fn cross_segment_system_prompt_policies_catch_boundary_matches_without_double_co
         &secret_token_policy("aud-intra", GuardrailAction::Audit, r"secret"),
         &mut None,
         &mut segs,
+        &[],
         &mut msgs,
         &mut [],
         None,
@@ -230,6 +237,7 @@ fn cross_segment_system_prompt_policies_catch_boundary_matches_without_double_co
         &secret_token_policy("aud-cross", GuardrailAction::Audit, r"secret\s+token"),
         &mut None,
         &mut segs,
+        &[],
         &mut msgs,
         &mut [],
         None,
@@ -258,6 +266,7 @@ fn cross_segment_system_prompt_policies_catch_boundary_matches_without_double_co
         &self_repl,
         &mut None,
         &mut segs,
+        &[],
         &mut msgs,
         &mut [],
         None,
@@ -265,4 +274,22 @@ fn cross_segment_system_prompt_policies_catch_boundary_matches_without_double_co
     );
     assert!(blocked.is_none());
     assert_eq!(segs[0], "first masked_rawsecret");
+
+    // The scan joins segments with the separators the gateway sends: a single newline here, as
+    // `/v1/messages` joins system blocks, so a newline-sensitive policy still blocks.
+    let nl_block = secret_token_policy("nl", GuardrailAction::Block, r"secret\ntoken");
+    for (seps, blocks) in [(&["\n"][..], true), (&[][..], false)] {
+        let mut segs = vec!["prefix secret".into(), "token suffix".into()];
+        let (_hits, blocked) = evaluate_input_parts(
+            &nl_block,
+            &mut None,
+            &mut segs,
+            seps,
+            &mut msgs,
+            &mut [],
+            None,
+            MAX_EVAL_BYTES,
+        );
+        assert_eq!(blocked.is_some(), blocks, "{seps:?}");
+    }
 }

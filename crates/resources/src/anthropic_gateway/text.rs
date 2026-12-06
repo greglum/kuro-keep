@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::cache::{self, Plan};
-use crate::model::cache::SYSTEM_SEGMENT_SEPARATOR;
+use crate::model::cache::join_system_segments;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -53,15 +53,15 @@ pub(super) fn extract_text_blocks(
     Ok((out, marked))
 }
 
-/// Prompt system text, then the request's system blocks. Unmarked blocks join by newlines as
-/// before; a block with `cache_control` ends a segment, and segments join with a blank line.
-/// Returns the joined text, the segments when any block is marked (empty otherwise), and how
-/// many leading segments are the app prompt (0 or 1).
+/// Prompt system text and the request's system blocks, joined as before breakpoints existed:
+/// the app prompt, a blank line, then the blocks joined by newlines. A block with
+/// `cache_control` ends a segment. Returns the joined text, and when any block is marked, the
+/// segments and the separator after each one (empty otherwise).
 pub(super) fn parse_system(
     prompt: Option<String>,
     raw: Option<SystemPrompt>,
     plan: &mut Plan,
-) -> ApiResult<(Option<String>, Vec<String>, usize)> {
+) -> ApiResult<(Option<String>, Vec<String>, Vec<&'static str>)> {
     let mut parts: Vec<String> = prompt.into_iter().collect();
     let prompt_segments = parts.len();
     let blocks = match raw {
@@ -94,10 +94,15 @@ pub(super) fn parse_system(
     if !current.is_empty() {
         parts.push(current);
     }
-    let system = (!parts.is_empty()).then(|| parts.join(SYSTEM_SEGMENT_SEPARATOR));
-    Ok((
-        system,
-        if any_marked { parts } else { Vec::new() },
-        prompt_segments,
-    ))
+    // A blank line after the app prompt; a newline between block segments, as `join_text` joins
+    // the blocks inside one segment.
+    let separators: Vec<&'static str> = (1..parts.len())
+        .map(|next| if next == prompt_segments { "\n\n" } else { "\n" })
+        .collect();
+    let system = (!parts.is_empty()).then(|| join_system_segments(&parts, &separators, &[]).0);
+    Ok(if any_marked {
+        (system, parts, separators)
+    } else {
+        (system, Vec::new(), Vec::new())
+    })
 }

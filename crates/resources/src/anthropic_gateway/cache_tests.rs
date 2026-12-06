@@ -5,12 +5,12 @@
 use kernel::config::Limits;
 use serde_json::{Value, json};
 
-use super::{ParsedMessages, parse_body};
+use super::{ParsedMessages, parse_body, request_hash};
 use crate::{
     config::Pricing,
     model::{
         GenerateRequest, anthropic,
-        cache::{forwards_breakpoints, join_system_segments, join_system_unmarked},
+        cache::{forwards_breakpoints, join_system_segments},
     },
 };
 
@@ -19,19 +19,22 @@ fn parse(body: Value) -> kernel::ApiResult<ParsedMessages> {
     parse_body(raw, None, &Limits::default())
 }
 
-/// The wire body for a target with `pricing`, mirroring `GatewayDispatchInput::system_and_cache_for`.
+/// The wire body for a target with `pricing`, mirroring `gateway_dispatch::execute` and
+/// `GatewayDispatchInput::cache_for`.
 fn wire_for(p: ParsedMessages, pricing: Option<&Pricing>) -> Value {
     let mut cache = p.cache;
     let mut system = p.system;
     if !p.system_segments.is_empty() {
-        let (joined, marks) = join_system_segments(&p.system_segments, &p.system_cache);
+        let (joined, marks) = join_system_segments(&p.system_segments, &p.system_separators, &p.system_cache);
+        assert_eq!(
+            system.as_deref(),
+            Some(joined.as_str()),
+            "marks never change the system text"
+        );
         system = Some(joined);
         cache.system = marks;
     }
     if !forwards_breakpoints(pricing) {
-        if !p.system_cache.is_empty() {
-            system = Some(join_system_unmarked(&p.system_segments, p.system_prompt_segments));
-        }
         cache = Default::default();
     }
     let req = GenerateRequest {
@@ -102,7 +105,7 @@ fn breakpoints_reach_the_anthropic_wire_body_on_the_same_blocks() {
         b["system"],
         json!([
             { "type": "text", "text": "You are a coding agent.", "cache_control": mark },
-            { "type": "text", "text": "\n\nToday is Friday." },
+            { "type": "text", "text": "\nToday is Friday." },
         ])
     );
     assert_eq!(b["messages"][0]["content"], "find it");
@@ -204,4 +207,41 @@ fn limits_breakpoints_and_ignores_unknown_shapes() {
         b["messages"][1]["content"],
         json!([{ "type": "text", "text": "b", "cache_control": { "type": "ephemeral" } }])
     );
+}
+
+#[test]
+fn breakpoints_leave_the_idempotency_hash_as_main_computed_it() {
+    let body = |mark: Value| {
+        json!({
+            "model": "claude-test", "max_tokens": 16,
+            "tools": [{ "name": "search", "input_schema": { "type": "object" }, "cache_control": mark }],
+            "system": [
+                { "type": "text", "text": "a", "cache_control": mark },
+                { "type": "text", "text": "b" },
+            ],
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi", "cache_control": mark }] }],
+        })
+    };
+    let marked = parse(body(json!({ "type": "ephemeral" }))).expect("valid");
+    let plain = parse(body(Value::Null)).expect("valid");
+    assert!(!marked.cache.is_empty() && !marked.system_cache.is_empty());
+    let hash = request_hash("2023-06-01", &marked).expect("hash");
+    assert_eq!(hash, request_hash("2023-06-01", &plain).expect("hash"));
+
+    // The tuple main hashed, with main's system join (blocks joined by a newline).
+    let main = serde_json::to_vec(&(
+        "anthropic.messages.v1",
+        "2023-06-01",
+        "claude-test",
+        Some("a\nb"),
+        &plain.messages,
+        &plain.tools,
+        &plain.tool_choice,
+        plain.parallel_tool_calls,
+        &plain.provider_options,
+        16u32,
+        false,
+    ))
+    .expect("json");
+    assert_eq!(hash, kernel::sha256_hex(main));
 }

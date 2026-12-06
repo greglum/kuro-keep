@@ -15,7 +15,10 @@ use super::{
     tool_json::{evaluate_immutable_text, evaluate_tool_arguments, evaluate_tool_definitions},
 };
 use crate::{
-    model::{Message, ToolDefinition},
+    model::{
+        Message, ToolDefinition,
+        cache::{join_system_segments, system_separator},
+    },
     process_metrics::ProcessMetrics,
     state::State,
 };
@@ -112,25 +115,34 @@ fn count_cross_card(text: &str, crosses: &impl Fn(usize, usize) -> bool) -> usiz
     count
 }
 
-fn evaluate_cross_segment_system(policies: &[PolicySpec], system_segments: &[String], s: &mut ScanState) {
+/// Scan the segments joined exactly as the gateway sends them (`join_system_segments`) for
+/// matches that span a separator; matches inside one segment were already scanned.
+fn evaluate_cross_segment_system(
+    policies: &[PolicySpec],
+    system_segments: &[String],
+    separators: &[&'static str],
+    s: &mut ScanState,
+) {
     if system_segments.len() <= 1 || s.blocked.is_some() {
         return;
     }
-    let joined = system_segments.join("\n\n");
+    let (joined, _) = join_system_segments(system_segments, separators, &[]);
     if joined.len() > s.remaining {
         s.blocked = Some("Content exceeded guardrail size limit.".to_owned());
         return;
     }
     s.remaining = s.remaining.saturating_sub(joined.len());
 
-    let mut sep_offsets = Vec::with_capacity(system_segments.len() - 1);
+    // Each separator as the byte range it fills in `joined`.
+    let mut sep_ranges = Vec::with_capacity(system_segments.len() - 1);
     let mut off = 0usize;
-    for seg in &system_segments[..system_segments.len() - 1] {
+    for (i, seg) in system_segments[..system_segments.len() - 1].iter().enumerate() {
         off += seg.len();
-        sep_offsets.push(off);
-        off += 2;
+        let len = system_separator(separators, i).len();
+        sep_ranges.push((off, off + len));
+        off += len;
     }
-    let crosses = |start: usize, end: usize| sep_offsets.iter().any(|&p| start < p + 2 && end > p);
+    let crosses = |start: usize, end: usize| sep_ranges.iter().any(|&(a, b)| start < b && end > a);
 
     for policy in policies {
         if !policy.enabled || !policy.stage.matches(EvalStage::Input) {
@@ -206,10 +218,12 @@ fn evaluate_cross_segment_system(policies: &[PolicySpec], system_segments: &[Str
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_input_parts(
     policies: &[PolicySpec],
     system: &mut Option<String>,
     system_segments: &mut [String],
+    system_separators: &[&'static str],
     messages: &mut [Message],
     tools: &mut [ToolDefinition],
     response_format: Option<&mut crate::model::ResponseFormat>,
@@ -224,7 +238,7 @@ pub(super) fn evaluate_input_parts(
                 break;
             }
         }
-        evaluate_cross_segment_system(policies, system_segments, &mut s);
+        evaluate_cross_segment_system(policies, system_segments, system_separators, &mut s);
     } else if let Some(sys) = system.as_mut() {
         s.eval_text(policies, EvalStage::Input, sys);
     }

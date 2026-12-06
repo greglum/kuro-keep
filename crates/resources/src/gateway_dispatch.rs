@@ -21,7 +21,7 @@ use crate::{
     },
     model::{
         Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition,
-        cache::{CacheBreakpoints, forwards_breakpoints, join_system_segments, join_system_unmarked},
+        cache::{CacheBreakpoints, forwards_breakpoints, join_system_segments},
     },
     openai_gateway::stream::error_from_stream_code,
     paid::{self, Spec},
@@ -48,8 +48,9 @@ pub(crate) struct GatewayDispatchInput {
     pub system_segments: Vec<String>,
     /// Indexes of system segments that end at a prompt-cache breakpoint.
     pub system_cache: Vec<usize>,
-    /// How many leading system segments are the app prompt, for `join_system_unmarked`.
-    pub system_prompt_segments: usize,
+    /// The separator after each system segment but the last; unset ones are a blank line. The
+    /// joined text is what every target receives and what guardrails scan.
+    pub system_separators: Vec<&'static str>,
     /// Tool and message breakpoints; `execute` fills `system` from `system_cache` after redaction.
     pub cache: CacheBreakpoints,
     pub chain_guard: Option<ResponseChainGuard>,
@@ -66,28 +67,18 @@ pub(crate) struct GatewayDispatchInput {
 }
 
 impl GatewayDispatchInput {
-    /// The system text and breakpoints one target receives. A resource without a cache-write
-    /// rate gets no breakpoints and the system text joined as before breakpoints existed.
-    fn system_and_cache_for(
-        &self,
-        config: &crate::config::ResourceConfig,
-    ) -> (Option<String>, CacheBreakpoints) {
+    /// The breakpoints one target receives: none for a resource without a cache-write rate.
+    /// Every target receives the same system text either way.
+    fn cache_for(&self, config: &crate::config::ResourceConfig) -> CacheBreakpoints {
         let pricing = match config {
             crate::config::ResourceConfig::Model(m) => m.pricing.as_ref(),
             _ => None,
         };
         if forwards_breakpoints(pricing) {
-            return (self.system.clone(), self.cache.clone());
-        }
-        let system = if self.system_cache.is_empty() {
-            self.system.clone()
+            self.cache.clone()
         } else {
-            Some(join_system_unmarked(
-                &self.system_segments,
-                self.system_prompt_segments,
-            ))
-        };
-        (system, CacheBreakpoints::default())
+            CacheBreakpoints::default()
+        }
     }
 
     /// Message, system, tool, and schema characters, recounted because redaction can expand input.
@@ -219,13 +210,13 @@ async fn try_target(
     if let Some(guard) = &input.chain_guard {
         guard.strip_foreign_signatures(target_model, &mut messages);
     }
-    let (system, cache) = input.system_and_cache_for(&admitted.config);
+    let cache = input.cache_for(&admitted.config);
     let (_, mut rx) = generate::spawn_guarded_model_stream(
         state,
         ticket,
         &admitted.config,
         target_model,
-        system,
+        input.system.clone(),
         messages,
         input.max_tokens,
         input.provider_options.clone(),
@@ -349,6 +340,7 @@ pub(crate) async fn execute(
         idem_key.as_ref().zip(expected_hash.as_deref()),
         &mut input.system,
         &mut input.system_segments,
+        &input.system_separators,
         &mut input.messages,
         &mut input.tools,
         input.response_format.as_mut(),
@@ -361,7 +353,11 @@ pub(crate) async fn execute(
     };
 
     if !input.system_segments.is_empty() {
-        let (system, marks) = join_system_segments(&input.system_segments, &input.system_cache);
+        let (system, marks) = join_system_segments(
+            &input.system_segments,
+            &input.system_separators,
+            &input.system_cache,
+        );
         input.system = Some(system);
         input.cache.system = marks;
     }

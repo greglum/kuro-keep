@@ -5,7 +5,7 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::{cached_usage_model_priced, x_msg};
+use super::{admin_post, cached_usage_model_priced, post_msg, unix_secs, x_msg};
 use crate::gp_support::{json_of, setup};
 
 #[tokio::test]
@@ -66,5 +66,95 @@ async fn cache_control_reaches_the_upstream_and_cache_tokens_bill_at_their_rates
     assert_eq!(
         sent["system"], "You are a coding agent.\nToday is Friday.",
         "{sent}"
+    );
+}
+
+/// Priced and unpriced targets receive the same system text, joined as before breakpoints
+/// existed, and guardrails scan that exact text: a policy that needs the single newline between
+/// two system blocks blocks the request whether or not a block is marked.
+#[tokio::test]
+async fn guardrails_scan_the_system_text_every_target_receives() {
+    let h = setup().await;
+    let tag = h.app_id.strip_prefix("gpapp-").unwrap_or("x");
+    admin_post(
+        &h,
+        "/api/v1/admin/guardrails",
+        json!({
+            "id": format!("anth-nl-block-{tag}"), "display_name": "Newline Block", "app_id": h.app_id,
+            "stage": "input", "action": "block", "priority": 10,
+            "rules": [{ "kind": "regex", "name": "nl", "pattern": "alpha\\nbeta" }],
+        }),
+    )
+    .await;
+    let priced = json!({
+        "input_micros_per_mtok": 1_000_000, "output_micros_per_mtok": 2_000_000,
+        "cache_read_micros_per_mtok": 100_000, "cache_write_micros_per_mtok": 1_250_000,
+    });
+    let unpriced = json!({ "input_micros_per_mtok": 1_000_000, "output_micros_per_mtok": 2_000_000 });
+    for (name, pricing) in [("unpriced", unpriced), ("priced", priced)] {
+        let model = format!("anth-nl-{name}-{tag}");
+        let seen = cached_usage_model_priced(&h, &model, pricing).await;
+        for mark in [json!({ "type": "ephemeral" }), Value::Null] {
+            let body = json!({
+                "model": model, "max_tokens": 16,
+                "system": [
+                    { "type": "text", "text": "alpha", "cache_control": mark },
+                    { "type": "text", "text": "beta" },
+                ],
+                "messages": [{ "role": "user", "content": "hi" }],
+            });
+            let (s, _, b) = x_msg(&h, body).await;
+            assert_eq!(
+                s,
+                StatusCode::BAD_REQUEST,
+                "{name} {mark}: {}",
+                String::from_utf8_lossy(&b)
+            );
+        }
+        assert!(
+            seen.lock().expect("seen").is_empty(),
+            "{name}: nothing reaches the upstream"
+        );
+    }
+}
+
+/// Breakpoints are not part of the Idempotency-Key hash: a retry that adds or drops them replays
+/// the first response instead of failing with a conflict, as it did before they were forwarded.
+#[tokio::test]
+async fn breakpoints_do_not_change_the_idempotency_hash() {
+    let h = setup().await;
+    let tag = h.app_id.strip_prefix("gpapp-").unwrap_or("x");
+    let model = format!("anth-idem-{tag}");
+    let pricing = json!({
+        "input_micros_per_mtok": 1_000_000, "output_micros_per_mtok": 2_000_000,
+        "cache_read_micros_per_mtok": 100_000, "cache_write_micros_per_mtok": 1_250_000,
+    });
+    let seen = cached_usage_model_priced(&h, &model, pricing).await;
+    let body = |mark: Value| {
+        json!({
+            "model": model, "max_tokens": 16,
+            "system": [
+                { "type": "text", "text": "You are a coding agent.", "cache_control": mark },
+                { "type": "text", "text": "Today is Friday." },
+            ],
+            "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "Read the repo.", "cache_control": mark },
+            ] }],
+        })
+    };
+    let idem = format!("v1.{}.anthcachemarks01", unix_secs());
+    let headers = [
+        ("x-api-key", h.token.as_str()),
+        ("idempotency-key", idem.as_str()),
+    ];
+    let (s, _, b) = post_msg(&h, &headers, body(Value::Null)).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let (s, _, b) = post_msg(&h, &headers, body(json!({ "type": "ephemeral" }))).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(json_of(&b)["duplicate"], true, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        seen.lock().expect("seen").len(),
+        1,
+        "the retry is not sent upstream"
     );
 }

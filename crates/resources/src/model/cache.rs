@@ -12,6 +12,10 @@
 //! Without that rate, cache writes would bill at the plain input rate while Anthropic charges
 //! more, so such a target gets the request exactly as if it had no breakpoints.
 //!
+//! Marks never change the system text. Every target gets the text joined as before breakpoints
+//! existed (the app prompt, a blank line, then the request's blocks joined by newlines), and
+//! guardrails scan that same text with the same separators.
+//!
 //! Every breakpoint is sent as `{"type": "ephemeral"}`, the 5 minute cache. Pricing has one
 //! cache-write rate, and Anthropic bills 1 hour writes higher, so a `ttl` of `"1h"` is sent as
 //! the default 5 minute cache.
@@ -24,8 +28,8 @@ use crate::config::Pricing;
 /// Anthropic's limit on breakpoints in one request.
 pub const MAX_BREAKPOINTS: usize = 4;
 
-/// The gateway joins system segments with this, after guardrails ran on each segment.
-pub const SYSTEM_SEGMENT_SEPARATOR: &str = "\n\n";
+/// The separator between two system segments when the caller names none: a blank line.
+pub const DEFAULT_SYSTEM_SEPARATOR: &str = "\n\n";
 
 /// The Anthropic Messages wire value for every breakpoint.
 pub fn control_json() -> Value {
@@ -81,26 +85,24 @@ pub fn forwards_breakpoints(pricing: Option<&Pricing>) -> bool {
     pricing.is_some_and(|p| p.cache_write_micros_per_mtok.is_some())
 }
 
-/// The system text a target without breakpoints receives, byte for byte as before breakpoints
-/// existed: the first `prompt` segments (the app prompt) and the request's system blocks joined
-/// by a blank line, and the block segments, cut only at breakpoints, joined by a newline.
-pub fn join_system_unmarked(segments: &[String], prompt: usize) -> String {
-    let prompt = prompt.min(segments.len());
-    let mut parts = segments[..prompt].to_vec();
-    if prompt < segments.len() {
-        parts.push(segments[prompt..].join("\n"));
-    }
-    parts.join(SYSTEM_SEGMENT_SEPARATOR)
+/// The separator after system segment `i`: `separators[i]`, or a blank line when unset.
+pub fn system_separator(separators: &[&'static str], i: usize) -> &'static str {
+    separators.get(i).copied().unwrap_or(DEFAULT_SYSTEM_SEPARATOR)
 }
 
-/// Join system segments the way the gateway sends them and turn marked segment indexes into the
-/// byte offsets where those segments end in the joined text.
-pub fn join_system_segments(segments: &[String], marked: &[usize]) -> (String, Vec<usize>) {
+/// Join system segments with their separators, the one text every target receives and
+/// guardrails scan, and turn marked segment indexes into the byte offsets where those segments
+/// end in it.
+pub fn join_system_segments(
+    segments: &[String],
+    separators: &[&'static str],
+    marked: &[usize],
+) -> (String, Vec<usize>) {
     let mut joined = String::new();
     let mut out = Vec::with_capacity(marked.len());
     for (i, seg) in segments.iter().enumerate() {
         if i > 0 {
-            joined.push_str(SYSTEM_SEGMENT_SEPARATOR);
+            joined.push_str(system_separator(separators, i - 1));
         }
         joined.push_str(seg);
         if marked.contains(&i) {
@@ -122,8 +124,8 @@ mod tests {
             "tail é".to_owned(),
             "rest".to_owned(),
         ];
-        let (joined, offsets) = join_system_segments(&segs, &[0, 1]);
-        assert_eq!(joined, segs.join(SYSTEM_SEGMENT_SEPARATOR));
+        let (joined, offsets) = join_system_segments(&segs, &["\n\n", "\n"], &[0, 1]);
+        assert_eq!(joined, "SSN [REDACTED:SSN]\n\ntail é\nrest");
         let cache = CacheBreakpoints {
             system: offsets,
             ..Default::default()
@@ -134,7 +136,7 @@ mod tests {
             vec![
                 ("SSN [REDACTED:SSN]", true),
                 ("\n\ntail é", true),
-                ("\n\nrest", false)
+                ("\nrest", false)
             ]
         );
         assert_eq!(blocks.iter().map(|b| b.0).collect::<String>(), joined);

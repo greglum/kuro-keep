@@ -2,7 +2,7 @@
 //! `POST /v1/messages`.
 
 use axum::http::HeaderMap;
-use kernel::{ApiError, ApiResult, config::Limits};
+use kernel::{ApiError, ApiResult, config::Limits, sha256_hex};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -115,8 +115,8 @@ pub(super) struct ParsedMessages {
     pub system_segments: Vec<String>,
     /// Indexes into `system_segments` that end at a breakpoint.
     pub system_cache: Vec<usize>,
-    /// How many leading `system_segments` are the app prompt (0 or 1).
-    pub system_prompt_segments: usize,
+    /// The separator after each of `system_segments` but the last.
+    pub system_separators: Vec<&'static str>,
     /// Tool and message breakpoints.
     pub cache: CacheBreakpoints,
     pub messages: Vec<Message>,
@@ -400,7 +400,7 @@ fn parse_body(
         &mut plan,
     )?;
 
-    let (system, system_segments, system_prompt_segments) = parse_system(prompt_sys, raw.system, &mut plan)?;
+    let (system, system_segments, system_separators) = parse_system(prompt_sys, raw.system, &mut plan)?;
 
     let mut messages: Vec<Message> = prompt_usr
         .map(|content| Message::text(Role::User, content))
@@ -472,7 +472,7 @@ fn parse_body(
         system,
         system_segments,
         system_cache: plan.system,
-        system_prompt_segments,
+        system_separators,
         cache: plan.cache,
         messages,
         tools,
@@ -482,6 +482,27 @@ fn parse_body(
         max_tokens,
         stream: raw.stream,
     })
+}
+
+/// The Idempotency-Key hash: the request as main hashed it before breakpoints were forwarded.
+/// Breakpoints are left out, since they change what a call costs, not what it answers, and the
+/// system text does not depend on them, so a retry that adds or drops marks replays.
+pub(super) fn request_hash(anthropic_version: &str, parsed: &ParsedMessages) -> ApiResult<String> {
+    let bytes = serde_json::to_vec(&(
+        "anthropic.messages.v1",
+        anthropic_version,
+        &parsed.model,
+        &parsed.system,
+        &parsed.messages,
+        &parsed.tools,
+        &parsed.tool_choice,
+        parsed.parallel_tool_calls,
+        &parsed.provider_options,
+        parsed.max_tokens,
+        parsed.stream,
+    ))
+    .map_err(ApiError::internal)?;
+    Ok(sha256_hex(bytes))
 }
 
 #[cfg(test)]

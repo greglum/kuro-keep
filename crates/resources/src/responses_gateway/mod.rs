@@ -156,7 +156,7 @@ pub async fn create(
         system: assembled.raw_system,
         system_segments: assembled.system_segments,
         system_cache: Vec::new(),
-        system_prompt_segments: 0,
+        system_separators: Vec::new(),
         cache: Default::default(),
         chain_guard,
         messages: assembled.messages,
