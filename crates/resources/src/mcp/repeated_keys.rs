@@ -2,8 +2,9 @@
 //!
 //! `serde_json::Value` keeps the last copy of a repeated key, so a body with two `id`, `params`,
 //! or `_meta` members would be read differently by a parser that keeps the first. The old typed
-//! parser refused such a body; this check keeps that refusal for the envelope, `params`, and
-//! `params._meta`. Deeper values, such as tool arguments, are not checked.
+//! parser refused only a repeated `jsonrpc`, `id`, `method`, or `params`; this check refuses any
+//! repeated key in the envelope, `params`, or `params._meta`. Deeper values, such as tool
+//! arguments, are not checked.
 
 use std::{collections::HashSet, fmt};
 

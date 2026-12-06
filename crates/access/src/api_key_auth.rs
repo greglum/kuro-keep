@@ -175,22 +175,6 @@ fn mcp_origin_allowed(headers: &HeaderMap, public_url: &str) -> bool {
             .is_ok_and(|o| o.trim_end_matches('/') == public_url.trim_end_matches('/'))
 }
 
-/// A `403` refusal. Legacy MCP keeps its `-32002` body; `2026-07-28` must not emit that code,
-/// so a modern MCP request gets an empty `403`, which the transport permits.
-fn forbidden(surface: GatewaySurface, mcp_modern: bool, code: &str, message: &str) -> Response {
-    if mcp_modern {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    gateway_err(
-        surface,
-        false,
-        StatusCode::FORBIDDEN,
-        "permission_error",
-        code,
-        message,
-    )
-}
-
 /// Authenticate `Authorization: Bearer kkp_...` on `/v1/*` and `/mcp`
 /// requests, plus `x-api-key` on Anthropic `/v1/messages`, enforcing origin binding and RPM caps.
 pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Request, next: Next) -> Response {
@@ -335,9 +319,11 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         state
             .record_auth_failure(&row, prefix, ctx.id, "app_disabled")
             .await;
-        return forbidden(
+        return gateway_err(
             surface,
             mcp_modern,
+            StatusCode::FORBIDDEN,
+            "permission_error",
             "app_disabled",
             "The application bound to this API key is disabled.",
         );
@@ -347,9 +333,11 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         state
             .record_auth_failure(&row, prefix, ctx.id, "origin_mismatch")
             .await;
-        return forbidden(
+        return gateway_err(
             surface,
             mcp_modern,
+            StatusCode::FORBIDDEN,
+            "permission_error",
             "origin_mismatch",
             "This API key cannot be used on this application origin.",
         );

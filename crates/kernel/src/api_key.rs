@@ -58,7 +58,9 @@ pub fn mcp_modern_headers(headers: &HeaderMap) -> bool {
 
 /// Format a gateway refusal in the surface's wire protocol while preserving its HTTP status.
 /// `mcp_modern` ([`mcp_modern_headers`]) drops the unknown `id` from an MCP body: `2026-07-28`
-/// allows a string or integer id or none, never `null`. Legacy MCP keeps `id: null`.
+/// allows a string or integer id or none, never `null`. Legacy MCP keeps `id: null`. A modern
+/// MCP `403` has an empty body, because `2026-07-28` forbids the `-32002` code legacy uses there
+/// and its transport permits an empty `403`.
 pub fn gateway_error_response(
     surface: GatewaySurface,
     mcp_modern: bool,
@@ -67,6 +69,9 @@ pub fn gateway_error_response(
     code: &str,
     message: &str,
 ) -> Response {
+    if surface == GatewaySurface::Mcp && mcp_modern && status == StatusCode::FORBIDDEN {
+        return status.into_response();
+    }
     let body = match surface {
         GatewaySurface::OpenAi => json!({
             "error": {

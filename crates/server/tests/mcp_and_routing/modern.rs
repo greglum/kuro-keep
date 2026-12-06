@@ -53,6 +53,16 @@ async fn request_rows(h: &Harness) -> i64 {
         .expect("count requests")
 }
 
+/// Disable or re-enable the principal that owns the harness keys.
+async fn set_owner_disabled(h: &Harness, disabled: bool) {
+    sqlx::query("UPDATE principals SET disabled_at = CASE WHEN $2 THEN now() END WHERE id = $1")
+        .bind(h.user_id)
+        .bind(disabled)
+        .execute(&h.db)
+        .await
+        .expect("set disabled_at");
+}
+
 pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str) {
     let sql_tool = format!("sql__{}__lookup_item", h.sql_res_id);
     let model_tool = format!("model__{}", h.good_model_id);
@@ -402,6 +412,29 @@ pub(super) async fn assert_modern_mcp(h: &Harness, tok_full: &str, tok_gen: &str
     if (s, &v["error"]["code"], v.get("id")) != (StatusCode::UNAUTHORIZED, &json!(-32001), None) {
         failures.push(format!("modern 401: {s} {v}"));
     }
+    // A key middleware `403` (here a disabled owner) is empty for modern headers, which forbid
+    // `-32002`; legacy keeps its `-32002` body with `id: null`.
+    set_owner_disabled(h, true).await;
+    let ping = json!({ "jsonrpc": "2.0", "id": 50, "method": "ping" });
+    let legacy_403 = json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+            "code": -32002,
+            "message": "The person this API key belongs to is disabled.",
+            "data": { "code": "principal_disabled" },
+        },
+    });
+    for (label, headers, req, want) in [
+        ("modern disabled principal", &list_hdrs[..], list(50), Value::Null),
+        ("legacy disabled principal", &[][..], ping, legacy_403),
+    ] {
+        let (s, v) = sent(h, tok_full, headers, req).await;
+        if (s, &v) != (StatusCode::FORBIDDEN, &want) {
+            failures.push(format!("{label}: {s} {v}"));
+        }
+    }
+    set_owner_disabled(h, false).await;
     assert!(failures.is_empty(), "refusals:\n{}", failures.join("\n"));
     assert_eq!(
         h.rec.total(),
