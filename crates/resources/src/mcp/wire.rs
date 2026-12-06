@@ -364,7 +364,7 @@ mod tests {
             base.request(req_id).fix(SECRET_FIX)
         };
 
-        for code in Code::ALL {
+        for &code in Code::ALL {
             // OpenAI handler path.
             let resp = openai_error(make_err(code));
             assert!(resp.status().is_client_error() || resp.status().is_server_error());

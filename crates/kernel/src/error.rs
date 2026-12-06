@@ -12,8 +12,21 @@ use axum::{
 use serde_json::json;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Code {
+macro_rules! define_codes {
+    ($( $(#[$meta:meta])* $variant:ident ),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Code {
+            $( $(#[$meta])* $variant, )+
+        }
+
+        impl Code {
+            /// Every stable error code, in declaration order.
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+        }
+    };
+}
+
+define_codes! {
     Unauthenticated,
     Forbidden,
     AppContextMismatch,
@@ -41,30 +54,6 @@ pub enum Code {
 }
 
 impl Code {
-    /// Every stable error code, in declaration order.
-    pub const ALL: [Self; 20] = [
-        Self::Unauthenticated,
-        Self::Forbidden,
-        Self::AppContextMismatch,
-        Self::CsrfFailed,
-        Self::NotFound,
-        Self::UnknownOrigin,
-        Self::ValidationFailed,
-        Self::UnsupportedCapability,
-        Self::UnsupportedOption,
-        Self::Conflict,
-        Self::IdempotencyConflict,
-        Self::KeyExpired,
-        Self::AllowanceExhausted,
-        Self::Overloaded,
-        Self::StoragePressure,
-        Self::EgressBudgetExhausted,
-        Self::UpstreamFailed,
-        Self::DecisionInvalid,
-        Self::Unavailable,
-        Self::Internal,
-    ];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unauthenticated => "unauthenticated",

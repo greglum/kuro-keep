@@ -28,58 +28,247 @@ versions = {}
 largest = 0
 violations = []
 
-ALLOW_DENY_RE = re.compile(
-    r"#!?\[\s*(?:allow|expect)\s*\([^)]*(?:clippy::(?:unwrap_used|todo|dbg_macro)|unsafe_code)[^)]*\)"
+DENY_OVERRIDE_RE = re.compile(
+    r"\b(?:allow|expect)\s*\([^)]*(?:clippy::(?:unwrap_used|todo|dbg_macro)|unsafe_code)[^)]*\)"
 )
-REQWEST_RAW_RE = re.compile(
-    r"\breqwest::(?:Client::(?:new|builder)|ClientBuilder|get)\b"
+DISALLOWED_OVERRIDE_RE = re.compile(
+    r"\b(?:allow|expect)\s*\([^)]*clippy::disallowed_methods[^)]*\)"
 )
-REQWEST_ALLOWLIST = {
+DISALLOWED_ALLOWLIST = {
     "crates/resources/src/model/http.rs",
     "crates/access/src/oidc.rs",
+    "crates/releases/src/lib.rs",
 }
-BODY_LIMIT_DISABLE_RE = re.compile(r"\bDefaultBodyLimit::disable\s*\(")
-BODY_LIMIT_ALLOWLIST = {"crates/releases/src/lib.rs"}
-SETTLED_WRITE_RE = re.compile(r"\bSET\s+state\s*=\s*'settled'")
+PAID_OPS_STATE_UPDATE_RE = re.compile(
+    r"\bUPDATE\s+paid_operations\b[\s\S]*?\bSET\b[\s\S]*?\bstate\s*=",
+    re.IGNORECASE,
+)
 SETTLED_WRITE_ALLOWLIST = {"crates/resources/src/ledger.rs"}
+CFG_TEST_RE = re.compile(r"^#\[\s*cfg\s*\(.*\btest\b.*\)\s*\]$", re.S)
 
 
-def iter_non_test_rust_lines(text: str):
-    """Yield (lineno, line) outside #[cfg(test)] blocks in a Rust source file."""
-    in_cfg_test = False
-    pending_cfg_test = False
-    brace_depth = 0
-    for lineno, line in enumerate(text.splitlines(), 1):
-        stripped = line.strip()
-        if not in_cfg_test:
-            if re.match(r"^#\[cfg\(test\)\]", stripped):
-                if "{" in stripped:
-                    brace_depth = stripped.count("{") - stripped.count("}")
-                    if brace_depth > 0:
-                        in_cfg_test = True
-                elif not stripped.endswith(";"):
-                    pending_cfg_test = True
+def lex_rust(text: str):
+    """Yield (kind, value, lineno) tokens for Rust source, skipping comments."""
+    n = len(text)
+    i = 0
+    line = 1
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch.isspace():
+            i += 1
+            continue
+        # Line comment.
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+            line += 1
+            continue
+        # Nested block comment.
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "\n":
+                    line += 1
+                    i += 1
+                elif text[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif text[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        # Raw / byte-raw / c-raw string literals: r#"..."#, br#"..."#, cr#"..."#.
+        raw_m = re.match(r'(?:br|cr|r)(#*)"', text[i:])
+        if raw_m and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            start_line = line
+            hashes = raw_m.group(1)
+            body_start = i + len(raw_m.group(0))
+            end_seq = '"' + hashes
+            end_pos = text.find(end_seq, body_start)
+            if end_pos == -1:
+                body = text[body_start:]
+                line += body.count("\n")
+                i = n
+            else:
+                body = text[body_start:end_pos]
+                line += body.count("\n")
+                i = end_pos + len(end_seq)
+            yield ("str", body, start_line)
+            continue
+        # Normal / byte / c string literals.
+        if ch == '"' or (
+            ch in ("b", "c")
+            and i + 1 < n
+            and text[i + 1] == '"'
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            start_line = line
+            i += 1 if ch == '"' else 2
+            buf = []
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        line += 1
+                    buf.append(text[i : i + 2])
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                if c == "\n":
+                    line += 1
+                buf.append(c)
+                i += 1
+            yield ("str", "".join(buf), start_line)
+            continue
+        # Char / byte-char literals (avoid confusing lifetimes like `'a`).
+        if ch == "'" or (
+            ch == "b"
+            and i + 1 < n
+            and text[i + 1] == "'"
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            start_line = line
+            q = i if ch == "'" else i + 1
+            if q + 1 < n and text[q + 1] == "\\":
+                end = text.find("'", q + 2)
+                if end != -1 and end - q <= 12:
+                    line += text[i : end + 1].count("\n")
+                    yield ("char", text[i : end + 1], start_line)
+                    i = end + 1
+                    continue
+            elif q + 2 < n and text[q + 2] == "'" and text[q + 1] != "\n":
+                yield ("char", text[i : q + 3], start_line)
+                i = q + 3
                 continue
-            if pending_cfg_test:
-                if "{" in stripped:
-                    brace_depth = stripped.count("{") - stripped.count("}")
-                    pending_cfg_test = False
-                    if brace_depth > 0:
-                        in_cfg_test = True
-                    continue
-                if stripped.endswith(";"):
-                    pending_cfg_test = False
-                    continue
-                if stripped.startswith("#[") or stripped.startswith("//") or not stripped:
-                    continue
-                # Function/mod header continuing onto next line before `{`.
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            yield ("ident", text[i:j], line)
+            i = j
+            continue
+        yield ("punct", ch, line)
+        i += 1
+
+
+def extract_non_test_rust(text: str):
+    """Return (attributes, string_literals) outside #[cfg(...test...)] items."""
+    tokens = list(lex_rust(text))
+    n = len(tokens)
+    idx = 0
+    attrs = []
+    strings = []
+    pending_test_item = False
+    skip_item_brace_depth = 0
+    in_skipped_item = False
+
+    while idx < n:
+        kind, val, lineno = tokens[idx]
+        if in_skipped_item:
+            if kind == "punct" and val == "{":
+                skip_item_brace_depth += 1
+            elif kind == "punct" and val == "}":
+                skip_item_brace_depth -= 1
+                if skip_item_brace_depth == 0:
+                    in_skipped_item = False
+            idx += 1
+            continue
+
+        # Attribute: #[ ... ] or #![ ... ].
+        if kind == "punct" and val == "#":
+            start = idx
+            k = idx + 1
+            if k < n and tokens[k][0] == "punct" and tokens[k][1] == "!":
+                k += 1
+            if k < n and tokens[k][0] == "punct" and tokens[k][1] == "[":
+                depth = 1
+                k += 1
+                parts = [tokens[start][1]]
+                if start + 1 < k - 1:
+                    parts.append("!")
+                parts.append("[")
+                while k < n and depth > 0:
+                    tk, tv, _ = tokens[k]
+                    if tk == "punct" and tv == "[":
+                        depth += 1
+                    elif tk == "punct" and tv == "]":
+                        depth -= 1
+                    parts.append(f'"{tv}"' if tk == "str" else tv)
+                    k += 1
+                attr_text = re.sub(r"\s*([#!\[\]:(),])\s*", r"\1", " ".join(parts))
+                if CFG_TEST_RE.match(attr_text):
+                    pending_test_item = True
+                elif not pending_test_item:
+                    attrs.append((lineno, attr_text))
+                idx = k
                 continue
-            yield lineno, line
-        else:
-            brace_depth += stripped.count("{") - stripped.count("}")
-            if brace_depth <= 0:
-                in_cfg_test = False
-                brace_depth = 0
+
+        if pending_test_item:
+            if kind == "punct" and val == "{":
+                pending_test_item = False
+                in_skipped_item = True
+                skip_item_brace_depth = 1
+            elif kind == "punct" and val == ";":
+                pending_test_item = False
+            idx += 1
+            continue
+
+        if kind == "str":
+            strings.append((lineno, val))
+        idx += 1
+
+    return attrs, strings
+
+
+def strip_ts_comments(text: str) -> str:
+    """Remove // and /* ... */ comments from TS while keeping string literals intact."""
+    out = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"', "`"):
+            q = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == q:
+                    break
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            i = end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 for name in paths.split(b"\0"):
@@ -112,24 +301,22 @@ for name in paths.split(b"\0"):
         )
         if is_prod_rust:
             text = path.read_text(encoding="utf-8")
-            for lineno, line in iter_non_test_rust_lines(text):
-                code_part = line.split("//", 1)[0]
-                if ALLOW_DENY_RE.search(code_part):
+            attrs, strings = extract_non_test_rust(text)
+            for lineno, attr in attrs:
+                if DENY_OVERRIDE_RE.search(attr):
                     violations.append(
                         f"{rel}:{lineno}: production code must not suppress unsafe_code/unwrap_used/todo/dbg_macro; handle errors explicitly."
                     )
-                if rel not in REQWEST_ALLOWLIST and REQWEST_RAW_RE.search(code_part):
+                if rel not in DISALLOWED_ALLOWLIST and DISALLOWED_OVERRIDE_RE.search(attr):
                     violations.append(
-                        f"{rel}:{lineno}: direct reqwest::Client bypasses crates/egress DNS pinning; use model::http_client instead."
+                        f"{rel}:{lineno}: clippy::disallowed_methods may only be allowed in {sorted(DISALLOWED_ALLOWLIST)}."
                     )
-                if rel not in BODY_LIMIT_ALLOWLIST and BODY_LIMIT_DISABLE_RE.search(code_part):
-                    violations.append(
-                        f"{rel}:{lineno}: DefaultBodyLimit::disable() is allowed only on streaming release uploads in crates/releases/src/lib.rs."
-                    )
-                if rel not in SETTLED_WRITE_ALLOWLIST and SETTLED_WRITE_RE.search(code_part):
-                    violations.append(
-                        f"{rel}:{lineno}: paid_operations settlement must go through crates/resources/src/ledger.rs (ADD_SETTLED CTE)."
-                    )
+            if rel not in SETTLED_WRITE_ALLOWLIST:
+                for lineno, lit in strings:
+                    if PAID_OPS_STATE_UPDATE_RE.search(lit):
+                        violations.append(
+                            f"{rel}:{lineno}: paid_operations state updates must go through crates/resources/src/ledger.rs."
+                        )
 
 # Verify deploy shutdown grace periods >= 3 * shutdown_grace_secs + 10.
 limits_src = Path("crates/kernel/src/config/limits.rs").read_text(encoding="utf-8")
@@ -153,7 +340,7 @@ for deploy_path, pattern, label in (
 
 # Verify console/src/management/connectionPresets.ts wires every preset in connectionPresets.json.
 preset_json = json.loads(Path("console/src/management/connectionPresets.json").read_text(encoding="utf-8"))
-preset_ts = Path("console/src/management/connectionPresets.ts").read_text(encoding="utf-8")
+preset_ts = strip_ts_comments(Path("console/src/management/connectionPresets.ts").read_text(encoding="utf-8"))
 for entry in preset_json:
     pid = entry["preset"]
     if f"server('{pid}')" not in preset_ts and f'server("{pid}")' not in preset_ts:

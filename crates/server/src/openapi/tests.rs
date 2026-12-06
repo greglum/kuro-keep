@@ -16,6 +16,9 @@ const SOURCES: &[&str] = &[
 ];
 
 const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
+const ALL_ROUTE_METHODS: &[&str] = &[
+    "get", "post", "put", "patch", "delete", "head", "options", "trace", "any", "on",
+];
 
 type Routes = BTreeSet<(String, String)>;
 
@@ -64,12 +67,25 @@ fn scan_routes(api_only: bool) -> Routes {
             }
             let rest = &args[end..];
             let bytes = rest.as_bytes();
-            for m in METHODS {
+            let mut found_any = false;
+            for m in ALL_ROUTE_METHODS {
                 for (i, _) in rest.match_indices(&format!("{m}(")) {
                     let prev = i.checked_sub(1).map(|j| bytes[j]);
                     if !prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':') {
                         out.insert((m.to_string(), path.clone()));
+                        found_any = true;
                     }
+                }
+            }
+            assert!(
+                found_any,
+                "unrecognized route handler registration for {path}: {rest}"
+            );
+        }
+        if !api_only {
+            for marker in [".fallback(", ".fallback_service("] {
+                for _ in src.match_indices(marker) {
+                    out.insert(("fallback".to_owned(), "*".to_owned()));
                 }
             }
         }
@@ -156,6 +172,7 @@ fn every_non_openapi_mounted_route_is_accounted_for() {
         ("get", "/v1/responses/{id}"),
         ("delete", "/v1/responses/{id}"),
         ("post", "/mcp"),
+        ("fallback", "*"),
     ]
     .into_iter()
     .map(|(m, p)| (m.to_owned(), p.to_owned()))
@@ -174,9 +191,17 @@ fn every_non_openapi_mounted_route_is_accounted_for() {
     for (_, path) in &actual {
         if path.starts_with("/v1/") || path == "/mcp" {
             let probe = path.replace("{model}", "m1").replace("{id}", "r1");
-            assert!(
-                kernel::api_key::classify_path(&probe).is_some(),
-                "gateway route {path} must be classified by kernel::api_key::classify_path"
+            let expected_surface = if path == "/v1/messages" || path.starts_with("/v1/messages/") {
+                kernel::api_key::GatewaySurface::Anthropic
+            } else if path == "/mcp" {
+                kernel::api_key::GatewaySurface::Mcp
+            } else {
+                kernel::api_key::GatewaySurface::OpenAi
+            };
+            assert_eq!(
+                kernel::api_key::classify_path(&probe),
+                Some(expected_surface),
+                "gateway route {path} must classify as {expected_surface:?}"
             );
         }
     }

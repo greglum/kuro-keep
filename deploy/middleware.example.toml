@@ -5,7 +5,7 @@ listen = "0.0.0.0:8080"
 # Control database URL. Over a network, require a verified server certificate in the URL
 # (`sslmode=verify-full`). SQL and vector resource URLs (set in the console, never here) should
 # do the same: `sslmode=verify-full` for PostgreSQL, `ssl-mode=VERIFY_IDENTITY` for MySQL, and
-# `encrypt=true` without `TrustServerCertificate` for SQL Server (docs/SQL.md, "TLS"). A
+# `encrypt=true` without `TrustServerCertificate` for SQL Server (`crates/resources/src/sql/mssql.rs`). A
 # resource may not reuse this reference or the OIDC client secret.
 database_url = "file:/run/secrets/control_db_url"
 artifacts_dir = "/var/lib/middleware/artifacts"
@@ -19,7 +19,7 @@ connection_secrets_dir = "/etc/middleware/connections"
 # dev_fixture_providers (the inline http_fixture test model provider) stays off in production;
 # local configs set it, and the server refuses it unless every origin is local.
 # experimental_sqlserver (SQL resources with engine sqlserver) stays off in production: that
-# adapter has not run against a live server (docs/SQL.md).
+# adapter has not run against a live server (`crates/resources/src/sql/mssql.rs`).
 
 # Only the Caddy container (compose.yaml, network `edge`) may set X-Forwarded-For/Proto.
 trusted_proxies = ["192.168.240.2/32"]

@@ -10,7 +10,7 @@
 //!
 //! Embed sends `input_type` from the purpose (`search_document` or `search_query`),
 //! `embedding_types: ["float"]`, and `output_dimension` only for models named `embed-v{N}` with
-//! N >= 4 (Cohere documents the field for `embed-v4` and newer; DECISIONS.md). Other models get
+//! N >= 4 (Cohere documents the field for `embed-v4` and newer). Other models get
 //! their native dimension, and the response is still checked against the resource's dimensions.
 //! Charge evidence follows `openai.rs`.
 

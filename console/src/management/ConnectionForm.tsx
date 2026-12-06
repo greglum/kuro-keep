@@ -219,6 +219,7 @@ function RegionEndpointFields({ spec, existing, formId }: { spec: PresetSpec; ex
               autocomplete="off"
               spellcheck={false}
               placeholder={spec.urlPlaceholder ?? 'https://bedrock-agent-runtime.us-west-2.amazonaws.com'}
+              aria-describedby={`${formId}-base-url-help`}
               value={baseUrl}
               onInput={(e) => {
                 const next = e.currentTarget.value;
@@ -226,8 +227,11 @@ function RegionEndpointFields({ spec, existing, formId }: { spec: PresetSpec; ex
                 if (!next.trim()) setAllowPrivate(false);
               }}
             />
-            <small>
-              Leave empty for the default regional endpoint. Must be https unless private network access is on.
+            <small id={`${formId}-base-url-help`}>
+              Leave empty for the default regional endpoint. Must use https with no path or port, matching{' '}
+              <code>bedrock-agent-runtime[-fips].&#123;region&#125;.amazonaws.com</code> or{' '}
+              <code>vpce-&#123;id&#125;.bedrock-agent-runtime.&#123;region&#125;.vpce.amazonaws.com</code> (loopback http
+              requires dev fixture mode).
             </small>
           </label>
           <label class="check">

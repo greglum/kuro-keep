@@ -38,7 +38,7 @@ regex-lite.workspace = true
 base64.workspace = true
 # Operator-configured provider endpoints only. Retries are disabled per client (see model/http_fixture.rs).
 reqwest = { workspace = true, features = ["json", "stream"] }
-# credentials-process: host-vended Bedrock credentials (docs/EGRESS.md, "Host-vended AWS credentials").
+# credentials-process: host-vended Bedrock credentials (docs/BEDROCK-CREDENTIALS.md).
 aws-config = { version = "=1.13.0", default-features = false, features = [
   "default-https-client",
   "rt-tokio",

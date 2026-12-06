@@ -9,6 +9,10 @@ use crate::egress;
 /// environment. Names resolve through the egress policy, which checks every address and
 /// connects only to the checked ones; IP literals were checked when saved and at admission.
 pub fn http_client(timeout: Duration, reach: egress::Reach) -> Result<reqwest::Client, String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "canonical egress-pinned HTTP client builder"
+    )]
     reqwest::Client::builder()
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())

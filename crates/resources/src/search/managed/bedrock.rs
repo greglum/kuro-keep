@@ -9,7 +9,7 @@
 //! `orAll`; both lists need at least two members, so a single condition goes bare. No value is
 //! written into text, so there is no escaper. Answer: `retrievalResults[]` with `content.text`,
 //! `metadata` (the hit check reads it), `location` and `score` (higher is more relevant).
-//! Sources: docs/SEARCH-MANAGED.md.
+//! Managed retrieval via AWS SigV4.
 
 use serde_json::{Value, json};
 

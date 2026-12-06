@@ -1,7 +1,7 @@
 //! `search.query`: one operation for every search store. `POST /_mw/api/v1/search/{resource}/query`
 //! takes `{corpus, query, k, filter}` and answers `{results: [{text, source, score, metadata}],
 //! trace}`. `POST /_mw/api/v1/vector/{resource}/search` keeps its original body and answer on
-//! pgvector (`vector.search`). Contract: docs/SEARCH.md.
+//! pgvector (`vector.search`).
 //!
 //! Both need the operation's three grants plus app and user corpus grants; restricted documents
 //! need a user document grant, enforced by the store before ranking (pgvector's SQL `WHERE`, a
@@ -81,7 +81,7 @@ pub(crate) struct QueryBody {
     corpus: String,
     query: String,
     k: u32,
-    /// Terms, ANDed, on the fields the corpus declares (docs/SEARCH.md).
+    /// Terms, ANDed, on the fields the corpus declares.
     #[serde(default)]
     filter: Vec<Term>,
 }

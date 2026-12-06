@@ -81,7 +81,7 @@ mod tests {
     }
 
     fn test_db_url(name: &str) -> String {
-        let base = kernel::env::test_database_url("postgres://postgres:dev@127.0.0.1:55432/mw_server");
+        let base = kernel::test_db::test_database_url("postgres://postgres:dev@127.0.0.1:55432/mw_server");
         let (without_frag, frag) = match base.split_once('#') {
             Some((l, r)) => (l, Some(r)),
             None => (base.as_str(), None),

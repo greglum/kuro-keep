@@ -157,6 +157,7 @@ Individual targets:
 ## Documentation
 
 - [Operations](docs/OPERATIONS.md)
+- [Bedrock host-vended credentials](docs/BEDROCK-CREDENTIALS.md)
 - [Recovery](docs/RECOVERY.md)
 - [Local demo](docs/LOCAL-DEMO.md)
 - [Upstream MCP registrations](docs/MCP-UPSTREAMS.md)

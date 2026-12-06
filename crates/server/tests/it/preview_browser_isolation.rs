@@ -376,7 +376,7 @@ async fn chromium_topology1_and_topology2_sibling_isolation() {
         "CHROME_PATH does not exist: {chrome_path:?}"
     );
 
-    let base = kernel::env::test_database_url("postgres://postgres:dev@127.0.0.1:55432/mw_pbi");
+    let base = kernel::test_db::test_database_url("postgres://postgres:dev@127.0.0.1:55432/mw_pbi");
     let url = create_isolated_database(&base, &format!("mw_pbi_{}", Uuid::new_v4().simple())).await;
     let db = PgPool::connect(&url).await.expect("connect test db");
     kernel::MIGRATOR.run(&db).await.expect("migrate test db");

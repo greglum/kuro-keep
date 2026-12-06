@@ -32,7 +32,7 @@ assume was covered.
 `origin/main` is an ancestor of d17ed9c, and d17ed9c is an ancestor of
 e709532. The qualified commit makes two changes. It sets `TCP_NODELAY` on
 sockets accepted by the local fixtures in `crates/fixtures/src/serve.rs`, and it
-adds the latency budget in `scripts/bench-load.sh`. The fixture change does not
+declares the qualification latency budget (now enforced in `scripts/bench-load.sh`). The fixture change does not
 compile into production routes. The gateway binary and the host script were the
 same across the baseline and final runs.
 
@@ -51,7 +51,7 @@ final run used a new disposable database and a host-backed artifact mount.
 
 ### Latency budget and results (evidence)
 
-The budget in `scripts/bench-load.sh` was declared before measurement. It
+The qualification latency budget (declared at `e709532`, now enforced in `scripts/bench-load.sh`) was fixed before measurement. It
 covers a closed loop of 24 outstanding requests: 12 keep-alive clients for
 OpenAI Chat Completions and 12 for governed SQL region metrics, run together.
 Each run has a smoke phase, a five-second warm-up, and three 20-second samples.

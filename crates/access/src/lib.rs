@@ -1,5 +1,5 @@
 //! Identity and administration: OIDC login, host-bound sessions, CSRF, operator and publisher
-//! roles, the app and grant registry, and audit reads. See docs/ARCHITECTURE.md.
+//! roles, the app and grant registry, and audit reads.
 
 mod admin_apps;
 mod admin_audit;

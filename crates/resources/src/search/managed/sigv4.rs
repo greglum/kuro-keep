@@ -1,7 +1,7 @@
 //! SigV4 for Bedrock Knowledge Bases, with `aws-sigv4` (already in the tree through the AWS SDK).
 //! Credentials come from the AWS default chain, as for the Bedrock model adapter: the EC2 instance
 //! role read from instance metadata by `aws-config`, or host-vended files through
-//! `credential_process` (docs/EGRESS.md). They are kept until five minutes before they expire. The
+//! `credential_process` (`docs/BEDROCK-CREDENTIALS.md`). They are kept until five minutes before they expire. The
 //! signed request itself goes through the middleware's own egress-pinned client. Secrets, signatures
 //! and tokens are never logged.
 

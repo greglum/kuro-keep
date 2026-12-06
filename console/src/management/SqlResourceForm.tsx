@@ -1,5 +1,5 @@
 /**
- * Create a SQL resource or a new revision of one, as a form over the config in docs/SQL.md:
+ * Create a SQL resource or a new revision of one, over the SQL resource config:
  * engine, connection reference, schema, limits and named operations. On a saved resource the schema
  * browser sits beside the statements, and the dry run tries the settings in the form before they
  * are saved. The connection is a reference the

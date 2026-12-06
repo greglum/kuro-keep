@@ -135,6 +135,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn with_trace_attaches_traceparent_and_tracestate() {
         let client = reqwest::Client::new();
         let t = kernel::trace_context::OutboundTrace {

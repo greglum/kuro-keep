@@ -1,5 +1,5 @@
 //! Namespaced provider options on `model.generate`: `provider_options: {<protocol>: {...}}`.
-//! Each option is verified against the vendor's current docs (ADAPTERS.md, "Provider options"),
+//! Each option is verified against the vendor's current API docs,
 //! is available only on the presets listed in `SPECS`, and runs only when the resource enables it
 //! by name in `generate.provider_options` (its capability flag), since support is per model.
 //! The names are the provider's own, and adapters send them unchanged.

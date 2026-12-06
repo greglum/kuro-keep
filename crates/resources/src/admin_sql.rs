@@ -1,4 +1,4 @@
-//! Operator SQL tools: schema browsing and the dry run (docs/SQL.md). Both run through the same
+//! Operator SQL tools: schema browsing and dry run. Both run through the same
 //! guarded execution as app calls. A dry run of a proposed config uses its own short-lived pool,
 //! never the cached one, and is audited by operation and parameter names, never values (a
 //! proposed config also records what it tried: engine, schema, `database_url` reference and

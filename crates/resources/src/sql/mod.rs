@@ -1,6 +1,6 @@
 //! Named SQL execution shared by every engine: typed parameter checks, the result shape, the
 //! per-engine pool, and the effective limits. Each engine module runs the statement under its own
-//! read-only guard (see docs/SQL.md).
+//! read-only guard (`statement.rs`, `lexer.rs`).
 
 pub(crate) mod database_ref;
 pub(crate) mod host;

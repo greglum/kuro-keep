@@ -9,7 +9,7 @@
 //! NUMERIC ranges (`@f:[$p $p]`, `($p` exclusive). The reply is `[total, key, [field, value, …],
 //! …]`; every value comes back as a string, so declared numbers and booleans are converted before
 //! the hit check. The score is the KNN distance (lower is closer). Auth: `basic`, sent as
-//! `AUTH user password`. Sources: docs/SEARCH-STORES.md.
+//! `AUTH user password`.
 
 use std::path::Path;
 

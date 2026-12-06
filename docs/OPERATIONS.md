@@ -27,7 +27,7 @@ Hosts can poll any OCI container registry (GHCR or Quay) using `deploy/host/pull
 | Deploy a digest | `deploy/promote.sh promote <repo@sha256:...> [--config f] [--site-env f]` | `deploy/promote.sh`, `deploy/host/apply-release.sh` |
 | Roll back the image | `deploy/promote.sh rollback` | below |
 | Publish a frontend release (and activate it) | `deploy/publish-frontend.sh <app> <archive.tar.gz> [--activate] [--host <app-host>]` | the script header, "Frontend releases" below |
-| Create or update an app without the console | on the host: `docker compose ... exec -T middleware kurokeep app-ensure <app> <name> <public\|protected>` | ARCHITECTURE.md, "Operations" |
+| Create or update an app without the console | on the host: `docker compose ... exec -T middleware kurokeep app-ensure <app> <name> <public\|protected>` | `crates/server/src/cli.rs` |
 | Take a recovery set now | on the host: `bash /srv/middleware/current/host/backup.sh` | `deploy/host/backup.sh` |
 | Prove a recovery set restores (drill) | on the host: `bash /srv/middleware/current/host/recovery.sh drill <stamp>` | RECOVERY.md, "Database and artifact restore" |
 | Restore a recovery set and make it live (restore, then promote) | on the host: `bash /srv/middleware/current/host/recovery.sh recover <stamp>` | RECOVERY.md, "Database and artifact restore" |
@@ -133,7 +133,7 @@ Two servers never run at once: Compose stops the old container (80 s `stop_grace
 it starts the new one, and the Kubernetes manifest uses `Recreate`. Startup clears staging and
 closes every `staged` row, so never start a second `serve` against the same `data/`. A console
 upload still arriving or extracting when a promotion restarts the server is lost and must be sent
-again (RELEASES.md); `release-stage` is not affected, since it holds `state/promote.lock` too.
+again (`crates/releases/src/lib.rs`); `release-stage` is not affected, since it holds `state/promote.lock` too.
 
 ## Image rollback
 
@@ -228,7 +228,8 @@ release; do not copy the set off by hand as root.
 - No container can reach the instance metadata service: the host drops forwarded traffic to it
   (`metadata_guard`) and the hop limit is 1. Host scripts use the instance role. Bedrock models and
   Knowledge Bases need host-vended, Bedrock-only credentials: set `KUROKEEP_AWS_CREDENTIALS_DIR` and
-  `KUROKEEP_AWS_EC2_METADATA_DISABLED=true` in `site.env` (see `crates/resources/src/model/bedrock.rs`). Write the config file before the stack starts.
+  `KUROKEEP_AWS_EC2_METADATA_DISABLED=true` in `site.env` and follow
+  [BEDROCK-CREDENTIALS.md](BEDROCK-CREDENTIALS.md). Write the config file before the stack starts.
 
 ## OpenTelemetry GenAI export
 

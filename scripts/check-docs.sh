@@ -165,13 +165,10 @@ for md in mds:
         if not target or re.match(r"[a-z]+:", target):
             continue
         report(md, line_of(m.start()), "link", target, exists(target, base))
-
-index = "llms.txt"
-if os.path.exists(os.path.join(mw, index)):
-    with open(os.path.join(mw, index), encoding="utf-8") as fh:
-        for ln, line in enumerate(fh, 1):
-            for target in re.findall(r"\]\(([^)\s]+)\)", line):
-                report(index, ln, "link", target, exists(target, mw))
+    # Catch bare UPPER-CASE.md doc names left in prose after a doc is moved or removed.
+    for m in re.finditer(r"(?<![A-Za-z0-9_./(-])([A-Z][A-Z0-9_-]*\.md)\b", text):
+        name = m.group(1)
+        report(md, line_of(m.start()), "doc", name, exists(name, base) or name in basenames)
 
 init_script = "deploy/postgres/initdb/10-roles.sh"
 chart_script = "deploy/helm/kurokeep/files/10-roles.sh"

@@ -4,7 +4,7 @@
 //! control or non-ASCII character) it refuses instead. The save-time rules (`statement.rs`,
 //! `refused.rs`) run on these tokens.
 //!
-//! Engine rules (docs/SQL-STATEMENTS.md):
+//! Per-engine SQL lexer rules:
 //! - Comments (`--`, `/*`, and `#` on MySQL) are refused anywhere outside quotes, and an unclosed
 //!   quote or bracket is refused.
 //! - `'...'` is a string everywhere (a doubled quote stays inside); MySQL also takes backslash

@@ -16,7 +16,7 @@ pub(super) struct PresetRules {
     pub sends_dimensions: bool,
     /// Chat completions take `max_completion_tokens`; reasoning models refuse `max_tokens`.
     pub completion_tokens: bool,
-    /// Chat completions accept `response_format: {type: "json_schema"}` (see DECISIONS.md).
+    /// Chat completions accept `response_format: {type: "json_schema"}`.
     pub structured_output: bool,
 }
 
@@ -80,7 +80,7 @@ pub(super) fn rules(p: Preset) -> PresetRules {
             default_header: Some("x-goog-api-key"),
             ..base
         },
-        // Short-lived OAuth access token as a static bearer secret; see CONNECTIONS.md.
+        // Short-lived OAuth access token as a static bearer secret.
         Preset::VertexAi => PresetRules {
             protocol: Protocol::Gemini,
             auth: &[Bearer],
@@ -92,7 +92,7 @@ pub(super) fn rules(p: Preset) -> PresetRules {
             auth: &[Bearer],
             ..base
         },
-        // Vector stores: self-hosted or managed, so no default endpoint (SEARCH-STORES.md).
+        // Vector stores: self-hosted or managed, so no default endpoint.
         Preset::Qdrant => PresetRules {
             protocol: Protocol::Qdrant,
             auth: &[None, ApiKeyHeader, Bearer],

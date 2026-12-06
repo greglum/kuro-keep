@@ -1,0 +1,7 @@
+disallowed-methods = [
+  { path = "reqwest::Client::new", reason = "bypasses crates/egress DNS pinning; use resources::model::http_client" },
+  { path = "reqwest::Client::builder", reason = "bypasses crates/egress DNS pinning; use resources::model::http_client" },
+  { path = "reqwest::ClientBuilder::new", reason = "bypasses crates/egress DNS pinning; use resources::model::http_client" },
+  { path = "reqwest::get", reason = "bypasses crates/egress DNS pinning; use resources::model::http_client" },
+  { path = "axum::extract::DefaultBodyLimit::disable", reason = "allowed only on streaming release uploads in crates/releases/src/lib.rs" },
+]
