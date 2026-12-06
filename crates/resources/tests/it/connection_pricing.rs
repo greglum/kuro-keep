@@ -192,6 +192,67 @@ async fn inline_bedrock_needs_pricing_and_stored_unpriced_revisions_cannot_spend
 }
 
 #[tokio::test]
+async fn paid_models_need_positive_cache_write_rates_when_set() {
+    const CACHE_WRITE_ERROR: &str = "cache_write_micros_per_mtok must be above zero when set";
+    let e = env(|_| {}).await;
+    let bedrock = json!({ "id": unique("br-"), "display_name": "Bedrock", "protocol": "bedrock", "region": "us-west-2" });
+    let private = keyless("http://127.0.0.1:9/v1");
+    for conn in [&bedrock, &private] {
+        let (s, v) = e.create_connection(conn.clone()).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+
+    for (mut config, base_error) in [
+        (
+            json!({ "provider": "bedrock", "region": "us-west-2" }),
+            "a bedrock model resource needs pricing above zero",
+        ),
+        (
+            json!({ "connection": bedrock["id"] }),
+            "a model resource needs pricing above zero",
+        ),
+    ] {
+        config["generate"] = json!({ "model": "amazon.nova-micro-v1:0" });
+        for (base_rate, cache_rate, error) in [
+            (1, None, None),
+            (1, Some(0), Some(CACHE_WRITE_ERROR)),
+            (1, Some(2), None),
+            (0, Some(0), Some(base_error)),
+        ] {
+            config[PRICING] = json!({
+                "input_micros_per_mtok": base_rate,
+                "output_micros_per_mtok": base_rate,
+            });
+            if let Some(rate) = cache_rate {
+                config[PRICING]["cache_write_micros_per_mtok"] = json!(rate);
+            }
+            let (s, v) = create(&e, config.clone()).await;
+            if let Some(error) = error {
+                assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{config}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or("");
+                assert!(message.contains(error), "{config}: {v}");
+                if base_rate == 0 {
+                    assert!(!message.contains(CACHE_WRITE_ERROR), "{config}: {v}");
+                }
+            } else {
+                assert_eq!(s, StatusCode::CREATED, "{config}: {v}");
+            }
+        }
+    }
+
+    let mut config = unpriced(&private);
+    for base_rate in [0, 1] {
+        config[PRICING] = json!({
+            "input_micros_per_mtok": base_rate,
+            "output_micros_per_mtok": base_rate,
+            "cache_write_micros_per_mtok": 0,
+        });
+        let (s, v) = create(&e, config.clone()).await;
+        assert_eq!(s, StatusCode::CREATED, "{config}: {v}");
+    }
+}
+
+#[tokio::test]
 async fn a_stored_bedrock_region_is_checked_at_admission() {
     let e = env(|_| {}).await;
     e.budget(1_000_000, Some(1_000_000_000), 50).await;

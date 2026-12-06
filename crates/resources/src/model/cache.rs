@@ -11,9 +11,8 @@
 //! exactly as without breakpoints, and then `keep_system_marks` moves each system offset into
 //! the redacted text, or drops it when a redaction makes its place unclear.
 //!
-//! Breakpoints go only to a target whose resource pricing sets `cache_write_micros_per_mtok`.
-//! Without that rate, cache writes would bill at the plain input rate while Anthropic charges
-//! more, so such a target gets the request exactly as if it had no breakpoints.
+//! Breakpoints go only to a target with a positive `cache_write_micros_per_mtok` rate.
+//! A missing or zero rate strips breakpoints to avoid billing cache writes below cost.
 //!
 //! Every breakpoint is sent as `{"type": "ephemeral"}`, the 5 minute cache. Pricing has one
 //! cache-write rate, and Anthropic bills 1 hour writes higher, so a `ttl` of `"1h"` is sent as
@@ -70,10 +69,10 @@ impl CacheBreakpoints {
     }
 }
 
-/// Whether a target with this pricing may receive breakpoints: only when a cache-write rate is
-/// set, so cache writes never bill at the cheaper plain input rate.
+/// Forward breakpoints only when the cache-write rate is above zero. Strip them for missing or
+/// zero rates to avoid billing cache writes below cost.
 pub fn forwards_breakpoints(pricing: Option<&Pricing>) -> bool {
-    pricing.is_some_and(|p| p.cache_write_micros_per_mtok.is_some())
+    pricing.is_some_and(|p| p.cache_write_micros_per_mtok.is_some_and(|rate| rate > 0))
 }
 
 /// System marks (byte offsets in `before`) moved into `after`, the text guardrails returned.
