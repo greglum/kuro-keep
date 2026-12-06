@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use super::answer::Tool;
-use crate::mcp_upstreams::Row;
+use crate::{
+    mcp::schema_check::{MAX_ANNOTATIONS_BYTES, MAX_SCHEMA_BYTES, fits_expanded_bytes},
+    mcp_upstreams::Row,
+};
 
 /// The SHA-256 hex of a definition's canonical JSON. `serde_json` maps keep their keys sorted
 /// (no `preserve_order`), so equal definitions give equal text whatever order the upstream sent.
@@ -32,6 +35,19 @@ pub(crate) fn definition_sha256(
 /// Store `tools` as the upstream's whole list and answer the counts. `409` if the registration
 /// changed since it was read.
 pub(super) async fn save(db: &PgPool, row: &Row, tools: &[Tool]) -> ApiResult<Value> {
+    // PostgreSQL writes a number such as `1e70000` out in full, so size is checked as stored.
+    let fits = tools.iter().all(|t| {
+        fits_expanded_bytes(&t.input_schema, MAX_SCHEMA_BYTES)
+            && t.annotations
+                .as_ref()
+                .is_none_or(|a| fits_expanded_bytes(a, MAX_ANNOTATIONS_BYTES))
+    });
+    if !fits {
+        return Err(ApiError::with_message(
+            Code::UpstreamFailed,
+            "Upstream tool definition expands past the storage size limit.",
+        ));
+    }
     let mut tx = db.begin().await?;
     let unchanged: Option<bool> =
         sqlx::query_scalar("SELECT to_jsonb(updated_at) = $2 FROM mcp_upstreams WHERE id = $1 FOR UPDATE")

@@ -318,15 +318,16 @@ async fn oversized_stored_schema_is_uncheckable_and_refused() {
     cleanup(&h).await;
 }
 
-/// Pin one tool with an arbitrary stored schema.
-async fn pin_schema(h: &Harness, id: &str, name: &str, schema: &Value) {
+/// Pin one tool with an arbitrary stored schema and optional annotations.
+async fn pin_schema(h: &Harness, id: &str, name: &str, schema: &Value, annotations: Option<&Value>) {
     sqlx::query(
-        "INSERT INTO mcp_upstream_tools (upstream_id, tool_name, input_schema, definition_sha256)
-         VALUES ($1, $2, $3, $4)",
+        "INSERT INTO mcp_upstream_tools (upstream_id, tool_name, input_schema, annotations, definition_sha256)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(id)
     .bind(name)
     .bind(schema)
+    .bind(annotations)
     .bind(sha(name))
     .execute(&h.db)
     .await
@@ -341,7 +342,7 @@ async fn schema_too_large_as_sql_text_is_omitted_and_refused() {
     // Rust size check can see it.
     let giant: Value = serde_json::from_str(r#"{"type":"number","minimum":1e70000,"maximum":1e70000}"#)
         .expect("giant schema");
-    pin_schema(&h, &id, "giant-number", &giant).await;
+    pin_schema(&h, &id, "giant-number", &giant, None).await;
 
     let listed = tools(&h, &id).await;
     let tool = listed
@@ -365,6 +366,12 @@ async fn schema_too_large_as_sql_text_is_omitted_and_refused() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("/tools/0/tool_name")),
         "{v}"
     );
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("64 KiB")),
+        "{v}"
+    );
     let one = json!({ "approved": true, "expected_sha256": sha("giant-number"), "expected_upstream_updated_at": revision });
     let (s, v) = h
         .admin(
@@ -376,6 +383,12 @@ async fn schema_too_large_as_sql_text_is_omitted_and_refused() {
     assert_eq!(
         (s, v["error"]["field"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("/approved")),
+        "{v}"
+    );
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("64 KiB")),
         "{v}"
     );
     assert_eq!(approved_count(&h, &id).await, 0);
@@ -390,7 +403,7 @@ async fn schema_over_64_kib_only_as_jsonb_text_is_still_supported() {
     let values = vec!["12"; 19_000].join(",");
     let spaced: Value =
         serde_json::from_str(&format!(r#"{{"type":"integer","enum":[{values}]}}"#)).expect("spaced schema");
-    pin_schema(&h, &id, "spaced-enum", &spaced).await;
+    pin_schema(&h, &id, "spaced-enum", &spaced, None).await;
 
     let listed = tools(&h, &id).await;
     let tool = listed
@@ -403,5 +416,62 @@ async fn schema_over_64_kib_only_as_jsonb_text_is_still_supported() {
     let (s, v) = bulk(&h, &id, &revision, vec![reviewed("spaced-enum")]).await;
     assert_eq!((s, &v), (StatusCode::OK, &json!({ "approved": 1 })), "{v}");
     assert_eq!(approved_count(&h, &id).await, 1);
+    cleanup(&h).await;
+}
+
+#[tokio::test]
+async fn annotations_over_8_kib_once_expanded_are_flagged_and_refused() {
+    let h = mcp_support::setup().await;
+    let (id, revision) = seeded(&h).await;
+    let open = json!({ "type": "object" });
+    // About 9 KB: past the 8 KiB limit but inside the 16 KiB the SQL guard reads. About 20 KB:
+    // the SQL guard leaves it out.
+    let mid: Value = serde_json::from_str(r#"{"a":1e9000}"#).expect("annotations");
+    let big: Value = serde_json::from_str(r#"{"a":1e10000,"b":1e10000}"#).expect("annotations");
+    pin_schema(&h, &id, "notes-mid", &open, Some(&mid)).await;
+    pin_schema(&h, &id, "notes-big", &open, Some(&big)).await;
+
+    let listed = tools(&h, &id).await;
+    let find = |name: &str| listed.iter().find(|t| t["tool_name"] == name).expect("listed");
+    for (name, omitted) in [("notes-mid", false), ("notes-big", true), ("good-a", false)] {
+        let tool = find(name);
+        assert_eq!(tool["annotations_omitted"], json!(omitted), "{tool}");
+        assert_eq!(
+            tool["annotations_json"].is_null(),
+            omitted || name == "good-a",
+            "{tool}"
+        );
+        let unsupported = name != "good-a";
+        assert_eq!(tool["schema_supported"], json!(!unsupported), "{tool}");
+        let error = tool["schema_error"].as_str().unwrap_or_default();
+        assert_eq!(error.contains("8 KiB"), unsupported, "{tool}");
+    }
+
+    for name in ["notes-mid", "notes-big"] {
+        let (s, v) = bulk(&h, &id, &revision, vec![reviewed(name)]).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("8 KiB")),
+            "{v}"
+        );
+        let one = json!({ "approved": true, "expected_sha256": sha(name), "expected_upstream_updated_at": revision });
+        let (s, v) = h
+            .admin(Method::PATCH, &format!("{BASE}/{id}/tools/{name}"), Some(one))
+            .await;
+        assert_eq!(
+            (s, v["error"]["field"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("/approved")),
+            "{v}"
+        );
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("8 KiB")),
+            "{v}"
+        );
+    }
+    assert_eq!(approved_count(&h, &id).await, 0);
     cleanup(&h).await;
 }

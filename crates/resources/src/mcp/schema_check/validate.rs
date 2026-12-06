@@ -9,7 +9,7 @@ use std::io::{Error as IoError, Write};
 
 use serde_json::Value;
 
-use super::{MAX_DEPTH, MAX_NODES, MAX_SCHEMA_BYTES, decimal::Dec, escape};
+use super::{MAX_DEPTH, MAX_NODES, MAX_SCHEMA_BYTES, SCHEMA_TOO_LARGE, decimal::Dec, escape};
 
 /// Keywords that describe a schema without constraining a value.
 const ANNOTATIONS: [&str; 9] = [
@@ -64,8 +64,63 @@ impl Write for Cap {
 
 /// Bound the serialized schema size after database decoding (such as expanded `jsonb` numbers).
 fn check_size(schema: &Value) -> Result<(), String> {
-    serde_json::to_writer(Cap(MAX_SCHEMA_BYTES), schema)
-        .map_err(|_| "inputSchema: exceeds the 64 KiB size limit".to_owned())
+    match fits_expanded_bytes(schema, MAX_SCHEMA_BYTES) {
+        true => Ok(()),
+        false => Err(SCHEMA_TOO_LARGE.to_owned()),
+    }
+}
+
+/// Whether `value` takes at most `max_bytes` as compact JSON and also once PostgreSQL has written
+/// every number in scientific notation out in full (`1e70000` becomes 70,001 digits). The second
+/// count is an upper bound: each such number adds its exponent's worth of digits and no fewer
+/// than it will. A value deeper or larger than a schema may be does not fit.
+pub(crate) fn fits_expanded_bytes(value: &Value, max_bytes: usize) -> bool {
+    let mut cap = Cap(max_bytes);
+    if serde_json::to_writer(&mut cap, value).is_err() {
+        return false;
+    }
+    let compact = max_bytes - cap.0;
+    let mut budget = MAX_NODES;
+    expansion(value, 0, &mut budget)
+        .and_then(|extra| compact.checked_add(extra))
+        .is_some_and(|total| total <= max_bytes)
+}
+
+/// The most bytes beyond the compact text that writing out every number of `v` in full adds, or
+/// `None` when `v` is too deep or too large to count or the sum overflows.
+fn expansion(v: &Value, depth: usize, budget: &mut usize) -> Option<usize> {
+    match budget.checked_sub(1) {
+        Some(left) if depth <= MAX_DEPTH => *budget = left,
+        _ => return None,
+    }
+    match v {
+        Value::Number(n) => number_expansion(n.as_str()),
+        Value::Array(items) => items
+            .iter()
+            .try_fold(0usize, |sum, x| sum.checked_add(expansion(x, depth + 1, budget)?)),
+        Value::Object(fields) => fields
+            .values()
+            .try_fold(0usize, |sum, x| sum.checked_add(expansion(x, depth + 1, budget)?)),
+        _ => Some(0),
+    }
+}
+
+/// The extra bytes one number's text takes once written out in full: zero unless it has an
+/// exponent. The bound is sign, mantissa, one digit per power of ten, and a decimal point and `0`.
+fn number_expansion(text: &str) -> Option<usize> {
+    let Some((mantissa, exp)) = text.split_once(['e', 'E']) else {
+        return Some(0);
+    };
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (1usize, rest),
+        None => (0, mantissa),
+    };
+    let exp = usize::try_from(exp.parse::<i64>().ok()?.unsigned_abs()).ok()?;
+    let expanded = sign
+        .checked_add(mantissa.len())?
+        .checked_add(exp)?
+        .checked_add(2)?;
+    Some(expanded.saturating_sub(text.len()))
 }
 
 /// The names `type` allows: one known name, or a non-empty array of distinct ones (so at most 7).

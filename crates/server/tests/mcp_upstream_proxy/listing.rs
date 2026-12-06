@@ -160,3 +160,79 @@ async fn mcp_upstream_tools_list_pages_through_every_authorized_tool() {
     }
     finish(&h, &[&key_id]).await;
 }
+
+#[tokio::test]
+async fn sync_refuses_a_tool_that_expands_past_its_size_limits_and_stores_nothing() {
+    let h = mcp_support::setup().await;
+    let (addr, _rec) = fixture::spawn("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("fixture");
+    // Small as sent, but `1e70000` as a schema and `1e9000` as annotations write out in full.
+    for (case, label) in [("big-schema", "s"), ("big-notes", "n")] {
+        let id = format!("up-{}-{label}", tag(&h));
+        register(&h, &id, format!("http://{addr}/{case}")).await;
+        let (s, v) = sync(&h, &id).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY, "{case}: {v}");
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM mcp_upstream_tools WHERE upstream_id = $1")
+                .bind(&id)
+                .fetch_one(&h.db)
+                .await
+                .expect("sql");
+        assert_eq!(stored, 0, "{case}");
+    }
+    finish(&h, &[]).await;
+}
+
+#[tokio::test]
+async fn stored_definitions_past_the_sql_size_caps_are_never_served() {
+    let h = mcp_support::setup().await;
+    let id = format!("up-{}-z", tag(&h));
+    register(&h, &id, "http://127.0.0.1:9/mcp".into()).await;
+    // Approved and granted past the API: `fine`, a schema of about 140 KB and annotations of about 20 KB.
+    let giant = r#"{"type":"number","minimum":1e70000,"maximum":1e70000}"#;
+    let notes = r#"{"a":1e10000,"b":1e10000}"#;
+    for (name, schema, annotations) in [
+        ("fine", r#"{"type":"object"}"#, None),
+        ("big-schema", giant, None),
+        ("big-notes", r#"{"type":"object"}"#, Some(notes)),
+    ] {
+        sqlx::query(
+            "INSERT INTO mcp_upstream_tools
+                    (upstream_id, tool_name, input_schema, annotations, definition_sha256, approved, approved_sha256)
+             VALUES ($1, $2, $3::jsonb, $4::jsonb, 'h', true, 'h')",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(schema)
+        .bind(annotations)
+        .execute(&h.db)
+        .await
+        .expect("sql");
+    }
+    for grants in [
+        "INSERT INTO app_mcp_tool_grants (app_id, upstream_id, tool_name, granted_by)
+         SELECT $2, $1, tool_name, $3 FROM mcp_upstream_tools WHERE upstream_id = $1",
+        "INSERT INTO user_mcp_tool_grants (principal_id, upstream_id, tool_name, granted_by)
+         SELECT $3, $1, tool_name, $3 FROM mcp_upstream_tools WHERE upstream_id = $1",
+    ] {
+        sqlx::query(grants)
+            .bind(&id)
+            .bind(&h.app_id)
+            .bind(h.user_id)
+            .execute(&h.db)
+            .await
+            .expect("sql");
+    }
+    let (key_id, token) = h.create_key("sizes", &["mcp.call"]).await;
+    let names: Vec<_> = listed(&h, &token)
+        .await
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(names, [format!("upstream__{id}__fine")]);
+    for name in ["big-schema", "big-notes"] {
+        assert_unknown(&call(&h, &token, &format!("upstream__{id}__{name}"), json!({})).await);
+    }
+    finish(&h, &[&key_id]).await;
+}

@@ -34,6 +34,8 @@ export interface McpPinnedTool {
   description: string;
   input_schema_json: string | null;
   annotations_json: string | null;
+  /** The server left stored annotations out because they expand past 16 KiB. */
+  annotations_omitted?: boolean;
   definition_sha256: string;
   upstream_updated_at: string;
   approved: boolean;

@@ -22,7 +22,9 @@
 //! lists the same tools until its first `tools/call`, then `echo` with a wider schema. `/hold`
 //! lists them too, but answers each `initialize` only once [`release`] has been called as many
 //! times as `/hold` has been initialized, so a test can act while a call waits on its handshake.
-//! `/odd` lists `sync` and `malformed`, whose results do not fit `CallToolResult`.
+//! `/odd` lists `sync` and `malformed`, whose results do not fit `CallToolResult`. `/big-schema`
+//! and `/big-notes` list one tool whose schema or annotations are small as sent but write out far
+//! past their limits once a stored `1e70000` or `1e9000` is expanded to digits.
 //!
 //! This file is also compiled into the server and resources tests (`#[path]`), so it uses only
 //! dependencies they have: axum, tokio, futures, serde_json.
@@ -235,6 +237,16 @@ async fn answer(
         ("odd", _) => {
             let plain = |n: &str| json!({ "name": n, "description": n, "inputSchema": { "type": "object" } });
             ok(json!({ "tools": [plain("sync"), plain("malformed")] }))
+        }
+        ("big-schema" | "big-notes", _) => {
+            let mut big = tool("big", "big");
+            big["inputSchema"] =
+                serde_json::from_str(r#"{"type":"number","minimum":1e70000}"#).unwrap_or_default();
+            if case == "big-notes" {
+                big["inputSchema"] = json!({ "type": "object" });
+                big["annotations"] = serde_json::from_str(r#"{"a":1e9000}"#).unwrap_or_default();
+            }
+            ok(json!({ "tools": [big] }))
         }
         ("rugpull", _) => {
             let called = rec

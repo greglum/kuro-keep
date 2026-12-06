@@ -11,6 +11,7 @@ use kernel::api_key::ApiKeyAuth;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, types::Json};
 
+use super::schema_check::{MAX_SQL_ANNOTATIONS_TEXT_BYTES, MAX_SQL_SCHEMA_TEXT_BYTES};
 use crate::mcp_upstreams::Settings;
 
 /// The prefix of every upstream tool name on `/mcp`.
@@ -52,6 +53,11 @@ impl Pinned {
     }
 }
 
+// `AUTHORIZED` writes these caps as literals, so a change to either must change the SQL too.
+const _: () = assert!(MAX_SQL_SCHEMA_TEXT_BYTES == 131_072);
+const _: () = assert!(MAX_SQL_ANNOTATIONS_TEXT_BYTES == 16_384);
+
+/// A stored definition too large to read back as text is never served, however it was approved.
 const AUTHORIZED: &str = r#"
     SELECT t.upstream_id, t.tool_name, t.description, t.input_schema, t.annotations,
            t.definition_sha256, to_jsonb(u.updated_at) AS upstream_updated_at
@@ -63,6 +69,8 @@ const AUTHORIZED: &str = r#"
       JOIN app_mcp_tool_grants ag
         ON ag.app_id = a.id AND ag.upstream_id = t.upstream_id AND ag.tool_name = t.tool_name
      WHERE t.approved AND NOT t.removed_upstream AND t.approved_sha256 = t.definition_sha256
+       AND octet_length(t.input_schema::text) <= 131072
+       AND (t.annotations IS NULL OR octet_length(t.annotations::text) <= 16384)
        AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.app_id = a.id AND ua.principal_id = $1)
             OR EXISTS (SELECT 1 FROM group_members gm
                          JOIN group_app_access ga ON ga.group_id = gm.group_id
