@@ -10,7 +10,7 @@ use axum::{
 };
 use kernel::{
     ApiError, Code,
-    api_key::{classify_path, gateway_error_response},
+    api_key::{classify_path, gateway_error_response, mcp_modern_headers},
     config::OriginKind,
     context::RequestCtx,
 };
@@ -31,6 +31,7 @@ pub async fn guard(req: Request, next: Next) -> Response {
     let app_only = releases::is_platform(path);
     let surface = classify_path(path);
     let gateway_only = surface.is_some();
+    let mcp_modern = mcp_modern_headers(req.headers());
     let allowed = match ctx.origin.kind {
         OriginKind::Management => !app_only,
         OriginKind::App => !management_only,
@@ -46,6 +47,7 @@ pub async fn guard(req: Request, next: Next) -> Response {
                 StatusCode::PAYLOAD_TOO_LARGE => {
                     return gateway_error_response(
                         surface,
+                        mcp_modern,
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "invalid_request_error",
                         "payload_too_large",
@@ -55,6 +57,7 @@ pub async fn guard(req: Request, next: Next) -> Response {
                 StatusCode::REQUEST_TIMEOUT => {
                     return gateway_error_response(
                         surface,
+                        mcp_modern,
                         StatusCode::REQUEST_TIMEOUT,
                         "timeout_error",
                         "request_timeout",
@@ -68,6 +71,7 @@ pub async fn guard(req: Request, next: Next) -> Response {
     } else if let Some(surface) = surface {
         gateway_error_response(
             surface,
+            mcp_modern,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "not_found",

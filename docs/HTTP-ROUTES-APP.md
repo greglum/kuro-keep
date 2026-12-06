@@ -38,7 +38,7 @@ app binding, principal three-way grants, and limits:
 - Anthropic Messages (`POST /v1/messages` and `/v1/messages/*`) accepts `x-api-key: <key>` or
   `Authorization: Bearer <key>` (failing closed with `401` on missing, invalid, or conflicting
   headers) and returns Anthropic JSON errors (`{"type": "error", "error": {"type", "message"}}`).
-- MCP (`POST /mcp`) requires `Authorization: Bearer <key>` and returns JSON-RPC 2.0 errors. Raw JSON has a depth limit of 64 and reserved parser keys are refused.
+- MCP (`POST /mcp`) requires `Authorization: Bearer <key>` and returns JSON-RPC 2.0 errors. Raw JSON has a depth limit of 64 and reserved parser keys are refused. A present `Origin` that is not the origin's public URL is an empty `403`. Modern (`2026-07-28`) envelope errors are `400` and unknown modern methods `404` ([MCP-PROTOCOL-VERSIONS.md](MCP-PROTOCOL-VERSIONS.md)).
 
 | Route | Scope | Purpose |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ app binding, principal three-way grants, and limits:
 | `DELETE /v1/responses/{id}` | `model.generate` | Self-erase a stored response owned by the key's `(app_id, principal_id)`, permitted even after `apps.store_threads` opt-out or resource grant revocation (`403` if the app, user-app access, or key scope is missing; `404` when absent) |
 | `POST /v1/embeddings` | `model.embed` | OpenAI embeddings (`input` string or array, `encoding_format` `"float"` or `"base64"`, optional `dimensions`), input guardrails, attributed to the API key |
 | `POST /v1/messages` | `model.generate` | Native Anthropic Messages API (`x-api-key` or `Authorization: Bearer`, `anthropic-version: 2023-06-01`, `system`, text and `tool_use`/`tool_result` `messages`, `tools`, `tool_choice`, capability-gated `thinking`, `cache_control` prompt-cache breakpoints (see [MCP-AND-GATEWAY.md](MCP-AND-GATEWAY.md)), synchronous JSON or Anthropic SSE streaming). Reuses capability checks, guardrails, routing failover, and idempotent microdollar accounting (`Idempotency-Key` replays return `200 {"duplicate": true, ...}`); streamed thinking blocks and non-text image/PDF blocks are deferred to Phase 3 |
-| `POST /mcp` | key scopes + grants | Governed Streamable HTTP MCP server (`mcp-protocol-version: 2025-03-26`, JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` for `sql__*`, `search__*`, `model__*`, and approved upstream tools as `upstream__*` with the `mcp.call` scope ([MCP-UPSTREAMS.md](MCP-UPSTREAMS.md)), `prompts/list`, `prompts/get`, `resources/list`, and `resources/read`) |
+| `POST /mcp` | key scopes + grants | Governed Streamable HTTP MCP server (JSON-RPC 2.0; legacy `2025-03-26` with `initialize`, `notifications/initialized`, and `ping`, or per-request `2026-07-28` with `server/discover`; both serve `tools/list`, `tools/call` for `sql__*`, `search__*`, `model__*`, and approved upstream tools as `upstream__*` with the `mcp.call` scope ([MCP-UPSTREAMS.md](MCP-UPSTREAMS.md)), `prompts/list`, `prompts/get`, `resources/list`, and `resources/read`) |
 
 Each `POST /api/v1/admin/previews` mints a one-time URL on a distinct subdomain of the configured
 preview host, such as `https://pv-<32 lowercase hex digits>.preview.example.test`. The token lasts

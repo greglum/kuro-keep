@@ -258,4 +258,6 @@ pub(super) async fn assert_mcp_protocol(h: &Harness, key_full_id: &str, tok_full
         )
         .await;
     assert_eq!(v["error"]["code"], -32602);
+
+    crate::modern::assert_modern_mcp(h, &tok_full, &tok_gen).await;
 }
