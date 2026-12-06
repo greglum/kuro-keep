@@ -2,8 +2,10 @@
 //! MCP `2026-07-28` and classifies the answer (`negotiate`). A modern upstream is then asked for
 //! `tools/list` with per-request `_meta` and mirrored headers and no session. A legacy one gets
 //! `initialize`, the `initialized` notification, then `tools/list` until it gives no cursor.
-//! A proxied `tools/call` uses the legacy handshake alone, once the caller has checked again that
-//! it may still send it (`crate::mcp::upstream_call`). Every request is a `POST` to the
+//! A proxied `tools/call` is sent once the caller has checked again that it may still send it
+//! (`crate::mcp::upstream_call`): as one modern request when sync last saw a modern upstream,
+//! and otherwise, or when that request is refused as one the upstream does not speak, after the
+//! legacy handshake. Every request is a `POST` to the
 //! registered URL over the egress-pinned provider client (no redirects, retries or proxy). There
 //! is no `GET` stream, no resumption and no legacy HTTP+SSE fallback, whose endpoint the upstream
 //! chooses. The client offers no capabilities, so requests the upstream sends back are not answered.
@@ -17,11 +19,11 @@ use tokio::time::Instant;
 use super::{
     Failure,
     answer::{self, Tool},
-    negotiate::{self, Era, HEADER_METHOD, MODERN},
+    negotiate::{self, Called, Era, HEADER_METHOD, MODERN},
 };
 use crate::{
     egress::Reach,
-    mcp::{HEADER_PROTOCOL, PROTOCOL_VERSION},
+    mcp::{HEADER_NAME, HEADER_PROTOCOL, PROTOCOL_VERSION, encode_name},
     mcp_upstreams::Settings,
     model::{AuthHeader, auth, read_capped},
 };
@@ -46,6 +48,16 @@ pub(crate) struct Found {
     pub revision: &'static str,
     pub pages: usize,
     pub tools: Vec<Tool>,
+}
+
+/// The answer to a modern `tools/call`.
+pub(crate) enum ModernCall {
+    /// The upstream's complete result, which is untrusted.
+    Answered(Value),
+    /// Refused as a request the upstream does not speak; nothing ran. [`Upstream::initialize`]
+    /// with this revision, [`Upstream::initialized`], then [`Upstream::call_tool`], is the one
+    /// fallback, with the caller's checks before each.
+    Legacy(&'static str),
 }
 
 /// One exchange with the endpoint and credential it was connected with.
@@ -93,7 +105,8 @@ impl Upstream {
             .unwrap_or(Err(Failure::Timeout))
     }
 
-    /// One `tools/call`, sent only after [`Self::initialize`] and the caller's own checks; the
+    /// One `tools/call`, sent only after [`Self::initialize`], [`Self::initialized`] and the
+    /// caller's own checks; the
     /// caller bounds both with one deadline. The result is the upstream's and untrusted; an answer
     /// that repeats the credential is refused, like a tool list that does.
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, Failure> {
@@ -102,6 +115,33 @@ impl Upstream {
         }
         let params = json!({ "name": name, "arguments": arguments });
         let (_, result) = self.call("tools/call", params).await?;
+        self.unechoed(result)
+    }
+
+    /// One `tools/call` at [`MODERN`], with per-request `_meta`, mirrored headers, no handshake and
+    /// no session; the caller's own checks come first. Only a status that can say which era the
+    /// upstream speaks has its body read, and only a version refusal to this very request leads
+    /// to [`ModernCall::Legacy`] (`negotiate::called`). The caller checks again before it sends
+    /// anything more.
+    pub async fn call_tool_modern(&mut self, name: &str, arguments: Value) -> Result<ModernCall, Failure> {
+        self.modern = true;
+        let id = self.next_id();
+        let params = json!({ "name": name, "arguments": arguments, "_meta": negotiate::meta() });
+        let body = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params });
+        let resp = self.send(&body).await?;
+        let status = resp.status().as_u16();
+        if !negotiate::readable(status) {
+            return Err(Failure::Http);
+        }
+        let (media, bytes) = self.read(resp).await?;
+        match negotiate::called(status, media.as_deref(), &bytes, id, &REVISIONS)? {
+            Called::Result(result) => self.unechoed(result).map(ModernCall::Answered),
+            Called::Legacy(offer) => Ok(ModernCall::Legacy(offer)),
+        }
+    }
+
+    /// `result`, unless it repeats the credential.
+    fn unechoed(&self, result: Value) -> Result<Value, Failure> {
         if let Some((_, value)) = &self.credential
             && answer::mentions(&result, value)
         {
@@ -149,15 +189,19 @@ impl Upstream {
         era
     }
 
-    /// `initialize` offering [`REVISION`], and the `initialized` notification. Sends no tool call.
-    pub async fn initialize(&mut self) -> Result<&'static str, Failure> {
-        self.handshake(REVISION).await
+    /// `initialize` offering `offer`, and the `initialized` notification. Sends no tool call.
+    async fn handshake(&mut self, offer: &'static str) -> Result<&'static str, Failure> {
+        let revision = self.initialize(Some(offer)).await?;
+        self.initialized().await?;
+        Ok(revision)
     }
 
-    async fn handshake(&mut self, offer: &'static str) -> Result<&'static str, Failure> {
+    /// `initialize` offering `offer`, or [`REVISION`] when `None`, and nothing more: the caller
+    /// checks that it may go on before [`Self::initialized`].
+    pub async fn initialize(&mut self, offer: Option<&'static str>) -> Result<&'static str, Failure> {
         self.modern = false;
         let params = json!({
-            "protocolVersion": offer,
+            "protocolVersion": offer.unwrap_or(REVISION),
             "capabilities": {},
             "clientInfo": { "name": "kurokeep", "version": env!("CARGO_PKG_VERSION") },
         });
@@ -171,10 +215,18 @@ impl Upstream {
         }
         self.revision = Some(revision);
         self.session = session_id(&headers)?;
-        // Answered `202` without a body, which is never read.
+        Ok(revision)
+    }
+
+    /// The `initialized` notification that ends the handshake. Answered `202` without a body,
+    /// which is never read.
+    pub async fn initialized(&mut self) -> Result<(), Failure> {
+        if self.revision.is_none() || self.modern {
+            return Err(Failure::NotConnected);
+        }
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         self.post(&note).await?;
-        Ok(revision)
+        Ok(())
     }
 
     async fn list(&mut self) -> Result<(usize, Vec<Tool>), Failure> {
@@ -233,14 +285,20 @@ impl Upstream {
         Ok((headers, result))
     }
 
-    /// The media type and body of an answer, charged to the one byte limit of this exchange.
+    /// The media type and body of an answer, charged to the one byte limit of this exchange. A
+    /// missing, repeated or comma-joined `Content-Type` has no media type, so the answer is refused
+    /// rather than read by whichever value comes first.
     async fn read(&mut self, resp: reqwest::Response) -> Result<(Option<String>, Vec<u8>), Failure> {
-        let media = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            .map(|v| v.trim().to_ascii_lowercase());
+        let mut types = resp.headers().get_all(CONTENT_TYPE).iter();
+        let media = match (types.next(), types.next()) {
+            (Some(only), None) => only
+                .to_str()
+                .ok()
+                .filter(|v| !v.contains(','))
+                .and_then(|v| v.split(';').next())
+                .map(|v| v.trim().to_ascii_lowercase()),
+            _ => None,
+        };
         let bytes = read_capped(resp, self.bytes_left)
             .await
             .map_err(|_| Failure::Unreadable)?;
@@ -257,8 +315,9 @@ impl Upstream {
         Ok(resp)
     }
 
-    /// Send with the headers of the current mode: in modern mode the revision and `Mcp-Method`
-    /// mirrored from the body and never a session; in legacy mode the agreed revision and session.
+    /// Send with the headers of the current mode: in modern mode the revision, `Mcp-Method` and,
+    /// for `tools/call`, `Mcp-Name` mirrored from the body, and never a session; in legacy mode the
+    /// agreed revision and session.
     async fn send(&self, body: &Value) -> Result<reqwest::Response, Failure> {
         let mut req = auth::post(&self.http, &self.url, self.credential.as_ref(), body)
             .map_err(|_| Failure::NotConnected)?
@@ -266,6 +325,10 @@ impl Upstream {
         if self.modern {
             let method = body["method"].as_str().unwrap_or_default();
             req = req.header(HEADER_PROTOCOL, MODERN).header(HEADER_METHOD, method);
+            if method == "tools/call" {
+                let name = body["params"]["name"].as_str().unwrap_or_default();
+                req = req.header(HEADER_NAME, encode_name(name));
+            }
         } else {
             if let Some(revision) = self.revision {
                 req = req.header(HEADER_PROTOCOL, revision);

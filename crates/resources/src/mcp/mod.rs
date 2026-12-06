@@ -4,7 +4,7 @@
 //! (`upstream__*`, `upstream_call`).
 
 mod model_tool;
-mod repeated_keys;
+pub(crate) mod repeated_keys;
 pub(crate) mod schema_check;
 pub mod tools;
 mod upstream_call;
@@ -35,7 +35,9 @@ use crate::{
     state::State,
 };
 
-pub(crate) use wire::{HEADER_PROTOCOL, LEGACY_VERSION as PROTOCOL_VERSION};
+pub(crate) use wire::{
+    HEADER_NAME, HEADER_PROTOCOL, LEGACY_VERSION as PROTOCOL_VERSION, MODERN_VERSION, encode_name,
+};
 pub(crate) const UPSTREAM_CALLS: usize = upstream_call::MAX_CONCURRENT;
 
 /// The body as JSON, if it is JSON. Depth and reserved `$serde_json::` keys are refused before

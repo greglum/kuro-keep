@@ -1,10 +1,10 @@
-//! Repeated JSON keys in an MCP request envelope.
+//! Repeated JSON keys in an MCP message envelope.
 //!
 //! `serde_json::Value` keeps the last copy of a repeated key, so a body with two `id`, `params`,
 //! or `_meta` members would be read differently by a parser that keeps the first. The old typed
 //! parser refused only a repeated `jsonrpc`, `id`, `method`, or `params`; this check refuses any
-//! repeated key in the envelope, `params`, or `params._meta`. Deeper values, such as tool
-//! arguments, are not checked.
+//! repeated key in the envelope and in each object along one path of members below it: for a
+//! request `params` and `params._meta`. Deeper values, such as tool arguments, are not checked.
 
 use std::{collections::HashSet, fmt};
 
@@ -14,8 +14,15 @@ use serde_json::value::RawValue;
 /// True when the request object, its `params` object, or `params._meta` repeats a key. `raw`
 /// must already parse as a JSON object.
 pub(super) fn has_repeated_key(raw: &str) -> bool {
+    repeats_along(raw, &["params", "_meta"])
+}
+
+/// True when the object `raw`, or any object reached from it by following `path` one member at a
+/// time, repeats a key. The walk stops quietly where a member is missing or not an object. Text
+/// that is not a JSON object counts as repeating.
+pub(crate) fn repeats_along(raw: &str, path: &[&'static str]) -> bool {
     let mut level = raw;
-    for child in [Some("params"), Some("_meta"), None] {
+    for child in path.iter().copied().map(Some).chain([None]) {
         let mut de = serde_json::Deserializer::from_str(level);
         match (UniqueKeys { child }).deserialize(&mut de) {
             Err(_) => return true,

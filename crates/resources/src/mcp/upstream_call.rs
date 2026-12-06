@@ -7,10 +7,15 @@
 //! 2. A bounded place among concurrent upstream calls and a committed, metadata-only
 //!    `mcp_upstream.call_attempt` audit event (an attempt that cannot be audited is not made).
 //!    Then the stored registration is validated again, the upstream's own credential read (never
-//!    the caller's key), and `initialize` sent. The authorization, the pin and the registration
-//!    are checked once more after `initialize`, right before `tools/call`, so a grant, key or
-//!    approval revoked, or an upstream turned off or changed, while the upstream answered stops
-//!    the call before any argument is sent.
+//!    the caller's key), and the authorization, the pin and the registration checked once more.
+//!    When sync last saw the upstream speak `2026-07-28`, `tools/call` is then sent as one modern
+//!    request with no handshake. Only a `400` version refusal to that very request, naming
+//!    `2026-07-28` and listing a legacy revision, sent as one JSON object (never an event
+//!    stream) with no repeated key, leads to a fallback. The checks run again before each legacy request: `initialize`,
+//!    `notifications/initialized` and `tools/call`. A grant, key,
+//!    principal or approval revoked, or an upstream turned off or changed, while the upstream
+//!    answered stops the call before anything more is sent. Any other answer to a modern call
+//!    may mean the tool ran, so it is never sent again, and the proxy never writes the hint.
 //! 3. A well-formed result with text-only content, output guardrails over the whole result
 //!    (`upstream_result`), and a metadata-only record: a `resource_requests` row, an
 //!    `execute_tool` span, process metrics and the `mcp_upstream_tool.call` audit event, with ids,
@@ -40,7 +45,11 @@ use super::{
 };
 use crate::{
     guardrails::prepared::prepare_input_with_format,
-    mcp_discovery::{Failure, client::Upstream},
+    mcp::MODERN_VERSION,
+    mcp_discovery::{
+        Failure,
+        client::{ModernCall, Upstream},
+    },
     mcp_upstreams::{COLUMNS, Row, Settings},
     model::{Message, Role, ToolCall},
     requests::{self, Ask, OpenRow},
@@ -212,9 +221,13 @@ async fn start(state: &State, ask: &Ask<'_>) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Validate the stored registration, read its credential, and send `initialize`; then, only if
-/// the key may still call the same pinned definition on the same registration, `tools/call`.
-/// One deadline covers it all. A fixed reason on failure, never upstream text.
+/// Validate the stored registration and read its credential; then, only while the key may still
+/// call the same pinned definition on the same registration, `tools/call`: modern when the
+/// stored hint says so, else after the legacy handshake. The checks run again before each legacy
+/// request (a fallback `initialize`, `notifications/initialized` and `tools/call`), so a revoke
+/// committed while an answer was awaited sends nothing more.
+/// One deadline and the client's one byte limit cover it all. A fixed reason on failure, never
+/// upstream text.
 async fn exchange(
     state: &State,
     key: &ApiKeyAuth,
@@ -226,14 +239,32 @@ async fn exchange(
     let deadline = Instant::now() + limit;
     let dir = &state.kernel.config.connection_secrets_dir;
     let run = async {
-        let settings = registration(state, pinned).await?.settings();
+        let stored = registration(state, pinned).await?;
+        let settings = stored.row.settings();
         settings.validate(dir).await.map_err(|_| "registration")?;
         let mut upstream = Upstream::new(&settings, dir, limit)
             .await
             .map_err(|_| "credential")?;
-        still_allowed(state, key, name, pinned, &settings).await?;
-        upstream.initialize().await.map_err(reason)?;
-        still_allowed(state, key, name, pinned, &settings).await?;
+        let check = || still_allowed(state, key, name, pinned, &settings);
+        check().await?;
+        let mut offer = None;
+        if stored.negotiated_protocol_version.as_deref() == Some(MODERN_VERSION) {
+            match upstream
+                .call_tool_modern(&pinned.tool_name, args.clone())
+                .await
+                .map_err(reason)?
+            {
+                ModernCall::Answered(result) => return Ok(result),
+                ModernCall::Legacy(revision) => {
+                    check().await?;
+                    offer = Some(revision);
+                }
+            }
+        }
+        upstream.initialize(offer).await.map_err(reason)?;
+        check().await?;
+        upstream.initialized().await.map_err(reason)?;
+        check().await?;
         upstream.call_tool(&pinned.tool_name, args).await.map_err(reason)
     };
     tokio::time::timeout_at(deadline, run)
@@ -241,28 +272,37 @@ async fn exchange(
         .unwrap_or(Err("timeout"))
 }
 
+/// The upstream row with the revision hint the last sync saved. The hint selects the wire
+/// format only; it is not part of [`Pinned`] or of any check.
+#[derive(sqlx::FromRow)]
+struct Stored {
+    #[sqlx(flatten)]
+    row: Row,
+    negotiated_protocol_version: Option<String>,
+}
+
 /// The upstream row as stored now, if it is still the one the tool was pinned under.
-async fn registration(state: &State, pinned: &Pinned) -> Result<Row, &'static str> {
+async fn registration(state: &State, pinned: &Pinned) -> Result<Stored, &'static str> {
     let mut conn = state.kernel.db.acquire().await.map_err(|_| "unavailable")?;
     load(&mut conn, pinned).await
 }
 
-async fn load(conn: &mut PgConnection, pinned: &Pinned) -> Result<Row, &'static str> {
-    let sql = format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = $1");
-    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+async fn load(conn: &mut PgConnection, pinned: &Pinned) -> Result<Stored, &'static str> {
+    let sql = format!("SELECT {COLUMNS}, negotiated_protocol_version FROM mcp_upstreams WHERE id = $1");
+    let stored: Stored = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&pinned.upstream_id)
         .fetch_optional(&mut *conn)
         .await
         .map_err(|_| "unavailable")?
         .ok_or("changed")?;
-    match row.updated_at == pinned.upstream_updated_at {
-        true => Ok(row),
+    match stored.row.updated_at == pinned.upstream_updated_at {
+        true => Ok(stored),
         false => Err("changed"),
     }
 }
 
-/// The key, its app access and grants, the upstream being on, and the approval all still hold
-/// for exactly `pinned`, and the registration still has `settings`.
+/// The key, its principal, its app access and grants, the upstream being on, and the approval
+/// all still hold for exactly `pinned`, and the registration still has `settings`.
 async fn still_allowed(
     state: &State,
     key: &ApiKeyAuth,
@@ -286,6 +326,9 @@ fn reason(f: Failure) -> &'static str {
         Failure::CredentialEcho => "credential_echo",
         Failure::RpcError => "rpc_error",
         Failure::NotConnected => "not_connected",
+        // Only a modern call gives these: a result not marked complete, or a refused request.
+        Failure::Incomplete => "incomplete",
+        Failure::Negotiation => "negotiation",
         _ => "protocol",
     }
 }

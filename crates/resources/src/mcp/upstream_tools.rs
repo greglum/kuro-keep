@@ -1,6 +1,6 @@
 //! Which upstream MCP tools a key may see and call: one statement holds every rule, so `tools/list`
 //! and `tools/call` cannot disagree. A tool qualifies only when the key is still unrevoked and
-//! unexpired, its upstream and the key's app are enabled, it is approved for exactly the
+//! unexpired, its principal is not disabled, its upstream and the key's app are enabled, it is approved for exactly the
 //! definition it has now and the upstream still lists it, the caller can open the app, and both
 //! an app grant and a user or group grant name that tool. Callers check the `mcp.call` scope
 //! first. Served text is the pinned copy, never live upstream text. A name is matched whole
@@ -78,6 +78,7 @@ const AUTHORIZED: &str = r#"
            t.definition_sha256, to_jsonb(u.updated_at) AS upstream_updated_at
       FROM mcp_upstream_tools t
       JOIN mcp_upstreams u ON u.id = t.upstream_id AND u.enabled
+      JOIN principals p ON p.id = $1 AND p.disabled_at IS NULL
       JOIN apps a ON a.id = $2 AND a.enabled
       JOIN api_keys k ON k.id = $6 AND k.app_id = a.id AND k.principal_id = $1 AND k.revoked_at IS NULL
                      AND (k.expires_at IS NULL OR k.expires_at > now())
