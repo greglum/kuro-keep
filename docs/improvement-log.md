@@ -40,9 +40,9 @@ Canonical record for autonomous continuous improvement waves in this repository.
    - Merged in `6f58641ea187896b9aac5d16db85de7f0a3fe8aa` (`https://github.com/greglum/kurokeep/pull/104`).
 5. **Wave 5 (Completed, PR #105 merged)**: Shrink dev Rust build footprint and consolidate integration test binaries
    - Merged in `985279e644fdc9c211f204bd2f3959d528d1b37a` (`https://github.com/greglum/kurokeep/pull/105`).
-6. **Wave 6 (Active): Prompt-cache positive `cache_write_micros_per_mtok` guard**
-   - Require `cache_write_micros_per_mtok > 0` for `forwards_breakpoints` (`crates/resources/src/model/cache.rs`) and reject explicit `0` on paid model saves (`crates/resources/src/connection/mod.rs`, `docs/RESOURCES-AND-ACCOUNTING.md`, `docs/MCP-AND-GATEWAY.md`).
-7. **Wave 7: `PolicyCache` generation hardening, consolidation, and batch hit recording**
+6. **Wave 6 (Completed, PR #106 merged)**: Prompt-cache positive `cache_write_micros_per_mtok` guard
+   - Merged in `db4bb537e3d0739fe584efa94ff48179c3be0e9f` (`https://github.com/greglum/kurokeep/pull/106`).
+7. **Wave 7 (Active): `PolicyCache` generation hardening, consolidation, and batch hit recording**
    - Reject regressed DB generations in `PolicyCache::for_app_at` (`crates/resources/src/guardrails/cache.rs`), fold lockout and generation lookup into `check_lock_and_generation` (`crates/resources/src/guardrails/hits.rs`), consolidate `embed` and `/mcp` onto `PolicyCache`, delete dead pool-only helpers, and batch `guardrail_hits` inserts with `UNNEST`.
 8. **Wave 8: Allocation-free guardrail prefilter (`TextHints`)**
    - Add sound ASCII byte prefilters for built-in PII and prompt-injection regexes (`crates/resources/src/guardrails/patterns.rs`, `crates/resources/src/guardrails/engine/evaluate.rs`, `crates/resources/src/guardrails/runtime.rs`) with before/after microbenchmarks and inline `prepare_texts` in `crates/resources/src/guardrails/prepared.rs`.
@@ -93,12 +93,17 @@ Canonical record for autonomous continuous improvement waves in this repository.
 - **Scope & Convention**: Added `Cargo.toml` dev profiles (`line-tables-only`, dependency `debug = false`, `[profile.dev-full]`), consolidated 63 integration binaries into 4 `tests/it/main.rs` suites (`access`, `releases`, `resources`, `server`), namespaced test DBs with `$CARGO_PKG_NAME` + `max_connections=300` in `scripts/test-rust.sh`, and updated `docs/ADAPTERS.md` and `docs/SQL.md`. Cuts dev build footprint from ~18-25 GiB to 2.7 GiB per worktree. Wave 6+ suites run via `--test it <filter>` and add submodules under `tests/it/main.rs`.
 - **Checks & Review**: Local `make check` (`504/504` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-shell`, `check-invariants.sh`, focused `model_retrieve_and_decide_guardrails` (`2/2`), `13/13` PR #105 checks, and Wave 4 post-merge `main` workflows on `6f58641` all passed. `gemini-4-neon-high` **Approve** (`0` blocking; updated comments in `849ceee`, kept `[profile.dev-full]` dependency `debug = false`).
 
-### Wave 6 (Active): Require positive `cache_write_micros_per_mtok` for prompt breakpoints
+### Wave 6 (Completed): Require positive `cache_write_micros_per_mtok` for prompt breakpoints
 
-- **Branch**: `wave-6/cache-write-positive-guard` (from `origin/main` `985279e644fdc9c211f204bd2f3959d528d1b37a`)
-- **Author model**: `gpt-6.2-sol` (`666b11293ab647a493f424358415ba6f28a09212`)
-- **Design check**: Tightening `forwards_breakpoints` in `crates/resources/src/model/cache.rs` and save validation in `crates/resources/src/connection/mod.rs` (preserving `!priced` precedence over zero cache-write and keeping private keyless exemption) closes the zero-rate bypass without changing schema or client contracts.
+- **PR**: `https://github.com/greglum/kurokeep/pull/106` (merged `db4bb537e3d0739fe584efa94ff48179c3be0e9f`, head `76583e5`, author `gpt-6.2-sol`).
+- **Design check**: Tightening `forwards_breakpoints` in `crates/resources/src/model/cache.rs` and save validation in `crates/resources/src/connection/mod.rs` (preserving `!priced` precedence over zero cache-write and keeping private keyless exemption) closed the zero-rate bypass without changing schema or client contracts.
+- **Checks & Review**: Local `make check` (`505/505` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-invariants.sh`, `cache_tests` (`5/5`), `connection_pricing` (`6/6`), `13/13` PR #106 checks, and Wave 5 post-merge `main` workflows on `985279e` all passed. `gemini-4-neon-high` **Approve** (`0` blocking; fixed `docs/MCP-AND-GATEWAY.md` colon and `crates/resources/src/gateway_dispatch.rs` doc comment in `76583e5`; kept `check_priced_users` unchanged because `pricing_exempt` applies only to `OpenaiCompatible` and `forwards_breakpoints` enforces `rate > 0` at runtime).
+
+### Wave 7 (Active): Harden `PolicyCache` generation checks, consolidate uncached callers, and batch guardrail hits
+
+- **Branch**: `wave-7/policy-cache-hardening-and-batch-hits` (from `origin/main` `db4bb537e3d0739fe584efa94ff48179c3be0e9f`)
+- **Author model**: `gpt-6.2-sol` (`0a7ce00dbe2a4b058812f4ee2e7db158e1092663`, net -24 lines)
+- **Design check**: Propagating regressed generations before warm lookups in `PolicyCache::for_app_at`, sharing refreshed snapshots across queued cold loads, coalescing lockout + generation checks into `check_lock_and_generation`, routing `embed` and MCP callers onto `PolicyCache` (removing dead pool-only helpers), updating `deploy/host/revocations-read.sql`, and batching `guardrail_hits` with `UNNEST` eliminates duplicate DB queries and dead code without rewriting the guardrail engine.
 - **Acceptance condition**:
-  - `make test-rust ARGS="-p resources --lib cache_tests"` and `make test-rust ARGS="-p resources --test it connection_pricing"` exit 0.
-  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` (`505` Rust, `120` Console), `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
-- **Verification & Review**: PR `https://github.com/greglum/kurokeep/pull/106`; local `make check` (`505/505` Rust across 16 suites, `120/120` Console), `cargo doc -D warnings`, `check-docs`, `check-invariants.sh`, `cache_tests` (`5/5`), and `connection_pricing` (`6/6`) all exited 0. `gemini-4-neon-high` **Approve** (`0` blocking; updated `docs/MCP-AND-GATEWAY.md` colon and `crates/resources/src/gateway_dispatch.rs` doc comment; left `check_priced_users` unchanged because `pricing_exempt` applies only to `OpenaiCompatible` and `forwards_breakpoints` enforces `rate > 0` at runtime).
+  - `KUROKEEP_REQUIRE_CHROME=1 ~/.local/bin/heavy-job -- make check` (`506` Rust, `120` Console), `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, `make test-probes`, `make compose-config`, `make check-kubernetes`, and `bash scripts/check-invariants.sh origin/main` all exit 0.
+- **Verification / Review / Merge**: Pending full local checks, PR creation, CI run, and Gemini 4 Neon review.
