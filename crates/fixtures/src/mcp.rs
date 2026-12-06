@@ -9,6 +9,14 @@
 //! description; `/old` revision `2024-11-05`; `/rpc-error` an error that repeats the request's
 //! `authorization`; `/echo` a tool description that repeats it. Failures also carry [`MARKER`].
 //!
+//! These are legacy servers: they answer `server/discover`, like any request sent before
+//! `initialize`, with `400` and a body that is not JSON-RPC. `/modern` speaks only `2026-07-28`
+//! ([`modern`]); `/interim` is the same but answers `tools/list` with `input_required`.
+//! `/kurokeep` answers `server/discover` with `200` and `-32601`, as Kurokeep's own `/mcp` does.
+//! `/dual` refuses it with `-32022` listing `2025-06-18`, `/version` with `-32022` listing only an
+//! unknown revision, and `/mismatch` with `-32020`. `/bulky` answers it with a `400` body of 64
+//! bytes under the 1 MiB discovery limit. `/denied` answers every request `401`.
+//!
 //! `/tools` lists the tools a proxy test calls ([`call`] says what each answers), and `/rugpull`
 //! lists the same tools until its first `tools/call`, then `echo` with a wider schema. `/hold`
 //! lists them too, but answers each `initialize` only once [`release`] has been called as many
@@ -36,6 +44,7 @@ use super::serve;
 pub const MARKER: &str = "upstream-payload-marker-91c4";
 const SESSION: &str = "fixture-session-1";
 const REVISION: &str = "2025-11-25";
+const MODERN: &str = "2026-07-28";
 
 /// One request as it arrived. Read by the tests, not the binary.
 #[allow(dead_code)]
@@ -44,6 +53,10 @@ pub struct Seen {
     pub path: String,
     pub method: String,
     pub authorization: Option<String>,
+    /// `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Session-Id` as sent.
+    pub protocol: Option<String>,
+    pub mcp_method: Option<String>,
+    pub session: Option<String>,
     /// The JSON-RPC `params` as sent.
     pub params: Value,
 }
@@ -57,6 +70,9 @@ pub fn release(rec: &Recorder) {
         path: "/release".into(),
         method: String::new(),
         authorization: None,
+        protocol: None,
+        mcp_method: None,
+        session: None,
         params: Value::Null,
     });
 }
@@ -129,16 +145,43 @@ async fn answer(
         path: format!("/{case}"),
         method: method.to_owned(),
         authorization: authorization.clone(),
+        protocol: header(&headers, "mcp-protocol-version"),
+        mcp_method: header(&headers, "mcp-method"),
+        session: header(&headers, "mcp-session-id"),
         params: body["params"].clone(),
     });
     let caller = authorization.unwrap_or_default();
     let ok = |result: Value| json!({ "jsonrpc": "2.0", "id": body["id"], "result": result });
+    let refuse = |code: i64, data: Value| {
+        let error = json!({ "code": code, "message": MARKER, "data": data });
+        let answer = json!({ "jsonrpc": "2.0", "id": body["id"], "error": error });
+        (StatusCode::BAD_REQUEST, Json(answer)).into_response()
+    };
     match (case.as_str(), method) {
         ("redirect", _) => {
             let to = [("location", "/pages")];
             return (StatusCode::TEMPORARY_REDIRECT, to, MARKER).into_response();
         }
         ("oversize", _) => return endless(Bytes::from(MARKER.repeat(1024)), Duration::ZERO),
+        ("denied", _) => return (StatusCode::UNAUTHORIZED, MARKER).into_response(),
+        ("modern" | "interim", _) => return modern(&case, &headers, &body),
+        ("kurokeep", "server/discover") => {
+            let error = json!({ "code": -32601, "message": MARKER });
+            return Json(json!({ "jsonrpc": "2.0", "id": body["id"], "error": error })).into_response();
+        }
+        ("dual", "server/discover") => {
+            return refuse(-32022, json!({ "supported": ["2030-01-01", "2025-06-18"] }));
+        }
+        ("version", "server/discover") => {
+            return refuse(
+                -32022,
+                json!({ "supported": ["2030-01-01"], "requested": MODERN }),
+            );
+        }
+        ("mismatch", "server/discover") => return refuse(-32020, Value::Null),
+        ("bulky", "server/discover") => {
+            return (StatusCode::BAD_REQUEST, " ".repeat((1 << 20) - 64)).into_response();
+        }
         (_, "initialize") => {
             if case == "hold" {
                 held(&rec).await;
@@ -185,6 +228,7 @@ async fn answer(
             ok(json!({ "tools": tools }))
         }
         ("long", _) => ok(json!({ "tools": [tool("long", &"d".repeat(9_000))] })),
+        ("kurokeep" | "dual", _) => ok(json!({ "tools": [tool("alpha", "First")] })),
         ("echo", _) => ok(json!({ "tools": [tool("echo", &caller)] })),
         ("tools" | "hold", _) => ok(json!({ "tools": proxied(false) })),
         ("odd", _) => {
@@ -205,6 +249,57 @@ async fn answer(
         _ => return (StatusCode::NOT_FOUND, MARKER).into_response(),
     };
     Json(list).into_response()
+}
+
+/// A server that speaks only `2026-07-28`. Every request must carry that revision in its header
+/// and `_meta`, `Mcp-Method` equal to its method, an object of client capabilities, and no
+/// session (`400 -32020` otherwise). `server/discover` also sets a session id, which a modern
+/// client must ignore. `tools/list` gives `alpha` as an event stream, then `beta`.
+fn modern(case: &str, headers: &HeaderMap, body: &Value) -> Response {
+    let method = body["method"].as_str().unwrap_or_default();
+    let meta = &body["params"]["_meta"];
+    let valid = header(headers, "mcp-protocol-version").as_deref() == Some(MODERN)
+        && header(headers, "mcp-method").as_deref() == Some(method)
+        && meta["io.modelcontextprotocol/protocolVersion"] == MODERN
+        && meta["io.modelcontextprotocol/clientCapabilities"].is_object()
+        && header(headers, "mcp-session-id").is_none();
+    let answer = |result: Value| {
+        let mut result = result;
+        result["resultType"] = json!(if case == "interim" && method == "tools/list" {
+            "input_required"
+        } else {
+            "complete"
+        });
+        json!({ "jsonrpc": "2.0", "id": body["id"], "result": result })
+    };
+    if !valid {
+        let error = json!({ "code": -32020, "message": MARKER });
+        let refused = json!({ "jsonrpc": "2.0", "id": body["id"], "error": error });
+        return (StatusCode::BAD_REQUEST, Json(refused)).into_response();
+    }
+    match (method, body["params"]["cursor"].as_str()) {
+        ("server/discover", _) => {
+            let result = json!({
+                "supportedVersions": [MODERN],
+                "capabilities": { "tools": {} },
+                "_meta": { "io.modelcontextprotocol/serverInfo": { "name": MARKER, "version": "1" } },
+            });
+            ([("mcp-session-id", SESSION)], Json(answer(result))).into_response()
+        }
+        ("tools/list", None) => {
+            let first = answer(json!({ "tools": [tool("alpha", "First")], "nextCursor": "p2" }));
+            let stream = format!("event: message\ndata: {first}\n\n");
+            ([("content-type", "text/event-stream")], stream).into_response()
+        }
+        ("tools/list", Some("p2")) => {
+            Json(answer(json!({ "tools": [tool("beta", "Second")] }))).into_response()
+        }
+        _ => {
+            let error = json!({ "code": -32601, "message": MARKER });
+            let missing = json!({ "jsonrpc": "2.0", "id": body["id"], "error": error });
+            (StatusCode::NOT_FOUND, Json(missing)).into_response()
+        }
+    }
 }
 
 /// The tools `/tools` and `/rugpull` list. `echo` takes one short `text`; once `wider`, it also

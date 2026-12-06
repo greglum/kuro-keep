@@ -94,6 +94,50 @@ pub(super) fn json(bytes: &[u8], id: u64) -> Result<Value, Failure> {
 /// The result in the first event that answers `id`. Earlier notifications, requests and empty
 /// priming events are skipped; an event cut off before its blank line is not read.
 pub(super) fn event_stream(bytes: &[u8], id: u64) -> Result<Value, Failure> {
+    result(streamed(bytes)?, id)
+}
+
+/// An answer whose error is read, not refused: what the version probe classifies.
+#[derive(Debug)]
+pub(super) enum Reply {
+    Result(Value),
+    /// A JSON-RPC error. `own` when it carries this request's id rather than `null`. Its
+    /// `message` is never kept.
+    Error {
+        code: i64,
+        data: Value,
+        own: bool,
+    },
+}
+
+/// The answer to `id` in a body of `media`, as JSON or an event stream.
+pub(super) fn reply(media: Option<&str>, bytes: &[u8], id: u64) -> Result<Reply, Failure> {
+    let mut m = match media {
+        Some("application/json") => message(bytes)?,
+        Some("text/event-stream") => streamed(bytes)?,
+        _ => return Err(Failure::Malformed),
+    };
+    let own = m.get("id") == Some(&Value::from(id));
+    let null = matches!(m.get("id"), None | Some(Value::Null));
+    if m.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || !(own || null) {
+        return Err(Failure::Malformed);
+    }
+    match (m.remove("result"), m.remove("error")) {
+        (Some(r), None) if own && r.is_object() => Ok(Reply::Result(r)),
+        (None, Some(mut e)) => {
+            let code = e["code"].as_i64().ok_or(Failure::Malformed)?;
+            Ok(Reply::Error {
+                code,
+                data: e["data"].take(),
+                own,
+            })
+        }
+        _ => Err(Failure::Malformed),
+    }
+}
+
+/// The first message in an event stream that is not a notification or request.
+fn streamed(bytes: &[u8]) -> Result<Map<String, Value>, Failure> {
     let text = std::str::from_utf8(bytes).map_err(|_| Failure::Malformed)?;
     let mut data = String::new();
     for line in text.split_inclusive('\n') {
@@ -109,7 +153,7 @@ pub(super) fn event_stream(bytes: &[u8], id: u64) -> Result<Value, Failure> {
         } else if line.is_empty() && !data.is_empty() {
             let m = message(data.as_bytes())?;
             if !m.contains_key("method") {
-                return result(m, id);
+                return Ok(m);
             }
             data.clear();
         }

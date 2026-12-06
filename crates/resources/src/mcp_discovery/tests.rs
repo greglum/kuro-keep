@@ -40,18 +40,23 @@ async fn a_hostile_upstream_fails_bounded() {
     let names: Vec<_> = found.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!((names, found.pages), (vec!["alpha", "beta"], 2));
 
+    // Counts include the `server/discover` probe. `slow` and `bulky` show that the deadline and the
+    // byte limit cover the probe and the fallback together.
     for (case, want, calls) in [
         ("redirect", Failure::Http, 1),
         ("oversize", Failure::Unreadable, 1),
-        ("old", Failure::Revision, 1),
-        ("slow", Failure::Timeout, 3),
-        ("cycle", Failure::Cursor, 5),
-        ("bad-cursor", Failure::Cursor, 3),
-        ("endless", Failure::Limit, 2 + client::MAX_PAGES),
-        ("many", Failure::Limit, 3),
-        ("long", Failure::Tool, 3),
-        ("rpc-error", Failure::RpcError, 3),
-        ("echo", Failure::CredentialEcho, 3),
+        ("bulky", Failure::Unreadable, 2),
+        ("mismatch", Failure::Negotiation, 1),
+        ("interim", Failure::Incomplete, 2),
+        ("old", Failure::Revision, 2),
+        ("slow", Failure::Timeout, 4),
+        ("cycle", Failure::Cursor, 6),
+        ("bad-cursor", Failure::Cursor, 4),
+        ("endless", Failure::Limit, 3 + client::MAX_PAGES),
+        ("many", Failure::Limit, 4),
+        ("long", Failure::Tool, 4),
+        ("rpc-error", Failure::RpcError, 4),
+        ("echo", Failure::CredentialEcho, 4),
     ] {
         let before = rec.total();
         let got = discover(&dir, format!("http://{addr}/{case}"), true).await;
@@ -67,6 +72,118 @@ async fn a_hostile_upstream_fails_bounded() {
     assert_eq!(got.err(), Some(Failure::NotConnected));
     assert_eq!(rec.total(), before);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The answer to `server/discover` decides what is sent next, in this order. A modern exchange
+/// mirrors the revision and method on every request and never echoes a session; a legacy one
+/// sends `initialize` without modern headers and keeps its session for the pages.
+#[tokio::test]
+async fn the_probe_answer_decides_the_requests_that_follow() {
+    let dir = std::env::temp_dir().join(format!("mw-mcp-probe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(dir.join("token"), "probe-token-7c1a").expect("token");
+    let (addr, rec) = fixture::spawn("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("fixture");
+    let legacy = [
+        "server/discover",
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+    ];
+    let paged = [legacy.as_slice(), &["tools/list"]].concat();
+    for (case, want, sent) in [
+        (
+            "modern",
+            Ok(("2026-07-28", 2)),
+            &["server/discover", "tools/list", "tools/list"][..],
+        ),
+        ("pages", Ok(("2025-11-25", 2)), &paged[..]),
+        ("kurokeep", Ok(("2025-11-25", 1)), &legacy[..]),
+        ("dual", Ok(("2025-11-25", 1)), &legacy[..]),
+        ("version", Err(Failure::Revision), &legacy[..1]),
+        ("denied", Err(Failure::Http), &legacy[..1]),
+    ] {
+        let before = rec.total();
+        let got = discover(&dir, format!("http://{addr}/{case}"), true).await;
+        assert_eq!(got.map(|f| (f.revision, f.pages)), want, "{case}");
+        let seen = rec.all().split_off(before);
+        let methods: Vec<_> = seen.iter().map(|s| s.method.as_str()).collect();
+        assert_eq!(methods, sent, "{case}");
+        assert!(
+            seen.iter()
+                .all(|s| s.authorization.as_deref() == Some("Bearer probe-token-7c1a"))
+        );
+        let probe = &seen[0];
+        let meta = &probe.params["_meta"];
+        assert_eq!(probe.protocol.as_deref(), Some("2026-07-28"), "{case}");
+        assert_eq!(probe.mcp_method.as_deref(), Some("server/discover"), "{case}");
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientCapabilities"],
+            serde_json::json!({})
+        );
+        for s in &seen[1..] {
+            let modern = case == "modern";
+            assert_eq!(s.mcp_method.is_some(), modern, "{case} {s:?}");
+            assert_eq!(s.params["_meta"].is_object(), modern, "{case} {s:?}");
+            let session = s.method != "initialize" && !modern;
+            assert_eq!(s.session.is_some(), session, "{case} {s:?}");
+        }
+        if let Some(init) = seen.get(1).filter(|s| s.method == "initialize") {
+            let offer = if case == "dual" {
+                "2025-06-18"
+            } else {
+                "2025-11-25"
+            };
+            assert_eq!(init.params["protocolVersion"], offer, "{case}");
+            assert_eq!(init.protocol, None, "{case}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Only HTTP 400 without a recognized modern error, and HTTP 200 with `-32601` to this request,
+/// lead to the legacy handshake. Every other answer stops the exchange.
+#[test]
+fn only_a_legacy_answer_leads_to_initialize() {
+    use super::negotiate::{Era, classify};
+    let legacy = Ok(Era::Legacy("2025-11-25"));
+    let json = Some("application/json");
+    let error = |id: &str, code: i64| {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":"x"}}}}"#)
+    };
+    let result = |r: &str| format!(r#"{{"jsonrpc":"2.0","id":4,"result":{r}}}"#);
+    let tools = r#""supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}"#;
+    for (status, media, body, want) in [
+        (400, None, String::new(), legacy.clone()),
+        (400, json, error("4", -32600), legacy.clone()),
+        (400, json, error("null", -32021), Err(Failure::Negotiation)),
+        (200, json, error("4", -32601), legacy.clone()),
+        (200, json, error("null", -32601), Err(Failure::RpcError)),
+        (200, json, error("5", -32601), Err(Failure::Malformed)),
+        (200, json, result(&format!("{{{tools}}}")), Ok(Era::Modern)),
+        (
+            200,
+            json,
+            result(&format!(r#"{{"resultType":"input_required",{tools}}}"#)),
+            Err(Failure::Incomplete),
+        ),
+        (
+            200,
+            json,
+            result(r#"{"supportedVersions":["2026-07-28"],"capabilities":{}}"#),
+            Err(Failure::Revision),
+        ),
+        (200, Some("text/plain"), String::new(), Err(Failure::Malformed)),
+        (401, None, String::new(), Err(Failure::Http)),
+        (403, None, String::new(), Err(Failure::Http)),
+        (404, json, error("4", -32601), Err(Failure::Http)),
+        (429, None, String::new(), Err(Failure::Http)),
+        (503, None, String::new(), Err(Failure::Http)),
+    ] {
+        let got = classify(status, media, body.as_bytes(), 4, &["2025-11-25", "2025-06-18"]);
+        assert_eq!(got, want, "{status} {body}");
+    }
 }
 
 #[test]
