@@ -83,7 +83,7 @@ make_release() { # $1 = dir, $2 = label
   echo "services: {} # $2" > "$1/compose.yaml"
   echo "# Caddyfile $2" > "$1/caddy/Caddyfile"
   cat > "$1/host/backup.sh" <<'EOF'
-echo "backup.sh MW_LOCK_HELD=${MW_LOCK_HELD:-}" >> "$PROBE_CALLS"
+echo "backup.sh $0 MW_LOCK_HELD=${MW_LOCK_HELD:-}" >> "$PROBE_CALLS"
 [[ -z ${PROBE_FAIL_BACKUP:-} ]] || exit 1
 echo "backup: s3://probe-bucket/set-1 verified and uploaded"
 EOF
@@ -184,7 +184,7 @@ case_ok=1; setup_root 3
 run_case 3 PROBE_NEW_SCHEMA=8 PROBE_READYZ=503
 echo "  exit=$RC current -> $(basename "$(readlink "$ROOT/current")")"
 check "exit 1" test "$RC" -eq 1
-check "backup.sh ran under the held lock" has_call "backup.sh MW_LOCK_HELD=1"
+check "running release backup ran under the held lock" has_call "backup.sh $ROOT/current/host/backup.sh MW_LOCK_HELD=1"
 check "middleware and caddy stopped" has_call "stop middleware caddy"
 check "no restart of the old image (1 full up only)" ups_with_recreate 1
 check ".env moved to .env.failed" test ! -e "$ROOT/.env" -a -f "$ROOT/.env.failed"

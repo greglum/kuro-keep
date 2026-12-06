@@ -399,9 +399,11 @@ async fn guardrails_and_prompts_end_to_end() {
     assert_eq!(last_sent["system"], "Role helper");
     assert_eq!(last_sent["messages"][0]["content"], "Ask about refunds");
 
-    // The retired `kurogate` field cannot supply the required model.
+    // A retired prompt field must fail even when the request can otherwise run.
     let (lps, lpb) = h
         .chat(json!({
+            "model": h.model_id,
+            "messages": [{ "role": "user", "content": "Hello" }],
             "kurogate": { "prompt_id": "triage", "prompt_version": 1, "variables": { "topic": "legacy" } }
         }))
         .await;
@@ -411,7 +413,7 @@ async fn guardrails_and_prompts_end_to_end() {
         "legacy prompt alias chat: {}",
         String::from_utf8_lossy(&lpb)
     );
-    assert_eq!(json_of(&lpb)["error"]["param"], "model");
+    assert_eq!(json_of(&lpb)["error"]["param"], "kurogate");
 
     // The retired `x-kurogate-prompt` header fails closed even when `model` and `messages` exist.
     let valid_auth = format!("Bearer {}", h.token);

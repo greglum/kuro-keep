@@ -8,6 +8,23 @@ use axum::http::{Method, StatusCode};
 use gp_support::setup;
 use serde_json::json;
 
+#[test]
+fn check_config_rejects_retired_production_environment() {
+    let config = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/middleware.example.toml"
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kurokeep"))
+        .args(["check-config", "--config", config])
+        .env("KUROGATE_ENV", "production")
+        .output()
+        .expect("start kurokeep");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("KUROGATE_ENV has been removed; use KUROKEEP_ENV.")
+    );
+}
+
 #[tokio::test]
 async fn prepublic_null_clears_hit_limit_and_default_model() {
     let h = setup().await;

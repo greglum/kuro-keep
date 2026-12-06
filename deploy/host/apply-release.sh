@@ -170,8 +170,8 @@ if [[ -n $current && $new_schema != "$cur_schema" ]]; then
   fi
   log "schema changes ($cur_schema -> $new_schema): taking a recovery set first"
   [[ -n ${KUROKEEP_CONFIG_B64:-${MW_CONFIG_B64:-}}${KUROKEEP_SITE_ENV_B64:-${MW_SITE_ENV_B64:-}} ]] && log "backup uses the live site.env, not the staged one"
-  # Kept to name the set if the promotion fails after the new image may have migrated.
-  backup_out=$(KUROKEEP_LOCK_HELD=1 MW_LOCK_HELD=1 bash "$release_dir/host/backup.sh" 2>&1) \
+  # Use the running release's tools so the backup matches its CLI and schema.
+  backup_out=$(KUROKEEP_LOCK_HELD=1 MW_LOCK_HELD=1 bash "$ROOT/current/host/backup.sh" 2>&1) \
     || { printf '%s\n' "$backup_out"; discard_next; die "pre-promotion backup failed; nothing changed"; }
   printf '%s\n' "$backup_out"
   recovery_set=$(sed -n 's/^backup: \(s3:\/\/[^ ]*\) verified and uploaded$/\1/p' <<<"$backup_out" | tail -n1)

@@ -50,6 +50,9 @@ async fn main() {
     if command == "verify-backup" {
         return cli::verify_backup(&args[1..]).unwrap_or_else(|e| fail(e));
     }
+    if std::env::var_os("KUROGATE_ENV").is_some() {
+        fail("KUROGATE_ENV has been removed; use KUROKEEP_ENV.")
+    }
     let config = Config::load(&config_path.unwrap_or_else(|| usage())).unwrap_or_else(|e| fail(e));
     telemetry::validate_runtime_env(&config).unwrap_or_else(|e| fail(e));
     if command == "check-config" {

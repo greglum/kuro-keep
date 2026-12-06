@@ -43,6 +43,12 @@ struct ChatCompletionBody {
     response_format: Option<OpenAiResponseFormat>,
     #[serde(default)]
     kurokeep: Option<KurokeepExt>,
+    #[serde(
+        default,
+        rename = "kurogate",
+        deserialize_with = "crate::openai_gateway::parse::retired_prompt_field"
+    )]
+    retired_prompt: bool,
 }
 
 #[derive(Deserialize)]
@@ -226,14 +232,26 @@ impl ParsedChat {
     }
 }
 
-/// Parse the optional `x-kurokeep-prompt: <id>[@<version>]` gateway header, failing closed on
-/// the retired `x-kurogate-prompt` header.
-fn parse_prompt_header(headers: &HeaderMap) -> ApiResult<Option<(String, Option<i32>)>> {
+pub(crate) fn retired_prompt_field<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(de).map(|_| true)
+}
+
+fn parse_prompt_binding(
+    headers: &HeaderMap,
+    ext: Option<KurokeepExt>,
+    retired_prompt: bool,
+) -> ApiResult<Option<KurokeepExt>> {
+    if retired_prompt {
+        return Err(ApiError::validation("kurogate has been removed; use kurokeep.").field("kurogate"));
+    }
     if headers.contains_key("x-kurogate-prompt") {
         return Err(
             ApiError::validation("x-kurogate-prompt has been removed; use x-kurokeep-prompt.")
                 .field("x-kurogate-prompt"),
         );
+    }
+    if ext.is_some() {
+        return Ok(ext);
     }
     let Some(raw) = headers.get("x-kurokeep-prompt") else {
         return Ok(None);
@@ -245,14 +263,19 @@ fn parse_prompt_header(headers: &HeaderMap) -> ApiResult<Option<(String, Option<
     if s.is_empty() {
         return Ok(None);
     }
-    if let Some((id, ver)) = s.split_once('@') {
-        let parsed_ver: i32 = ver.parse().map_err(|_| {
+    let (id, version) = if let Some((id, ver)) = s.split_once('@') {
+        let parsed_ver = ver.parse().map_err(|_| {
             ApiError::validation("Invalid version in x-kurokeep-prompt.").field("x-kurokeep-prompt")
         })?;
-        Ok(Some((id.to_owned(), Some(parsed_ver))))
+        (id, Some(parsed_ver))
     } else {
-        Ok(Some((s.to_owned(), None)))
-    }
+        (s, None)
+    };
+    Ok(Some(KurokeepExt {
+        prompt_id: id.to_owned(),
+        prompt_version: version,
+        variables: Map::new(),
+    }))
 }
 
 pub(crate) async fn resolve_prompt(
@@ -260,25 +283,22 @@ pub(crate) async fn resolve_prompt(
     app_id: &str,
     headers: &HeaderMap,
     ext: Option<KurokeepExt>,
+    retired_prompt: bool,
 ) -> ApiResult<Option<RenderedPrompt>> {
-    let target = match ext {
-        Some(k) => {
-            if headers.contains_key("x-kurogate-prompt") {
-                return Err(ApiError::validation(
-                    "x-kurogate-prompt has been removed; use x-kurokeep-prompt.",
-                )
-                .field("x-kurogate-prompt"));
-            }
-            Some((k.prompt_id, k.prompt_version, k.variables))
-        }
-        None => parse_prompt_header(headers)?.map(|(id, ver)| (id, ver, Map::new())),
-    };
-    let Some((id, ver, vars)) = target else {
+    let Some(target) = parse_prompt_binding(headers, ext, retired_prompt)? else {
         return Ok(None);
     };
     let max_chars = state.kernel.config.limits.model_max_input_chars;
     Ok(Some(
-        load_and_render(&state.kernel.db, Some(app_id), &id, ver, &vars, max_chars).await?,
+        load_and_render(
+            &state.kernel.db,
+            Some(app_id),
+            &target.prompt_id,
+            target.prompt_version,
+            &target.variables,
+            max_chars,
+        )
+        .await?,
     ))
 }
 
@@ -305,7 +325,7 @@ pub(super) async fn parse_and_prepare(
     if raw.n.is_some_and(|n| n != 1) {
         return Err(ApiError::validation("Only n=1 is supported.").field("n"));
     }
-    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep).await?;
+    let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep, raw.retired_prompt).await?;
     let (prompt_sys, prompt_usr, default_model, default_max) = match rendered {
         Some(p) => (p.system, p.user, p.default_model, p.default_max_tokens),
         None => (None, None, None, None),
@@ -461,7 +481,14 @@ mod tests {
     fn parse_prompt_header_rejects_retired_kurogate_header() {
         let mut headers = HeaderMap::new();
         headers.insert("x-kurogate-prompt", HeaderValue::from_static("triage@1"));
-        let err = parse_prompt_header(&headers).expect_err("retired header should fail closed");
+        let ext = KurokeepExt {
+            prompt_id: "current".to_owned(),
+            prompt_version: None,
+            variables: Map::new(),
+        };
+        let err = parse_prompt_binding(&headers, Some(ext), false)
+            .err()
+            .expect("retired header should fail closed even with a supported body field");
         assert_eq!(
             err.message.as_deref(),
             Some("x-kurogate-prompt has been removed; use x-kurokeep-prompt.")
