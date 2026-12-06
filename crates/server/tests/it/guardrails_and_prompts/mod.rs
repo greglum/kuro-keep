@@ -68,6 +68,18 @@ async fn guardrails_and_prompts_end_to_end() {
     let upstream_dump = serde_json::to_string(&h.rec.prompts()).expect("prompts json");
     assert!(upstream_dump.contains("[REDACTED:SSN]") && upstream_dump.contains("[REDACTED:CREDIT_CARD]"));
     assert!(!upstream_dump.contains("123-45-6789") && !upstream_dump.contains("4532 0151 1283 0366"));
+    let hits: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT rule_kind, match_count FROM guardrail_hits
+          WHERE app_id = $1 AND policy_id = 'pii-redact' ORDER BY rule_kind",
+    )
+    .bind(&h.app_id)
+    .fetch_all(&h.db)
+    .await
+    .expect("PII hits");
+    assert_eq!(
+        hits,
+        [("pii:credit_card".to_owned(), 1), ("pii:ssn".to_owned(), 1)]
+    );
 
     let tighten = "UPDATE guardrail_policies SET action = 'block' WHERE id = 'pii-redact'";
     let mut tx = h.db.begin().await.expect("begin policy update");

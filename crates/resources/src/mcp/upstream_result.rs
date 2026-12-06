@@ -8,10 +8,7 @@ use serde_json::{Value, json};
 
 use super::tools::{RpcErr, api_err_to_tool_or_rpc, tool_result};
 use crate::{
-    guardrails::{
-        engine::EvalStage,
-        runtime::{evaluate_output_parts_with_policies, load_policies},
-    },
+    guardrails::{engine::PolicySpec, runtime::evaluate_output_parts_with_policies},
     model::ToolCall,
     state::State,
 };
@@ -51,6 +48,7 @@ pub(super) async fn guard_output(
     state: &State,
     ctx: &RequestCtx,
     key: &ApiKeyAuth,
+    policies: &[PolicySpec],
     result: Value,
 ) -> (&'static str, Result<Value, RpcErr>) {
     let Some((content, is_error)) = envelope(&result) else {
@@ -68,11 +66,6 @@ pub(super) async fn guard_output(
     if structured.is_object() {
         kept["structuredContent"] = structured.clone();
     }
-    let db = &state.kernel.db;
-    let policies = match load_policies(db, Some(&key.app_id), EvalStage::Output).await {
-        Ok(p) => p,
-        Err(e) => return ("unavailable", api_err_to_tool_or_rpc(e)),
-    };
     let wrapped = [ToolCall {
         id: String::new(),
         name: String::new(),
@@ -80,13 +73,13 @@ pub(super) async fn guard_output(
         thought_signature: None,
     }];
     let checked = evaluate_output_parts_with_policies(
-        db,
+        &state.kernel.db,
         &state.metrics,
         ctx.id,
         &key.app_id,
         key.principal.id,
         Some(key.id),
-        &policies,
+        policies,
         "",
         &wrapped,
         None,
