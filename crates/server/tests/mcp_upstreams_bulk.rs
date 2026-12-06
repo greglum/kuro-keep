@@ -317,3 +317,91 @@ async fn oversized_stored_schema_is_uncheckable_and_refused() {
     assert_eq!(approved_count(&h, &id).await, 0);
     cleanup(&h).await;
 }
+
+/// Pin one tool with an arbitrary stored schema.
+async fn pin_schema(h: &Harness, id: &str, name: &str, schema: &Value) {
+    sqlx::query(
+        "INSERT INTO mcp_upstream_tools (upstream_id, tool_name, input_schema, definition_sha256)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(schema)
+    .bind(sha(name))
+    .execute(&h.db)
+    .await
+    .expect("pin tool");
+}
+
+#[tokio::test]
+async fn schema_too_large_as_sql_text_is_omitted_and_refused() {
+    let h = mcp_support::setup().await;
+    let (id, revision) = seeded(&h).await;
+    // About 140 KB once PostgreSQL writes both numbers out, so the SQL guard stops it before the
+    // Rust size check can see it.
+    let giant: Value = serde_json::from_str(r#"{"type":"number","minimum":1e70000,"maximum":1e70000}"#)
+        .expect("giant schema");
+    pin_schema(&h, &id, "giant-number", &giant).await;
+
+    let listed = tools(&h, &id).await;
+    let tool = listed
+        .iter()
+        .find(|t| t["tool_name"] == "giant-number")
+        .expect("giant-number listed");
+    assert_eq!(tool["input_schema"], Value::Null, "{tool}");
+    assert_eq!(tool["input_schema_json"], Value::Null, "{tool}");
+    assert_eq!(tool["schema_supported"], json!(false), "{tool}");
+    assert!(
+        tool["schema_error"]
+            .as_str()
+            .expect("schema_error string")
+            .contains("64 KiB"),
+        "{tool}"
+    );
+
+    let (s, v) = bulk(&h, &id, &revision, vec![reviewed("giant-number")]).await;
+    assert_eq!(
+        (s, v["error"]["field"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("/tools/0/tool_name")),
+        "{v}"
+    );
+    let one = json!({ "approved": true, "expected_sha256": sha("giant-number"), "expected_upstream_updated_at": revision });
+    let (s, v) = h
+        .admin(
+            Method::PATCH,
+            &format!("{BASE}/{id}/tools/giant-number"),
+            Some(one),
+        )
+        .await;
+    assert_eq!(
+        (s, v["error"]["field"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("/approved")),
+        "{v}"
+    );
+    assert_eq!(approved_count(&h, &id).await, 0);
+    cleanup(&h).await;
+}
+
+#[tokio::test]
+async fn schema_over_64_kib_only_as_jsonb_text_is_still_supported() {
+    let h = mcp_support::setup().await;
+    let (id, revision) = seeded(&h).await;
+    // About 57 KB as compact JSON and 76 KB as `jsonb::text`, with 19,003 nodes of the 20,000 allowed.
+    let values = vec!["12"; 19_000].join(",");
+    let spaced: Value =
+        serde_json::from_str(&format!(r#"{{"type":"integer","enum":[{values}]}}"#)).expect("spaced schema");
+    pin_schema(&h, &id, "spaced-enum", &spaced).await;
+
+    let listed = tools(&h, &id).await;
+    let tool = listed
+        .iter()
+        .find(|t| t["tool_name"] == "spaced-enum")
+        .expect("spaced-enum listed");
+    assert_eq!(tool["schema_supported"], json!(true), "{tool}");
+    assert!(tool["input_schema_json"].is_string(), "{tool}");
+
+    let (s, v) = bulk(&h, &id, &revision, vec![reviewed("spaced-enum")]).await;
+    assert_eq!((s, &v), (StatusCode::OK, &json!({ "approved": 1 })), "{v}");
+    assert_eq!(approved_count(&h, &id).await, 1);
+    cleanup(&h).await;
+}
