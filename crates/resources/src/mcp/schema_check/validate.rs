@@ -9,7 +9,7 @@ use std::io::{Error as IoError, Write};
 
 use serde_json::Value;
 
-use super::{MAX_DEPTH, MAX_NODES, MAX_SCHEMA_BYTES, decimal::Dec, escape};
+use super::{MAX_DEPTH, MAX_NODES, MAX_SCHEMA_BYTES, SCHEMA_TOO_LARGE, decimal::Dec, escape};
 
 /// Keywords that describe a schema without constraining a value.
 const ANNOTATIONS: [&str; 9] = [
@@ -64,8 +64,83 @@ impl Write for Cap {
 
 /// Bound the serialized schema size after database decoding (such as expanded `jsonb` numbers).
 fn check_size(schema: &Value) -> Result<(), String> {
-    serde_json::to_writer(Cap(MAX_SCHEMA_BYTES), schema)
-        .map_err(|_| "inputSchema: exceeds the 64 KiB size limit".to_owned())
+    match fits_expanded_bytes(schema, MAX_SCHEMA_BYTES) {
+        true => Ok(()),
+        false => Err(SCHEMA_TOO_LARGE.to_owned()),
+    }
+}
+
+/// Whether `value` takes at most `max_bytes` as compact JSON and also once PostgreSQL has written
+/// every number in scientific notation out in full (`1e70000` becomes 70,001 digits). The second
+/// count is exact for each such number: it is the length PostgreSQL's `numeric` output gives. A
+/// value deeper or larger than a schema may be does not fit.
+pub(crate) fn fits_expanded_bytes(value: &Value, max_bytes: usize) -> bool {
+    let mut cap = Cap(max_bytes);
+    if serde_json::to_writer(&mut cap, value).is_err() {
+        return false;
+    }
+    let compact = max_bytes - cap.0;
+    let mut budget = MAX_NODES;
+    expansion(value, 0, &mut budget)
+        .and_then(|extra| compact.checked_add(extra))
+        .is_some_and(|total| total <= max_bytes)
+}
+
+/// The most bytes beyond the compact text that writing out every number of `v` in full adds, or
+/// `None` when `v` is too deep or too large to count or the sum overflows.
+fn expansion(v: &Value, depth: usize, budget: &mut usize) -> Option<usize> {
+    match budget.checked_sub(1) {
+        Some(left) if depth <= MAX_DEPTH => *budget = left,
+        _ => return None,
+    }
+    match v {
+        Value::Number(n) => number_expansion(n.as_str()),
+        Value::Array(items) => items
+            .iter()
+            .try_fold(0usize, |sum, x| sum.checked_add(expansion(x, depth + 1, budget)?)),
+        Value::Object(fields) => fields
+            .values()
+            .try_fold(0usize, |sum, x| sum.checked_add(expansion(x, depth + 1, budget)?)),
+        _ => Some(0),
+    }
+}
+
+/// The extra bytes one number's text takes once PostgreSQL's `numeric` output writes it out in
+/// full: zero unless it has an exponent, and never less than zero. The output has the number's
+/// integer digits, then a `.` and `dscale` digits when `dscale` is above zero, where `dscale` is
+/// the fraction digits the text has minus its exponent. A zero has one integer digit and no sign.
+fn number_expansion(text: &str) -> Option<usize> {
+    let Some((mantissa, exp)) = text.split_once(['e', 'E']) else {
+        return Some(0);
+    };
+    let (neg, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let exp: i64 = exp.parse().ok()?;
+    let dscale = i64::try_from(frac.len()).ok()?.checked_sub(exp)?.max(0);
+    let leading_zeros = int.bytes().chain(frac.bytes()).take_while(|&b| b == b'0').count();
+    let (sign_bytes, int_bytes) = if leading_zeros == int.len() + frac.len() {
+        (0usize, 1usize)
+    } else {
+        let msd = i64::try_from(int.len())
+            .ok()?
+            .checked_sub(1)?
+            .checked_sub(i64::try_from(leading_zeros).ok()?)?
+            .checked_add(exp)?;
+        let digits = match msd >= 0 {
+            true => usize::try_from(msd.checked_add(1)?).ok()?,
+            false => 1,
+        };
+        (usize::from(neg), digits)
+    };
+    let frac_bytes = match dscale > 0 {
+        true => usize::try_from(dscale).ok()?.checked_add(1)?,
+        false => 0,
+    };
+    let expanded = sign_bytes.checked_add(int_bytes)?.checked_add(frac_bytes)?;
+    Some(expanded.saturating_sub(text.len()))
 }
 
 /// The names `type` allows: one known name, or a non-empty array of distinct ones (so at most 7).

@@ -22,7 +22,9 @@
 //! lists the same tools until its first `tools/call`, then `echo` with a wider schema. `/hold`
 //! lists them too, but answers each `initialize` only once [`release`] has been called as many
 //! times as `/hold` has been initialized, so a test can act while a call waits on its handshake.
-//! `/odd` lists `sync` and `malformed`, whose results do not fit `CallToolResult`.
+//! `/odd` lists `sync` and `malformed`, whose results do not fit `CallToolResult`. `/big-schema`
+//! and `/big-notes` list one tool whose schema or annotations are small as sent but write out far
+//! past their limits once a stored `1e70000` or `1e9000` is expanded to digits.
 //!
 //! This file is also compiled into the server and resources tests (`#[path]`), so it uses only
 //! dependencies they have: axum, tokio, futures, serde_json.
@@ -33,7 +35,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -235,6 +237,17 @@ async fn answer(
         ("odd", _) => {
             let plain = |n: &str| json!({ "name": n, "description": n, "inputSchema": { "type": "object" } });
             ok(json!({ "tools": [plain("sync"), plain("malformed")] }))
+        }
+        ("big-schema" | "big-notes", _) => {
+            // Raw text, so the number reaches the client as written without a number type here.
+            let (schema, notes) = match case.as_str() {
+                "big-schema" => (r#"{"type":"number","minimum":1e70000}"#, ""),
+                _ => (r#"{"type":"object"}"#, r#","annotations":{"a":1e9000}"#),
+            };
+            let id = serde_json::to_string(&body["id"]).unwrap_or_default();
+            let tool = format!(r#"{{"name":"big","description":"big","inputSchema":{schema}{notes}}}"#);
+            let raw = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{tool}]}}}}"#);
+            return ([(CONTENT_TYPE, "application/json")], raw).into_response();
         }
         ("rugpull", _) => {
             let called = rec

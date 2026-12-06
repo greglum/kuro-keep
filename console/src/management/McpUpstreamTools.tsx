@@ -32,8 +32,10 @@ export interface McpPinnedTool {
   tool_name: string;
   title: string | null;
   description: string;
-  input_schema_json: string;
+  input_schema_json: string | null;
   annotations_json: string | null;
+  /** The server left stored annotations out because they expand past 16 KiB. */
+  annotations_omitted?: boolean;
   definition_sha256: string;
   upstream_updated_at: string;
   approved: boolean;
@@ -124,9 +126,8 @@ export function McpUpstreamTools({ u, onChanged }: { u: McpUpstream; onChanged: 
       bulkBarHadFocusRef.current = bulkBarRef.current?.contains(e.target as Node | null) ?? false;
     };
     const onPointerDown = (e: PointerEvent) => {
-      if (!bulkBarRef.current?.contains(e.target as Node | null)) {
-        bulkBarHadFocusRef.current = false;
-      }
+      // Safari and Firefox on macOS do not focus a button on click, so no `focusin` fires there.
+      bulkBarHadFocusRef.current = bulkBarRef.current?.contains(e.target as Node | null) ?? false;
     };
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('pointerdown', onPointerDown);
