@@ -52,6 +52,7 @@ fn private_ranges_need_the_flag() {
     }
     for a in [
         "8.8.8.8",
+        "100.128.0.1",
         "2606:4700::1111",
         "2001:4860:4860::8888",
         "64:ff9b::808:808",
@@ -136,6 +137,7 @@ fn urls_need_https_and_a_permitted_literal() {
     assert!(check_url("https://169.254.169.254/latest", true, false).is_err());
     assert!(check_url("https://[fd00:ec2::254]/", true, false).is_err());
     assert!(check_url("https://user:pw@api.example.com/", false, false).is_err());
+    assert!(check_url("https://user@api.example.com/", false, false).is_err());
     assert!(check_url("https://api.example.com/v1?x=1", false, false).is_err());
     assert!(check_url("ftp://api.example.com/", true, false).is_err());
 }

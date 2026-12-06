@@ -197,7 +197,11 @@ pub async fn private_only(raw: &str) -> bool {
     match tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await {
         Ok(Ok(addrs)) => {
             let addrs: Vec<SocketAddr> = addrs.collect();
-            !addrs.is_empty() && addrs.iter().all(|a| is_private(a.ip()))
+            let exempt = Reach {
+                allow_private: true,
+                private_only: true,
+            };
+            exempt.check_all(&addrs).is_ok()
         }
         _ => false,
     }
