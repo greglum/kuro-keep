@@ -30,7 +30,7 @@ export function OperatorTokensView() {
   const [revealed, setRevealed] = useState<CreatedOperatorToken | null>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const revokeNoticeRef = useRef<HTMLParagraphElement>(null);
-  const { cursor, resetPaging, pager } = useCursorPager();
+  const { cursor, firstPage, resetPaging, pager } = useCursorPager();
 
   const built = buildOperatorTokenBody({ name, scopes, ttlHours });
 
@@ -70,7 +70,7 @@ export function OperatorTokensView() {
     setScopes((prev) => (checked ? (prev.includes(scope) ? prev : [...prev, scope]) : prev.filter((s) => s !== scope)));
   };
 
-  const safeLoginCmd = `kurokeep-ops auth login --url ${location.origin} --token-stdin`;
+  const safeLoginCmd = `kurokeep-ops env add prod --endpoint ${location.origin}\nkurokeep-ops auth login --env prod`;
   const scopesEmpty = scopes.length === 0;
   const scopesHintId = scopesEmpty ? 'operator-token-scopes-hint' : undefined;
 
@@ -174,7 +174,8 @@ export function OperatorTokensView() {
               </button>
             </p>
             <p class="small">
-              Sign in with kurokeep-ops via stdin (paste the copied token at the prompt):{' '}
+              Add the host profile and sign in with kurokeep-ops at the hidden prompt (use{' '}
+              <code>--token-stdin</code> for piped automation):{' '}
               <CopyButton text={safeLoginCmd} label="Copy login command" />
             </p>
             <pre class="code-block">{safeLoginCmd}</pre>
@@ -193,13 +194,17 @@ export function OperatorTokensView() {
           )}
         />
         <Show load={list} label="Loading operator tokens" retry={reload}>
-          {(page) =>
-            page.items.length === 0 ? (
-              <Empty>
-                <p>No operator tokens have been minted yet.</p>
-              </Empty>
-            ) : (
-              <>
+          {(page) => (
+            <>
+              {page.items.length === 0 ? (
+                <Empty>
+                  <p>
+                    {firstPage
+                      ? 'No operator tokens have been minted yet.'
+                      : 'No operator tokens on this page.'}
+                  </p>
+                </Empty>
+              ) : (
                 <DataTable
                   label="Operator tokens table"
                   rows={page.items}
@@ -260,10 +265,10 @@ export function OperatorTokensView() {
                     },
                   ]}
                 />
-                {pager(page.next_cursor, reload)}
-              </>
-            )
-          }
+              )}
+              {pager(page.next_cursor, reload)}
+            </>
+          )}
         </Show>
       </Section>
     </>

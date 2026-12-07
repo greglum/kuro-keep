@@ -77,7 +77,27 @@ async fn operator_token_cursor_pagination_and_locked_mint_eligibility() {
         Some(json!({ "name": "race-tok", "scopes": ["admin.read"] })),
     );
     let release_fut = async {
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let mut blocked = false;
+        for _ in 0..200 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE datname = current_database()
+                      AND wait_event_type = 'Lock'
+                      AND state = 'active'
+                      AND query ILIKE '%for share%'
+                )",
+            )
+            .fetch_one(&e.kernel.db)
+            .await
+            .expect("poll pg_stat_activity");
+            if waiting {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(blocked, "mint query did not block on principals FOR SHARE lock");
         lock_tx.commit().await.expect("commit demote");
     };
     let ((ms, mv), ()) = tokio::join!(mint_fut, release_fut);
