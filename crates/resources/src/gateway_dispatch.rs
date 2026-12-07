@@ -529,6 +529,7 @@ pub(crate) async fn execute(
             return done;
         }
     }
+    // Last resort for routes where every candidate was actively probing (for example single-target routes).
     for target_model in &deferred_busy {
         if let Some(done) =
             run_candidate_attempt(&run, &mut cursor, &mut pending_hits, target_model, None).await

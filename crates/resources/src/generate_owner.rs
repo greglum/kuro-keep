@@ -139,7 +139,7 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
         ttft_secs,
     } = drive(&state, &t, req, &tx, timer.started).await;
     record_target_health(
-        &state,
+        &state.target_health,
         &t.resource_id,
         end,
         target_fault,
@@ -229,7 +229,7 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
 }
 
 fn record_target_health(
-    state: &State,
+    health: &crate::routing::health::TargetHealth,
     resource_id: &str,
     end: crate::ledger::End,
     target_fault: bool,
@@ -242,9 +242,7 @@ fn record_target_health(
             if let Some(guard) = probe_guard.as_mut() {
                 guard.disarm();
             }
-            state
-                .target_health
-                .record_success(resource_id, elapsed.as_secs_f64() * 1000.0, now);
+            health.record_success(resource_id, elapsed.as_secs_f64() * 1000.0, now);
         }
         crate::ledger::End::Failed { .. } if !target_fault => {
             // Caller-caused 4xx validation rejections leave circuit health untouched and release
@@ -255,7 +253,7 @@ fn record_target_health(
             if let Some(guard) = probe_guard.as_mut() {
                 guard.disarm();
             }
-            state.target_health.record_failure(resource_id, now);
+            health.record_failure(resource_id, now);
         }
         crate::ledger::End::Disconnected | crate::ledger::End::SlowClient | crate::ledger::End::Shutdown => {
             drop(probe_guard);
@@ -388,6 +386,60 @@ async fn drive(
                 return out;
             }
             None => return out,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::routing::health::{ProbeClaim, TargetHealth};
+
+    #[test]
+    fn record_target_health_covers_all_end_outcomes_and_probe_release() {
+        let cases = [
+            (End::Done, true, "closed", true),
+            (End::Failed { no_charge: false }, false, "half_open", false),
+            (End::Failed { no_charge: false }, true, "open", true),
+            (End::EndedEarly, true, "open", true),
+            (End::Deadline, true, "open", true),
+            (End::Disconnected, true, "half_open", false),
+            (End::SlowClient, true, "half_open", false),
+            (End::Shutdown, true, "half_open", false),
+        ];
+        for (end, target_fault, expected_state, consumes_half_open) in cases {
+            let health = TargetHealth::new();
+            health.trip_half_open_for_test("tgt");
+            let now = std::time::Instant::now();
+            assert_eq!(health.state_name("tgt", now), "half_open");
+            let guard = match health.try_claim_probe("tgt", now) {
+                ProbeClaim::Claimed(g) => g,
+                other => panic!("expected Claimed for {end:?}, got {other:?}"),
+            };
+            record_target_health(
+                &health,
+                "tgt",
+                end,
+                target_fault,
+                Some(guard),
+                Duration::from_millis(25),
+            );
+            let after = std::time::Instant::now();
+            assert_eq!(health.state_name("tgt", after), expected_state, "end={end:?}");
+            let reclaim = health.try_claim_probe("tgt", after);
+            if consumes_half_open {
+                assert!(
+                    matches!(reclaim, ProbeClaim::NotNeeded),
+                    "end={end:?} got {reclaim:?}"
+                );
+            } else {
+                assert!(
+                    matches!(reclaim, ProbeClaim::Claimed(_)),
+                    "end={end:?} must release half-open probe immediately, got {reclaim:?}"
+                );
+            }
         }
     }
 }

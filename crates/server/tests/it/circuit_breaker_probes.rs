@@ -233,6 +233,25 @@ async fn circuit_breaker_fault_classification_preflight_preservation_and_single_
     assert_eq!(target_health(&rv4, route, primary)["state"], "closed");
     assert_eq!(target_health(&rv4, route, primary)["consecutive_failures"], 0);
 
+    // 2b. Caller HTTP 400 while holding an active half_open probe releases the probe immediately
+    // without tripping open, allowing the very next valid request to reclaim and close.
+    mock.status.store(400, Ordering::SeqCst);
+    h.res_handle.trip_half_open_for_test(primary);
+    let (h400_s, _, h400_v) = post_chat(&h, route, "caller 400 on probe").await;
+    assert_eq!(h400_s, StatusCode::BAD_GATEWAY, "{h400_v}");
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 8);
+    let (_, rv4b) = h.admin(Method::GET, "/api/v1/admin/routes", Value::Null).await;
+    assert_eq!(target_health(&rv4b, route, primary)["state"], "half_open");
+
+    mock.status.store(200, Ordering::SeqCst);
+    let (reclaim_s, reclaim_h, reclaim_v) = post_chat(&h, route, "reclaim after 400").await;
+    assert_eq!(reclaim_s, StatusCode::OK, "{reclaim_v}");
+    assert_eq!(hdr(&reclaim_h, "x-kurokeep-target"), Some(primary));
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 9);
+    let (_, rv4c) = h.admin(Method::GET, "/api/v1/admin/routes", Value::Null).await;
+    assert_eq!(target_health(&rv4c, route, primary)["state"], "closed");
+    assert_eq!(target_health(&rv4c, route, primary)["consecutive_failures"], 0);
+
     // 3. Concurrent half_open callers do not double-probe: Busy routes to healthy fallback.
     h.res_handle.trip_half_open_for_test(primary);
     let (entered_tx, entered_rx) = oneshot::channel();
@@ -260,13 +279,13 @@ async fn circuit_breaker_fault_classification_preflight_preservation_and_single_
     let (c_s, c_h, c_v) = post_chat(&h, route, "concurrent caller").await;
     assert_eq!(c_s, StatusCode::OK, "{c_v}");
     assert_eq!(hdr(&c_h, "x-kurokeep-target"), Some(h.model_id.as_str()));
-    assert_eq!(mock.hits.load(Ordering::SeqCst), 8);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 10);
 
     mock.gate_tx.send_replace(true);
     let resp1 = req1_task.await.expect("join req1");
     assert_eq!(resp1.status(), StatusCode::OK);
     assert_eq!(hdr(resp1.headers(), "x-kurokeep-target"), Some(primary));
-    assert_eq!(mock.hits.load(Ordering::SeqCst), 8);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 10);
     let (_, rv5) = h.admin(Method::GET, "/api/v1/admin/routes", Value::Null).await;
     assert_eq!(target_health(&rv5, route, primary)["state"], "closed");
     assert_eq!(target_health(&rv5, route, primary)["consecutive_failures"], 0);

@@ -228,8 +228,9 @@ pub fn parse_arguments_object(raw: &str) -> Result<serde_json::Map<String, Value
         return Ok(serde_json::Map::new());
     }
     if has_reserved_serde_json_key(trimmed) {
-        return Err(super::ProviderError::not_sent(
+        return Err(super::ProviderError::not_sent_with_fault(
             "tool arguments contain a reserved serde_json key",
+            false,
         ));
     }
     match serde_json::from_str::<Value>(trimmed) {
@@ -239,8 +240,9 @@ pub fn parse_arguments_object(raw: &str) -> Result<serde_json::Map<String, Value
             map.insert("value".into(), other);
             Ok(map)
         }
-        Err(_) => Err(super::ProviderError::not_sent(
+        Err(_) => Err(super::ProviderError::not_sent_with_fault(
             "tool arguments could not be represented as structured JSON",
+            false,
         )),
     }
 }
@@ -432,20 +434,18 @@ mod tests {
         );
         assert!(has_lossy_json_number(&huge));
         let deep = format!("{{\"x\":{}null{}}}", "[".repeat(130), "]".repeat(130));
-        assert!(
-            parse_arguments_object(&deep).is_err(),
-            "over-nested JSON must fail closed instead of falling back to raw wrapper"
-        );
+        let deep_err = parse_arguments_object(&deep)
+            .expect_err("over-nested JSON must fail closed instead of falling back to raw wrapper");
+        assert!(!deep_err.target_fault);
         for hostile in [
             r#"{"$serde_json::private::RawValue":"{\"x\":1}"}"#,
             r#"{"$serde_json::private::Number":"123"}"#,
             r#"{"nested":{"\u0024serde_json::private::RawValue":"{\"x\":1}"}}"#,
         ] {
             assert!(has_reserved_serde_json_key(hostile), "must detect {hostile}");
-            assert!(
-                parse_arguments_object(hostile).is_err(),
-                "parse_arguments_object must reject {hostile}"
-            );
+            let host_err = parse_arguments_object(hostile)
+                .expect_err(&format!("parse_arguments_object must reject {hostile}"));
+            assert!(!host_err.target_fault, "reserved key must not fault target");
         }
         assert!(!has_lossy_json_number(r#"{"id":18446744073709551615}"#));
         assert!(!has_lossy_json_number(r#"{"id":-9223372036854775808}"#));
