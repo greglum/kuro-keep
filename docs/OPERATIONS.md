@@ -6,10 +6,15 @@ three kinds of rollback are in [RECOVERY.md](RECOVERY.md). `deploy/promote.sh` a
 handle explicit digest promotions, and `deploy/host/pull-update.sh` automates digest-pinned OCI
 registry polling via `deploy/host/kurokeep-update.timer`. One host is not highly available.
 
-## Pull-to-deploy from an OCI registry (GHCR / Quay)
+## Pull-to-deploy from an OCI registry (GHCR / Quay / ECR)
 
-Hosts can poll any OCI container registry (GHCR or Quay) using `deploy/host/pull-update.sh`,
-`deploy/host/kurokeep-update.service`, and `deploy/host/kurokeep-update.timer`:
+Hosts can poll an OCI container registry (GHCR, Quay, or ECR) using `deploy/host/pull-update.sh`,
+`deploy/host/kurokeep-update.service`, and `deploy/host/kurokeep-update.timer`.
+
+For `*.dkr.ecr.*.amazonaws.com` refs, `pull-update.sh` writes `config.json` with the
+`ecr-login` entry in `credHelpers` under `${DOCKER_CONFIG:-/etc/middleware/docker}`
+before registry inspection and Cosign verification. The default path lets ECR
+polling work with systemd `ProtectHome=true`.
 
 1. **Digest resolution**: When `docker buildx` is available, `pull-update.sh` inspects `KUROKEEP_IMAGE_REF` (or `IMAGE_REF` in `site.env`) via `docker buildx imagetools inspect` and records the top-level OCI index/manifest `sha256` digest so `docker pull` selects the `MW_PLATFORM` variant cleanly without downloading layers on a no-op; without `buildx`, it pulls `--platform "$MW_PLATFORM"` and records the repo digest from `docker image inspect`. It skips no-ops if already on `state/current` and refuses if `.env.failed` exists from an interrupted schema migration.
 2. **Optional Cosign verification**: Set `KUROKEEP_VERIFY_COSIGN=1` (with `KUROKEEP_COSIGN_KEY` or

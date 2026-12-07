@@ -11,16 +11,24 @@ trap 'rm -rf "$WORK"' EXIT
 OLD_DIGEST=sha256:$(printf 'a%.0s' {1..64})
 NEW_DIGEST=sha256:$(printf 'b%.0s' {1..64})
 REPO="ghcr.io/greglum/kurokeep"
-TAG_REF="$REPO:v0"
+ECR_REPO="123456789012.dkr.ecr.us-east-1.amazonaws.com/kurokeep"
+ECR_CONFIG_JSON='{"credHelpers":{"123456789012.dkr.ecr.us-east-1.amazonaws.com":"ecr-login"}}'
 VERIFY_HOST="console.example.test"
 failures=0
 
 STUBS=$WORK/stubs
 mkdir -p "$STUBS"
 
+cat > "$STUBS/log-docker-config" <<'EOF'
+if [[ -n ${DOCKER_CONFIG:-} && -f $DOCKER_CONFIG/config.json ]]; then
+  printf 'docker-config:%s\ndocker-config-json:%s\n' "$DOCKER_CONFIG" "$(cat "$DOCKER_CONFIG/config.json")" >> "$PROBE_CALLS"
+fi
+EOF
+
 cat > "$STUBS/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >> "$PROBE_CALLS"
+source "${0%/*}/log-docker-config"
 if [[ $1 == buildx && $2 == imagetools && $3 == inspect ]]; then
   if [[ -n ${PROBE_NO_BUILDX:-} ]]; then
     exit 1
@@ -44,24 +52,27 @@ EOF
 cat > "$STUBS/cosign" <<'EOF'
 #!/usr/bin/env bash
 echo "cosign $*" >> "$PROBE_CALLS"
+source "${0%/*}/log-docker-config"
 printf 'cosign-arg:%s\n' "$@" >> "$PROBE_CALLS"
 [[ -z ${PROBE_FAIL_COSIGN:-} ]] || exit 1
 EOF
 
-cat > "$WORK/stub-apply.sh" <<'EOF'
+cat > "$STUBS/stub-apply.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "apply-release $*" >> "$PROBE_CALLS"
+source "${0%/*}/log-docker-config"
 echo "AUTO_UPDATE=${KUROKEEP_AUTO_UPDATE:-}" >> "$PROBE_CALLS"
 EOF
 
-chmod +x "$STUBS"/* "$WORK/stub-apply.sh"
+chmod +x "$STUBS/docker" "$STUBS/cosign" "$STUBS/stub-apply.sh"
 
 setup_root() {
+  local repo=${2:-$REPO}
   ROOT=$WORK/root-$1
   mkdir -p "$ROOT/state" "$ROOT/config"
   echo "CONSOLE_HOST=$VERIFY_HOST" > "$ROOT/site.env"
-  echo "IMAGE_REF=$TAG_REF" >> "$ROOT/site.env"
-  echo "$REPO@$OLD_DIGEST" > "$ROOT/state/current"
+  echo "IMAGE_REF=$repo:v0" >> "$ROOT/site.env"
+  echo "$repo@$OLD_DIGEST" > "$ROOT/state/current"
 }
 
 run_case() {
@@ -70,6 +81,7 @@ run_case() {
   : > "$CALLS"
   set +e
   OUT=$(env \
+    -u DOCKER_CONFIG -u KUROKEEP_IMAGE_REF \
     -u KUROKEEP_VERIFY_COSIGN \
     -u KUROKEEP_COSIGN_KEY \
     -u KUROKEEP_COSIGN_IDENTITY_REGEXP -u COSIGN_IDENTITY_REGEXP \
@@ -78,11 +90,20 @@ run_case() {
     -u KUROKEEP_AUTO_UPDATE \
     -u KUROGATE_VERIFY_COSIGN \
     -u KUROGATE_DRY_RUN \
-    PATH="$STUBS:$PATH" MW_ROOT="$ROOT" MW_APPLY_RELEASE="$WORK/stub-apply.sh" \
+    PATH="$STUBS:$PATH" MW_ROOT="$ROOT" MW_APPLY_RELEASE="$STUBS/stub-apply.sh" \
     PROBE_CALLS="$CALLS" PROBE_REPO="$REPO" PROBE_RESOLVED_DIGEST="$NEW_DIGEST" \
     "$@" bash "$SCRIPT" 2>&1)
   RC=$?
   set -e
+}
+
+file_mode() {
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
+
+saw_docker_config() {
+  local call=$1 config=$2
+  [[ $(grep -A 2 -xF "$call" "$CALLS") == "$call"$'\n'"docker-config:$config"$'\n'"docker-config-json:$ECR_CONFIG_JSON" ]]
 }
 
 check() {
@@ -239,8 +260,45 @@ check "names the retired site.env setting" grep -q "retired site.env setting KUR
 check "does not invoke apply-release" test "$(grep -c '^apply-release ' "$CALLS" || true)" -eq 0
 finish "case 15: retired setting with space before equals fails closed"
 
+echo "case 16: ECR config is ready for buildx, cosign, and promotion"
+case_ok=1; setup_root 16 "$ECR_REPO"
+docker_config=$WORK/ecr-docker-16
+run_case 16 PROBE_REPO="$ECR_REPO" DOCKER_CONFIG="$docker_config" \
+  KUROKEEP_VERIFY_COSIGN=1 KUROKEEP_COSIGN_KEY=/tmp/test.pub
+check "exits 0" test "$RC" -eq 0
+check "Docker config directory mode is 700" test "$(file_mode "$docker_config")" = 700
+check "Docker config file mode is 600" test "$(file_mode "$docker_config/config.json")" = 600
+check "Docker config contains the ECR credential helper" cmp -s "$docker_config/config.json" <(printf '%s\n' "$ECR_CONFIG_JSON")
+check "buildx sees ECR config" saw_docker_config "docker buildx imagetools inspect $ECR_REPO:v0" "$docker_config"
+check "cosign sees ECR config" saw_docker_config "cosign verify --key /tmp/test.pub $ECR_REPO@$NEW_DIGEST" "$docker_config"
+check "apply-release sees ECR config and promotes the digest" saw_docker_config "apply-release promote $ECR_REPO@$NEW_DIGEST $VERIFY_HOST" "$docker_config"
+finish "case 16: ECR buildx and cosign"
+
+echo "case 17: ECR config is ready for docker pull fallback"
+case_ok=1; setup_root 17 "$ECR_REPO"
+docker_config=$WORK/ecr-docker-17
+run_case 17 PROBE_REPO="$ECR_REPO" DOCKER_CONFIG="$docker_config" PROBE_NO_BUILDX=1 KUROKEEP_PLATFORM=linux/amd64
+check "exits 0" test "$RC" -eq 0
+check "docker pull sees ECR config" saw_docker_config "docker pull --quiet --platform linux/amd64 $ECR_REPO:v0" "$docker_config"
+check "docker image inspect sees ECR config" saw_docker_config "docker image inspect --format {{range .RepoDigests}}{{println .}}{{end}} $ECR_REPO:v0" "$docker_config"
+check "apply-release sees ECR config and promotes the digest" saw_docker_config "apply-release promote $ECR_REPO@$NEW_DIGEST $VERIFY_HOST" "$docker_config"
+finish "case 17: ECR docker pull fallback"
+
+echo "case 18: GHCR leaves Docker config alone"
+case_ok=1; setup_root 18
+docker_config=$WORK/ghcr-docker-18
+run_case 18 DOCKER_CONFIG="$docker_config"
+check "exits 0" test "$RC" -eq 0
+check "does not create config.json" test ! -e "$docker_config/config.json"
+mkdir -p "$docker_config"
+printf '{}\n' > "$docker_config/config.json"
+run_case 18 DOCKER_CONFIG="$docker_config"
+check "exits 0 with existing config.json" test "$RC" -eq 0
+check "preserves existing config.json" cmp -s "$docker_config/config.json" <(printf '{}\n')
+finish "case 18: non-ECR Docker config"
+
 if [[ $failures -eq 0 ]]; then
-  echo "pull-update probe: all 15 cases PASS"
+  echo "pull-update probe: all 18 cases PASS"
 else
   echo "pull-update probe: $failures case(s) FAIL"
   exit 1

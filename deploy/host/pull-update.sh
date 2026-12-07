@@ -62,6 +62,13 @@ TAG_OR_DIGEST_RE='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9_.-]+|@sha256:
 DIGEST_RE='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
 [[ $image_ref =~ $TAG_OR_DIGEST_RE ]] || die "invalid image reference: $image_ref"
 
+registry=${image_ref%%/*}
+if [[ $registry == *.dkr.ecr.*.amazonaws.com ]]; then
+  export DOCKER_CONFIG=${DOCKER_CONFIG:-/etc/middleware/docker}
+  install -d -m 0700 "$DOCKER_CONFIG"
+  (umask 077; printf '{"credHelpers":{"%s":"ecr-login"}}\n' "$registry" > "$DOCKER_CONFIG/config.json")
+fi
+
 host_arch() {
   case $(uname -m) in
     arm64|aarch64) echo linux/arm64 ;;
