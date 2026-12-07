@@ -1,10 +1,14 @@
-//! Release staging execution under the deployment lock: extract and verify an archive off the
-//! async runtime, claim the release id, make files read-only, rename into
-//! `artifacts/<app>/<release>/`, and mark the release validated.
+//! Stage a release under the deployment lock. Extract and verify the archive off the async
+//! runtime, claim the release id, make the files read-only, and move them into
+//! `artifacts/<app>/<release>/`. Commit validation and its success audit together.
 
 use std::{path::Path as FsPath, sync::Arc};
 
-use kernel::{ApiError, ApiResult, Code, Kernel, audit::Actor};
+use kernel::{
+    ApiError, ApiResult, Code, Kernel,
+    audit::{self, Actor},
+};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
@@ -13,7 +17,7 @@ use crate::{
     hash::digest_file,
     receive::staging_failed,
     reserve::{Claim, DiskReservations},
-    upload::{Failure, refuse_reservation, refused},
+    upload::{ACTION, Failure, refuse_reservation, refused},
 };
 
 pub(crate) type Staged = (String, String, Extracted);
@@ -75,18 +79,27 @@ pub(crate) fn lock_staging(dir: &FsPath, wait: bool) -> std::io::Result<Option<s
     }
 }
 
-/// Transition an unclaimed staged upload to `validated`. Returns `true` only when the row is
-/// still `(state = 'staged', reason IS NULL)`, so a delayed validation cannot validate a row
-/// claimed for restart cleanup.
-pub async fn mark_validated(db: &sqlx::PgPool, upload_id: Uuid) -> Result<bool, sqlx::Error> {
+/// Mark a staged upload as validated and record its success audit in one transaction.
+/// Return `false` if the row has left `staged` or startup has claimed it for cleanup.
+pub async fn mark_validated(
+    db: &sqlx::PgPool,
+    upload_id: Uuid,
+    event: audit::Event<'_>,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
     let done = sqlx::query(
         "UPDATE releases SET state = 'validated', validated_at = now() \
          WHERE upload_id = $1 AND state = 'staged' AND reason IS NULL",
     )
     .bind(upload_id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(done.rows_affected() == 1)
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
+    audit::record(&mut *tx, event).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 async fn stage(
@@ -180,7 +193,8 @@ async fn stage(
         .await?;
         return Err(staging_failed(e));
     }
-    match mark_validated(&k.db, upload_id).await {
+    let detail = json!({"release": release, "archive_sha256": digest, "files": extracted.files.len()});
+    match mark_validated(&k.db, upload_id, actor.success(ACTION, ("app", app), detail)).await {
         Ok(true) => Ok((release, digest, extracted)),
         Ok(false) => {
             // Startup reconciliation owns cleanup while `(state='staged', reason IS NOT NULL)`, or
@@ -196,11 +210,9 @@ async fn stage(
             )))
         }
         Err(e) => {
-            // An error does not prove the update did not commit (the reply can be lost after the
-            // commit), so look again. Validated: keep the files. For any other state (`staged` or
-            // `rejected`) or a read error, do not touch `&target`: startup reconciles claimed or
-            // remaining `staged` rows, while `rejected` means startup already removed the old
-            // directory and a newer upload may own `&target`.
+            // The commit reply can be lost. A `validated` row confirms both validation and
+            // its success audit committed. Leave the files in place in all cases. Startup
+            // handles `staged` rows, and a newer upload may already own a `rejected` row's path.
             let state: Result<String, _> =
                 sqlx::query_scalar("SELECT state FROM releases WHERE upload_id = $1")
                     .bind(upload_id)
@@ -208,7 +220,7 @@ async fn stage(
                     .await;
             match state.as_deref() {
                 Ok("validated") => {
-                    tracing::warn!(error = %e, app, release, "release validated although its update reported an error");
+                    tracing::warn!(error = %e, app, release, "release validation and audit committed despite a transaction error");
                     return Ok((release, digest, extracted));
                 }
                 Ok(other) => {
@@ -217,7 +229,7 @@ async fn stage(
                         state = other,
                         app,
                         release,
-                        "release update outcome uncertain; leaving placed path to reconciliation"
+                        "release validation failed; leaving placed path to reconciliation"
                     );
                 }
                 Err(re) => {
