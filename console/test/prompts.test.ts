@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildPromptPickerVariables,
+  initialPromptVars,
+  promptVarValue,
+  setPromptVar,
+} from '../src/app/promptPickerVars.ts';
+import {
   buildPromptBody,
   buildRenderBody,
   buildRevisionBody,
@@ -62,6 +68,68 @@ test('buildPromptBody and buildRevisionBody infer variables and validate model',
     }).ok,
     false,
   );
+});
+
+test('buildRevisionBody only applies own defaults for prototype-named placeholders', () => {
+  const draft = {
+    system_template: '{{ toString }} {{ __proto__ }}',
+    user_template: '',
+    default_model: '',
+    default_max_tokens: '',
+  };
+
+  for (const input of [draft, { ...draft, defaults: {} }]) {
+    const result = buildRevisionBody(input);
+    assert.ok(result.ok);
+    assert.deepEqual(result.body['variables'], [
+      { name: 'toString', required: true },
+      { name: '__proto__', required: true },
+    ]);
+  }
+
+  const result = buildRevisionBody({
+    ...draft,
+    defaults: Object.fromEntries([['toString', 'plain'], ['__proto__', 'custom']]),
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.body['variables'], [
+    { name: 'toString', required: false, default: 'plain' },
+    { name: '__proto__', required: false, default: 'custom' },
+  ]);
+});
+
+test('buildPromptPickerVariables omits blank required values and sends untouched defaults', () => {
+  const variables = [{ name: 'topic', required: true }, { name: 'tone', required: true, default: 'formal' }];
+
+  assert.deepEqual(buildPromptPickerVariables(variables, {}), { tone: 'formal' });
+  assert.deepEqual(buildPromptPickerVariables(variables, { topic: '' }), { tone: 'formal' });
+  const initial = initialPromptVars(variables);
+  assert.deepEqual(buildPromptPickerVariables(variables, initial), { tone: 'formal' });
+  assert.deepEqual(buildPromptPickerVariables(variables, setPromptVar(initial, 'tone', '')), {});
+});
+
+test('prompt picker ignores inherited variable values', () => {
+  const variables = ['toString', 'valueOf', 'constructor', 'hasOwnProperty'].map((name) => ({ name, required: true }));
+
+  for (const variable of variables) assert.equal(promptVarValue(variable, {}), '');
+  assert.deepEqual(buildPromptPickerVariables(variables, {}), {});
+});
+
+test('prompt picker serializes __proto__ as an own variable without changing Object.prototype', () => {
+  const variable = { name: '__proto__', required: true, default: 'initial' };
+  const prototypeBefore = Object.getOwnPropertyDescriptors(Object.prototype);
+  const initial = initialPromptVars([variable]);
+  assert.ok(Object.hasOwn(initial, '__proto__'));
+  assert.equal(promptVarValue(variable, initial), 'initial');
+
+  const updated = setPromptVar(initial, '__proto__', 'chosen');
+  assert.ok(Object.hasOwn(updated, '__proto__'));
+  assert.equal(promptVarValue(variable, initial), 'initial');
+
+  const payload = buildPromptPickerVariables([variable], updated);
+  assert.ok(Object.hasOwn(payload, '__proto__'));
+  assert.equal(JSON.stringify(payload), '{"__proto__":"chosen"}');
+  assert.deepEqual(Object.getOwnPropertyDescriptors(Object.prototype), prototypeBefore);
 });
 
 test('load-and-publish round trip preserves required, default, and description declarations', () => {

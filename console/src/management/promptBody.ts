@@ -119,7 +119,7 @@ export function buildRevisionBody(
     if (existing) {
       variables.push(cloneVariable(existing));
     } else {
-      const def = defaults[name] ?? '';
+      const def = Object.hasOwn(defaults, name) ? (defaults[name] ?? '') : '';
       variables.push(def !== '' ? { name, required: false, default: def } : { name, required: true });
     }
   }

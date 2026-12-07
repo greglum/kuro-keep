@@ -7,16 +7,9 @@ import { request } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { PromptRenderResult, PromptSummary } from '../lib/types.ts';
 import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
+import { buildPromptPickerVariables, initialPromptVars, promptVarValue, setPromptVar } from './promptPickerVars.ts';
 
 const PROMPT_LIST_LIMIT = 200;
-
-function initialVars(prompt: PromptSummary): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const v of prompt.variables) {
-    out[v.name] = v.default ?? '';
-  }
-  return out;
-}
 
 export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResult) => void }) {
   const [selectedId, setSelectedId] = useState('');
@@ -28,15 +21,9 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
 
   const [renderState, runRender, resetRender] = useAction(
     async (prompt: PromptSummary) => {
-      const defaults = initialVars(prompt);
-      const merged: Record<string, string> = {};
-      for (const v of prompt.variables) {
-        const val = vars[v.name] ?? defaults[v.name] ?? '';
-        if (val !== '' || v.required) merged[v.name] = val;
-      }
       const res = await request<PromptRenderResult>(`/prompts/${encodeURIComponent(prompt.id)}/render`, {
         method: 'POST',
-        body: { variables: merged },
+        body: { variables: buildPromptPickerVariables(prompt.variables, vars) },
       });
       onApply(res.data);
       return res;
@@ -50,7 +37,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
   const choose = (nextId: string) => {
     setSelectedId(nextId);
     const found = items.find((p) => p.id === nextId);
-    setVars(found ? initialVars(found) : {});
+    setVars(found ? initialPromptVars(found.variables) : {});
     if (renderState.status !== 'pending') resetRender();
   };
 
@@ -73,7 +60,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
         {active.variables.length > 0 && (
           <div class="form-grid">
             {active.variables.map((v) => {
-              const cur = vars[v.name] ?? v.default ?? '';
+              const cur = promptVarValue(v, vars);
               return (
                 <label class="field" key={`${active.id}-${v.name}`}>
                   <span>
@@ -91,7 +78,10 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
                     value={cur}
                     placeholder={v.default ?? ''}
                     aria-required={v.required || undefined}
-                    onInput={(e) => setVars((prev) => ({ ...prev, [v.name]: e.currentTarget.value }))}
+                    onInput={(e) => {
+                      const nextVal = e.currentTarget.value;
+                      setVars((prev) => setPromptVar(prev, v.name, nextVal));
+                    }}
                   />
                   {v.description && <small>{v.description}</small>}
                   {fields.error(`/variables/${v.name}`)}
