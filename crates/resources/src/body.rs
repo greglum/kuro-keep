@@ -19,7 +19,7 @@ pub fn parse<T: DeserializeOwned>(body: &[u8], what: &str) -> ApiResult<T> {
 }
 
 /// Parse a body that takes no options: an unknown key is `validation_failed` (the SQL body and the
-/// original vector search body, docs/CAPABILITIES.md "Refusals").
+/// original vector search body, refused rather than silently dropped).
 pub fn parse_plain<T: DeserializeOwned>(body: &[u8], what: &str) -> ApiResult<T> {
     parse_as(body, what, false)
 }

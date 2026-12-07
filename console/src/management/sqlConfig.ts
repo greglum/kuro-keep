@@ -1,5 +1,5 @@
 /**
- * The SQL resource config as the operator edits it (docs/SQL.md). The server checks each statement
+ * The SQL resource config as the operator edits it (`crates/resources/src/sql/mod.rs`). The server checks each statement
  * on save (`crates/resources/src/sql/statement.rs`) and its refusal shows as is.
  */
 import type { Resource } from '../lib/types.ts';

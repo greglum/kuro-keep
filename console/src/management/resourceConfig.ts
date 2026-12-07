@@ -7,7 +7,7 @@
 /**
  * A database reference: `env:KUROKEEP_<NAME>` (or `env:MW_<NAME>`)
  * or `file:/path`, never the value. The server also limits files to /run/secrets and the connection
- * secrets directory (docs/SQL.md).
+ * secrets directory (`crates/resources/src/sql/mod.rs`).
  */
 export const REF = /^(env:(?:KUROKEEP|MW)_[A-Za-z0-9_]+|file:\/\S+)$/;
 /** Stores whose corpora need `vector_field`; Qdrant and Weaviate take it only for a named vector. */
@@ -23,7 +23,7 @@ const COLLECTION: Partial<Record<string, string>> = {
 export const MANAGED: ReadonlySet<string> = new Set(['azure_ai_search', 'bedrock_kb', 'vertex_ai_search']);
 
 /** A starting corpus mapping for a new store resource on `protocol`, shaped so it passes that
- * store's save rules; docs/SEARCH.md describes each field. */
+ * store's save rules (`crates/resources/src/search/config.rs`). */
 export function storeTemplate(protocol: string | undefined): Record<string, unknown> {
   const fields: Record<string, string> = { document: 'doc_id', text: 'text', title: 'title', source: 'url' };
   const managed = MANAGED.has(protocol ?? '');

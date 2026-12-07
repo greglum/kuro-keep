@@ -2,7 +2,7 @@
 //!
 //! The app and release commands call the same functions as the admin API and are audited with
 //! no principal and `"source": "cli"`. Only privileged host operators who can exec into the
-//! container should invoke them directly (docs/ARCHITECTURE.md, "Operations").
+//! container should invoke them directly (see `docs/OPERATIONS.md`).
 
 use std::{path::Path, time::Duration};
 

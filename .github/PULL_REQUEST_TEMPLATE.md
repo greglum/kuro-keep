@@ -7,7 +7,7 @@
 - [ ] `make check` passed locally
 - [ ] `make audit` passed (if `Cargo.toml` / `Cargo.lock` or `package*.json` changed)
 - [ ] Packaging/deployment checks (`make check-shell`, `make test-probes`, `make check-kubernetes` (includes `make helm-lint`), `make compose-config`, `make docker-build`) passed (if `deploy/` or `scripts/` changed)
-- [ ] Updated affected docs and contracts in `docs/`. For operator changes, check install, upgrade, and demo guides even when those files are outside the diff.
+- [ ] Updated affected operator docs (`docs/OPERATIONS.md`, `docs/RECOVERY.md`, `docs/LOCAL-DEMO.md`, `docs/MCP-UPSTREAMS.md`) when operator behavior changed.
 
 ## Invariants check
 

@@ -126,7 +126,7 @@ fn cells(row: &Row) -> ApiResult<Vec<Value>> {
         .collect()
 }
 
-/// One value as JSON (see docs/SQL.md, "Value mapping"). The error names the type only.
+/// One value as JSON. The error names the type only.
 pub fn cell(data: &ColumnData<'static>) -> Result<Value, &'static str> {
     let conv = |name: &'static str| move |_| name;
     Ok(match data {

@@ -2,7 +2,7 @@
 //! the collection or index, the payload fields that hold the document id, text, title and source,
 //! the metadata fields apps may filter on and see, how document visibility is stored, and an
 //! optional fixed filter. Every field name here is operator-set and checked on save; requests
-//! never name a store field, a collection or an endpoint. Contract: docs/SEARCH.md.
+//! never name a store field, a collection or an endpoint.
 
 use serde::{Deserialize, Serialize};
 

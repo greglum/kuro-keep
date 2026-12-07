@@ -38,7 +38,7 @@ make docker-build
 - Keep `unsafe_code = "forbid"` untouched.
 - Never introduce `.unwrap()` or panic-prone shortcuts in library or binary code (`clippy` denies `unwrap_used`, `todo`, `dbg_macro`).
 - Every new route must enforce capability authorization (`authorize`) and explicit request/body limits.
-- Keep functions short and cohesive. Put source files under `crates/*/src/` according to behavior ownership (`docs/ARCHITECTURE.md`).
+- Keep functions short and cohesive. Put source files under `crates/*/src/` according to behavior ownership.
 - Document non-obvious invariants and update matching `docs/*.md` files in the same change.
 - Add or extend deterministic integration tests in `crates/*/tests/` using `crates/fixtures` rather than live paid APIs.
 - Keep new gateway features idiomatic to Kurokeep: clean PostgreSQL schemas, typed kernel errors, fail-closed capability checks, and bounded resource usage.

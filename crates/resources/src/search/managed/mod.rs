@@ -1,7 +1,7 @@
 //! The managed tier of `search.query`: Azure AI Search (`azure`), Amazon Bedrock Knowledge Bases
 //! (`bedrock`, signed with SigV4: `sigv4`) and Vertex AI Search (`vertex`). The service owns its
 //! index and ranks; the middleware sends the query text, so there is no query embedding and no
-//! embedding grant. Contract: docs/SEARCH.md; wire details and sources: docs/SEARCH-MANAGED.md.
+//! embedding grant.
 //!
 //! The same rules as the vector stores: the operator's fixed filter, the app's terms and document
 //! visibility go inside the service's own filter (applied in the search, before results are

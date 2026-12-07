@@ -1,5 +1,5 @@
 //! SQL, vector and model resources, paid-operation admission and accounting, SSE, the
-//! operator resource and ledger API, and the app resource API. See docs/ARCHITECTURE.md.
+//! operator resource and ledger API, and the app resource API.
 //!
 //! Server wiring: `init` before serving (it runs startup recovery), `prune` on a schedule,
 //! and `shutdown` after the HTTP server stops accepting.

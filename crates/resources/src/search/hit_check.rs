@@ -1,6 +1,6 @@
 //! The check every store hit passes before it reaches the caller: the document id is read, and a
 //! hit outside the visibility filter, the operator's fixed filter or the app's `document_id` terms
-//! fails the search (a store that skipped a filter). Sources: docs/SEARCH.md, "Visibility".
+//! fails the search (a store that skipped a filter).
 
 use std::cmp::Ordering;
 
@@ -19,7 +19,7 @@ fn nested<'v>(payload: &'v Value, key: &str) -> Option<&'v Value> {
 }
 
 /// How a store reads a dotted field name, for the fields the hit check relies on (document id,
-/// visibility, fixed-filter terms). SEARCH-STORES.md, "Dotted field names", has the sources.
+/// visibility, fixed-filter terms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keys {
     /// A dot is a path through objects (Qdrant; Vertex's `structData.` form). A key that holds a
@@ -335,7 +335,7 @@ mod tests {
         }
     }
 
-    /// Range terms (SEARCH.md, "Filters": `gt`, `gte`, `lt`, `lte` on numbers): a returned value
+    /// Range terms (`gt`, `gte`, `lt`, `lte` on numbers): a returned value
     /// satisfies one only as a number on the right side of the bound. Integers compare exactly;
     /// a missing value, a string, a bool, an array or null never satisfies one.
     #[test]

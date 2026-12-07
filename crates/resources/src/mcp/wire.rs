@@ -291,8 +291,10 @@ pub(crate) fn ok(era: Era, id: Value, method: &str, mut result: Value) -> Respon
 fn error_body(era: Era, id: Option<Value>, error: Value) -> Value {
     match (era, id) {
         (Era::Legacy, id) => json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "error": error }),
-        (Era::Modern, Some(id)) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
-        (Era::Modern, None) => json!({ "jsonrpc": "2.0", "error": error }),
+        (Era::Modern, Some(id)) if super::valid_id(&id) => {
+            json!({ "jsonrpc": "2.0", "id": id, "error": error })
+        }
+        (Era::Modern, _) => json!({ "jsonrpc": "2.0", "error": error }),
     }
 }
 
@@ -323,7 +325,13 @@ pub(crate) fn err(era: Era, id: Option<Value>, err: RpcErr) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_name, encode_name};
+    use axum::{body::to_bytes, http::StatusCode};
+    use kernel::{ApiError, Code};
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    use super::{Era, HEADER_PROTOCOL, LEGACY_VERSION, MODERN_VERSION, decode_name, encode_name, err};
+    use crate::{anthropic_gateway::anthropic_error, mcp::api_to_rpc, openai_gateway::openai_error};
 
     /// The spec's examples (2026-07-28 Streamable HTTP, Value Encoding), and the round trip.
     #[test]
@@ -337,6 +345,92 @@ mod tests {
         ] {
             assert_eq!(encode_name(name), sent, "{name}");
             assert_eq!(decode_name(sent).ok().as_deref(), Some(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_handlers_format_every_code_without_leaks_or_modern_mcp_violations() {
+        const SECRET_CAUSE: &str = "PRIVATE_SQL_CAUSE_99182";
+        const SECRET_FIX: &str = "PRIVATE_FIX_SENTINEL_77314";
+        let req_id = Uuid::nil();
+        let req_id_str = req_id.to_string();
+
+        let make_err = |code: Code| {
+            let base = if code == Code::Internal {
+                ApiError::internal(SECRET_CAUSE)
+            } else {
+                ApiError::new(code)
+            };
+            base.request(req_id).fix(SECRET_FIX)
+        };
+
+        for &code in Code::ALL {
+            // OpenAI handler path.
+            let resp = openai_error(make_err(code));
+            assert!(resp.status().is_client_error() || resp.status().is_server_error());
+            let raw = to_bytes(resp.into_body(), 16 * 1024).await.expect("openai bytes");
+            let text = String::from_utf8(raw.to_vec()).expect("utf8");
+            assert!(
+                !text.contains(SECRET_CAUSE) && !text.contains(SECRET_FIX) && !text.contains(&req_id_str)
+            );
+            let body: Value = serde_json::from_str(&text).expect("openai json");
+            assert!(body["error"]["type"].is_string() && body["error"]["message"].is_string());
+
+            // Anthropic handler path.
+            let resp = anthropic_error(make_err(code));
+            assert!(resp.status().is_client_error() || resp.status().is_server_error());
+            let raw = to_bytes(resp.into_body(), 16 * 1024)
+                .await
+                .expect("anthropic bytes");
+            let text = String::from_utf8(raw.to_vec()).expect("utf8");
+            assert!(
+                !text.contains(SECRET_CAUSE) && !text.contains(SECRET_FIX) && !text.contains(&req_id_str)
+            );
+            let body: Value = serde_json::from_str(&text).expect("anthropic json");
+            assert_eq!(body["type"], "error");
+            assert!(body["error"]["type"].is_string() && body["error"]["message"].is_string());
+
+            // Legacy MCP keeps `id: null` when id is None or Null, and echoes valid ids.
+            for (input_id, expected_id) in [
+                (None, Value::Null),
+                (Some(Value::Null), Value::Null),
+                (Some(json!("req-1")), json!("req-1")),
+            ] {
+                let resp = err(Era::Legacy, input_id, api_to_rpc(make_err(code)));
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(resp.headers()[HEADER_PROTOCOL], LEGACY_VERSION);
+                let raw = to_bytes(resp.into_body(), 16 * 1024).await.expect("legacy bytes");
+                let text = String::from_utf8(raw.to_vec()).expect("utf8");
+                assert!(
+                    !text.contains(SECRET_CAUSE) && !text.contains(SECRET_FIX) && !text.contains(&req_id_str)
+                );
+                let body: Value = serde_json::from_str(&text).expect("legacy json");
+                assert_eq!(body["jsonrpc"], "2.0");
+                assert_eq!(body["id"], expected_id);
+                assert!(body["error"]["code"].is_i64() && body["error"]["message"].is_string());
+            }
+
+            // Modern MCP drops None/Null/invalid ids, preserves valid string/int ids, and never emits -32002.
+            for (input_id, expected_id) in [
+                (None, None),
+                (Some(Value::Null), None),
+                (Some(json!(true)), None),
+                (Some(json!("req-1")), Some(json!("req-1"))),
+                (Some(json!(42)), Some(json!(42))),
+            ] {
+                let resp = err(Era::Modern, input_id, api_to_rpc(make_err(code)));
+                assert_eq!(resp.headers()[HEADER_PROTOCOL], MODERN_VERSION);
+                let raw = to_bytes(resp.into_body(), 16 * 1024).await.expect("modern bytes");
+                let text = String::from_utf8(raw.to_vec()).expect("utf8");
+                assert!(
+                    !text.contains(SECRET_CAUSE) && !text.contains(SECRET_FIX) && !text.contains(&req_id_str)
+                );
+                let body: Value = serde_json::from_str(&text).expect("modern json");
+                assert_eq!(body["jsonrpc"], "2.0");
+                assert_eq!(body.get("id").cloned(), expected_id, "{code:?}");
+                let rpc_code = body["error"]["code"].as_i64().expect("rpc code");
+                assert_ne!(rpc_code, -32002, "modern MCP must remap -32002 for {code:?}");
+            }
         }
     }
 }

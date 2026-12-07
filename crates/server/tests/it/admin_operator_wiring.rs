@@ -24,7 +24,7 @@ const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
 /// The Operator extractor's refusal (kernel `context::Operator`).
 const OPERATOR_FIX: &str = "This route needs an operator; ask an operator to make you one.";
 
-/// Routes a publisher of `{app}` may call (docs/HTTP-ROUTES.md: "operator or app publisher").
+/// Routes a publisher of `{app}` may call (operator or app publisher).
 /// Every other admin route is operator-only.
 const PUBLISHER: &[(&str, &str)] = &[
     ("get", "/api/v1/admin/apps/{app}/releases"),

@@ -149,6 +149,7 @@
   {
     "preset": "bedrock_kb",
     "protocol": "bedrock_kb",
+    "region_endpoint": "optional_override",
     "auth": ["none"],
     "generate": false,
     "embed": false

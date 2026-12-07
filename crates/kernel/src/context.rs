@@ -127,6 +127,12 @@ pub fn classify_surface(path: &str, kind: OriginKind) -> &'static str {
     }
 }
 
+fn insert_request_id(response: &mut Response, id: Uuid) {
+    if let Ok(v) = id.to_string().parse() {
+        response.headers_mut().insert("x-mw-request-id", v);
+    }
+}
+
 /// Resolve the origin from `Host`, attach a request id and W3C `TraceContext`, and wrap the
 /// request inside an `http_request` tracing span. Unknown hosts exit before span creation.
 pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next: Next) -> Response {
@@ -134,10 +140,12 @@ pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next
     let host = host_of(req.headers());
     let Some((origin, preview_label)) = host.as_deref().and_then(|h| kernel.config.resolve_origin_host(h))
     else {
-        return ApiError::new(Code::UnknownOrigin)
+        let mut response = ApiError::new(Code::UnknownOrigin)
             .request(id)
             .fix("Use a host name this deployment serves; an operator configures origins.")
             .into_response();
+        insert_request_id(&mut response, id);
+        return response;
     };
     let peer = req
         .extensions()
@@ -199,9 +207,7 @@ pub async fn resolve_origin(State(kernel): State<Kernel>, mut req: Request, next
     span.record("status", response.status().as_u16());
     span.record("latency_ms", latency_ms);
 
-    if let Ok(v) = id.to_string().parse() {
-        response.headers_mut().insert("x-mw-request-id", v);
-    }
+    insert_request_id(&mut response, id);
     if let Ok(v) = outbound_traceparent.parse() {
         response.headers_mut().insert("traceparent", v);
     }

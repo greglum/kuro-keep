@@ -6,7 +6,7 @@
 //! `exprParams` and Milvus fills it in (filter templating), so no value is ever written into the
 //! expression. Answer: `{code, data: [{distance, <output fields>}]}`; Milvus answers application
 //! errors with HTTP 200 and a non-zero `code`, which fails the search. Auth: bearer (`user:password`
-//! or an API key). Sources: docs/SEARCH-STORES.md.
+//! or an API key).
 
 use serde_json::{Map, Value, json};
 

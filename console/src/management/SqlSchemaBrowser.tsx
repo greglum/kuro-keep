@@ -1,5 +1,5 @@
 /**
- * Tables and views the resource login can see: `GET /admin/resources/{id}/schema` (docs/SQL.md).
+ * Tables and views the resource login can see: `GET /admin/resources/{id}/schema`.
  * Each load runs a bounded query on the database, so it starts only when the panel opens. SQL
  * Server lists the write permissions the login holds as warnings, shown before the tables.
  */

@@ -176,6 +176,7 @@ async fn build_env(groups_claim: Option<&str>, isolated: bool) -> Env {
         .layer(from_fn_with_state(kernel.clone(), access::session_layer))
         .layer(from_fn_with_state(kernel.clone(), resolve_origin))
         .with_state(kernel.clone());
+    #[allow(clippy::disallowed_methods)]
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()

@@ -1,6 +1,6 @@
 /**
  * Response shapes the console reads. Field names follow the control schema
- * (migrations/0001_control.sql) and docs/ARCHITECTURE.md. Optional fields are ones the console
+ * (migrations/0001_control.sql) and the server API handlers. Optional fields are ones the console
  * shows when present and leaves out when the server does not send them.
  */
 import type { StreamUsage } from './stream.ts';
@@ -439,7 +439,7 @@ export interface VectorResult {
   trace?: SearchTrace;
 }
 
-/** One `search.query` result (docs/SEARCH.md). */
+/** One `search.query` result (`crates/resources/src/search/mod.rs`). */
 export interface SearchResultItem {
   text: string;
   source: { document_id: string; title: string | null; uri: string | null; chunk: number | null };

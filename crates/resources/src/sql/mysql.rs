@@ -190,7 +190,7 @@ pub async fn run(
     Ok(out)
 }
 
-/// One cell as JSON, by the column's type name (see docs/SQL.md, "Value mapping").
+/// One cell as JSON, by the column's type name.
 fn cell(row: &MySqlRow, i: usize) -> ApiResult<Value> {
     let ty = row.column(i).type_info().name().to_owned();
     let bad = |e: sqlx::Error| {

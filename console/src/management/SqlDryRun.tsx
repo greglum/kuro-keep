@@ -1,5 +1,5 @@
 /**
- * Try one named operation: `POST /admin/resources/{id}/dry-run` (docs/SQL.md), with `config`
+ * Try one named operation: `POST /admin/resources/{id}/dry-run`, with `config`
  * holding the settings in the revision form. Nothing is saved, at most 20 rows come back, and the
  * run is audited by operation and parameter names only. Values render as text.
  */

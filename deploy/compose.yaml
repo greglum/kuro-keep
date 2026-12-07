@@ -66,7 +66,7 @@ services:
       KUROKEEP_ENV: production
       RUST_LOG: ${RUST_LOG:-info}
       MW_HEALTH_HOST: ${CONSOLE_HOST:?set CONSOLE_HOST in .env}
-      # Optional host-vended Bedrock credentials (docs/EGRESS.md). A missing config file reads as
+      # Optional host-vended Bedrock credentials (docs/BEDROCK-CREDENTIALS.md). A missing config file reads as
       # empty, and instance metadata stays enabled unless the host sets it to "true".
       AWS_CONFIG_FILE: ${KUROKEEP_AWS_CONFIG_FILE:-/etc/middleware/aws/config}
       AWS_EC2_METADATA_DISABLED: ${KUROKEEP_AWS_EC2_METADATA_DISABLED:-false}

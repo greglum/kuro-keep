@@ -3,7 +3,7 @@
 //! `filter`, an OData `$filter` expression. With a mapped `vector_field` the query is hybrid: a
 //! `vectorQueries` entry of kind `text` (the index's vectorizer embeds it) with
 //! `vectorFilterMode: preFilter`. Answer: `value[]`, each the selected fields plus `@search.score`
-//! (higher is more relevant). Auth: `api-key` or a bearer token. Sources: docs/SEARCH-MANAGED.md.
+//! (higher is more relevant). Auth: `api-key` or a bearer token.
 //!
 //! The filter is query text, so values go through [`string`] (single quotes doubled, the only
 //! escape OData string literals have) and [`search_in`]; numbers and booleans are written from

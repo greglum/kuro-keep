@@ -229,7 +229,7 @@ fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
         body["generationConfig"]["thinkingConfig"] = json!(tc);
     }
     // Structured output: JSON object or JSON schema (`responseJsonSchema` is documented on both
-    // the Gemini API and Vertex AI v1, see DECISIONS.md). Send an explicit object-root schema for
+    // the Gemini API and Vertex AI v1). Send an explicit object-root schema for
     // `JsonObject` so Gemini cannot return arrays or scalars under `application/json`.
     if let Some(rf) = &req.response_format {
         body["generationConfig"]["responseMimeType"] = json!("application/json");

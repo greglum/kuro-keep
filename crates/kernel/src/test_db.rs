@@ -1,7 +1,20 @@
 //! Test-only database bootstrap shared by the crates' integration harnesses
 //! (`features = ["test-support"]` in dev-dependencies).
 
+use std::env::VarError;
+
 use sqlx::{Connection, PgConnection};
+
+/// Resolve the test database URL (`KUROKEEP_TEST_DATABASE_URL` > `MW_TEST_DATABASE_URL` > `default`).
+pub fn test_database_url(default: &str) -> String {
+    test_database_url_with(default, |k| std::env::var(k))
+}
+
+/// Injectable-lookup variant of [`test_database_url`] for deterministic unit tests.
+pub fn test_database_url_with(default: &str, lookup: impl FnMut(&str) -> Result<String, VarError>) -> String {
+    crate::env::env_var_chain_with(&["KUROKEEP_TEST_DATABASE_URL", "MW_TEST_DATABASE_URL"], lookup)
+        .unwrap_or_else(|| default.to_owned())
+}
 
 /// Create a per-harness database on the same disposable PostgreSQL server.
 pub async fn create_isolated_database(url: &str, name: &str) -> String {
@@ -83,5 +96,40 @@ mod tests {
         let options = PgConnectOptions::from_str(url.as_str()).expect("options");
         assert_eq!(options.get_database(), Some("mw_isolated"));
         assert_eq!(url.query(), Some("sslmode=disable"));
+    }
+
+    #[test]
+    fn test_database_url_prefers_kurokeep_over_mw_and_skips_blank() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |k: &str| map.get(k).cloned().ok_or(std::env::VarError::NotPresent)
+        };
+        assert_eq!(
+            super::test_database_url_with(
+                "postgres://default",
+                lookup(&[
+                    ("KUROKEEP_TEST_DATABASE_URL", "postgres://kurokeep"),
+                    ("MW_TEST_DATABASE_URL", "postgres://mw"),
+                ]),
+            ),
+            "postgres://kurokeep"
+        );
+        assert_eq!(
+            super::test_database_url_with(
+                "postgres://default",
+                lookup(&[
+                    ("KUROKEEP_TEST_DATABASE_URL", "   "),
+                    ("MW_TEST_DATABASE_URL", "postgres://mw"),
+                ]),
+            ),
+            "postgres://mw"
+        );
+        assert_eq!(
+            super::test_database_url_with("postgres://default", lookup(&[])),
+            "postgres://default"
+        );
     }
 }

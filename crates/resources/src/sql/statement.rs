@@ -8,8 +8,7 @@ use std::collections::HashSet;
 use super::lexer::{Token, lex};
 use crate::config::{Engine, ParamType, SqlConfig, is_ident};
 
-/// The longest operation statement, in bytes. The console copies it (sqlConfig.ts); a test below
-/// compares the two.
+/// The longest operation statement, in bytes.
 pub const MAX_STATEMENT_BYTES: usize = 10_000;
 
 pub fn check(c: &SqlConfig) -> Result<(), String> {

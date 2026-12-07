@@ -4,7 +4,7 @@
 //! `{key: {$op: value}}` and several are wrapped in `$and`; visibility with grants is an `$or`.
 //! Answer: `matches[]` with `id`, `score` and `metadata`, most similar first. Pinecone returns all
 //! of a record's metadata (it has no field list on `/query`); only the mapped fields are read.
-//! Metadata is flat, so field names take no '.'. Auth: the `api-key` header. Sources: docs/SEARCH-STORES.md.
+//! Metadata is flat, so field names take no '.'. Auth: the `api-key` header.
 
 use serde_json::{Value, json};
 
@@ -15,7 +15,7 @@ use super::{
     store::{self, Plan},
 };
 
-/// The API version every request pins (latest stable on 2026-10-30, docs/SEARCH-STORES.md).
+/// The API version every request pins (latest stable on 2026-10-30).
 pub const API_VERSION: &str = "2026-07";
 
 fn condition(t: &Checked) -> Value {

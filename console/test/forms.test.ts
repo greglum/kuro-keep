@@ -46,6 +46,72 @@ test('connection create body needs a secret reference', () => {
   assert.equal(typeof createBody(openai, form({}), 'none'), 'object');
   const bedrock = createBody(presetById('bedrock'), form({ id: 'b', display_name: 'B', region: 'us-west-2' }), 'none');
   assert.deepEqual(Object.keys(bedrock as object).sort(), ['display_name', 'id', 'protocol', 'region']);
+  const kb = presetById('bedrock_kb');
+  assert.deepEqual(
+    createBody(kb, form({ id: 'kb', display_name: 'KB', region: 'us-west-2', allow_private_network: 'on' }), 'none'),
+    { id: 'kb', display_name: 'KB', protocol: 'bedrock_kb', preset: 'bedrock_kb', region: 'us-west-2' },
+  );
+  assert.deepEqual(
+    createBody(
+      kb,
+      form({
+        id: 'kb',
+        display_name: 'KB',
+        region: 'us-west-2',
+        base_url: 'https://vpce-1.bedrock-agent-runtime.us-west-2.vpce.amazonaws.com',
+        allow_private_network: 'on',
+      }),
+      'none',
+    ),
+    {
+      id: 'kb',
+      display_name: 'KB',
+      protocol: 'bedrock_kb',
+      preset: 'bedrock_kb',
+      region: 'us-west-2',
+      base_url: 'https://vpce-1.bedrock-agent-runtime.us-west-2.vpce.amazonaws.com',
+      allow_private_network: true,
+    },
+  );
+});
+
+test('bedrock_kb edit supports optional endpoint override while bedrock model stays region-only', () => {
+  const kbSpec = presetById('bedrock_kb');
+  const kb = {
+    id: 'kb',
+    display_name: 'KB',
+    protocol: 'bedrock_kb',
+    preset: 'bedrock_kb',
+    base_url: 'https://vpce-1.bedrock-agent-runtime.us-west-2.vpce.amazonaws.com',
+    region: 'us-west-2',
+    api_version: null,
+    auth: { kind: 'none', secret: null },
+    allow_private_network: true,
+    enabled: true,
+  } as never;
+  const same = {
+    display_name: 'KB',
+    region: 'us-west-2',
+    base_url: 'https://vpce-1.bedrock-agent-runtime.us-west-2.vpce.amazonaws.com',
+    allow_private_network: 'on',
+  };
+  assert.equal(patchBody(kb, kbSpec, form(same), 'none'), 'Nothing to save: no field changed.');
+  // Clearing base_url also clears allow_private_network even if the checkbox value remained 'on'.
+  assert.deepEqual(patchBody(kb, kbSpec, form({ ...same, base_url: '' }), 'none'), {
+    base_url: null,
+    allow_private_network: false,
+  });
+  // Bedrock model connection remains region-only on edit.
+  const model = { ...kb, protocol: 'bedrock', preset: null, base_url: null, allow_private_network: false } as never;
+  assert.deepEqual(
+    patchBody(
+      model,
+      presetById('bedrock'),
+      form({ display_name: 'KB', region: 'us-east-1', base_url: 'https://ignored.example', allow_private_network: 'on' }),
+      'none',
+    ),
+    { region: 'us-east-1' },
+  );
 });
 
 test('connection edit sends only the changed fields', () => {

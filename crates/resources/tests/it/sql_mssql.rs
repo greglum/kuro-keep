@@ -2,7 +2,7 @@
 //! holds an ADO.NET connection string for a disposable server as an administrative login (it
 //! creates the `mw_facts` database, the `facts` schema and the `mw_reader` login), for example
 //! `server=tcp:127.0.0.1,55434;user=sa;password=...;TrustServerCertificate=true`. See
-//! docs/SQL.md, "Running the engine tests".
+//! Run against a live SQL Server container with the test connection string set.
 
 use std::time::{Duration, Instant};
 
@@ -132,7 +132,7 @@ async fn sqlserver_reads_are_typed_guarded_capped_and_timed() {
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert!(started.elapsed() < Duration::from_secs(3));
     // The client stopped waiting and dropped the connection. Whether the server stops the
-    // statement then is not promised (docs/SQL.md): record how long it kept running.
+    // statement then is not promised: record how long it kept running.
     let mut c = admin_client(&admin).await;
     let gone = Instant::now();
     let running = loop {
