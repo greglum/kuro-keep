@@ -128,6 +128,8 @@ enum TargetAttempt {
 struct Target<'a> {
     model: &'a str,
     route_scope: Option<&'a str>,
+    route_id: Option<&'a str>,
+    parent_request_id: Option<Uuid>,
     failover_from: Option<Uuid>,
     idem_key: Option<&'a IdemKey>,
     input_tokens: i64,
@@ -145,11 +147,17 @@ async fn try_target(
     let Target {
         model: target_model,
         route_scope,
+        route_id,
+        parent_request_id,
         failover_from,
         idem_key,
         input_tokens,
     } = target;
-    let ask = Ask::for_api_key(ctx, key, target_model, Operation::ModelGenerate);
+    let ask = Ask {
+        route_id,
+        parent_request_id,
+        ..Ask::for_api_key(ctx, key, target_model, Operation::ModelGenerate)
+    };
     let spec = Spec {
         resource: target_model,
         op: Operation::ModelGenerate,
@@ -284,7 +292,10 @@ pub(crate) async fn execute(
         Err(e) => return DispatchResult::Refused(e),
     };
     if plan.targets.is_empty() {
-        let ask = Ask::for_api_key(ctx, key, &input.model, Operation::ModelGenerate);
+        let ask = Ask {
+            route_id: plan.route_id.as_deref(),
+            ..Ask::for_api_key(ctx, key, &input.model, Operation::ModelGenerate)
+        };
         return DispatchResult::Refused(
             requests::refused(
                 &state.kernel.db,
@@ -296,7 +307,10 @@ pub(crate) async fn execute(
         );
     }
 
-    let ask = Ask::for_api_key(ctx, key, &plan.targets[0], Operation::ModelGenerate);
+    let ask = Ask {
+        route_id: plan.route_id.as_deref(),
+        ..Ask::for_api_key(ctx, key, &plan.targets[0], Operation::ModelGenerate)
+    };
     let refuse = |e: ApiError| requests::refused(&state.kernel.db, &state.metrics, &ask, e);
     let route_scope = plan.route_id.as_deref().map(|r| format!("route:{r}"));
     let (dup_scope, dup_rev) = match route_scope.as_deref() {
@@ -403,6 +417,8 @@ pub(crate) async fn execute(
             Target {
                 model: target_model,
                 route_scope: route_scope.as_deref(),
+                route_id: plan.route_id.as_deref(),
+                parent_request_id: (idx > 0).then_some(ctx.id),
                 failover_from,
                 idem_key: idem_key.as_ref(),
                 input_tokens: estimated_input_tokens,

@@ -11,13 +11,14 @@ import {
   type CsvDownloadResult,
   type Page as ListPage,
 } from '../lib/api.ts';
-import { billing, count, short } from '../lib/format.ts';
+import { billing, count, tail } from '../lib/format.ts';
 import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import type { App, ModelRoute, RequestRecord, Resource } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
 import { useCursorPager } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
+import { requestDetailHref } from './requestDiagnostics.ts';
 import type { McpUpstream } from './mcpUpstreamBody.ts';
 import {
   buildRequestsExportBody,
@@ -233,7 +234,14 @@ export function RequestsTable() {
                   },
                   { label: 'Billing', cell: (r) => billing(r.billing_state) || <span class="dim">Not paid</span> },
                   { label: 'When', cell: (r) => <Time value={r.started_at} /> },
-                  { label: 'Request', cell: (r) => <code title={r.id}>{short(r.id)}</code> },
+                  {
+                    label: 'Request',
+                    cell: (r) => (
+                      <a href={requestDetailHref(r.id)} aria-label={`Request details for ${r.id}`}>
+                        <code title={r.id}>{tail(r.id)}</code>
+                      </a>
+                    ),
+                  },
                 ]}
               />
             )}

@@ -1,223 +1,33 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allowanceWarning, heldCostLabel, summarizeGateway } from '../src/management/overviewSummary.ts';
-import type { ApiKey, GuardrailLock, GuardrailPolicy, ModelRoute, PromptSummary, UsageBreakdown, UsageRow } from '../src/lib/types.ts';
+import { configure } from '../src/lib/api.ts';
+import { allowanceWarning, gatewayOverviewRows, heldCostLabel, loadAdminOverview } from '../src/management/overviewSummary.ts';
+import type { AdminOverviewResponse, UsageRow } from '../src/lib/types.ts';
 
-test('summarizeGateway counts active keys, enabled resources, active locks, and 30d totals', () => {
-  const now = Date.parse('2026-11-28T00:00:00Z');
-  const keys: ApiKey[] = [
-    {
-      id: 'k1',
-      name: 'Active',
-      key_prefix: 'kkp_aaaa1111',
-      principal_id: 'u1',
-      app_id: 'workbench',
-      scopes: ['model.generate'],
-      created_at: '2026-11-01T00:00:00Z',
-      revoked_at: null,
-      expires_at: '2026-12-01T00:00:00Z',
-    },
-    {
-      id: 'k2',
-      name: 'Expired',
-      key_prefix: 'kkp_bbbb2222',
-      principal_id: 'u1',
-      app_id: 'workbench',
-      scopes: ['model.generate'],
-      created_at: '2026-11-01T00:00:00Z',
-      revoked_at: null,
-      expires_at: '2026-11-20T00:00:00Z',
-    },
-    {
-      id: 'k3',
-      name: 'Revoked',
-      key_prefix: 'kkp_cccc3333',
-      principal_id: 'u1',
-      app_id: 'workbench',
-      scopes: ['sql.query'],
-      created_at: '2026-11-01T00:00:00Z',
-      revoked_at: '2026-11-22T00:00:00Z',
-      expires_at: null,
-    },
-  ];
-  const routes: ModelRoute[] = [
-    {
-      id: 'chat-prod',
-      display_name: 'Chat',
-      app_id: null,
-      strategy: 'failover',
-      targets: [{ resource_id: 'm1', weight: 100 }],
-      enabled: true,
-      created_at: '',
-      updated_at: '',
-    },
-    {
-      id: 'chat-off',
-      display_name: 'Disabled',
-      app_id: null,
-      strategy: 'weighted',
-      targets: [{ resource_id: 'm1', weight: 100 }],
-      enabled: false,
-      created_at: '',
-      updated_at: '',
-    },
-  ];
-  const prompts: PromptSummary[] = [
-    {
-      id: 'p1',
-      display_name: 'Prompt 1',
-      description: '',
-      app_id: null,
-      tags: [],
-      current_version: 1,
-      enabled: true,
-      variables: [],
-      created_at: '',
-      updated_at: '',
-    },
-    {
-      id: 'p2',
-      display_name: 'Prompt 2',
-      description: '',
-      app_id: null,
-      tags: [],
-      current_version: 1,
-      enabled: false,
-      variables: [],
-      created_at: '',
-      updated_at: '',
-    },
-  ];
-  const policies: GuardrailPolicy[] = [
-    {
-      id: 'g1',
-      display_name: 'PII',
-      app_id: null,
-      stage: 'input',
-      action: 'redact',
-      priority: 100,
-      enabled: true,
-      rules: [{ kind: 'pii', kinds: ['email'] }],
-      created_at: '',
-      updated_at: '',
-    },
-  ];
-  const locks: GuardrailLock[] = [
-    {
-      id: 'l1',
-      policy_id: 'g1',
-      app_id: 'workbench',
-      principal_id: 'u1',
-      reason: 'Too many hits',
-      locked_until: '2026-11-29T00:00:00Z',
-      cleared_at: null,
-      created_at: '',
-    },
-    {
-      id: 'l2',
-      policy_id: 'g1',
-      app_id: 'workbench',
-      principal_id: 'u2',
-      reason: 'Cleared',
-      locked_until: '2026-11-29T00:00:00Z',
-      cleared_at: '2026-11-28T00:00:00Z',
-      created_at: '',
-    },
-  ];
-  const breakdown: UsageBreakdown = {
-    window_days: 30,
-    by_model: [
-      { resource_id: 'm1', operation: 'model.generate', requests: 12, errors: 1, settled_tokens: 900, cost_micros: 1500 },
-      { resource_id: 'db1', operation: 'sql.query', requests: 8, errors: 0, settled_tokens: 0, cost_micros: 0 },
-    ],
-    by_key: [],
-    guardrail_hits: [
-      { policy_id: 'g1', stage: 'input', action: 'redact', events: 3, matches: 4 },
-      { policy_id: 'g2', stage: 'output', action: 'block', events: 2, matches: 2 },
-    ],
+test('gateway overview uses one aggregate with exact totals beyond the old list limits', async (t) => {
+  const server: AdminOverviewResponse = {
+    unresolved: { count: 0, held_cost_micros: 0, held_tokens: 0 },
+    guardrails: { enabled_policies: 2, total_policies: 3, active_locks: 1 },
+    gateway: { active_keys: 203, total_keys: 357, enabled_routes: 12, total_routes: 14, enabled_prompts: 18, total_prompts: 26 },
+    apps: { total: 2, enabled: 1, with_active_release: 1, budget_warning_count: 0, budget_warnings: [] },
+    traffic_30d: { requests: 900, errors: 3, settled_tokens: 120, cost_micros: 2_000_000, guardrail_hits: 425 },
   };
-
-  assert.deepEqual(summarizeGateway({ keys, routes, prompts, policies, locks, breakdown }, now), {
-    activeKeys: 1,
-    totalKeys: 3,
-    enabledRoutes: 1,
-    totalRoutes: 2,
-    enabledPrompts: 1,
-    totalPrompts: 2,
-    enabledGuardrails: 1,
-    totalGuardrails: 1,
-    activeLocks: 1,
-    requests30d: 20,
-    costMicros30d: 1500,
-    guardrailEvents30d: 5,
-    keysCapped: false,
-    routesCapped: false,
-    promptsCapped: false,
-    guardrailsCapped: false,
-    locksCapped: false,
-    guardrailHitsTruncated: false,
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    return Response.json(server);
   });
-
-  const withSummary: UsageBreakdown = {
-    ...breakdown,
-    summary: {
-      requests: 100,
-      ok_requests: 90,
-      errors: 10,
-      settled_tokens: 5000,
-      cost_micros: 9000,
-      p50_ms: 12,
-      p95_ms: 40,
-    },
-  };
-  const summarized = summarizeGateway({ keys, routes, prompts, policies, locks, breakdown: withSummary }, now);
-  assert.equal(summarized.requests30d, 100, 'summary overrides a smaller by_model sum');
-  assert.equal(summarized.costMicros30d, 9000);
-  assert.equal(summarized.guardrailHitsTruncated, false);
-
-  const hits = Array.from({ length: 100 }, (_, i) => ({
-    policy_id: `g${i}`,
-    stage: 'input',
-    action: 'redact',
-    events: 1,
-    matches: 1,
-  }));
-  const truncated = summarizeGateway(
-    { keys, routes, prompts, policies, locks, breakdown: { ...breakdown, guardrail_hits: hits } },
-    now,
-  );
-  assert.equal(truncated.guardrailHitsTruncated, true);
-  assert.equal(truncated.guardrailEvents30d, 100);
-});
-
-test('summarizeGateway flags each list that reached its 200-row request limit', () => {
-  const many = <T>(n: number, item: T): T[] => Array.from({ length: n }, () => item);
-  const breakdown: UsageBreakdown = { window_days: 30, by_model: [], by_key: [], guardrail_hits: [] };
-  const key = { id: 'k', name: 'k', key_prefix: 'kkp_aaaa1111', principal_id: 'u1', app_id: 'a', scopes: [], created_at: '', revoked_at: null, expires_at: null } as ApiKey;
-  const route = { id: 'r', enabled: true } as ModelRoute;
-  const prompt = { id: 'p', enabled: true } as PromptSummary;
-  const policy = { id: 'g', enabled: true } as GuardrailPolicy;
-  const lock = { id: 'l', cleared_at: null } as GuardrailLock;
-  const at = (n: number) =>
-    summarizeGateway({
-      keys: many(n, key),
-      routes: many(n, route),
-      prompts: many(n, prompt),
-      policies: many(n, policy),
-      locks: many(n, lock),
-      breakdown,
-    });
-
-  const full = at(200);
-  assert.deepEqual(
-    [full.keysCapped, full.routesCapped, full.promptsCapped, full.guardrailsCapped, full.locksCapped],
-    [true, true, true, true, true],
-  );
-  const under = at(199);
-  assert.deepEqual(
-    [under.keysCapped, under.routesCapped, under.promptsCapped, under.guardrailsCapped, under.locksCapped],
-    [false, false, false, false, false],
-  );
+  configure({ mode: 'management', apiBase: '/api/v1', basePath: '/', managementOrigin: '', managementBasePath: '/', workbench: null });
+  const { data } = await loadAdminOverview(new AbortController().signal);
+  assert.deepEqual(calls, ['/api/v1/admin/overview']);
+  const rows = Object.fromEntries(gatewayOverviewRows(data).map((row) => [row.id, row.detail]));
+  assert.deepEqual(rows, {
+    keys: '203 active of 357',
+    routing: '12 enabled of 14',
+    prompts: '18 enabled of 26',
+    guardrails: '2 enabled of 3 · 1 active lockout',
+    usage: '900 requests · 3 errors · 120 settled tokens · $2.00 charged · 425 guardrail hits',
+  });
 });
 
 test('heldCostLabel names a safe hold and refuses an unsafe one', () => {

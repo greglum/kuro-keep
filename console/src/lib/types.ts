@@ -650,3 +650,77 @@ export interface UsageBreakdown {
   by_day?: DailyUsageRow[];
   guardrail_hits: GuardrailHitRow[];
 }
+
+export interface RequestDetailResponse {
+  root_request_id: string;
+  route_id: string | null;
+  attempt_history_available: boolean;
+  attempts: RequestAttemptDetail[];
+}
+
+export interface RequestAttemptDetail {
+  id: string;
+  parent_request_id: string | null;
+  app_id: string;
+  resource_id: string;
+  resource_revision: number | null;
+  route_id: string | null;
+  operation: string;
+  outcome: string;
+  key_prefix: string | null;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+  ledger: LedgerDetail | null;
+  guardrail_hits: GuardrailHitDetail[];
+}
+
+export interface LedgerDetail {
+  state: string;
+  est_tokens: number;
+  est_cost_micros: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cost_micros: number | null;
+  unresolved_reason: string | null;
+  period: string;
+  reserved_at: string;
+  dispatched_at: string | null;
+  finished_at: string | null;
+}
+
+export interface GuardrailHitDetail {
+  policy_id: string;
+  stage: string;
+  action: string;
+  created_at: string;
+}
+
+export interface AdminOverviewResponse {
+  unresolved: { count: number; held_cost_micros: number; held_tokens: number };
+  guardrails: { enabled_policies: number; total_policies: number; active_locks: number };
+  gateway: {
+    active_keys: number;
+    total_keys: number;
+    enabled_routes: number;
+    total_routes: number;
+    enabled_prompts: number;
+    total_prompts: number;
+  };
+  apps: {
+    total: number;
+    enabled: number;
+    with_active_release: number;
+    budget_warning_count: number;
+    budget_warnings: { app_id: string; display_name: string; cost_ratio: number; token_ratio: number }[];
+  };
+  traffic_30d: { requests: number; errors: number; settled_tokens: number; cost_micros: number; guardrail_hits: number };
+}
+
+export interface ConnectionTestResponse {
+  id: string;
+  ok: boolean;
+  secret_resolved: boolean;
+  latency_ms: number;
+  detail: string;
+}

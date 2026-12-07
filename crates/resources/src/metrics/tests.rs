@@ -116,3 +116,29 @@ async fn retained_metrics_keep_top_series_and_sum_overflow() {
         );
     }
 }
+
+#[tokio::test]
+async fn retained_snapshot_reuses_load_until_five_second_expiry() {
+    use std::time::{Duration, Instant};
+
+    let cache = super::SnapshotCache::default();
+    let first = cache
+        .get(async { Ok("first snapshot".into()) })
+        .await
+        .expect("first load");
+    let cached = cache
+        .get(async { Err(sqlx::Error::PoolClosed) })
+        .await
+        .expect("fresh cache does not poll the database future");
+    assert_eq!(cached, first);
+
+    {
+        let mut entry = cache.0.lock().expect("cache lock");
+        entry.as_mut().expect("cached value").0 = Instant::now() - Duration::from_secs(5);
+    }
+    let refreshed = cache
+        .get(async { Ok("new snapshot".into()) })
+        .await
+        .expect("refresh");
+    assert_eq!(&*refreshed, "new snapshot");
+}

@@ -5,28 +5,16 @@
  */
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
-import { request, requestAll, type AllItems, type Page as ListPage } from '../lib/api.ts';
-import { count, countOf, dollars, heldCost } from '../lib/format.ts';
+import { requestAll, type Page as ListPage } from '../lib/api.ts';
+import { count, heldCost } from '../lib/format.ts';
 import { useLoad, type Load } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
-import {
-  credentialsOf,
-  type ApiKey,
-  type App,
-  type GuardrailLock,
-  type GuardrailPolicy,
-  type ModelRoute,
-  type PaidOperation,
-  type PromptSummary,
-  type Resource,
-  type UsageBreakdown,
-  type UsageRow,
-} from '../lib/types.ts';
+import { credentialsOf, type AdminOverviewResponse, type App, type Resource, type UsageRow } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
 import { Announce, ErrorNotice, Loading, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActivateButton } from './ActivateButton.tsx';
-import { allowanceWarning, LIST_LIMIT, summarizeGateway, type GatewayOverviewSummary } from './overviewSummary.ts';
+import { allowanceWarning, gatewayOverviewRows, LIST_LIMIT, loadAdminOverview } from './overviewSummary.ts';
 import { loadReleases, readyRelease, type ReleaseList } from './releaseStatus.ts';
 import { loadUsage } from './Usage.tsx';
 import { resourceHref } from './catalog.ts';
@@ -56,31 +44,8 @@ export function OverviewView() {
     a.data.items.forEach((app, i) => (releases[app.id] = lists[i] ?? null));
     return { data: { apps: a.data.items, releases, resources: r.data.items } as Fleet, requestId: a.requestId };
   });
-  const [unresolved, reloadUnresolved] = useLoad('ov-unresolved', (signal) =>
-    requestAll<PaidOperation>('/admin/operations', { signal, query: { state: 'unresolved' } }),
-  );
   const [spend, reloadSpend] = useLoad('ov-spend', loadUsage);
-  const [gateway, reloadGateway] = useLoad('ov-gateway', async (signal) => {
-    const [keys, routes, prompts, policies, locks, breakdown] = await Promise.all([
-      request<{ items: ApiKey[] }>('/admin/api-keys', { signal, query: { include_revoked: 'false', limit: LIST_LIMIT } }),
-      request<{ items: ModelRoute[] }>('/admin/routes', { signal, query: { limit: LIST_LIMIT } }),
-      request<{ items: PromptSummary[] }>('/admin/prompts', { signal, query: { limit: LIST_LIMIT } }),
-      request<{ items: GuardrailPolicy[] }>('/admin/guardrails', { signal, query: { limit: LIST_LIMIT } }),
-      request<{ items: GuardrailLock[] }>('/admin/guardrails/locks', { signal, query: { limit: LIST_LIMIT } }),
-      request<UsageBreakdown>('/admin/usage/breakdown', { signal, query: { days: 30 } }),
-    ]);
-    return {
-      data: summarizeGateway({
-        keys: keys.data.items,
-        routes: routes.data.items,
-        prompts: prompts.data.items,
-        policies: policies.data.items,
-        locks: locks.data.items,
-        breakdown: breakdown.data,
-      }),
-      requestId: breakdown.requestId,
-    };
-  });
+  const [overview, reloadOverview] = useLoad('ov-summary', loadAdminOverview);
 
   // Usage rows carry only the app ID; name them once the fleet is in.
   const appNames = new Map(fleet.status === 'ok' ? fleet.data.apps.map((a) => [a.id, a.display_name]) : []);
@@ -88,9 +53,8 @@ export function OverviewView() {
 
   const refresh = () => {
     reloadFleet();
-    reloadUnresolved();
     reloadSpend();
-    reloadGateway();
+    reloadOverview();
   };
 
   return (
@@ -105,51 +69,46 @@ export function OverviewView() {
       <Announce text={live} />
       <NeedsYou
         fleet={fleet}
-        unresolved={unresolved}
         spend={spend}
-        gateway={gateway}
-        retries={[reloadFleet, reloadUnresolved, reloadSpend, reloadGateway]}
+        overview={overview}
+        retries={[reloadFleet, reloadSpend, reloadOverview]}
         appName={appName}
         onActivated={(rel) => {
           if (rel) setLive(`Release ${rel} is live.`);
           reloadFleet();
         }}
       />
-      <GatewaySummary gateway={gateway} reload={reloadGateway} />
+      <GatewaySummary overview={overview} reload={reloadOverview} />
     </Page>
   );
 }
 
 function NeedsYou({
   fleet,
-  unresolved,
   spend,
-  gateway,
+  overview,
   retries,
   appName,
   onActivated,
 }: {
   fleet: Load<Fleet>;
-  unresolved: Load<AllItems<PaidOperation>>;
   spend: Load<ListPage<UsageRow>>;
-  gateway: Load<GatewayOverviewSummary>;
-  /** Reloads for fleet, unresolved, spend, and gateway, in that order. */
-  retries: [() => void, () => void, () => void, () => void];
+  overview: Load<AdminOverviewResponse>;
+  retries: [() => void, () => void, () => void];
   appName: (id: string) => string;
   onActivated: (release: string) => void;
 }) {
   const items: JSX.Element[] = [];
-  if (unresolved.status === 'ok' && unresolved.data.items.length > 0) {
-    const n = unresolved.data.items.length;
-    // Summed over the loaded pages only, so a truncated list makes it a lower bound.
-    const held = unresolved.data.items.reduce((sum, op) => sum + (op.est_cost_micros ?? 0), 0);
+  const unresolved = overview.status === 'ok' ? overview.data.unresolved : null;
+  if (unresolved && unresolved.count > 0) {
+    const n = unresolved.count;
     items.push(
       <li key="unresolved" class="attention-alert">
         <span>
           <strong>
-            {countOf(n, unresolved.data.truncated)} unresolved {n === 1 ? 'charge' : 'charges'}
+            {count(n)} unresolved {n === 1 ? 'charge' : 'charges'}
           </strong>{' '}
-          with {heldCost(held, unresolved.data.truncated)} of estimated cost and no known outcome.
+          with {heldCost(unresolved.held_cost_micros, false)} of estimated cost and no known outcome.
         </span>
         <a class="button button-small button-primary" href={href('operations', 'unresolved')}>
           Reconcile
@@ -221,14 +180,14 @@ function NeedsYou({
         );
     }
   }
-  if (gateway.status === 'ok' && gateway.data.activeLocks > 0) {
-    const n = gateway.data.activeLocks;
+  const activeLocks = overview.status === 'ok' ? overview.data.guardrails.active_locks : 0;
+  if (activeLocks > 0) {
+    const n = activeLocks;
     items.push(
       <li key="guardrail-locks" class="attention-alert">
         <span>
           <strong>
-            {count(n)}{gateway.data.locksCapped && '+'} active guardrail{' '}
-            {n === 1 && !gateway.data.locksCapped ? 'lockout' : 'lockouts'}
+            {count(n)} active guardrail {n === 1 ? 'lockout' : 'lockouts'}
           </strong>{' '}
           blocking model calls after repeated policy hits.
         </span>
@@ -238,13 +197,12 @@ function NeedsYou({
       </li>,
     );
   }
-  const loads = [fleet, unresolved, spend, gateway];
-  const [retryFleet, retryUnresolved, retrySpend, retryGateway] = retries;
+  const loads = [fleet, spend, overview];
+  const [retryFleet, retrySpend, retryOverview] = retries;
   const failures = [
     [fleet, retryFleet],
-    [unresolved, retryUnresolved],
     [spend, retrySpend],
-    [gateway, retryGateway],
+    [overview, retryOverview],
   ] as const;
   const loading = loads.some((l) => l.status === 'loading');
   const failed = loads.some((l) => l.status === 'error');
@@ -265,54 +223,18 @@ function NeedsYou({
   );
 }
 
-function GatewaySummary({ gateway, reload }: { gateway: Load<GatewayOverviewSummary>; reload: () => void }) {
+function GatewaySummary({ overview, reload }: { overview: Load<AdminOverviewResponse>; reload: () => void }) {
   return (
     <Section title="Gateway and governance" panel={false}>
       <p class="small">
-        Gateway endpoints: <code>/v1/*</code> (OpenAI-compatible) and <code>/mcp</code> (Streamable HTTP). Prometheus scrape
-        endpoint: <code>/api/v1/admin/metrics</code>.
+        Gateway endpoints include <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code>,{' '}
+        <code>/v1/embeddings</code>, and <code>/mcp</code>. Scrape Prometheus metrics at <code>/api/v1/admin/metrics</code>.
       </p>
-      <Show load={gateway} label="Loading gateway summary" retry={reload}>
+      <Show load={overview} label="Loading gateway summary" retry={reload}>
         {(s) => (
           <DataTable
             label="Gateway and governance summary"
-            rows={[
-              {
-                id: 'keys',
-                area: 'Virtual API keys',
-                detail: `${count(s.activeKeys)} active (${s.keysCapped ? `first ${LIST_LIMIT} shown` : `${count(s.totalKeys)} shown`})`,
-                to: href('access', 'keys'),
-                linkLabel: 'Manage keys',
-              },
-              {
-                id: 'routing',
-                area: 'Model routing aliases',
-                detail: `${count(s.enabledRoutes)} enabled (${s.routesCapped ? `first ${LIST_LIMIT} shown` : `${count(s.totalRoutes)} shown`})`,
-                to: href('resources', 'routing'),
-                linkLabel: 'Configure routes',
-              },
-              {
-                id: 'prompts',
-                area: 'Prompt registry',
-                detail: `${count(s.enabledPrompts)} enabled (${s.promptsCapped ? `first ${LIST_LIMIT} shown` : `${count(s.totalPrompts)} shown`})`,
-                to: href('resources', 'prompts'),
-                linkLabel: 'Manage prompts',
-              },
-              {
-                id: 'guardrails',
-                area: 'Guardrails and lockouts',
-                detail: `${count(s.enabledGuardrails)}${s.guardrailsCapped ? '+' : ''} enabled · ${count(s.activeLocks)}${s.locksCapped ? '+' : ''} active ${s.activeLocks === 1 && !s.locksCapped ? 'lockout' : 'lockouts'}`,
-                to: href('operations', 'guardrails'),
-                linkLabel: 'Inspect guardrails',
-              },
-              {
-                id: 'usage',
-                area: '30-day governed traffic',
-                detail: `${count(s.requests30d)} ${s.requests30d === 1 ? 'request' : 'requests'} · ${dollars(s.costMicros30d)} charged · ${count(s.guardrailEvents30d)} guardrail ${s.guardrailEvents30d === 1 ? 'hit' : 'hits'}${s.guardrailHitsTruncated ? ' (top 100 groups)' : ''}`,
-                to: href('operations', 'usage'),
-                linkLabel: 'Usage breakdown',
-              },
-            ]}
+            rows={gatewayOverviewRows(s)}
             rowKey={(r) => r.id}
             columns={[
               { label: 'Area', head: true, cell: (r) => r.area },

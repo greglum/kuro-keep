@@ -25,6 +25,7 @@ pub struct MetricsSnapshot {
 #[derive(Default)]
 pub struct ProcessMetrics {
     inner: Mutex<MetricsSnapshot>,
+    pub(crate) retained: crate::metrics::SnapshotCache,
 }
 
 fn bump<K: Ord>(map: &mut BTreeMap<K, u64>, key: K, overflow: K, delta: u64) {

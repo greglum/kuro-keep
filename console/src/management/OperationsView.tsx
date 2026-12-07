@@ -1,7 +1,9 @@
+import { useEffect, useRef } from 'preact/hooks';
 import { Page, Section, SubNav } from '../components/Page.tsx';
 import { GuardrailsView } from './GuardrailsView.tsx';
 import { AuditTable } from './AuditTable.tsx';
 import { RequestsTable } from './Records.tsx';
+import { RequestDetail, RequestLookup } from './RequestDetail.tsx';
 import { auditTargetPreset } from './recordFilters.ts';
 import { href } from '../lib/router.ts';
 import { UsagePanel } from './Usage.tsx';
@@ -17,15 +19,28 @@ const SECTIONS = [
 
 export function OperationsView({ route }: { route: string[] }) {
   const section = SECTIONS.find((s) => s.id === route[0]) ?? SECTIONS[0];
+  const requestId = section?.id === 'requests' ? route[1] : undefined;
+  const prevRequestIdRef = useRef<string | undefined>(requestId);
+  useEffect(() => {
+    const prev = prevRequestIdRef.current;
+    prevRequestIdRef.current = requestId;
+    if (section?.id === 'requests' && prev && !requestId) {
+      document.getElementById('s-requests')?.focus({ preventScroll: true });
+    }
+  }, [section?.id, requestId]);
   if (!section) return null;
   const auditTarget = section.id === 'audit' ? auditTargetPreset(route.slice(1)) : null;
   return (
     <Page title="Operations" intro={<p>Requests, spending against allowances, unresolved charges, guardrails and audit.</p>}>
       <SubNav label="Operations sections" base="operations" current={section.id} items={SECTIONS} />
       {section.id === 'requests' && (
-        <Section title="Requests" panel={false}>
-          <RequestsTable />
-        </Section>
+        <>
+          <Section title="Requests" panel={false}>
+            <RequestLookup id={route[1]} />
+            {!route[1] && <RequestsTable />}
+          </Section>
+          {route[1] && <RequestDetail id={route[1]} />}
+        </>
       )}
       {section.id === 'usage' && <UsagePanel />}
       {section.id === 'unresolved' && <UnresolvedPanel />}

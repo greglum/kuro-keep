@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     admin_resources::{ListQuery, refused, yes},
+    connection::probe::{self, ConnectionTestResponse},
     connection::{self, Auth, COLUMNS, Preset, Protocol, Row, Settings, secrets},
     state::State,
 };
@@ -261,5 +262,54 @@ pub async fn patch(
     match result {
         Ok(v) => Ok(Json(v)),
         Err(e) => Err(refused(db, actor, "connection.update", ("connection", &id), &ctx, e).await),
+    }
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/admin/connections/{id}/test", tag = "connections",
+    params(("id" = String, Path, description = "Connection ID")),
+    responses(
+        (status = 200, description = "Endpoint reachability and secret resolution", body = ConnectionTestResponse),
+        (status = 404, description = "Connection not found", body = kernel::openapi::ErrorBody),
+        (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody),
+        (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody),
+    )
+)]
+pub async fn test(
+    AxState(state): AxState<State>,
+    ctx: RequestCtx,
+    Operator(op): Operator,
+    PathArgs(id): PathArgs<String>,
+) -> ApiResult<Json<ConnectionTestResponse>> {
+    let actor = op.principal.id;
+    let db = &state.kernel.db;
+    let target = ("connection", id.as_str());
+    let result = async {
+        if !kernel::id::is_valid_id(&id) {
+            return Err(kernel::id::invalid_id());
+        }
+        let row = connection::load(&mut *db.acquire().await?, &id)
+            .await?
+            .ok_or_else(|| ApiError::new(Code::NotFound))?;
+        let info = probe::test(
+            row,
+            &state.kernel.config.connection_secrets_dir,
+            state.kernel.config.dev_fixture_providers,
+        )
+        .await;
+        let detail = json!({
+            "ok": info.ok, "secret_resolved": info.secret_resolved, "latency_ms": info.latency_ms,
+        });
+        audit::record(
+            db,
+            Event::success(actor, ctx.id, "connection.test", target, detail),
+        )
+        .await?;
+        Ok(Json(info))
+    }
+    .await;
+    match result {
+        Ok(info) => Ok(info),
+        Err(e) => Err(refused(db, actor, "connection.test", target, &ctx, e).await),
     }
 }

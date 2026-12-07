@@ -25,7 +25,7 @@ pub mod pgvector;
 pub mod pinecone;
 pub mod qdrant;
 mod redis;
-mod resp;
+pub(crate) mod resp;
 pub mod store;
 mod vector_tier;
 pub mod view;

@@ -35,6 +35,8 @@ pub struct Ask<'a> {
     pub api_key_id: Option<Uuid>,
     pub key_monthly_budget_micros: Option<i64>,
     pub key_tpm_limit: Option<i32>,
+    pub route_id: Option<&'a str>,
+    pub parent_request_id: Option<Uuid>,
 }
 
 impl<'a> Ask<'a> {
@@ -53,6 +55,8 @@ impl<'a> Ask<'a> {
             api_key_id: None,
             key_monthly_budget_micros: None,
             key_tpm_limit: None,
+            route_id: None,
+            parent_request_id: None,
         }
     }
 
@@ -71,6 +75,8 @@ impl<'a> Ask<'a> {
             api_key_id: Some(key.id),
             key_monthly_budget_micros: key.monthly_budget_micros,
             key_tpm_limit: key.tpm_limit,
+            route_id: None,
+            parent_request_id: None,
         }
     }
 }
@@ -86,8 +92,9 @@ pub async fn admit_in(conn: &mut PgConnection, ask: &Ask<'_>) -> ApiResult<Admit
     let release = snapshot.active_release.clone();
     sqlx::query(
         "INSERT INTO resource_requests
-           (id, app_id, release, principal_id, resource_id, resource_revision, operation, outcome, api_key_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'started', $8)",
+           (id, app_id, release, principal_id, resource_id, resource_revision, operation, outcome,
+            api_key_id, route_id, parent_request_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'started', $8, $9, $10)",
     )
     .bind(ask.ctx.id)
     .bind(ask.app)
@@ -97,6 +104,8 @@ pub async fn admit_in(conn: &mut PgConnection, ask: &Ask<'_>) -> ApiResult<Admit
     .bind(snapshot.resource_revision)
     .bind(ask.op.as_str())
     .bind(ask.api_key_id)
+    .bind(ask.route_id)
+    .bind(ask.parent_request_id)
     .execute(&mut *conn)
     .await?;
     Ok(Admitted {
@@ -141,8 +150,9 @@ pub async fn refused(db: &PgPool, metrics: &ProcessMetrics, ask: &Ask<'_>, e: Ap
              END AS resource_id
          )
          INSERT INTO resource_requests
-           (id, app_id, principal_id, resource_id, operation, outcome, finished_at, duration_ms, api_key_id)
-         SELECT $1, $2, $3, resource_id, $5, $6, now(), 0, $7 FROM resolved
+           (id, app_id, principal_id, resource_id, operation, outcome, finished_at, duration_ms,
+            api_key_id, route_id, parent_request_id)
+         SELECT $1, $2, $3, resource_id, $5, $6, now(), 0, $7, $9, $10 FROM resolved
          ON CONFLICT (id) DO NOTHING
          RETURNING resource_id",
     )
@@ -154,6 +164,8 @@ pub async fn refused(db: &PgPool, metrics: &ProcessMetrics, ask: &Ask<'_>, e: Ap
     .bind(outcome)
     .bind(ask.api_key_id)
     .bind(UNKNOWN_RESOURCE)
+    .bind(ask.route_id)
+    .bind(ask.parent_request_id)
     .fetch_optional(db)
     .await;
     match recorded {
