@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { Resource } from '../src/lib/types.ts';
+import type { McpUpstream } from '../src/management/mcpUpstreamBody.ts';
 import {
   auditTargetPreset,
   buildAuditExportBody,
@@ -11,6 +13,9 @@ import {
   hasAuditFilters,
   hasRequestFilters,
   recordsLoaderKey,
+  REQUEST_OUTCOMES,
+  requestOutcomeTone,
+  requestResourceOptions,
 } from '../src/management/recordFilters.ts';
 
 test('request filters keep table query and CSV export payloads in sync and omit blanks', () => {
@@ -40,6 +45,73 @@ test('request filters keep table query and CSV export payloads in sync and omit 
     resource: 'chat-model',
     outcome: 'upstream_failed',
   });
+});
+
+test('MCP resource filters preserve the upstream ID in the table query and CSV export', () => {
+  const filters = { ...EMPTY_REQUEST_FILTERS, resource: 'mcp:example' };
+  assert.equal(hasRequestFilters(filters), true);
+  assert.equal(buildRequestsQuery(filters, undefined, 50).resource, 'mcp:example');
+  assert.deepEqual(buildRequestsExportBody(filters, 30, 5000), { days: 30, limit: 5000, resource: 'mcp:example' });
+});
+
+test('resource options keep resource and upstream IDs distinct and deduplicate in input order', () => {
+  const resource: Resource = {
+    id: 'example',
+    kind: 'model',
+    display_name: 'Model',
+    enabled: true,
+    current_revision: 1,
+    capabilities: [],
+  };
+  const upstream: McpUpstream = {
+    id: 'example',
+    display_name: 'Tools',
+    endpoint_url: 'https://example.test',
+    auth: { kind: 'none', secret: null },
+    allow_private_network: false,
+    enabled: false,
+    updated_at: '2026-12-06T00:00:00Z',
+  };
+  assert.deepEqual(
+    requestResourceOptions([resource, { ...resource, id: 'another' }, resource], [upstream, upstream]),
+    [
+      { value: 'example', label: 'example' },
+      { value: 'another', label: 'another' },
+      { value: 'mcp:example', label: 'mcp:example' },
+    ],
+  );
+});
+
+test('request outcome filters include the new outcomes and badges distinguish neutral outcomes from errors', () => {
+  for (const outcome of ['content_filter', 'duplicate', 'pre_dispatch_revoked', 'tool_error', 'unsupported_content'] as const) {
+    assert.ok(REQUEST_OUTCOMES.includes(outcome), outcome);
+  }
+  assert.equal(requestOutcomeTone('ok'), 'ok');
+  for (const outcome of [
+    'started',
+    'duplicate',
+    'client_disconnect',
+    'slow_client',
+    'pre_dispatch_revoked',
+    'content_filter',
+    'unsupported_content',
+    'forbidden',
+    'unauthenticated',
+    'validation_failed',
+    'not_found',
+    'allowance_exhausted',
+    'conflict',
+    'csrf_failed',
+    'unsupported_option',
+    'unsupported_capability',
+    'key_expired',
+    'idempotency_conflict',
+  ]) {
+    assert.equal(requestOutcomeTone(outcome), 'neutral', outcome);
+  }
+  for (const outcome of ['tool_error', 'upstream_failed', 'unavailable', 'internal', 'future_outcome']) {
+    assert.equal(requestOutcomeTone(outcome), 'bad', outcome);
+  }
 });
 
 test('audit filters trim action, omit blanks, and generate distinct loader keys', () => {
@@ -86,6 +158,14 @@ test('audit presets require both a supported target kind and an ID', () => {
   assert.deepEqual(auditTargetPreset(['guardrail_policy', 'example']), {
     targetKind: 'guardrail_policy',
     targetId: 'example',
+  });
+  assert.deepEqual(auditTargetPreset(['mcp_upstream', 'example']), {
+    targetKind: 'mcp_upstream',
+    targetId: 'example',
+  });
+  assert.deepEqual(auditTargetPreset(['mcp_upstream_tool', 'example/tool']), {
+    targetKind: 'mcp_upstream_tool',
+    targetId: 'example/tool',
   });
   assert.equal(auditTargetPreset(['guardrail_policy']), null);
   assert.equal(auditTargetPreset(['unknown', 'example']), null);

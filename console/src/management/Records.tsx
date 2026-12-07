@@ -18,6 +18,7 @@ import { Time } from '../components/Controls.tsx';
 import { useCursorPager } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
+import type { McpUpstream } from './mcpUpstreamBody.ts';
 import {
   buildRequestsExportBody,
   buildRequestsQuery,
@@ -26,6 +27,8 @@ import {
   hasRequestFilters,
   recordsLoaderKey,
   REQUEST_OUTCOMES,
+  requestOutcomeTone,
+  requestResourceOptions,
   type ExportDays,
   type RequestFilters,
 } from './recordFilters.ts';
@@ -42,24 +45,9 @@ export function usePaged<T>(path: string, query: Record<string, string | number 
   return { load, reload, pager, resetPaging };
 }
 
-const REFUSED = new Set([
-  'forbidden',
-  'unauthenticated',
-  'validation_failed',
-  'not_found',
-  'allowance_exhausted',
-  'conflict',
-  'csrf_failed',
-  'unsupported_option',
-  'unsupported_capability',
-  'key_expired',
-  'idempotency_conflict',
-]);
-// The client left or stopped reading: recorded, but not a middleware failure.
-const CLIENT_SIDE = new Set(['client_disconnect', 'slow_client']);
-const neutral = (o: string) => o === 'started' || REFUSED.has(o) || CLIENT_SIDE.has(o);
+const OUTCOME_BADGES = { ok: 'badge-ok', neutral: 'badge-off', bad: 'badge-bad' };
 const outcomeOf = (o: string) => (
-  <span class={`badge ${o === 'ok' ? 'badge-ok' : neutral(o) ? 'badge-off' : 'badge-bad'}`}>
+  <span class={`badge ${OUTCOME_BADGES[requestOutcomeTone(o)]}`}>
     {o === 'ok' ? 'OK' : o.replace(/_/g, ' ')}
   </span>
 );
@@ -81,6 +69,7 @@ export function RequestsTable() {
   const appSelectRef = useRef<HTMLSelectElement | null>(null);
   const [appsLoad] = useLoadAll<App>('requests-filter-apps', '/admin/apps');
   const [resLoad] = useLoadAll<Resource>('requests-filter-resources', '/admin/resources');
+  const [upstreamsLoad] = useLoadAll<McpUpstream>('requests-filter-mcp-upstreams', '/admin/mcp-upstreams');
   const { load, reload, pager, resetPaging } = usePaged<RequestRecord>(
     '/admin/requests',
     buildRequestsQuery(filters, undefined, LIMIT),
@@ -94,6 +83,7 @@ export function RequestsTable() {
 
   const apps = appsLoad.status === 'ok' ? appsLoad.data.items : [];
   const resources = resLoad.status === 'ok' ? resLoad.data.items : [];
+  const upstreams = upstreamsLoad.status === 'ok' ? upstreamsLoad.data.items : [];
   const filtered = hasRequestFilters(filters);
   const update = (patch: Partial<RequestFilters>) => {
     setFilters((prev) => ({ ...prev, ...patch }));
@@ -120,9 +110,9 @@ export function RequestsTable() {
             <span>Resource</span>
             <select value={filters.resource} onChange={(e) => update({ resource: e.currentTarget.value })}>
               <option value="">All resources</option>
-              {resources.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.id}
+              {requestResourceOptions(resources, upstreams).map(({ value, label }) => (
+                <option key={value} value={value}>
+                  {label}
                 </option>
               ))}
             </select>

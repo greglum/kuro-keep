@@ -21,6 +21,12 @@ use crate::{
     state::State,
 };
 
+pub(crate) const REQUEST_RESOURCE_RULE: &str = "Use a resource ID or mcp:<upstream-id>.";
+
+pub(crate) fn is_valid_request_resource(res: &str) -> bool {
+    is_valid_id(res) || res.strip_prefix("mcp:").is_some_and(is_valid_id)
+}
+
 #[derive(Deserialize)]
 pub struct RequestsQuery {
     app: Option<String>,
@@ -42,11 +48,9 @@ pub async fn requests(
         return Err(ApiError::validation(format!("app query parameter: {ID_RULE}")));
     }
     if let Some(res) = q.resource.as_deref()
-        && !is_valid_id(res)
+        && !is_valid_request_resource(res)
     {
-        return Err(ApiError::validation(format!(
-            "resource query parameter: {ID_RULE}"
-        )));
+        return Err(ApiError::validation(REQUEST_RESOURCE_RULE));
     }
     if let Some(outcome) = q.outcome.as_deref()
         && !is_valid_outcome(outcome)
@@ -332,4 +336,19 @@ pub async fn reconcile(
         state.metrics.record_settled(&settled);
     }
     Ok(Json(json!({ "request_id": id, "state": b.to })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_request_resource;
+
+    #[test]
+    fn accepts_resource_ids_and_mcp_upstream_ids() {
+        for valid in ["chat-model", "mcp:upstream-1"] {
+            assert!(is_valid_request_resource(valid), "{valid}");
+        }
+        for invalid in ["mcp:", "mcp:BAD", "mcp:a:b", "foo:bar"] {
+            assert!(!is_valid_request_resource(invalid), "{invalid}");
+        }
+    }
 }

@@ -18,7 +18,10 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::state::State;
+use crate::{
+    admin_ledger::{REQUEST_RESOURCE_RULE, is_valid_request_resource},
+    state::State,
+};
 
 const DEFAULT_DAYS: i64 = 30;
 const MAX_DAYS: i64 = 90;
@@ -80,9 +83,9 @@ pub async fn export_requests(
         return Err(invalid_id().field("/app"));
     }
     if let Some(res) = b.resource.as_deref()
-        && !is_valid_id(res)
+        && !is_valid_request_resource(res)
     {
-        return Err(invalid_id().field("/resource"));
+        return Err(ApiError::validation(REQUEST_RESOURCE_RULE).field("/resource"));
     }
     if let Some(outcome) = b.outcome.as_deref()
         && !is_valid_outcome(outcome)
