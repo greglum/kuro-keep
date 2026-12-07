@@ -1,0 +1,118 @@
+use uuid::Uuid;
+
+use super::{PgPool, escape_label, load_retained_metrics};
+
+#[test]
+fn escapes_prometheus_label_special_chars() {
+    assert_eq!(escape_label("a\\b\"c\nd\re"), "a\\\\b\\\"c\\nd e");
+}
+
+#[tokio::test]
+async fn retained_metrics_keep_top_series_and_sum_overflow() {
+    let base = std::env::var("MW_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_resources_lib".into());
+    let name = format!("mw_metrics_{}", Uuid::new_v4().simple());
+    let url = kernel::test_db::create_isolated_database(&base, &name).await;
+    let db = PgPool::connect(&url).await.expect("connect to isolated database");
+    kernel::MIGRATOR.run(&db).await.expect("migrations");
+    sqlx::raw_sql(
+        "INSERT INTO apps (id, display_name) VALUES ('test-app', 'Test app');
+         INSERT INTO principals (id, issuer, subject)
+         VALUES ('00000000-0000-0000-0000-000000000001', 'https://issuer.test', 'test-user');
+
+         WITH series(resource_id, n, duration_ms, input_tokens, output_tokens, cost_micros) AS (
+             VALUES ('alpha', 2, 5, 3, 2, 10), ('bravo', 2, 7, 9, 4, 10),
+                    ('charlie', 3, 2, 1, 7, 20), ('delta', 1, NULL, 11, 3, NULL)
+         ), requests AS (
+             INSERT INTO resource_requests (id, app_id, principal_id, resource_id, operation, outcome, duration_ms)
+             SELECT gen_random_uuid(), 'test-app', '00000000-0000-0000-0000-000000000001',
+                    resource_id, 'model.generate', 'ok', duration_ms
+               FROM series CROSS JOIN LATERAL generate_series(1, n)
+             RETURNING id, app_id, principal_id, resource_id, operation
+         )
+         INSERT INTO paid_operations (request_id, app_id, principal_id, resource_id, resource_revision,
+                                      operation, period, state, est_tokens, input_tokens, output_tokens, cost_micros)
+         SELECT r.id, r.app_id, r.principal_id, r.resource_id, 1, r.operation, CURRENT_DATE,
+                'settled', 100, s.input_tokens, s.output_tokens, s.cost_micros
+           FROM requests r JOIN series s USING (resource_id);
+
+         INSERT INTO guardrail_policies (id, display_name, stage, action, rules)
+         SELECT DISTINCT resource_id, resource_id, 'input', 'audit', '[]'::jsonb FROM resource_requests;
+         INSERT INTO guardrail_hits (id, policy_id, request_id, app_id, principal_id, stage,
+                                     rule_kind, action, match_count)
+         SELECT gen_random_uuid(), resource_id, id, app_id, principal_id, 'input', 'literal', 'audit', 1
+           FROM resource_requests",
+    )
+    .execute(&db)
+    .await
+    .expect("seed four series in each family");
+
+    let other = "_other";
+    let app = "test-app";
+    let (mut reqs, mut paid, mut hits) = load_retained_metrics(&db, 2).await.expect("capped");
+    // The database locale can sort the overflow label before or after real IDs.
+    reqs.sort_unstable_by(|a, b| a.resource_id.cmp(&b.resource_id));
+    paid.sort_unstable_by(|a, b| a.resource_id.cmp(&b.resource_id));
+    hits.sort_unstable_by(|a, b| a.policy_id.cmp(&b.policy_id));
+    assert_eq!(
+        reqs.iter()
+            .map(|r| (
+                r.app_id.as_str(),
+                r.resource_id.as_str(),
+                r.operation.as_str(),
+                r.outcome.as_str(),
+                r.cnt,
+                r.duration_ms_sum,
+                r.duration_ms_count,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (other, other, other, other, 3, 14, 2),
+            (app, "alpha", "model.generate", "ok", 2, 10, 2),
+            (app, "charlie", "model.generate", "ok", 3, 6, 3),
+        ]
+    );
+    assert_eq!(
+        paid.iter()
+            .map(|p| (
+                p.app_id.as_str(),
+                p.resource_id.as_str(),
+                p.input_tokens,
+                p.output_tokens,
+                p.cost_micros,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (other, other, 29, 11, 20),
+            (app, "alpha", 6, 4, 20),
+            (app, "charlie", 3, 21, 60),
+        ]
+    );
+    assert_eq!(
+        hits.iter()
+            .map(|h| (h.policy_id.as_str(), h.stage.as_str(), h.action.as_str(), h.cnt))
+            .collect::<Vec<_>>(),
+        [
+            (other, other, other, 3),
+            ("alpha", "input", "audit", 2),
+            ("charlie", "input", "audit", 3),
+        ]
+    );
+
+    let expected = ["alpha", "bravo", "charlie", "delta"];
+    for limit in [4, 5] {
+        let (reqs, paid, hits) = load_retained_metrics(&db, limit).await.expect("no overflow");
+        assert_eq!(
+            reqs.iter().map(|r| r.resource_id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            paid.iter().map(|p| p.resource_id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            hits.iter().map(|h| h.policy_id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}

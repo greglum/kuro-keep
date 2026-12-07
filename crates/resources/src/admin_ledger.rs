@@ -18,13 +18,14 @@ use crate::{
     admin_export::is_valid_outcome,
     config::{ResourceConfig, load_revision},
     ledger::{self, Reconcile},
+    requests::UNKNOWN_RESOURCE,
     state::State,
 };
 
-pub(crate) const REQUEST_RESOURCE_RULE: &str = "Use a resource ID or mcp:<upstream-id>.";
+pub(crate) const REQUEST_RESOURCE_RULE: &str = "Use a resource ID, mcp:<upstream-id>, or _unknown.";
 
 pub(crate) fn is_valid_request_resource(res: &str) -> bool {
-    is_valid_id(res) || res.strip_prefix("mcp:").is_some_and(is_valid_id)
+    res == UNKNOWN_RESOURCE || is_valid_id(res) || res.strip_prefix("mcp:").is_some_and(is_valid_id)
 }
 
 #[derive(Deserialize)]
@@ -343,11 +344,11 @@ mod tests {
     use super::is_valid_request_resource;
 
     #[test]
-    fn accepts_resource_ids_and_mcp_upstream_ids() {
-        for valid in ["chat-model", "mcp:upstream-1"] {
+    fn accepts_resource_ids_mcp_upstream_ids_and_unknown() {
+        for valid in ["chat-model", "mcp:upstream-1", "_unknown"] {
             assert!(is_valid_request_resource(valid), "{valid}");
         }
-        for invalid in ["mcp:", "mcp:BAD", "mcp:a:b", "foo:bar"] {
+        for invalid in ["mcp:", "mcp:BAD", "mcp:a:b", "foo:bar", "_other", "_bad"] {
             assert!(!is_valid_request_resource(invalid), "{invalid}");
         }
     }

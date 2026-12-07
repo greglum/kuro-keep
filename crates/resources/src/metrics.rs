@@ -2,6 +2,8 @@
 //! (`/api/v1/admin/metrics`). Exports aggregate metadata and token/cost totals only.
 
 mod breakdown;
+#[cfg(test)]
+mod tests;
 
 use std::{collections::BTreeMap, fmt::Write as _};
 
@@ -11,8 +13,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use kernel::{ApiResult, context::Operator};
+use sqlx::PgPool;
 
-use crate::{accounting::period_of, state::State};
+use crate::{
+    accounting::period_of,
+    process_metrics::{MAX_SERIES, OTHER},
+    state::State,
+};
 
 pub(crate) use breakdown::__path_breakdown;
 pub use breakdown::{BreakdownQuery, breakdown};
@@ -153,44 +160,79 @@ fn write_guard<'a>(
     }
 }
 
+async fn load_retained_metrics(
+    db: &PgPool,
+    max_series: i64,
+) -> Result<(Vec<ReqMetricRow>, Vec<PaidMetricRow>, Vec<GuardrailMetricRow>), sqlx::Error> {
+    let reqs = sqlx::query_as(
+        "WITH ranked AS (
+             SELECT app_id, resource_id, operation, outcome,
+                    COUNT(*) AS cnt,
+                    COALESCE(SUM(duration_ms), 0)::bigint AS duration_ms_sum,
+                    COUNT(duration_ms) AS duration_ms_count,
+                    ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC, app_id, resource_id, operation, outcome) AS rn
+               FROM resource_requests
+              GROUP BY app_id, resource_id, operation, outcome
+         )
+         SELECT app_id, resource_id, operation, outcome, cnt, duration_ms_sum, duration_ms_count
+           FROM ranked WHERE rn <= $1
+         UNION ALL
+         SELECT $2, $2, $2, $2, SUM(cnt)::bigint, SUM(duration_ms_sum)::bigint, SUM(duration_ms_count)::bigint
+           FROM ranked WHERE rn > $1 HAVING COUNT(*) > 0
+          ORDER BY app_id, resource_id, operation, outcome",
+    )
+    .bind(max_series)
+    .bind(OTHER)
+    .fetch_all(db)
+    .await?;
+
+    let paid = sqlx::query_as(
+        "WITH ranked AS (
+             SELECT app_id, resource_id,
+                    COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                    COALESCE(SUM(cost_micros), 0)::bigint AS cost_micros,
+                    ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(cost_micros), 0) DESC, app_id, resource_id) AS rn
+               FROM paid_operations
+              GROUP BY app_id, resource_id
+         )
+         SELECT app_id, resource_id, input_tokens, output_tokens, cost_micros
+           FROM ranked WHERE rn <= $1
+         UNION ALL
+         SELECT $2, $2, SUM(input_tokens)::bigint, SUM(output_tokens)::bigint, SUM(cost_micros)::bigint
+           FROM ranked WHERE rn > $1 HAVING COUNT(*) > 0
+          ORDER BY app_id, resource_id",
+    )
+    .bind(max_series)
+    .bind(OTHER)
+    .fetch_all(db)
+    .await?;
+
+    let hits = sqlx::query_as(
+        "WITH ranked AS (
+             SELECT policy_id, stage, action, COUNT(*) AS cnt,
+                    ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC, policy_id, stage, action) AS rn
+               FROM guardrail_hits
+              GROUP BY policy_id, stage, action
+         )
+         SELECT policy_id, stage, action, cnt FROM ranked WHERE rn <= $1
+         UNION ALL
+         SELECT $2, $2, $2, SUM(cnt)::bigint FROM ranked WHERE rn > $1 HAVING COUNT(*) > 0
+          ORDER BY policy_id, stage, action",
+    )
+    .bind(max_series)
+    .bind(OTHER)
+    .fetch_all(db)
+    .await?;
+    Ok((reqs, paid, hits))
+}
+
 /// `GET /api/v1/admin/metrics`: Prometheus text exposition metrics for operator scraping.
 #[utoipa::path(get, path = "/api/v1/admin/metrics", tag = "usage", responses((status = 200, description = "Prometheus exposition metrics", content_type = "text/plain", body = String), (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody)))]
 pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiResult<Response> {
     let db = &state.kernel.db;
     let snap = state.metrics.snapshot();
-
-    let reqs: Vec<ReqMetricRow> = sqlx::query_as(
-        "SELECT app_id, resource_id, operation, outcome,
-                COUNT(*)::bigint AS cnt,
-                COALESCE(SUM(duration_ms), 0)::bigint AS duration_ms_sum,
-                COUNT(duration_ms)::bigint AS duration_ms_count
-           FROM resource_requests
-          GROUP BY app_id, resource_id, operation, outcome
-          ORDER BY app_id, resource_id, operation, outcome",
-    )
-    .fetch_all(db)
-    .await?;
-
-    let paid: Vec<PaidMetricRow> = sqlx::query_as(
-        "SELECT app_id, resource_id,
-                COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
-                COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
-                COALESCE(SUM(cost_micros), 0)::bigint AS cost_micros
-           FROM paid_operations
-          GROUP BY app_id, resource_id
-          ORDER BY app_id, resource_id",
-    )
-    .fetch_all(db)
-    .await?;
-
-    let hits: Vec<GuardrailMetricRow> = sqlx::query_as(
-        "SELECT policy_id, stage, action, COUNT(*)::bigint AS cnt
-           FROM guardrail_hits
-          GROUP BY policy_id, stage, action
-          ORDER BY policy_id, stage, action",
-    )
-    .fetch_all(db)
-    .await?;
+    let (reqs, paid, hits) = load_retained_metrics(db, MAX_SERIES as i64).await?;
 
     // The four simple counts share one round trip.
     let (active_keys, enabled_routes, enabled_prompts, stored_threads): (i64, i64, i64, i64) =
@@ -410,14 +452,4 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
         out,
     )
         .into_response())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::escape_label;
-
-    #[test]
-    fn escapes_prometheus_label_special_chars() {
-        assert_eq!(escape_label("a\\b\"c\nd\re"), "a\\\\b\\\"c\\nd e");
-    }
 }

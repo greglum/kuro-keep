@@ -10,7 +10,7 @@ use std::{
 use crate::ledger::SettledRow;
 
 pub(crate) const MAX_SERIES: usize = 4_096;
-const OTHER: &str = "_other";
+pub(crate) const OTHER: &str = "_other";
 
 /// Snapshot of process-lifetime counters ordered deterministically by label tuple.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
