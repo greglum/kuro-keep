@@ -88,7 +88,12 @@ releases it between restore and promote: if a backup takes it in between, promot
 `recovery.sh promote <stamp>` once the backup ends. `drill` and `restore` refuse to start when `mw_restore` or `data/restore` exists or when the
 live `secrets/control_db_url` names `mw_restore`. To remove a copy you no longer need:
 `docker compose --project-directory /srv/middleware -f /srv/middleware/current/compose.yaml exec -T postgres psql -U postgres -c 'DROP DATABASE mw_restore'`,
-then the same prefix with `run --rm --no-deps -T --entrypoint rm middleware -rf /var/lib/middleware/restore`.
+then use the same Compose prefix with one of these commands:
+
+- When `middleware` is running, use `exec -T middleware rm -rf /var/lib/middleware/restore`.
+- When `middleware` is stopped, use `run --rm --no-deps -T --entrypoint rm middleware -rf /var/lib/middleware/restore`.
+  A one-off `run` fails beside a running `middleware` container because the service uses a static
+  IPv4 address on the `edge` network.
 
 `restore` does steps 1 to 5 and then checks the copy against `recovery-manifest.json`: the
 migration version, every app's active release, and a directory for every listed release. Any
