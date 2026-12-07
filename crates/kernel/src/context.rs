@@ -256,9 +256,18 @@ fn host_of(headers: &HeaderMap) -> Option<String> {
 
 /// Honor `X-Forwarded-For` only from configured proxies; take the rightmost untrusted hop.
 fn client_ip(config: &Config, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
-    let trusted = |ip: &IpAddr| config.trusted_proxies.iter().any(|n| n.contains(ip));
+    resolve_client_ip(&config.trusted_proxies, peer, headers)
+}
+
+fn resolve_client_ip(trusted_proxies: &[ipnet::IpNet], peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let trusted = |ip: &IpAddr| {
+        let canonical = ip.to_canonical();
+        trusted_proxies
+            .iter()
+            .any(|n| n.contains(ip) || n.contains(&canonical))
+    };
     if !trusted(&peer) {
-        return peer;
+        return peer.to_canonical();
     }
     let forwarded = headers
         .get_all("x-forwarded-for")
@@ -272,6 +281,7 @@ fn client_ip(config: &Config, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
         .rev()
         .find(|ip| !trusted(ip))
         .unwrap_or(peer)
+        .to_canonical()
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for RequestCtx {
@@ -372,5 +382,51 @@ mod host_tests {
         dup.append("host", HeaderValue::from_static("a.example.test"));
         dup.append("host", HeaderValue::from_static("b.example.test"));
         assert_eq!(host_of(&dup), None);
+    }
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use std::net::IpAddr;
+
+    use axum::http::{HeaderMap, HeaderValue};
+
+    use super::resolve_client_ip;
+
+    #[test]
+    fn client_ip_respects_proxy_cidrs_and_normalizes_mapped_addresses() {
+        for (cidr, peer, forwarded, expected) in [
+            (
+                "192.168.240.2/32",
+                "::ffff:192.168.240.2",
+                "198.51.100.1, ::ffff:203.0.113.5, ::ffff:192.168.240.2",
+                "203.0.113.5",
+            ),
+            (
+                "192.168.240.2/32",
+                "::ffff:203.0.113.9",
+                "198.51.100.1",
+                "203.0.113.9",
+            ),
+            (
+                "::ffff:192.168.240.2/128",
+                "::ffff:192.168.240.2",
+                "198.51.100.1",
+                "198.51.100.1",
+            ),
+            ("2001:db8::/32", "2001:db8:1::42", "2001:db9::5", "2001:db9::5"),
+            ("::/0", "198.51.100.1", "203.0.113.5", "198.51.100.1"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", HeaderValue::from_static(forwarded));
+            let trusted_proxies = [cidr.parse().expect("valid proxy CIDR")];
+            let peer_ip = peer.parse().expect("valid peer IP address");
+            let expected_ip = expected.parse::<IpAddr>().expect("valid client IP address");
+            assert_eq!(
+                resolve_client_ip(&trusted_proxies, peer_ip, &headers),
+                expected_ip,
+                "cidr={cidr}, peer={peer}, forwarded={forwarded}"
+            );
+        }
     }
 }
