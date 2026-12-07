@@ -1,17 +1,20 @@
 //! Operator bearer token (`kko_...`) authentication and strict route/scope allowlist
 //! for the management origin (`/api/v1/me` and `/api/v1/admin/*`).
 
+use std::time::Instant;
+
 use axum::http::{HeaderMap, Method, header};
 use kernel::{
-    ApiError, Code, Kernel,
+    ApiError, Code, audit,
     context::{OperatorScope, Principal, RequestCtx, Session, SessionAuth, SessionKind},
     operator_token::{parse_operator_token, strip_bearer},
     sha256_hex,
 };
+use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::session::constant_time_eq;
+use crate::session::{SessionState, constant_time_eq};
 
 #[derive(sqlx::FromRow)]
 struct TokenRow {
@@ -20,12 +23,34 @@ struct TokenRow {
     secret_hash: String,
     scopes: Vec<String>,
     expires_at: OffsetDateTime,
+    revoked_at: Option<OffsetDateTime>,
     last_used_stale: bool,
     principal_id: Uuid,
     issuer: String,
     subject: String,
     display_name: Option<String>,
     is_operator: bool,
+    principal_disabled: bool,
+}
+
+async fn record_auth_failure(state: &SessionState, row: &TokenRow, request_id: Uuid, reason: &str) {
+    if state.auth_fail_audit.take(row.id, 5, 5, Instant::now()).is_err() {
+        tracing::warn!(
+            token_prefix = %row.token_prefix,
+            reason,
+            "throttled operator_token.auth failure audit write"
+        );
+        return;
+    }
+    audit::refused(
+        &state.kernel.db,
+        row.principal_id,
+        request_id,
+        "operator_token.auth",
+        ("operator_token", &row.token_prefix),
+        json!({ "reason": reason }),
+    )
+    .await;
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<(&str, &str)> {
@@ -270,39 +295,60 @@ pub fn route_allowed(method: &Method, path: &str, scopes: &[OperatorScope]) -> b
 }
 
 pub(crate) async fn authenticate(
-    kernel: &Kernel,
+    state: &SessionState,
     ctx: &RequestCtx,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
 ) -> Result<Session, ApiError> {
+    if state.bearer_failures.is_limited(ctx) {
+        return Err(ApiError::with_message(
+            Code::Overloaded,
+            "Too many failed operator token attempts. Try again shortly.",
+        )
+        .request(ctx.id));
+    }
     let Some((raw_token, prefix)) = extract_bearer_token(headers) else {
+        state.bearer_failures.record_failure(ctx);
         return Err(ApiError::with_message(Code::Unauthenticated, "Invalid operator token.").request(ctx.id));
     };
     let candidate_hash = sha256_hex(raw_token);
     let row: Option<TokenRow> = sqlx::query_as(
-        "SELECT t.id, t.token_prefix, t.secret_hash, t.scopes, t.expires_at,
+        "SELECT t.id, t.token_prefix, t.secret_hash, t.scopes, t.expires_at, t.revoked_at,
                 (t.last_used_at IS NULL OR t.last_used_at < now() - interval '60 seconds') AS last_used_stale,
-                p.id AS principal_id, p.issuer, p.subject, p.display_name, p.is_operator
+                p.id AS principal_id, p.issuer, p.subject, p.display_name, p.is_operator,
+                p.disabled_at IS NOT NULL AS principal_disabled
            FROM operator_tokens t
            JOIN principals p ON p.id = t.principal_id
-          WHERE t.token_prefix = $1
-            AND t.revoked_at IS NULL
-            AND t.expires_at > now()
-            AND p.is_operator = true
-            AND p.disabled_at IS NULL",
+          WHERE t.token_prefix = $1",
     )
     .bind(prefix)
-    .fetch_optional(&kernel.db)
+    .fetch_optional(&state.kernel.db)
     .await?;
 
     let Some(row) = row else {
+        state.bearer_failures.record_failure(ctx);
         return Err(
             ApiError::with_message(Code::Unauthenticated, "Invalid or expired operator token.")
                 .request(ctx.id),
         );
     };
-    if !constant_time_eq(candidate_hash.as_bytes(), row.secret_hash.as_bytes()) {
+    let fail_reason = if !constant_time_eq(candidate_hash.as_bytes(), row.secret_hash.as_bytes()) {
+        Some("bad_secret")
+    } else if row.revoked_at.is_some() {
+        Some("revoked")
+    } else if row.expires_at <= OffsetDateTime::now_utc() {
+        Some("expired")
+    } else if row.principal_disabled {
+        Some("principal_disabled")
+    } else if !row.is_operator {
+        Some("not_operator")
+    } else {
+        None
+    };
+    if let Some(reason) = fail_reason {
+        state.bearer_failures.record_failure(ctx);
+        record_auth_failure(state, &row, ctx.id, reason).await;
         return Err(
             ApiError::with_message(Code::Unauthenticated, "Invalid or expired operator token.")
                 .request(ctx.id),
@@ -312,6 +358,8 @@ pub(crate) async fn authenticate(
     let mut scopes = Vec::with_capacity(row.scopes.len());
     for raw_scope in &row.scopes {
         let Some(parsed) = OperatorScope::parse(raw_scope) else {
+            state.bearer_failures.record_failure(ctx);
+            record_auth_failure(state, &row, ctx.id, "invalid_scope").await;
             return Err(
                 ApiError::with_message(Code::Unauthenticated, "Invalid operator token scope.")
                     .request(ctx.id),
@@ -320,18 +368,11 @@ pub(crate) async fn authenticate(
         scopes.push(parsed);
     }
     if scopes.is_empty() {
+        state.bearer_failures.record_failure(ctx);
+        record_auth_failure(state, &row, ctx.id, "invalid_scope").await;
         return Err(
             ApiError::with_message(Code::Unauthenticated, "Invalid operator token scope.").request(ctx.id),
         );
-    }
-
-    if row.last_used_stale
-        && let Err(e) = sqlx::query("UPDATE operator_tokens SET last_used_at = now() WHERE id = $1")
-            .bind(row.id)
-            .execute(&kernel.db)
-            .await
-    {
-        tracing::warn!(error = %e, "operator_token last_used_at update failed");
     }
 
     if !route_allowed(method, path, &scopes) {
@@ -339,6 +380,15 @@ pub(crate) async fn authenticate(
             ApiError::with_message(Code::Forbidden, "Operator token does not allow this route.")
                 .request(ctx.id),
         );
+    }
+
+    if row.last_used_stale
+        && let Err(e) = sqlx::query("UPDATE operator_tokens SET last_used_at = now() WHERE id = $1")
+            .bind(row.id)
+            .execute(&state.kernel.db)
+            .await
+    {
+        tracing::warn!(error = %e, "operator_token last_used_at update failed");
     }
 
     Ok(Session {

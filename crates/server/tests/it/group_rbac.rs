@@ -301,7 +301,10 @@ async fn revoking_only_app_access_blocks_mcp_discovery_and_browser_prompts() {
     // The shared harness mounts crate routes. OpenAPI is mounted by the server binary.
     h.router = h.router.merge(
         openapi::router()
-            .layer(from_fn_with_state(h.kernel.clone(), access::session_layer))
+            .layer(from_fn_with_state(
+                access::SessionState::new(h.kernel.clone()),
+                access::session_layer,
+            ))
             .layer(from_fn_with_state(
                 h.kernel.clone(),
                 kernel::context::resolve_origin,

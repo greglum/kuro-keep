@@ -2,6 +2,7 @@
 //! full OpenAPI mounted-route allowlist matrix, credential isolation (`kko_` vs `kkp_` vs
 //! cookies), lifecycle revocation (revoke-self, disable, demotion), CLI minting, and recovery purge.
 
+mod auth_hardening;
 mod matrix;
 mod paging_and_locks;
 
@@ -122,7 +123,10 @@ pub(super) async fn env(suffix: &str) -> Env {
             access::ApiKeyAuthState::new(kernel.clone()),
             access::api_key_layer,
         ))
-        .layer(from_fn_with_state(kernel.clone(), access::session_layer))
+        .layer(from_fn_with_state(
+            access::SessionState::new(kernel.clone()),
+            access::session_layer,
+        ))
         .layer(from_fn_with_state(kernel.clone(), resolve_origin))
         .with_state(kernel.clone());
     Env {

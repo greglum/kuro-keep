@@ -43,10 +43,14 @@ impl RateLimiter {
         }
     }
 
+    fn client_ip_key(ctx: &RequestCtx) -> IpAddr {
+        client_key(ctx.client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+    }
+
     /// Take one token for this client, or refuse with `overloaded`. Requests without a known
     /// client address share one bucket.
     pub fn check(&self, ctx: &RequestCtx) -> ApiResult<()> {
-        let ip = client_key(ctx.client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        let ip = Self::client_ip_key(ctx);
         if self.take(ip, Instant::now()) {
             Ok(())
         } else {
@@ -55,6 +59,25 @@ impl RateLimiter {
                 "Too many sign-in attempts. Try again shortly.",
             ))
         }
+    }
+
+    /// True only when failures already exhausted this client's bucket (`whole_remaining == Some(0)`),
+    /// so valid traffic never creates or debits a failure bucket.
+    pub(crate) fn is_limited(&self, ctx: &RequestCtx) -> bool {
+        self.is_limited_at(Self::client_ip_key(ctx), Instant::now())
+    }
+
+    /// Debit one failure token for this client after an authentication failure.
+    pub(crate) fn record_failure(&self, ctx: &RequestCtx) {
+        self.record_failure_at(Self::client_ip_key(ctx), Instant::now());
+    }
+
+    fn is_limited_at(&self, ip: IpAddr, now: Instant) -> bool {
+        self.buckets.whole_remaining(&ip, now) == Some(0)
+    }
+
+    fn record_failure_at(&self, ip: IpAddr, now: Instant) {
+        let _ = self.take(ip, now);
     }
 
     fn take(&self, ip: IpAddr, now: Instant) -> bool {
@@ -111,5 +134,27 @@ mod tests {
             !limiter.buckets.contains_key(&oldest),
             "the least recently seen client went"
         );
+    }
+
+    #[test]
+    fn failure_only_limiter_ignores_clean_traffic_until_failures_exhaust_and_refills() {
+        let limiter = RateLimiter::new(3, 3, Duration::from_secs(60));
+        let ip = client_key("2001:db8:1:2::9".parse().expect("v6"));
+        let sibling_v6 = client_key("2001:db8:1:2:abcd::1".parse().expect("v6 sibling"));
+        let t0 = Instant::now();
+
+        assert!(!limiter.is_limited_at(ip, t0));
+        assert!(!limiter.buckets.contains_key(&ip));
+
+        for _ in 0..2 {
+            limiter.record_failure_at(ip, t0);
+            assert!(!limiter.is_limited_at(ip, t0));
+        }
+        limiter.record_failure_at(ip, t0);
+        assert!(limiter.is_limited_at(ip, t0));
+        assert!(limiter.is_limited_at(sibling_v6, t0));
+
+        // 20 seconds earns one whole token (3 tokens per 60s).
+        assert!(!limiter.is_limited_at(ip, t0 + Duration::from_secs(20)));
     }
 }

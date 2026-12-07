@@ -235,7 +235,10 @@ pub async fn setup(telemetry_json: Value) -> Harness {
             access::ApiKeyAuthState::new(kernel.clone()),
             access::api_key_layer,
         ))
-        .layer(from_fn_with_state(kernel.clone(), access::session_layer))
+        .layer(from_fn_with_state(
+            access::SessionState::new(kernel.clone()),
+            access::session_layer,
+        ))
         .layer(from_fn_with_state(kernel.clone(), resolve_origin))
         .with_state(kernel);
 

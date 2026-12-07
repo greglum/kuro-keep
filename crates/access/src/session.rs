@@ -3,6 +3,8 @@
 //! A session is bound to the host and origin kind it was created on. A cookie presented on
 //! any other host, or for another kind or app, is ignored rather than rejected.
 
+use std::{sync::Arc, time::Duration};
+
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, Method, header},
@@ -13,11 +15,40 @@ use kernel::{
     ApiError, Code, Config, Kernel,
     config::OriginKind,
     context::{Principal, RequestCtx, Session, SessionAuth, SessionKind},
+    ratelimit::TokenBuckets,
     sha256_hex,
 };
 use uuid::Uuid;
 
 use crate::random_token;
+
+const MAX_TOKEN_AUDIT_BUCKETS: usize = 10_000;
+
+/// Shared state for [`session_layer`]: kernel context, per-IP failed operator-bearer rate
+/// limiting, and per-token refusal audit throttling.
+#[derive(Clone)]
+pub struct SessionState {
+    pub(crate) kernel: Kernel,
+    pub(crate) bearer_failures: Arc<crate::ratelimit::RateLimiter>,
+    pub(crate) auth_fail_audit: Arc<TokenBuckets<Uuid>>,
+}
+
+impl SessionState {
+    pub fn new(kernel: Kernel) -> Self {
+        Self {
+            kernel,
+            bearer_failures: Arc::new(crate::ratelimit::RateLimiter::new(
+                10,
+                10,
+                Duration::from_secs(60),
+            )),
+            auth_fail_audit: Arc::new(TokenBuckets::new(
+                MAX_TOKEN_AUDIT_BUCKETS,
+                Duration::from_secs(60),
+            )),
+        }
+    }
+}
 
 pub(crate) const SESSION_COOKIE: &str = "__Host-mw_session";
 pub(crate) const LOGIN_COOKIE: &str = "__Host-mw_login";
@@ -166,7 +197,7 @@ fn csrf_ok(ctx: &RequestCtx, session: &Session, headers: &HeaderMap) -> bool {
 
 /// Middleware: attach `Option<Session>` to every request and enforce CSRF on mutations that
 /// carry a session. Must run inside `kernel::context::resolve_origin`.
-pub async fn session_layer(State(kernel): State<Kernel>, mut req: Request, next: Next) -> Response {
+pub async fn session_layer(State(state): State<SessionState>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if kernel::api_key::classify_path(path).is_some() {
         req.extensions_mut().insert(None::<Session>);
@@ -177,7 +208,7 @@ pub async fn session_layer(State(kernel): State<Kernel>, mut req: Request, next:
     };
     let bearer_surface = ctx.origin.kind == OriginKind::Management
         && (path == "/api/v1/me" || path.starts_with("/api/v1/admin/"));
-    let has_cookie = read_cookie(req.headers(), kernel.config.cookie_name(SESSION_COOKIE)).is_some();
+    let has_cookie = read_cookie(req.headers(), state.kernel.config.cookie_name(SESSION_COOKIE)).is_some();
     let has_auth = req.headers().contains_key(header::AUTHORIZATION);
 
     let session = if bearer_surface && has_cookie && has_auth {
@@ -188,12 +219,12 @@ pub async fn session_layer(State(kernel): State<Kernel>, mut req: Request, next:
         .request(ctx.id)
         .into_response();
     } else if bearer_surface && has_auth {
-        match crate::operator_bearer::authenticate(&kernel, &ctx, req.method(), path, req.headers()).await {
+        match crate::operator_bearer::authenticate(&state, &ctx, req.method(), path, req.headers()).await {
             Ok(s) => Some(s),
             Err(e) => return e.into_response(),
         }
     } else {
-        match load(&kernel, &ctx, req.headers()).await {
+        match load(&state.kernel, &ctx, req.headers()).await {
             Ok(s) => s,
             Err(e) => return e.into_response(),
         }

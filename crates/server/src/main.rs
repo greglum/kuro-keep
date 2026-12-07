@@ -137,7 +137,7 @@ pub(crate) fn wrap_origin_layers(
         ))
         .layer(middleware::from_fn(origin_paths::guard))
         .layer(middleware::from_fn_with_state(
-            kernel.clone(),
+            access::SessionState::new(kernel.clone()),
             access::session_layer,
         ))
         .layer(middleware::from_fn_with_state(slots, admission::limit))
