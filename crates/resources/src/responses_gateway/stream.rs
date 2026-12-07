@@ -9,7 +9,6 @@ use std::{
 use axum::response::Response;
 use futures::StreamExt;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -23,10 +22,10 @@ use crate::{
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
     model::{
-        ResponseFormat, StreamMsg, TokenBreakdown,
+        ResponseFormat, StreamAbort, StreamMsg, TokenBreakdown,
         tools::{MAX_TOOLS, generated_id, merge_signature_fragment},
     },
-    process_metrics::ProcessMetrics,
+    state::State,
 };
 use fold::{
     StreamFold, StreamToolItem, close_message_item, collect_ordered_outputs, open_message_item, push_failed,
@@ -34,30 +33,33 @@ use fold::{
 };
 
 mod fold;
+mod owner;
 
 pub(super) struct StreamParams {
+    pub state: State,
     pub rx: mpsc::Receiver<StreamMsg>,
     pub pending: VecDeque<StreamMsg>,
-    pub db: PgPool,
-    pub metrics: std::sync::Arc<ProcessMetrics>,
     pub output_policies: std::sync::Arc<[PolicySpec]>,
     pub response_format: Option<ResponseFormat>,
     pub meta: ResponseMeta,
+    pub abort: StreamAbort,
 }
 
 pub(super) fn stream_response(p: StreamParams) -> Response {
+    let db = p.state.kernel.db.clone();
     let inner = Box::pin(guard_stream(
         p.rx,
         p.pending,
         OutputGuardCtx {
-            db: p.db.clone(),
-            metrics: p.metrics,
+            db: db.clone(),
+            metrics: p.state.metrics.clone(),
             request_id: p.meta.request_id,
             app_id: p.meta.app_id.clone(),
             principal_id: p.meta.principal_id,
             api_key_id: p.meta.api_key_id,
             policies: p.output_policies,
             response_format: p.response_format,
+            abort: Some(p.abort),
         },
     ));
 
@@ -81,7 +83,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
 
     let init = StreamFold {
         inner,
-        db: p.db,
+        db,
         meta: Some(p.meta),
         in_progress_snapshot: in_progress,
         queue,
@@ -97,7 +99,17 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
         finished: false,
     };
 
-    crate::sse::response(build_stream(init))
+    let (sse_tx, sse_rx) = mpsc::channel(crate::generate::BUFFER);
+    p.state.tracker.spawn(owner::run_response_owner(
+        init,
+        sse_tx,
+        p.state.shutdown.clone(),
+        p.state.stall,
+    ));
+    let stream = futures::stream::unfold(sse_rx, |mut rx| async move {
+        rx.recv().await.map(|ev| (Ok::<_, Infallible>(ev), rx))
+    });
+    crate::sse::response(stream)
 }
 
 fn apply_tool_call_delta(st: &mut StreamFold, d: crate::model::ToolCallDelta) {

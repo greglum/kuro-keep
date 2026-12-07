@@ -419,6 +419,8 @@ pub(crate) enum End {
     EndedEarly,
     Disconnected,
     SlowClient,
+    ContentFilter,
+    UpstreamAborted,
     Deadline,
     Shutdown,
 }
@@ -457,6 +459,8 @@ impl End {
             Self::EndedEarly => "stream_ended",
             Self::Disconnected => "client_disconnect",
             Self::SlowClient => "slow_client",
+            Self::ContentFilter => "content_filter",
+            Self::UpstreamAborted => "upstream_failed",
             Self::Deadline => "deadline",
             Self::Shutdown => "shutdown",
         }
@@ -466,9 +470,11 @@ impl End {
     pub(crate) fn outcome(self) -> &'static str {
         match self {
             Self::Done => "ok",
-            Self::Failed { .. } | Self::EndedEarly | Self::Deadline => Code::UpstreamFailed.as_str(),
+            Self::Failed { .. } | Self::EndedEarly | Self::Deadline | Self::UpstreamAborted => {
+                Code::UpstreamFailed.as_str()
+            }
             Self::Shutdown => Code::Unavailable.as_str(),
-            Self::Disconnected | Self::SlowClient => self.reason(),
+            Self::Disconnected | Self::SlowClient | Self::ContentFilter => self.reason(),
         }
     }
 }

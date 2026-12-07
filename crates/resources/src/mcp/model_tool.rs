@@ -145,7 +145,7 @@ pub(crate) async fn call_model_tool(
         Err(_) => return Err(RpcErr::internal("unexpected idempotency replay")),
     };
     let req_id = ticket.request_id;
-    let (_, mut rx) = generate::spawn_model_stream(
+    let (_, mut rx, abort) = generate::spawn_model_stream(
         state,
         generate::StreamLaunch {
             ticket,
@@ -173,6 +173,7 @@ pub(crate) async fn call_model_tool(
         api_key_id: Some(key.id),
         policies: &pending_hits.output_policies,
         response_format: None,
+        abort: Some(&abort),
     };
     match collect_guarded_stream(&mut rx, &mut pending, guard).await {
         CollectedOutput::Ok {

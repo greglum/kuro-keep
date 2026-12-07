@@ -107,6 +107,7 @@ pub(crate) enum DispatchResult {
         output_policies: Arc<[PolicySpec]>,
         /// Post-redaction estimate that every target attempt reserved against.
         estimated_input_tokens: i64,
+        abort: crate::model::StreamAbort,
     },
     Duplicate(Response),
     Refused(ApiError),
@@ -117,6 +118,7 @@ enum TargetAttempt {
         rx: mpsc::Receiver<StreamMsg>,
         pending: VecDeque<StreamMsg>,
         req_id: Uuid,
+        abort: crate::model::StreamAbort,
     },
     Retry {
         err: ApiError,
@@ -219,7 +221,7 @@ async fn try_target(
         guard.strip_foreign_signatures(target_model, &mut messages);
     }
     let cache = input.cache_for(&admitted.config);
-    let (_, mut rx) = generate::spawn_model_stream(
+    let (_, mut rx, abort) = generate::spawn_model_stream(
         state,
         generate::StreamLaunch {
             ticket,
@@ -259,7 +261,12 @@ async fn try_target(
             }
             StreamMsg::Delta(_) | StreamMsg::ToolCallDelta(_) | StreamMsg::Done { .. } => {
                 pending.push_back(msg);
-                return TargetAttempt::Ready { rx, pending, req_id };
+                return TargetAttempt::Ready {
+                    rx,
+                    pending,
+                    req_id,
+                    abort,
+                };
             }
             StreamMsg::Error { code, no_charge } => {
                 let err = error_from_stream_code(code);
@@ -341,7 +348,12 @@ async fn run_candidate_attempt(
     )
     .await
     {
-        TargetAttempt::Ready { rx, pending, req_id } => Some(DispatchResult::Ready {
+        TargetAttempt::Ready {
+            rx,
+            pending,
+            req_id,
+            abort,
+        } => Some(DispatchResult::Ready {
             rx,
             pending,
             req_id,
@@ -349,6 +361,7 @@ async fn run_candidate_attempt(
             route_id: run.route_id.map(str::to_owned),
             output_policies: Arc::clone(run.output_policies),
             estimated_input_tokens: run.estimated_input_tokens,
+            abort,
         }),
         TargetAttempt::Duplicate(resp) => Some(DispatchResult::Duplicate(resp)),
         TargetAttempt::Fatal(e) => Some(DispatchResult::Refused(e)),

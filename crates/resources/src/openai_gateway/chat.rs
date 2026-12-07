@@ -125,6 +125,7 @@ pub async fn chat_completions(
             target_model,
             route_id,
             output_policies,
+            abort,
             ..
         } => {
             let cmpl_id = format!("chatcmpl-{}", req_id.simple());
@@ -146,6 +147,7 @@ pub async fn chat_completions(
                     api_key_id: Some(key.id),
                     output_policies,
                     response_format: dispatch.response_format,
+                    abort,
                 })
             } else {
                 collect_json_response(
@@ -159,6 +161,7 @@ pub async fn chat_completions(
                     dispatch.response_format.as_ref(),
                     &mut rx,
                     &mut pending,
+                    &abort,
                 )
                 .await
             };
@@ -189,6 +192,7 @@ async fn collect_json_response(
     response_format: Option<&crate::model::ResponseFormat>,
     rx: &mut mpsc::Receiver<StreamMsg>,
     pending: &mut VecDeque<StreamMsg>,
+    abort: &crate::model::StreamAbort,
 ) -> Response {
     let guard = OutputGuardRef {
         db: &state.kernel.db,
@@ -199,6 +203,7 @@ async fn collect_json_response(
         api_key_id: Some(key.id),
         policies: output_policies,
         response_format,
+        abort: Some(abort),
     };
     match collect_guarded_stream(rx, pending, guard).await {
         CollectedOutput::Ok {

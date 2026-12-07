@@ -16,7 +16,7 @@ use crate::{
         engine::PolicySpec,
         output::{CollectedOutput, GuardedEvent, OutputGuardCtx, guard_stream},
     },
-    model::{StreamMsg, TokenBreakdown},
+    model::{StreamAbort, StreamMsg, TokenBreakdown},
     process_metrics::ProcessMetrics,
 };
 
@@ -92,6 +92,7 @@ pub(super) struct StreamParams {
     pub api_key_id: Option<Uuid>,
     pub output_policies: std::sync::Arc<[PolicySpec]>,
     pub response_format: Option<crate::model::ResponseFormat>,
+    pub abort: StreamAbort,
 }
 
 struct StreamFold {
@@ -183,6 +184,7 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
             api_key_id: p.api_key_id,
             policies: p.output_policies,
             response_format: p.response_format,
+            abort: Some(p.abort),
         },
     ));
     let init = StreamFold {

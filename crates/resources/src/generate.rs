@@ -87,7 +87,7 @@ pub(crate) struct StreamLaunch<'a> {
 pub(crate) fn spawn_model_stream(
     state: &State,
     launch: StreamLaunch<'_>,
-) -> (String, mpsc::Receiver<StreamMsg>) {
+) -> (String, mpsc::Receiver<StreamMsg>, crate::model::StreamAbort) {
     let mut ticket = launch.ticket;
     ticket.trace = ticket.trace.child();
     let trace = state.telemetry.outbound_trace(&ticket.trace);
@@ -108,6 +108,7 @@ pub(crate) fn spawn_model_stream(
         sampling: launch.tool_params.sampling,
     };
     let (tx, rx) = mpsc::channel::<StreamMsg>(launch.buffer);
+    let abort = crate::model::StreamAbort::default();
     state.tracker.spawn(owner::own_stream(
         state.clone(),
         owner::StreamOwnerArgs {
@@ -118,9 +119,10 @@ pub(crate) fn spawn_model_stream(
             pre_dispatch_cancel: launch.pre_dispatch_cancel,
             chain_guard: launch.chain_guard,
             probe_guard: launch.probe_guard,
+            abort: abort.clone(),
         },
     ));
-    (model, rx)
+    (model, rx, abort)
 }
 
 #[utoipa::path(post, path = "/_mw/api/v1/models/{resource}/generate", tag = "models", params(("resource" = String, Path), ("Idempotency-Key" = String, Header, description = "v1.<unix_seconds>.<16-128 URL-safe characters>")), request_body = GenerateBody, responses((status = 200, description = "Server-sent events: start, delta*, usage (with native), then done (finish_reason, native) or error", content_type = "text/event-stream", body = String), (status = "4XX", description = "Refused: stable error code, with `field` and `fix` where known", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
@@ -154,7 +156,7 @@ pub async fn handler(
         "release": req.admitted.release,
         "resource_revision": ticket.revision,
     });
-    let (_, rx) = spawn_model_stream(
+    let (_, rx, abort) = spawn_model_stream(
         &state,
         StreamLaunch {
             ticket,
@@ -184,6 +186,7 @@ pub async fn handler(
             api_key_id: None,
             policies: req.output_policies,
             response_format: None,
+            abort: Some(abort),
         },
     )
     .filter_map(|ev| async move { crate::sse::guarded_to_sse(ev).map(Ok::<_, Infallible>) });

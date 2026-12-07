@@ -23,7 +23,14 @@ pub use auth::AuthHeader;
 pub use native::{Native, TokenBreakdown};
 pub use tools::{ToolCall, ToolCallDelta, ToolChoice, ToolDefinition};
 
-use std::{pin::Pin, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 use futures::Stream;
 use kernel::ApiError;
@@ -86,6 +93,40 @@ impl ProviderError {
 }
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>;
+
+/// Consumer-side abort cause shared with `generate::own_stream` when a downstream guardrail or
+/// gateway drops `rx` intentionally mid-stream so telemetry records why instead of
+/// `client_disconnect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ConsumerAbort {
+    None = 0,
+    ContentFilter = 1,
+    UpstreamFailed = 2,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StreamAbort(Arc<AtomicU8>);
+
+impl StreamAbort {
+    pub(crate) fn set(&self, reason: ConsumerAbort) {
+        let code = reason as u8;
+        if code == 0 {
+            return;
+        }
+        let _ = self
+            .0
+            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub(crate) fn get(&self) -> ConsumerAbort {
+        match self.0.load(Ordering::Acquire) {
+            1 => ConsumerAbort::ContentFilter,
+            2 => ConsumerAbort::UpstreamFailed,
+            _ => ConsumerAbort::None,
+        }
+    }
+}
 
 /// Structured stream item emitted by `generate::own_stream` so app SSE, OpenAI chat/SSE, and MCP
 /// `model__*` share one tracked owner, dispatch, disconnect-draining, and accounting pipeline.

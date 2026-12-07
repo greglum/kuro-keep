@@ -22,7 +22,7 @@ use crate::{
         engine::{MAX_EVAL_BYTES, PolicySpec},
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
-    model::{Message, StreamMsg, tools::ToolParams},
+    model::{Message, StreamAbort, StreamMsg, tools::ToolParams},
     paid::{self, Ticket},
     process_metrics::ProcessMetrics,
     sse::{event as sse_event, guarded_to_sse},
@@ -178,7 +178,7 @@ pub(crate) async fn own_turn_lifecycle(
         "release": d.release,
         "resource_revision": d.ticket.revision,
     });
-    let (_, rx) = spawn_model_stream(
+    let (_, rx, abort) = spawn_model_stream(
         &d.state,
         StreamLaunch {
             ticket: d.ticket,
@@ -214,7 +214,7 @@ pub(crate) async fn own_turn_lifecycle(
         policies: d.policies,
         stall: d.state.stall,
     };
-    run_turn_owner(owner, rx, Some(sse_tx), pre_dispatch_cancel).await;
+    run_turn_owner(owner, rx, abort, Some(sse_tx), pre_dispatch_cancel).await;
 }
 
 /// Consumes `guard_stream` to completion regardless of HTTP client disconnect, propagates
@@ -224,6 +224,7 @@ pub(crate) async fn own_turn_lifecycle(
 async fn run_turn_owner(
     owner: TurnStreamOwner,
     rx: mpsc::Receiver<StreamMsg>,
+    abort: StreamAbort,
     mut sse_tx: Option<mpsc::Sender<Result<Event, Infallible>>>,
     pre_dispatch_cancel: CancellationToken,
 ) {
@@ -239,6 +240,7 @@ async fn run_turn_owner(
             api_key_id: None,
             policies: owner.policies,
             response_format: None,
+            abort: Some(abort),
         },
     ));
     let mut assistant = String::new();

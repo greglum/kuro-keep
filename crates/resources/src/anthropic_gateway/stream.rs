@@ -15,7 +15,7 @@ use crate::{
         engine::PolicySpec,
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
-    model::{ResponseFormat, StreamMsg, TokenBreakdown, tools::MAX_TOOLS},
+    model::{ResponseFormat, StreamAbort, StreamMsg, TokenBreakdown, tools::MAX_TOOLS},
     openai_gateway::stream::error_from_stream_code,
     process_metrics::ProcessMetrics,
     sse::event as sse_event,
@@ -97,6 +97,7 @@ pub(super) struct StreamParams {
     pub api_key_id: Option<Uuid>,
     pub output_policies: std::sync::Arc<[PolicySpec]>,
     pub response_format: Option<ResponseFormat>,
+    pub abort: StreamAbort,
 }
 
 struct StreamFold {
@@ -370,6 +371,7 @@ pub(super) fn stream_messages_response(p: StreamParams) -> Response {
             api_key_id: p.api_key_id,
             policies: p.output_policies,
             response_format: p.response_format,
+            abort: Some(p.abort),
         },
     ));
     let init = StreamFold {

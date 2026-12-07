@@ -1,6 +1,7 @@
 //! Real-Postgres integration tests for `/v1/responses` and `/v1/responses/{id}`.
 
 mod signature_boundaries;
+mod stream_lifecycle;
 mod thought_signature;
 
 use axum::http::{Method, StatusCode};
