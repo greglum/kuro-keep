@@ -11,6 +11,8 @@ mod grant_spec;
 mod login;
 mod oidc;
 pub mod openapi;
+mod operator_bearer;
+mod operator_tokens;
 mod principal_disable;
 mod principals;
 mod ratelimit;
@@ -26,6 +28,7 @@ use kernel::Kernel;
 
 pub use admin_apps::ensure_app;
 pub use api_key_auth::{ApiKeyAuthState, api_key_layer};
+pub use operator_tokens::mint_operator_token;
 pub use principals::bootstrap_operator;
 pub use session::session_layer;
 
@@ -84,6 +87,18 @@ pub async fn init(kernel: Kernel) -> Result<Router<Kernel>, String> {
         )
         .route("/api/v1/admin/api-keys/{id}/revoke", post(api_keys::revoke))
         .route(
+            "/api/v1/admin/operator-tokens",
+            get(operator_tokens::list).post(operator_tokens::create),
+        )
+        .route(
+            "/api/v1/admin/operator-tokens/revoke-self",
+            post(operator_tokens::revoke_self),
+        )
+        .route(
+            "/api/v1/admin/operator-tokens/{id}/revoke",
+            post(operator_tokens::revoke),
+        )
+        .route(
             "/api/v1/admin/apps",
             get(admin_apps::list).post(admin_apps::create),
         )
@@ -133,6 +148,16 @@ pub async fn prune(kernel: &Kernel) {
         (
             "sessions",
             "DELETE FROM sessions WHERE ctid = ANY(ARRAY(SELECT ctid FROM sessions
+               WHERE revoked_at < now() - interval '1 day' LIMIT $1))",
+        ),
+        (
+            "operator_tokens",
+            "DELETE FROM operator_tokens WHERE ctid = ANY(ARRAY(SELECT ctid FROM operator_tokens
+               WHERE expires_at < now() LIMIT $1))",
+        ),
+        (
+            "operator_tokens",
+            "DELETE FROM operator_tokens WHERE ctid = ANY(ARRAY(SELECT ctid FROM operator_tokens
                WHERE revoked_at < now() - interval '1 day' LIMIT $1))",
         ),
         (

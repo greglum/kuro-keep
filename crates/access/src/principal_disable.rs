@@ -85,16 +85,30 @@ async fn set_disabled(
         refuse("not_found").await;
         return Err(ctx.err(Code::NotFound));
     };
-    let sessions_ended = if disable {
-        sqlx::query("UPDATE sessions SET revoked_at = now() WHERE principal_id = $1 AND revoked_at IS NULL")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
+    let (sessions_ended, operator_tokens_revoked) = if disable {
+        let sessions = sqlx::query(
+            "UPDATE sessions SET revoked_at = now() WHERE principal_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let tokens = sqlx::query(
+            "UPDATE operator_tokens SET revoked_at = coalesce(revoked_at, now())
+              WHERE principal_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        (sessions, tokens)
     } else {
-        0
+        (0, 0)
     };
-    let detail = json!({ "sessions_ended": sessions_ended });
+    let detail = json!({
+        "sessions_ended": sessions_ended,
+        "operator_tokens_revoked": operator_tokens_revoked,
+    });
     let event = Event::success(actor.principal.id, ctx.id, action, ("principal", &target), detail);
     audit::record(&mut *tx, event).await?;
     tx.commit().await?;

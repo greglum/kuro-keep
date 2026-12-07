@@ -21,6 +21,7 @@ const USAGE: &str = "usage: kurokeep <command> --config <path> [args]
 commands:
   serve | migrate | check-config
   bootstrap-operator <issuer> <subject>
+  mint-operator-token <issuer> <subject> <name> [--scopes csv] [--ttl-hours N]
   backup <out-dir> | verify-backup <dir>
   pack <dist-dir> <app> <release> <spec.json> <out.tar.gz>     (no config needed)
   load-corpus <resource> <corpus.json> <writer-secret-ref>

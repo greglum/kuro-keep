@@ -11,7 +11,8 @@ use axum::{
 };
 use kernel::{
     ApiError, Code, Config, Kernel,
-    context::{Principal, RequestCtx, Session, SessionKind},
+    config::OriginKind,
+    context::{Principal, RequestCtx, Session, SessionAuth, SessionKind},
     sha256_hex,
 };
 use uuid::Uuid;
@@ -143,6 +144,7 @@ async fn load(kernel: &Kernel, ctx: &RequestCtx, headers: &HeaderMap) -> Result<
         app_id: row.app_id,
         host: row.host,
         csrf_token: row.csrf_token,
+        auth: SessionAuth::Cookie,
     }))
 }
 
@@ -165,22 +167,43 @@ fn csrf_ok(ctx: &RequestCtx, session: &Session, headers: &HeaderMap) -> bool {
 /// Middleware: attach `Option<Session>` to every request and enforce CSRF on mutations that
 /// carry a session. Must run inside `kernel::context::resolve_origin`.
 pub async fn session_layer(State(kernel): State<Kernel>, mut req: Request, next: Next) -> Response {
-    if kernel::api_key::classify_path(req.uri().path()).is_some() {
+    let path = req.uri().path();
+    if kernel::api_key::classify_path(path).is_some() {
         req.extensions_mut().insert(None::<Session>);
         return next.run(req).await;
     }
     let Some(ctx) = req.extensions().get::<RequestCtx>().cloned() else {
         return ApiError::internal("session layer ran before origin resolution").into_response();
     };
-    let session = match load(&kernel, &ctx, req.headers()).await {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
+    let bearer_surface = ctx.origin.kind == OriginKind::Management
+        && (path == "/api/v1/me" || path.starts_with("/api/v1/admin/"));
+    let has_cookie = read_cookie(req.headers(), kernel.config.cookie_name(SESSION_COOKIE)).is_some();
+    let has_auth = req.headers().contains_key(header::AUTHORIZATION);
+
+    let session = if bearer_surface && has_cookie && has_auth {
+        return ApiError::with_message(
+            Code::Unauthenticated,
+            "Do not combine cookie and bearer credentials.",
+        )
+        .request(ctx.id)
+        .into_response();
+    } else if bearer_surface && has_auth {
+        match crate::operator_bearer::authenticate(&kernel, &ctx, req.method(), path, req.headers()).await {
+            Ok(s) => Some(s),
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        match load(&kernel, &ctx, req.headers()).await {
+            Ok(s) => s,
+            Err(e) => return e.into_response(),
+        }
     };
     let mutation = matches!(
         *req.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
     if let Some(s) = &session
+        && matches!(s.auth, SessionAuth::Cookie)
         && mutation
         && !csrf_ok(&ctx, s, req.headers())
     {

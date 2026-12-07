@@ -435,7 +435,7 @@ async fn disabling_a_principal_ends_sessions_and_refuses_sign_in_until_enabled()
                 Some(op_id),
                 "principal.disable".into(),
                 "success".into(),
-                json!({ "sessions_ended": 1 })
+                json!({ "sessions_ended": 1, "operator_tokens_revoked": 0 })
             ),
             (
                 Some(user_id),

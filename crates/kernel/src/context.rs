@@ -16,6 +16,8 @@ use serde::Serialize;
 use tracing::Instrument as _;
 use uuid::Uuid;
 
+pub use crate::operator_token::{OperatorScope, SessionAuth};
+
 use crate::{
     Kernel,
     config::{Config, OriginConfig, OriginKind},
@@ -78,6 +80,7 @@ pub struct Session {
     pub app_id: Option<String>,
     pub host: String,
     pub csrf_token: String,
+    pub auth: SessionAuth,
 }
 
 /// Bounded, low-cardinality HTTP method label for spans and access logs.

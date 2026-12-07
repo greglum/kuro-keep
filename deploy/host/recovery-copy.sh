@@ -126,6 +126,11 @@ restore_set() {
   # connection until reenable (docs/RECOVERY.md step 4).
   HELD=$(ctl -d "$RESTORE_DB" <<'SQL'
 DELETE FROM sessions; DELETE FROM login_flows;
+DO $op_tok$ BEGIN
+  IF to_regclass('operator_tokens') IS NOT NULL THEN
+    DELETE FROM operator_tokens;
+  END IF;
+END $op_tok$;
 DELETE FROM preview_tokens; DELETE FROM preview_access;
 -- Forget each upstream MCP server's revision hint (migration 2027): the upstream may have changed
 -- since the backup. A copy from before 2027 has no hints.

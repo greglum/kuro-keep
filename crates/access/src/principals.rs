@@ -4,7 +4,7 @@ use axum::{Json, extract::State, http::header};
 use kernel::{
     ApiError, ApiResult, Body, Code, Config, Kernel, Params, PathArgs,
     audit::{self, Event, Outcome},
-    context::{ManagementSession, Operator, RequestCtx},
+    context::{ManagementSession, Operator, RequestCtx, SessionAuth},
     page_limit,
 };
 use serde::Deserialize;
@@ -140,15 +140,31 @@ pub(crate) async fn me(
             .bind(s.principal.id)
             .fetch_all(&st.kernel.db)
             .await?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "principal": s.principal,
-            "is_operator": s.principal.is_operator,
-            "publisher_apps": apps,
-            "csrf_token": s.csrf_token,
-        })),
-    ))
+    let mut body = json!({
+        "principal": s.principal,
+        "is_operator": s.principal.is_operator,
+        "publisher_apps": apps,
+        "csrf_token": s.csrf_token,
+    });
+    match &s.auth {
+        SessionAuth::Cookie => {
+            body["auth_mode"] = json!("cookie");
+        }
+        SessionAuth::OperatorToken {
+            token_prefix,
+            scopes,
+            expires_at,
+            ..
+        } => {
+            body["auth_mode"] = json!("operator_token");
+            body["token_prefix"] = json!(token_prefix);
+            body["scopes"] = json!(scopes);
+            if let Ok(exp) = expires_at.format(&time::format_description::well_known::Rfc3339) {
+                body["expires_at"] = json!(exp);
+            }
+        }
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)))
 }
 
 #[derive(Deserialize)]
@@ -245,6 +261,15 @@ pub(crate) async fn update(
         .await?;
     if updated.rows_affected() == 0 {
         return Err(ctx.err(Code::NotFound));
+    }
+    if !patch.is_operator {
+        sqlx::query(
+            "UPDATE operator_tokens SET revoked_at = coalesce(revoked_at, now())
+              WHERE principal_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     }
     let detail = json!({ "is_operator": patch.is_operator });
     let event = Event::success(actor.principal.id, ctx.id, action, ("principal", &target), detail);
