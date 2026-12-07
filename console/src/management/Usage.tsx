@@ -13,7 +13,7 @@ import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { FormActions } from '../components/Controls.tsx';
 import { budgetBody, exactDollars, MAX_COST_DOLLARS } from './accountingBody.ts';
-import { heldCostLabel, tokensUsed } from './overviewSummary.ts';
+import { heldCostLabel, LIST_LIMIT, tokensUsed } from './overviewSummary.ts';
 import { PrincipalBudgets } from './PrincipalBudgets.tsx';
 
 const of = (used: string, limit: string | null) => (limit == null ? `${used} (no limit)` : `${used} of ${limit}`);
@@ -56,72 +56,77 @@ export function UsagePanel() {
                   <p>No apps to show.</p>
                 </Empty>
               ) : (
-                <DataTable
-                  label="Usage by app table"
-                  rows={page.items}
-                  rowKey={(r) => r.app_id}
-                  columns={[
-                    { label: 'App', head: true, cell: (r) => r.app_id },
-                    {
-                      label: 'Charged',
-                      cell: (r) => {
-                        const held = heldCostLabel(r.held_cost_micros);
-                        return (
-                          <>
-                            {of(
-                              dollars(r.settled_cost_micros),
-                              r.cost_limit_micros == null ? null : dollars(r.cost_limit_micros),
-                            )}
-                            {held && <span class="dim"> ({held})</span>}
-                          </>
-                        );
+                <>
+                  <DataTable
+                    label="Usage by app table"
+                    rows={page.items}
+                    rowKey={(r) => r.app_id}
+                    columns={[
+                      { label: 'App', head: true, cell: (r) => r.app_id },
+                      {
+                        label: 'Charged',
+                        cell: (r) => {
+                          const held = heldCostLabel(r.held_cost_micros);
+                          return (
+                            <>
+                              {of(
+                                dollars(r.settled_cost_micros),
+                                r.cost_limit_micros == null ? null : dollars(r.cost_limit_micros),
+                              )}
+                              {held && <span class="dim"> ({held})</span>}
+                            </>
+                          );
+                        },
                       },
-                    },
-                    {
-                      label: 'Tokens',
-                      cell: (r) => (
-                        <>
-                          {of(count(tokensUsed(r)), r.token_limit == null ? null : count(r.token_limit))}
-                          {(r.open_tokens > 0 || r.unresolved_tokens > 0) && (
-                            <span class="dim">
-                              {' '}
-                              ({count(r.settled_tokens)} settled, {count(r.open_tokens)} open, {count(r.unresolved_tokens)}{' '}
-                              unresolved)
-                            </span>
-                          )}
-                        </>
-                      ),
-                    },
-                    {
-                      label: 'Unresolved',
-                      cell: (r) =>
-                        r.unresolved_count > 0 ? <strong>{count(r.unresolved_count)}</strong> : <span class="dim">None</span>,
-                    },
-                    {
-                      label: 'At once',
-                      cell: (r) => (r.max_concurrent == null ? <span class="dim">No limit</span> : count(r.max_concurrent)),
-                    },
-                    {
-                      label: 'Edit',
-                      actions: true,
-                      hiddenLabel: true,
-                      cell: (r) => (
-                        <button
-                          type="button"
-                          class="button button-small"
-                          aria-expanded={editing?.app_id === r.app_id}
-                          aria-controls="allowance-form"
-                          onClick={() => {
-                            setSaved('');
-                            setEditing(editing?.app_id === r.app_id ? null : r);
-                          }}
-                        >
-                          Edit allowance<span class="visually-hidden"> for {r.app_id}</span>
-                        </button>
-                      ),
-                    },
-                  ]}
-                />
+                      {
+                        label: 'Tokens',
+                        cell: (r) => (
+                          <>
+                            {of(count(tokensUsed(r)), r.token_limit == null ? null : count(r.token_limit))}
+                            {(r.open_tokens > 0 || r.unresolved_tokens > 0) && (
+                              <span class="dim">
+                                {' '}
+                                ({count(r.settled_tokens)} settled, {count(r.open_tokens)} open, {count(r.unresolved_tokens)}{' '}
+                                unresolved)
+                              </span>
+                            )}
+                          </>
+                        ),
+                      },
+                      {
+                        label: 'Unresolved',
+                        cell: (r) =>
+                          r.unresolved_count > 0 ? <strong>{count(r.unresolved_count)}</strong> : <span class="dim">None</span>,
+                      },
+                      {
+                        label: 'At once',
+                        cell: (r) => (r.max_concurrent == null ? <span class="dim">No limit</span> : count(r.max_concurrent)),
+                      },
+                      {
+                        label: 'Edit',
+                        actions: true,
+                        hiddenLabel: true,
+                        cell: (r) => (
+                          <button
+                            type="button"
+                            class="button button-small"
+                            aria-expanded={editing?.app_id === r.app_id}
+                            aria-controls="allowance-form"
+                            onClick={() => {
+                              setSaved('');
+                              setEditing(editing?.app_id === r.app_id ? null : r);
+                            }}
+                          >
+                            Edit allowance<span class="visually-hidden"> for {r.app_id}</span>
+                          </button>
+                        ),
+                      },
+                    ]}
+                  />
+                  {page.items.length >= LIST_LIMIT && (
+                    <p class="small dim">Showing the first {LIST_LIMIT} apps (the endpoint limit).</p>
+                  )}
+                </>
               )}
             </>
           )}

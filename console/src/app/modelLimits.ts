@@ -31,6 +31,10 @@ export function modelLimits(resource?: AppResource): ModelLimits {
   };
 }
 
+export function decideMaxInputChars(resource?: AppResource): number {
+  return positiveInt(resource?.capabilities?.['model.decide']?.max_input_chars) ?? DEFAULT_MAX_INPUT_CHARS;
+}
+
 /** An integer in `[minTokens, maxTokens]`. Empty or unusable input uses `fallback`, itself clamped. */
 export function clampTokens(
   raw: string | number | null | undefined,

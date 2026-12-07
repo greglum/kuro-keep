@@ -12,6 +12,7 @@ import { ActionStatus, Empty, ErrorNotice, Show, useFieldFeedback } from '../com
 import { DataTable } from '../components/Table.tsx';
 import { InlineConfirm, SubmitButton } from '../components/Controls.tsx';
 import { MAX_COST_DOLLARS, typedUsdToMicros } from './accountingBody.ts';
+import { LIST_LIMIT } from './overviewSummary.ts';
 
 const tokensUsed = (r: PrincipalBudgetRow) => r.settled_tokens + r.open_tokens + r.unresolved_tokens;
 
@@ -163,51 +164,56 @@ export function PrincipalBudgets({ apps }: { apps: string[] }) {
                 <p>No per-user overrides set for {appId}.</p>
               </Empty>
             ) : (
-              <DataTable
-                label={`Per-user allowances for ${appId}`}
-                rows={page.items}
-                rowKey={(r) => r.principal_id}
-                columns={[
-                  {
-                    label: 'Person',
-                    head: true,
-                    cell: (r) =>
-                      r.principal_display_name && r.principal_subject
-                        ? `${r.principal_subject} · ${r.principal_display_name}`
-                        : (r.principal_subject ?? r.principal_id),
-                  },
-                  {
-                    label: 'Charged',
-                    cell: (r) =>
-                      r.cost_limit_micros == null
-                        ? `${dollars(r.settled_cost_micros)} (no limit)`
-                        : `${dollars(r.settled_cost_micros)} of ${dollars(r.cost_limit_micros)}`,
-                  },
-                  {
-                    label: 'Tokens',
-                    cell: (r) => `${count(tokensUsed(r))} of ${count(r.token_limit)}`,
-                  },
-                  {
-                    label: 'Actions',
-                    actions: true,
-                    hiddenLabel: true,
-                    cell: (r) => (
-                      <InlineConfirm
-                        label={
-                          <>
-                            Remove<span class="visually-hidden"> override for {r.principal_subject ?? r.principal_id}</span>
-                          </>
-                        }
-                        confirm="Remove override"
-                        busy={deleteState.status === 'pending'}
-                        onConfirm={() => void removeCap(r.principal_id)}
-                      >
-                        This user falls back to the {appId} app allowance.
-                      </InlineConfirm>
-                    ),
-                  },
-                ]}
-              />
+              <>
+                <DataTable
+                  label={`Per-user allowances for ${appId}`}
+                  rows={page.items}
+                  rowKey={(r) => r.principal_id}
+                  columns={[
+                    {
+                      label: 'Person',
+                      head: true,
+                      cell: (r) =>
+                        r.principal_display_name && r.principal_subject
+                          ? `${r.principal_subject} · ${r.principal_display_name}`
+                          : (r.principal_subject ?? r.principal_id),
+                    },
+                    {
+                      label: 'Charged',
+                      cell: (r) =>
+                        r.cost_limit_micros == null
+                          ? `${dollars(r.settled_cost_micros)} (no limit)`
+                          : `${dollars(r.settled_cost_micros)} of ${dollars(r.cost_limit_micros)}`,
+                    },
+                    {
+                      label: 'Tokens',
+                      cell: (r) => `${count(tokensUsed(r))} of ${count(r.token_limit)}`,
+                    },
+                    {
+                      label: 'Actions',
+                      actions: true,
+                      hiddenLabel: true,
+                      cell: (r) => (
+                        <InlineConfirm
+                          label={
+                            <>
+                              Remove<span class="visually-hidden"> override for {r.principal_subject ?? r.principal_id}</span>
+                            </>
+                          }
+                          confirm="Remove override"
+                          busy={deleteState.status === 'pending'}
+                          onConfirm={() => void removeCap(r.principal_id)}
+                        >
+                          This user falls back to the {appId} app allowance.
+                        </InlineConfirm>
+                      ),
+                    },
+                  ]}
+                />
+                {page.items.length >= LIST_LIMIT && (
+                  <p class="small dim">Showing the first {LIST_LIMIT} per-user allowances (the endpoint limit).</p>
+                )}
+              </>
             )
           }
         </Show>

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clampTokens, exceedsInputChars, inputCharCount, modelLimits } from '../src/app/modelLimits.ts';
+import { clampTokens, decideMaxInputChars, exceedsInputChars, inputCharCount, modelLimits } from '../src/app/modelLimits.ts';
 import type { AppResource } from '../src/lib/types.ts';
 
 function model(capabilities?: AppResource['capabilities']): AppResource {
@@ -34,6 +34,22 @@ test('modelLimits reads a positive integer range from model.generate', () => {
     ),
     { minTokens: 1, maxTokens: 4096, maxInputChars: 8000 },
   );
+});
+
+test('decideMaxInputChars defaults to 32000 when the decision limit is missing or unusable', () => {
+  assert.equal(decideMaxInputChars(), 32_000);
+  assert.equal(decideMaxInputChars(model()), 32_000);
+  assert.equal(decideMaxInputChars(model({ 'model.generate': { max_input_chars: 8000 } })), 32_000);
+  for (const limit of [undefined, 0, -4, 1.5, NaN]) {
+    assert.equal(decideMaxInputChars(model({ 'model.decide': { max_input_chars: limit } })), 32_000);
+  }
+});
+
+test('the decision limit counts Unicode scalars across input and context', () => {
+  const limit = decideMaxInputChars(model({ 'model.decide': { max_input_chars: 4 } }));
+  assert.equal(limit, 4);
+  assert.equal(exceedsInputChars(['👍👍', '💡a'], limit), false);
+  assert.equal(exceedsInputChars(['👍👍', '💡ab'], limit), true);
 });
 
 test('clampTokens caps 1025 at the default maximum, keeps it when the server allows 4096, and floors at 1', () => {
