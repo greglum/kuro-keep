@@ -249,12 +249,15 @@ async fn try_target(
 
     let mut pending = VecDeque::new();
     while let Some(msg) = rx.recv().await {
-        match &msg {
+        match msg {
             StreamMsg::Start(_) => {}
+            StreamMsg::Drain(ack) => {
+                let _ = ack.send(());
+            }
             StreamMsg::Usage { .. } => pending.push_back(msg),
             // One per tool index says it all, so repeats never grow the queue.
             StreamMsg::InvalidSignature(i) => {
-                let held = |m: &StreamMsg| matches!(m, StreamMsg::InvalidSignature(j) if j == i);
+                let held = |m: &StreamMsg| matches!(m, StreamMsg::InvalidSignature(j) if *j == i);
                 if !pending.iter().any(held) {
                     pending.push_back(msg);
                 }
@@ -270,7 +273,7 @@ async fn try_target(
             }
             StreamMsg::Error { code, no_charge } => {
                 let err = error_from_stream_code(code);
-                return if *no_charge && matches!(*code, "upstream_failed" | "overloaded" | "unavailable") {
+                return if no_charge && matches!(code, "upstream_failed" | "overloaded" | "unavailable") {
                     TargetAttempt::Retry {
                         err,
                         released_req_id: Some(req_id),

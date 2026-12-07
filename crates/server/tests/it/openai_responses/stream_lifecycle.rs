@@ -217,9 +217,11 @@ async fn streaming_buffer_limit_exceeded_records_content_filter_and_settles_bill
     let app = Router::new().route(
         "/v1/generate",
         post(|| async move {
-            let chunk = "a".repeat(64 * 1024);
+            // Emit 4 deltas (< BUFFER = 16) so the entire response fits inside the internal mpsc
+            // channel without blocking `drive()`, exercising the FIFO `StreamMsg::Drain` barrier.
+            let chunk = "a".repeat(600 * 1024);
             let mut lines = String::new();
-            for _ in 0..40 {
+            for _ in 0..4 {
                 lines.push_str(&format!("{{\"type\":\"delta\",\"text\":\"{chunk}\"}}\n"));
             }
             lines.push_str("{\"type\":\"usage\",\"input_tokens\":12,\"output_tokens\":75000}\n");
@@ -246,64 +248,94 @@ async fn streaming_buffer_limit_exceeded_records_content_filter_and_settles_bill
     )
     .await;
 
-    let (status, _, raw) = raw_req(
-        &h,
-        &h.app_host,
-        Method::POST,
-        "/v1/responses",
-        &h.token,
-        &[],
-        Some(json!({
-            "model": model_id,
-            "input": "emit huge output",
-            "stream": true,
-            "store": false,
-            "max_output_tokens": 1024
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
-    let events = parse_sse(&raw);
-    assert!(ev_has(&events, "response.failed"), "{events:?}");
-    let failed = events
-        .iter()
-        .find(|(ev, _)| ev == "response.failed")
-        .map(|(_, v)| v)
-        .expect("failed event");
-    assert_eq!(failed["response"]["error"]["code"], "content_filter");
-
-    let (outcome, paid_state, input_toks, output_toks): (String, String, Option<i64>, Option<i64>) =
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let row: Option<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
-                    "SELECT r.outcome, p.state, p.input_tokens, p.output_tokens
-                       FROM resource_requests r
-                       JOIN paid_operations p ON p.request_id = r.id
-                      WHERE r.app_id = $1 AND r.resource_id = $2
-                      ORDER BY r.started_at DESC
-                      LIMIT 1",
-                )
-                .bind(&h.app_id)
-                .bind(model_id)
-                .fetch_optional(&h.db)
-                .await
-                .expect("query outcomes");
-                if let Some((out, st, it, ot)) = row
-                    && out != "started"
-                    && st != "reserved"
-                    && st != "dispatched"
-                {
-                    break (out, st, it, ot);
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
+    for (idx, is_stream) in [true, false].into_iter().enumerate() {
+        let before_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM resource_requests WHERE app_id = $1 AND resource_id = $2",
+        )
+        .bind(&h.app_id)
+        .bind(model_id)
+        .fetch_one(&h.db)
         .await
-        .expect("owner did not finalize request/paid rows");
+        .expect("count before");
 
-    assert_eq!(outcome, "content_filter");
-    assert_eq!(paid_state, "settled");
-    assert_eq!(input_toks, Some(12));
-    assert_eq!(output_toks, Some(75_000));
+        let (status, _, raw) = raw_req(
+            &h,
+            &h.app_host,
+            Method::POST,
+            "/v1/responses",
+            &h.token,
+            &[],
+            Some(json!({
+                "model": model_id,
+                "input": format!("emit huge output {idx}"),
+                "stream": is_stream,
+                "store": false,
+                "max_output_tokens": 1024
+            })),
+        )
+        .await;
+        if is_stream {
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+            let events = parse_sse(&raw);
+            assert!(ev_has(&events, "response.failed"), "{events:?}");
+            let failed = events
+                .iter()
+                .find(|(ev, _)| ev == "response.failed")
+                .map(|(_, v)| v)
+                .expect("failed event");
+            assert_eq!(failed["response"]["error"]["code"], "content_filter");
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{}",
+                String::from_utf8_lossy(&raw)
+            );
+        }
+
+        let (outcome, paid_state, input_toks, output_toks): (String, String, Option<i64>, Option<i64>) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let total_now: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM resource_requests WHERE app_id = $1 AND resource_id = $2",
+                    )
+                    .bind(&h.app_id)
+                    .bind(model_id)
+                    .fetch_one(&h.db)
+                    .await
+                    .expect("count now");
+                    if total_now > before_count {
+                        let row: Option<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+                            "SELECT r.outcome, p.state, p.input_tokens, p.output_tokens
+                               FROM resource_requests r
+                               JOIN paid_operations p ON p.request_id = r.id
+                              WHERE r.app_id = $1 AND r.resource_id = $2
+                              ORDER BY r.started_at DESC, r.id DESC
+                              LIMIT 1",
+                        )
+                        .bind(&h.app_id)
+                        .bind(model_id)
+                        .fetch_optional(&h.db)
+                        .await
+                        .expect("query outcomes");
+                        if let Some((out, st, it, ot)) = row
+                            && out != "started"
+                            && st != "reserved"
+                            && st != "dispatched"
+                        {
+                            break (out, st, it, ot);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("owner did not finalize request/paid rows");
+
+        assert_eq!(outcome, "content_filter", "stream={is_stream}");
+        assert_eq!(paid_state, "settled", "stream={is_stream}");
+        assert_eq!(input_toks, Some(12), "stream={is_stream}");
+        assert_eq!(output_toks, Some(75_000), "stream={is_stream}");
+    }
     server.abort();
 }

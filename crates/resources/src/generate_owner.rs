@@ -135,7 +135,7 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
         usage,
         end,
         target_fault,
-        client,
+        mut client,
         deltas,
         native,
         ttft_secs,
@@ -149,20 +149,35 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
         upstream_started.elapsed(),
     );
     drop(slot);
+    if end == End::Done && client.is_none() {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        match send(&state, &tx, StreamMsg::Drain(ack_tx)).await {
+            Ok(()) => {
+                tokio::select! {
+                    biased;
+                    _ = state.shutdown.cancelled() => client = Some(End::Shutdown),
+                    res = tokio::time::timeout(state.stall, ack_rx) => match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => client = Some(End::Disconnected),
+                        Err(_) => client = Some(End::SlowClient),
+                    }
+                }
+            }
+            Err(SendErr::Closed) => client = Some(End::Disconnected),
+            Err(SendErr::Stalled) => client = Some(End::SlowClient),
+        }
+    }
     let breakdown = native.token_breakdown();
-    let effective_client = match client {
-        Some(End::Disconnected) => match abort.get() {
-            ConsumerAbort::None => Some(End::Disconnected),
-            ConsumerAbort::ContentFilter => Some(End::ContentFilter),
-            ConsumerAbort::UpstreamFailed => Some(End::UpstreamAborted),
-        },
-        other => other,
+    let effective_client = match abort.get() {
+        ConsumerAbort::ContentFilter => Some(End::ContentFilter),
+        ConsumerAbort::UpstreamFailed => Some(End::UpstreamAborted),
+        ConsumerAbort::None => client,
     };
     let reason = effective_client.unwrap_or(end);
     let terminal = end.terminal(usage, deltas == 0, reason, bound, t.model.pricing, breakdown);
     let finish = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
     let settlement_confirmed = finish.confirmed;
-    let outcome = if client.is_none() && !settlement_confirmed {
+    let outcome = if effective_client.is_none() && !settlement_confirmed {
         Code::Unavailable.as_str()
     } else {
         reason.outcome()

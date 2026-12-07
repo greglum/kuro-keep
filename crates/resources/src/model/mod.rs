@@ -146,6 +146,10 @@ pub(crate) enum StreamMsg {
         finish_reason: Option<&'static str>,
         native: Option<Value>,
     },
+    /// FIFO drain barrier sent once the upstream provider finishes cleanly (`End::Done`), letting
+    /// downstream guardrail/consumer tasks finish processing buffered deltas and set `StreamAbort`
+    /// before `own_stream` commits the terminal request outcome.
+    Drain(tokio::sync::oneshot::Sender<()>),
     Error {
         code: &'static str,
         no_charge: bool,

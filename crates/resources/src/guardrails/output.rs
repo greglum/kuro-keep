@@ -54,6 +54,12 @@ fn mark_abort(abort: Option<&StreamAbort>, reason: ConsumerAbort) {
     }
 }
 
+fn abort_and_drain(rx: &mut mpsc::Receiver<StreamMsg>, abort: Option<&StreamAbort>, reason: ConsumerAbort) {
+    mark_abort(abort, reason);
+    rx.close();
+    while rx.try_recv().is_ok() {}
+}
+
 /// Transport-neutral event emitted by [`guard_stream`] after applying any output policies.
 pub(crate) enum GuardedEvent {
     Start(Value),
@@ -292,6 +298,9 @@ pub(crate) fn guard_stream(
                     }
                     st.finished = true;
                 }
+                StreamMsg::Drain(ack) => {
+                    let _ = ack.send(());
+                }
                 StreamMsg::Error { code, .. } => {
                     if let Some(u) = st.held_usage.take() {
                         st.queue.push_back(u);
@@ -328,7 +337,7 @@ pub(crate) async fn collect_guarded_stream(
             StreamMsg::Start(_) => {}
             StreamMsg::Delta(text) => {
                 if !guard.policies.is_empty() && buffered_bytes.saturating_add(text.len()) > MAX_EVAL_BYTES {
-                    mark_abort(guard.abort, ConsumerAbort::ContentFilter);
+                    abort_and_drain(rx, guard.abort, ConsumerAbort::ContentFilter);
                     return CollectedOutput::BufferLimitExceeded;
                 }
                 buffered_bytes = buffered_bytes.saturating_add(text.len());
@@ -336,14 +345,14 @@ pub(crate) async fn collect_guarded_stream(
             }
             StreamMsg::ToolCallDelta(delta) => {
                 if delta.index >= MAX_TOOLS {
-                    mark_abort(guard.abort, ConsumerAbort::UpstreamFailed);
+                    abort_and_drain(rx, guard.abort, ConsumerAbort::UpstreamFailed);
                     return CollectedOutput::StreamError("upstream_failed");
                 }
                 let bytes = delta_byte_len(&delta);
                 if (!guard.policies.is_empty() && buffered_bytes.saturating_add(bytes) > MAX_EVAL_BYTES)
                     || !merge_tool_delta(&mut tool_calls, &delta)
                 {
-                    mark_abort(guard.abort, ConsumerAbort::ContentFilter);
+                    abort_and_drain(rx, guard.abort, ConsumerAbort::ContentFilter);
                     return CollectedOutput::BufferLimitExceeded;
                 }
                 buffered_bytes = buffered_bytes.saturating_add(bytes);
@@ -372,6 +381,9 @@ pub(crate) async fn collect_guarded_stream(
                     Ok(Err(msg)) => CollectedOutput::Blocked(msg),
                     Err(e) => CollectedOutput::GuardrailError(e),
                 };
+            }
+            StreamMsg::Drain(ack) => {
+                let _ = ack.send(());
             }
             StreamMsg::Error { code, .. } => return CollectedOutput::StreamError(code),
         }
