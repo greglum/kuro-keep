@@ -2,7 +2,7 @@
 
 Use this page to hand a local release qualification to the next reviewer or
 release owner. It records what was proved, where the proof lives, and what was
-not covered. The first record below is the 2026-11-29 qualification.
+not covered. The latest record (`2026-12-07`) appears first below, followed by the `2026-11-29` qualification record.
 
 ## How to use this page
 
@@ -18,6 +18,67 @@ For a new qualification, copy the record layout below. Pin every revision by
 full SHA. Declare the budget in source before measuring. Keep failed runs as
 evidence and say why they failed. List every limitation that a reader might
 assume was covered.
+
+## Record: 2026-12-07
+
+### Pinned revisions (source)
+
+| Role | Commit |
+| --- | --- |
+| Wave 35 baseline (PR #136) | 5c1137f8ef71187e30e20317aeea7e90fa4d0506 |
+| Wave 36 merged PR #137 | c1f196995c8e38f11e1af3162c54a61c89ecd2ee |
+| Wave 37 merged PR #138 | 75864c0e9a8cc24c51644d161e133ce9e36bec4b |
+| Wave 38 / Qualified `origin/main` (PR #139) | 9bc30155ca35ce3792f965595ae912c4f449d24b |
+| Sibling `kurokeep-ops` companion (`main`) | 34c182dee9f386f1532885dc080492c5d3900209 |
+
+### Pinned runtime identities (evidence)
+
+| Item | Identity |
+| --- | --- |
+| Gateway image (`kurokeep-local:dev`) | sha256:48d03245272be4676a7017fcd82c7895905565e86ab73c03866829b3f9c504aa |
+| Fixture image (`kurokeep-fixtures:dev`) | sha256:8899f440b528dfc3bb17207658ec33c1a961f1ba84d12b893c3fe1592f1722b6 |
+| PostgreSQL image | pgvector/pgvector:0.8.7-pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d |
+| Post-merge `main` workflows (`9bc30155`) | CI `47794050677`, CodeQL `47794050642`, OpenSSF Scorecard `47794050727` (all success) |
+
+### Repository, E2E, and infrastructure gates (evidence)
+
+- **Workspace gate (`9bc30155`)**: `make check`, `make audit`, and `make deny` exited 0 (Rust tests across 19 access lib, 14 access it, 32 kernel lib, 8 egress, 50 releases lib, 34 releases it, 210 resources lib, 80 resources it, 23 server lib, 102 server it; 141/141 Console tests; 44 migrations checked by `scripts/check-invariants.sh`; 201 doc refs checked by `scripts/check-docs.sh`; ShellCheck; 0 RustSec advisories across 338 dependencies; cargo deny ok).
+- **Live Compose E2E (`scripts/e2e-local.sh` with Playwright and axe-core)**: 13 PASS, 0 failures, 0 skipped across checks a, b, d, e, f1, f2, g, f3, h, h2, i, j, and k on `9bc30155`.
+- **Host probes, Kubernetes/Helm, and Compose**: `make test-probes` passed all 5 suites (apply-release 11/11, pull-update 18/18, recovery-reenable 10/10, recovery-fetch 8/8, backup 3/3). `make check-kubernetes` passed `helm lint`, replicaCount=1 enforcement, preview-ingress and bedrock-credentials renders, and 5 `kubeconform` strict schemas (11, 10, 8, 11, and 10 valid resources). `make compose-config` validated `deploy/compose.yaml`, `deploy/compose.local.yaml`, and `deploy/compose.quickstart.yaml`.
+
+### Load benchmark results on `9bc30155` (evidence)
+
+Ran `scripts/bench-load.sh --bootstrap-local` against a fresh `deploy/compose.local.yaml` stack (37 GiB free on the artifact filesystem):
+
+| Sample | Class | Attempts | Errors | p50 ms | p95 ms | p99 ms | Req/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| sample-1 | chat | 12,516 | 0 | 18.95 | 24.45 | 31.24 | 625.47 |
+| sample-1 | sql | 38,938 | 0 | 5.97 | 7.98 | 11.27 | 1945.86 |
+| sample-2 | chat | 12,347 | 0 | 19.21 | 24.42 | 29.78 | 617.02 |
+| sample-2 | sql | 38,460 | 0 | 6.07 | 7.92 | 10.64 | 1921.99 |
+| sample-3 | chat | 14,956 | 0 | 15.20 | 22.18 | 27.09 | 747.54 |
+| sample-3 | sql | 45,524 | 0 | 5.00 | 7.19 | 9.69 | 2275.42 |
+
+All smoke, warm-up, and sample phases passed within configured latency and throughput budgets with 0 errors.
+
+### Sibling companion CLI and desktop app (evidence)
+
+- Verified the sibling companion repo (`34c182dee9f386f1532885dc080492c5d3900209`) with fmt, clippy, 27/27 workspace unit and integration tests, cargo-deny, and exact byte-for-byte pinning against `docs/openapi-operator.json` across all 21 operator endpoints plus `/readyz`.
+- Live end-to-end run against `http://console.localhost:8080` (`deploy/compose.local.yaml` on `9bc30155`): bootstrapped `operator-1`, minted a scoped token (`admin.read`, `metrics.scrape`, `admin.ops`), verified loopback-pinned connection and proxy bypass for plain HTTP, ran doctor, overview, requests list, routes list, apps list, and Prometheus metrics scrape (containing `kurokeep_requests_total`), launched the PGO desktop app against the live profile (`frame1_presented_ms=343.53`), ran remote plus local logout, and verified HTTP 401 on `/api/v1/me` with the revoked token.
+- macOS PGO desktop bundle (5.9 MiB arm64 binary) passed 5-sample isolated launch timing under the 300 ms median budget: cold launch 1 = 425.96 ms, warm median (runs 2..5) = 191.06 ms, overall 5-run median = 195.13 ms. Launch hygiene passed arm64, unwind size (84,924 bytes), initializer count (3), minos (15.0), chained fixups, and 0 non-system dylibs; linked system framework count is 15 versus the 14-dylib default limit because macOS Keychain and native root certificate verification require Security framework linkage.
+
+### Independent reviews (evidence)
+
+- **Wave 36**: `gemini-4-neon-high` requested changes on Block squawk annotation and Focus/probe reset; fixed on PR #137 (`c1f19699`), all checks passed.
+- **Wave 37**: `codex` (`gpt-6.2-astra`) requested changes on mint transaction locking, UI snippet flags, pagination, and lock test determinism; re-reviewed and approved `d05d882` (merged in PR #138).
+- **Wave 38**: `gemini-4-neon-high` found 9 issues (including squawk annotations and sort-comparator locking); all fixed in `a139d9b`, re-reviewed, and approved prior to PR #139.
+- **Companion app**: `codex` (`gpt-6.2-astra`) approved `56de141`; `cursor` (`grok-4.7`) flagged connect-time DNS resolution on `*.localhost`, fixed in `34c182de` with connect-time loopback resolution and proxy bypass and confirmed **Approve** by `claude-third` (`claude-sonnet-5-5`).
+
+### Limitations and open human items
+
+- Qualification runs covered one gateway instance and one PostgreSQL instance on Apple Silicon Colima with synthetic deterministic fixtures; production cloud KMS/SSM, ACME TLS, and multi-region latency are not tested here.
+- Pre-existing PR #74 remains open (`CONFLICTING`, superseded by merged PR #77) for a human to close.
+- Optional nightly workflow cache tuning requires GitHub `workflow` OAuth scope if updated later.
 
 ## Record: 2026-11-29
 

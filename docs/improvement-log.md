@@ -31,7 +31,7 @@ Canonical record for autonomous continuous improvement waves in this repository.
 ## Ranked Backlog
 
 1. **Waves 1-34 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 35 (Active)**. Add model routes and unknown resources to the Console request filter.
+2. **Waves 35-38 (Completed & Qualified, 2026-12-07)**. See [Wave History](#wave-history) and [handoff.md](qualification/handoff.md).
 
 ## Decision Log
 
@@ -82,10 +82,11 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 32 | `https://github.com/greglum/kurokeep/pull/133` (`a3db0f573019c72a1efe48c4df305cc8e442e312`) | `gpt-6.2-sol` | Omitted blank required PromptPicker variables so the server reports missing values. Used own properties for variable values and defaults. `138/138` Console tests, `500 KB` build, `13/13` PR checks. Gemini 4 Neon **Approve**. |
 | 33 | `https://github.com/greglum/kurokeep/pull/134` (`3b85201d7d5de24d197a919dd97efc652186d414`) | `gpt-6.2-sol` | Fixed the manual restore-copy cleanup command in `docs/RECOVERY.md` for running or stopped `middleware`. `13/13` PR checks. Gemini 4 Neon **Approve**. |
 | 34 | `https://github.com/greglum/kurokeep/pull/135` (`c20410f1039d0c180a5b1f4d169498f23a3eecd4`) | `gpt-6.2-sol` | Normalized unknown or malformed refused resource IDs to `_unknown`. Capped retained Prometheus series in PostgreSQL at `4,096` plus `_other`. `200/200` `resources --lib`, `80/80` `resources --test it`, 24 targeted server tests, and `13/13` PR checks passed. Gemini 4 Neon **Approve**. |
+| 35 | `https://github.com/greglum/kurokeep/pull/136` (`5c1137f8ef71187e30e20317aeea7e90fa4d0506`) | `gpt-6.2-sol` | Added model routes and `_unknown` to Console request filter and CSV export. `13/13` PR checks passed, main green. |
+| 36 | `https://github.com/greglum/kurokeep/pull/137` (`c1f196995c8e38f11e1af3162c54a61c89ecd2ee`) | Orchestrator | Added `migrations/2031_request_diagnostics.sql`, consolidated `/overview`, connection probes, and metrics cache. `make check` and `13/13` PR checks passed. Neon **Approve**. |
+| 37 | `https://github.com/greglum/kurokeep/pull/138` (`75864c0e9a8cc24c51644d161e133ce9e36bec4b`) | Orchestrator | Added `kko_` scoped operator tokens (`migrations/2032_operator_tokens.sql`), allowlist, Console view, DR purge, and `serde_json` 1.0.157. `make check audit deny` (`140/140` Console) and `13/13` PR checks passed. `gpt-6.2-astra` **Approve**. |
+| 38 | `https://github.com/greglum/kurokeep/pull/139` (`9bc30155ca35ce3792f965595ae912c4f449d24b`) | Orchestrator | Added circuit breakers, lowest-latency routing (`migrations/2033_route_lowest_latency.sql`), sampling checks, `/v1/messages/count_tokens`, 429 rate-limit headers, and pinned `docs/openapi-operator.json`. `make check audit deny` (`141/141` Console) and `13/13` PR checks passed. Neon **Approve**. |
 
-### Wave 35 (Active)
+### Qualification Complete (`2026-12-07`)
 
-- **Branch** `wave-35/console-requests-filter-routes-and-unknown` (from `origin/main` `c20410f1039d0c180a5b1f4d169498f23a3eecd4`).
-- **Author model** `gpt-6.2-sol`.
-- **Change** Add model routes and `_unknown` to the Console request resource filter for the table and CSV export.
-- **Next** `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
+- Merged `origin/main` (`9bc30155ca35ce3792f965595ae912c4f449d24b`) passed live E2E (`13/13`), `bench-load.sh --bootstrap-local`, `make test-probes`, `make check-kubernetes`, `make compose-config`, and companion desktop/CLI checks; see [handoff.md](qualification/handoff.md). `D1`, `check_priced_users`, and PR #74 remain deferred/open.
