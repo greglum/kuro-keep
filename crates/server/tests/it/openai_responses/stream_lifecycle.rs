@@ -318,12 +318,12 @@ async fn streaming_buffer_limit_exceeded_records_content_filter_and_settles_bill
                         .fetch_optional(&h.db)
                         .await
                         .expect("query outcomes");
-                        if let Some((out, st, it, ot)) = row
+                        if let Some((out, st, in_tokens, out_tokens)) = row
                             && out != "started"
                             && st != "reserved"
                             && st != "dispatched"
                         {
-                            break (out, st, it, ot);
+                            break (out, st, in_tokens, out_tokens);
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
