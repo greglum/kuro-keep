@@ -379,3 +379,76 @@ async fn metrics_keeps_database_snapshot_for_five_seconds() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(gauge().await, "kurokeep_active_api_keys 1");
 }
+
+#[tokio::test]
+async fn connection_test_saturation_returns_overloaded_and_refused_audit() {
+    let h = Arc::new(mcp_support::setup().await);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("addr");
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::clone(&in_flight);
+    let wait = Arc::clone(&gate);
+    let app = Router::new().route(
+        "/v1",
+        head(move || {
+            let seen = Arc::clone(&seen);
+            let wait = Arc::clone(&wait);
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                wait.notified().await;
+                StatusCode::OK
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let (st, created) = h
+        .admin(
+            Method::POST,
+            "/api/v1/admin/connections",
+            Some(json!({
+                "id": "probe-sat", "display_name": "Probe saturation", "protocol": "openai_compatible",
+                "base_url": format!("http://{addr}/v1"), "allow_private_network": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let probe_path = "/api/v1/admin/connections/probe-sat/test";
+    let mut active = Vec::new();
+    for _ in 0..8 {
+        let h_clone = Arc::clone(&h);
+        active.push(tokio::spawn(async move {
+            h_clone.admin(Method::POST, probe_path, None).await.0
+        }));
+    }
+    for _ in 0..200 {
+        if in_flight.load(Ordering::SeqCst) >= 8 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(in_flight.load(Ordering::SeqCst), 8);
+
+    let (sat_status, sat_body) = h.admin(Method::POST, probe_path, None).await;
+    assert_eq!(sat_status, StatusCode::SERVICE_UNAVAILABLE, "{sat_body}");
+    assert_eq!(sat_body["error"]["code"], "overloaded");
+
+    let refused_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events
+          WHERE action = 'connection.test' AND target_id = 'probe-sat' AND outcome = 'refused'",
+    )
+    .fetch_one(&h.db)
+    .await
+    .expect("count refused audit");
+    assert_eq!(refused_count, 1);
+
+    gate.notify_waiters();
+    for j in active {
+        assert_eq!(j.await.expect("probe join"), StatusCode::OK);
+    }
+    server.abort();
+}

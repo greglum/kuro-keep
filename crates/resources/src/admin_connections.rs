@@ -288,6 +288,11 @@ pub async fn test(
         if !kernel::id::is_valid_id(&id) {
             return Err(kernel::id::invalid_id());
         }
+        let _permit = state
+            .connection_probes
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::new(Code::Overloaded))?;
         let row = connection::load(&mut *db.acquire().await?, &id)
             .await?
             .ok_or_else(|| ApiError::new(Code::NotFound))?;
