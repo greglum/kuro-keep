@@ -30,8 +30,8 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Ranked Backlog
 
-1. **Waves 1-22 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 23 (Active)**. Configure ECR `DOCKER_CONFIG` in `deploy/host/pull-update.sh` on `wave-23/pull-update-ecr-docker-config` from `origin/main` (`8b78a8a5fad3bf9353dae9d5e3ad7b78239d54a5`).
+1. **Waves 1-23 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
+2. **Wave 24 (Active)**. Drop the redundant `resource_requests_api_key_idx` in `migrations/2028_drop_redundant_request_api_key_index.sql` from `origin/main` (`03e8695500b247b088234231f1287ba84407d141`).
 
 ## Decision Log
 
@@ -70,12 +70,13 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 20 | `https://github.com/greglum/kurokeep/pull/121` (`4fdfd0f0bccf4356942d9a8c857161e6ef8a1925`) | `gpt-6.2-sol` | Recorded `"unavailable"` in `requests::finish` in `crates/resources/src/paid.rs` when `paid::release` could not confirm `released_no_charge`. Checked `ReleaseOutcome.confirmed` at all three pre-dispatch `paid::release` call sites in `crates/resources/src/threads/owner.rs` and added a real-Postgres regression test in `crates/resources/tests/it/ledger_confirmation.rs`. `5/5` `ledger_confirmation`, `17/17` `paid`, `5/5` `ingest::`, `13/13` PR checks, main green. Neon **Approve** (2 low non-blocking notes). |
 | 21 | `https://github.com/greglum/kurokeep/pull/122` (`c9786aa1daa27b2f500b5b89967e15a23846aa91`) | `gpt-6.2-sol` | Refactored `client_ip` in `crates/kernel/src/context.rs` to use `resolve_client_ip`, match `trusted_proxies` against original and `.to_canonical()` addresses, and return canonical IPs. Canonicalized `client_key` in `crates/access/src/ratelimit.rs` before `/64` masking and added unit tests. `27/27` kernel lib, `17/17` access lib, `13/13` PR checks. Neon **Approve** (2 low non-blocking notes). |
 | 22 | `https://github.com/greglum/kurokeep/pull/123` (`8b78a8a5fad3bf9353dae9d5e3ad7b78239d54a5`) | `gpt-6.2-sol` | Enforced app access for request status and app OpenAPI, documented server errors, and tested revocation. `3/3` server `--bins openapi`, `5/5` server `--test it group_rbac`, `13/13` PR checks. Neon Approve. |
+| 23 | `https://github.com/greglum/kurokeep/pull/124` (`03e8695500b247b088234231f1287ba84407d141`) | `gpt-6.2-sol` | Configured `ecr-login` in `DOCKER_CONFIG` for ECR polling in `deploy/host/pull-update.sh`. `18/18` pull-update probes, all 5 host probe suites, docs, ShellCheck, Compose, invariants, and `13/13` PR checks passed. Neon **Approve** (2 low non-blocking notes). |
 
-### Wave 23 (Active): ECR credentials for pull-to-deploy
+### Wave 24 (Active)
 
-- **Branch** `wave-23/pull-update-ecr-docker-config` (from `origin/main` `8b78a8a5fad3bf9353dae9d5e3ad7b78239d54a5`).
+- **Branch** `wave-24/drop-redundant-request-api-key-index` (from `origin/main` `03e8695500b247b088234231f1287ba84407d141`).
 - **Author model** `gpt-6.2-sol`.
-- **Design** Set up `ecr-login` in `DOCKER_CONFIG` before ECR registry inspection, Cosign verification, and promotion.
-- **Acceptance** The ECR probes verify the config, permissions, and inheritance through both digest resolution paths. The GHCR probe verifies that existing config is preserved and no config is created. Docs, ShellCheck, Compose, host probes, invariants, and Gitleaks pass.
+- **Change** Drop `resource_requests_api_key_idx` in `migrations/2028_drop_redundant_request_api_key_index.sql`. The existing `resource_requests_api_key` index covers the same API key lookups.
+- **Acceptance** Apply the migration in the `analytics_and_export` PostgreSQL tests and pass invariants, docs, ShellCheck, and Gitleaks. Run Squawk when available.
 - **Review and merge** Pending.
-- **Next** Run fresh discovery sweeps after Wave 23. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
+- **Next** Run fresh discovery sweeps after Wave 24. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
