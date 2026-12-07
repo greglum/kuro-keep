@@ -15,6 +15,17 @@ use crate::{
     requests,
 };
 
+enum SettleOutcome {
+    Confirmed(Option<ApiError>),
+    Unconfirmed,
+}
+
+async fn finish_unconfirmed(db: &PgPool, metrics: &ProcessMetrics, request_id: Uuid) -> ApiError {
+    let err = ApiError::new(Code::Unavailable).request(request_id);
+    requests::finish(db, metrics, request_id, err.code.as_str()).await;
+    err
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn settle_embed_outcome(
     db: &PgPool,
@@ -46,7 +57,7 @@ pub(super) async fn settle_embed_outcome(
                     .iter()
                     .all(|v| v.len() == expected_dims && v.iter().all(|x| x.is_finite()));
             if !valid {
-                let recorded = settle_and_record_embed(
+                let SettleOutcome::Confirmed(recorded) = settle_and_record_embed(
                     db,
                     metrics,
                     request_id,
@@ -58,12 +69,15 @@ pub(super) async fn settle_embed_outcome(
                         "Embedding provider returned invalid vector shape.",
                     )),
                 )
-                .await?;
+                .await?
+                else {
+                    return Err(finish_unconfirmed(db, metrics, request_id).await);
+                };
                 let err = recorded.unwrap_or_else(|| ApiError::new(Code::UpstreamFailed));
                 requests::finish(db, metrics, request_id, err.code.as_str()).await;
                 return Err(err);
             }
-            if let Err(e) = settle_and_record_embed(
+            match settle_and_record_embed(
                 db,
                 metrics,
                 request_id,
@@ -74,10 +88,13 @@ pub(super) async fn settle_embed_outcome(
             )
             .await
             {
-                tracing::error!(request_id = %request_id, "failed atomic embed settlement");
-                return Err(e);
+                Ok(SettleOutcome::Confirmed(_)) => Ok(()),
+                Ok(SettleOutcome::Unconfirmed) => Err(finish_unconfirmed(db, metrics, request_id).await),
+                Err(e) => {
+                    tracing::error!(request_id = %request_id, "failed atomic embed settlement");
+                    Err(e)
+                }
             }
-            Ok(())
         }
         Err((no_charge, reason)) => {
             let terminal = if no_charge {
@@ -96,8 +113,11 @@ pub(super) async fn settle_embed_outcome(
                     "Embedding provider failed after dispatch; check Operations ledger before retrying.",
                 )
             };
-            let recorded =
-                settle_and_record_embed(db, metrics, request_id, terminal, None, None, Some(failure)).await?;
+            let SettleOutcome::Confirmed(recorded) =
+                settle_and_record_embed(db, metrics, request_id, terminal, None, None, Some(failure)).await?
+            else {
+                return Err(finish_unconfirmed(db, metrics, request_id).await);
+            };
             let err = recorded.unwrap_or_else(|| ApiError::new(Code::UpstreamFailed));
             requests::finish(db, metrics, request_id, err.code.as_str()).await;
             Err(err)
@@ -105,10 +125,8 @@ pub(super) async fn settle_embed_outcome(
     }
 }
 
-/// Atomically settle/finalize `paid_operations` AND update `corpus_ingest_jobs` in ONE control-DB
-/// transaction, eliminating any window where embedding spend is settled without saved vectors.
-/// Returns the recorded error of a job that had already failed: billing still moves, the job keeps
-/// that error, and the caller answers with it.
+/// Confirm the terminal ledger state and update the ingest job in the same transaction.
+/// An already failed job keeps its recorded error, which is returned to the caller.
 async fn settle_and_record_embed(
     db: &PgPool,
     metrics: &ProcessMetrics,
@@ -117,9 +135,31 @@ async fn settle_and_record_embed(
     vectors: Option<&[Vec<f32>]>,
     usage_json: Option<&Value>,
     failure: Option<(&str, &str)>,
-) -> ApiResult<Option<ApiError>> {
+) -> ApiResult<SettleOutcome> {
     let mut tx = db.begin().await?;
     let finished = ledger::finish(&mut *tx, request_id, terminal).await?;
+    let confirmed = if finished.changed {
+        true
+    } else {
+        let persisted: Option<String> =
+            sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1 FOR SHARE")
+                .bind(request_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let matches = persisted.as_deref() == Some(terminal.state());
+        if !matches {
+            tracing::error!(
+                request_id = %request_id,
+                target_state = terminal.state(),
+                persisted_state = ?persisted,
+                "could not confirm ingest ledger terminal state"
+            );
+        }
+        matches
+    };
+    if !confirmed {
+        return Ok(SettleOutcome::Unconfirmed);
+    }
     let recorded = match (vectors, usage_json, failure) {
         (Some(vecs), Some(usage), None) => {
             let pending_vectors = serde_json::to_value(vecs).map_err(ApiError::internal)?;
@@ -146,7 +186,7 @@ async fn settle_and_record_embed(
     if let Some(settled) = finished.settled {
         metrics.record_settled(&settled);
     }
-    Ok(recorded)
+    Ok(SettleOutcome::Confirmed(recorded))
 }
 
 pub(super) async fn release_dispatch_failed(
@@ -156,7 +196,7 @@ pub(super) async fn release_dispatch_failed(
     code: Code,
     outcome: &str,
 ) -> ApiResult<ApiError> {
-    let recorded = settle_and_record_embed(
+    let SettleOutcome::Confirmed(recorded) = settle_and_record_embed(
         db,
         metrics,
         request_id,
@@ -168,7 +208,10 @@ pub(super) async fn release_dispatch_failed(
             "Embedding was not dispatched and incurred no charge; retry with a new Idempotency-Key.",
         )),
     )
-    .await?;
+    .await?
+    else {
+        return Ok(finish_unconfirmed(db, metrics, request_id).await);
+    };
     let outcome = recorded.as_ref().map_or(outcome, |e| e.code.as_str());
     requests::finish(db, metrics, request_id, outcome).await;
     Ok(recorded.unwrap_or_else(|| ApiError::new(code)))
@@ -182,7 +225,7 @@ pub(super) async fn fail_invalid_usage(
     pricing: Option<Pricing>,
 ) -> ApiResult<ApiError> {
     let terminal = Terminal::unresolved("invalid_usage", None, bound, pricing);
-    let recorded = settle_and_record_embed(
+    let SettleOutcome::Confirmed(recorded) = settle_and_record_embed(
         db,
         metrics,
         request_id,
@@ -194,7 +237,10 @@ pub(super) async fn fail_invalid_usage(
             "Embedding provider returned negative input_tokens usage.",
         )),
     )
-    .await?;
+    .await?
+    else {
+        return Ok(finish_unconfirmed(db, metrics, request_id).await);
+    };
     let err = recorded.unwrap_or_else(|| ApiError::new(Code::UpstreamFailed));
     requests::finish(db, metrics, request_id, err.code.as_str()).await;
     Ok(err)
