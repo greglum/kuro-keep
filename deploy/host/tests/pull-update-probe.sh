@@ -51,6 +51,7 @@ EOF
 cat > "$WORK/stub-apply.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "apply-release $*" >> "$PROBE_CALLS"
+echo "AUTO_UPDATE=${KUROKEEP_AUTO_UPDATE:-}" >> "$PROBE_CALLS"
 EOF
 
 chmod +x "$STUBS"/* "$WORK/stub-apply.sh"
@@ -74,6 +75,7 @@ run_case() {
     -u KUROKEEP_COSIGN_IDENTITY_REGEXP -u COSIGN_IDENTITY_REGEXP \
     -u KUROKEEP_COSIGN_OIDC_ISSUER -u COSIGN_OIDC_ISSUER \
     -u KUROKEEP_DRY_RUN \
+    -u KUROKEEP_AUTO_UPDATE \
     -u KUROGATE_VERIFY_COSIGN \
     -u KUROGATE_DRY_RUN \
     PATH="$STUBS:$PATH" MW_ROOT="$ROOT" MW_APPLY_RELEASE="$WORK/stub-apply.sh" \
@@ -115,7 +117,8 @@ echo "case 2: new digest promotes via apply-release"
 case_ok=1; setup_root 2
 run_case 2
 check "exits 0" test "$RC" -eq 0
-check "calls apply-release with digest" grep -qx "apply-release promote $REPO@$NEW_DIGEST $VERIFY_HOST" "$CALLS"
+check "calls apply-release with digest and verify host" grep -qxF "apply-release promote $REPO@$NEW_DIGEST $VERIFY_HOST" "$CALLS"
+check "enables auto-update guards" grep -qxF "AUTO_UPDATE=1" "$CALLS"
 finish "case 2: promote"
 
 echo "case 3: digest in state/rejected is refused"

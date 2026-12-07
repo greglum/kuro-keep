@@ -148,6 +148,14 @@ if [[ $mode == recover ]]; then
       [[ -f $ROOT/$f.prev ]] || die "$f.prev is missing; put the previous files back by hand (docs/RECOVERY.md)"
     done
     for f in config/middleware.toml site.env .env; do cp -p -- "$ROOT/$f.prev" "$ROOT/$f"; done
+    oidc_secret=$ROOT/secrets/oidc_client_secret
+    if [[ -f $oidc_secret.prev ]]; then
+      tmp=$(umask 077; mktemp "$oidc_secret.restore.XXXXXX") || die "cannot create a temporary file for $oidc_secret"
+      if ! { cp -p "$oidc_secret.prev" "$tmp" && mv -f "$tmp" "$oidc_secret"; }; then
+        rm -f "$tmp"
+        die "cannot restore $oidc_secret from $oidc_secret.prev"
+      fi
+    fi
     ln -sfn "$ROOT/releases/$hex" "$ROOT/current.next" && mv -T "$ROOT/current.next" "$ROOT/current"
     "${compose[@]}" up -d --wait postgres
     # Last, so a rerun after a failure above puts the files back again.

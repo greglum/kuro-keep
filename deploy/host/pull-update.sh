@@ -147,4 +147,4 @@ if [[ $dry_run == 1 ]]; then
 fi
 
 log "promoting $target_image (previous=${current:-none})"
-exec env KUROKEEP_PLATFORM="$platform" MW_PLATFORM="$platform" bash "$APPLY" promote "$target_image" "$verify_host"
+exec env KUROKEEP_AUTO_UPDATE=1 KUROKEEP_PLATFORM="$platform" MW_PLATFORM="$platform" bash "$APPLY" promote "$target_image" "$verify_host"

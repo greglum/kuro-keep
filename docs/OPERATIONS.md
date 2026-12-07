@@ -75,10 +75,10 @@ authority** (Let's Encrypt by default); without them no certificate is issued.
    are not in the recovery set) or recover per RECOVERY.md; generating new ones locks the
    middleware out.
 2. **OIDC client secret:** when `site.env` sets `OIDC_SECRET_PARAMETER` (an SSM SecureString)
-   and `BACKUP_REGION`, every promotion reads it with the instance role and writes
-   `secrets/oidc_client_secret` (0400, uid 10001) without printing it. Otherwise create that
-   file by hand in an SSM Session Manager shell; never pass a secret through Run Command, which is
-   logged.
+   and `BACKUP_REGION`, each promotion reads the secret with the instance role and stages it as
+   `secrets/oidc_client_secret.next` (0400, uid 10001) without printing it. Otherwise create
+   `secrets/oidc_client_secret` by hand in an SSM Session Manager shell. Run Command is logged, so
+   keep the secret out of it.
 3. **First operator:** their `(issuer, subject)` goes in `bootstrap_operators` (empty is accepted
    and starts with no operator; `kurokeep bootstrap-operator <issuer> <subject>` also works). The
    host refuses a config or site.env containing `REPLACE-`, the marker on `client_id` and the
@@ -115,12 +115,15 @@ directory, Caddy serves the configured app and console hosts as usual.
 
 `apply-release.sh` holds `state/promote.lock` for the whole run (a second promotion or a backup
 fails at once; nothing clears the lock by hand). Before anything live changes it pulls by digest,
-checks the target platform (`MW_PLATFORM`, defaulting to the host architecture), stages config and
-site.env as `*.next`, and runs the new image's `kurokeep check-config` (site.env gets the
-`REPLACE-` and `BACKUP_REGION` checks). If the image's schema label (`io.kurokeep.schema` or legacy
-`io.middleware.schema`) differs from the running image's, it takes a recovery set with the running release's backup tools and
-stops if that fails. Then it swaps config, site.env, `.env` and `current` (keeping `*.prev`), waits
-for health, recreates Caddy when the Caddyfile changed, and checks `/readyz` and `x-mw-release`
+checks the target platform (`MW_PLATFORM`, defaulting to the host architecture), stages config,
+site.env and the SSM OIDC client secret as `*.next`, and runs the new image's
+`kurokeep check-config` (site.env gets the `REPLACE-` and `BACKUP_REGION` checks). If the image's
+schema label (`io.kurokeep.schema` or legacy `io.middleware.schema`) differs from the running
+image's, it takes a recovery set with the running release's backup tools and
+stops if that fails. Then it swaps the staged files, updates `.env` and repoints `current`. It
+keeps `*.prev` copies for rollback, including `secrets/oidc_client_secret.prev` when the live secret
+exists. A change to config, site.env or the secret forces Compose to recreate containers. It waits
+for health, recreates Caddy when the Caddyfile changes, and checks `/readyz` and `x-mw-release`
 through Caddy. An image change must not change the active frontend release; if the header
 changes, or anything fails, it restores the previous files and exits non-zero. After a schema
 change it cannot (the previous image refuses the migrated database): it stops the server and
