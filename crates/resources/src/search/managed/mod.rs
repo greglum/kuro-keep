@@ -13,7 +13,7 @@
 //! rules as model calls) and settled once the service answers. Nothing sent releases the hold; a
 //! send or status failure leaves it `unresolved` for an operator, like an ambiguous model call.
 //! Once reserved, a tracked owner task dispatches and settles, so a dropped handler cannot leave
-//! the hold open; a caller gone before dispatch releases without charge.
+//! the hold open. A caller gone before the send releases without charge.
 
 pub mod azure;
 pub mod bedrock;
@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Found,
+    Found, Hit,
     config::{self, StoreCorpus, Visibility},
     execute::{corpus_scope, revalidate_search_access},
     filter::Checked,
@@ -265,19 +265,74 @@ pub(super) async fn run(
         .map(Ok)
 }
 
-/// Dispatch, send and settle. A caller gone before dispatch releases without charge; after
-/// dispatch the owner finishes and records whether or not anyone is waiting.
+fn pre_dispatch_cancel(gone: &CancellationToken, shutdown: &CancellationToken) -> Option<&'static str> {
+    if gone.is_cancelled() {
+        Some("client_disconnect")
+    } else if shutdown.is_cancelled() {
+        Some(Code::Unavailable.as_str())
+    } else {
+        None
+    }
+}
+
+async fn execute_call<T, PFut, SFut>(
+    gone: &CancellationToken,
+    shutdown: &CancellationToken,
+    timeout: Duration,
+    prepare: PFut,
+    send: impl FnOnce(T) -> SFut,
+) -> Result<Vec<Hit>, Failure>
+where
+    PFut: std::future::Future<Output = Result<T, Failure>>,
+    SFut: std::future::Future<Output = Result<Vec<Hit>, Failure>>,
+{
+    let prepared = tokio::select! {
+        biased;
+        _ = gone.cancelled() => Err(Failure::ClientGone),
+        _ = shutdown.cancelled() => Err(Failure::ShutdownBeforeSend),
+        r = tokio::time::timeout(timeout.min(PREPARE_MAX), prepare) => match r {
+            Ok(res) => res,
+            Err(_) => Err(Failure::NotSent("search credentials or signing timed out")),
+        }
+    };
+    let req = prepared?;
+    if gone.is_cancelled() {
+        return Err(Failure::ClientGone);
+    }
+    if shutdown.is_cancelled() {
+        return Err(Failure::ShutdownBeforeSend);
+    }
+
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(Failure::Shutdown),
+        r = tokio::time::timeout(timeout, send(req)) => match r {
+            Ok(o) => o,
+            Err(_) => Err(Failure::Sent("managed search timed out")),
+        }
+    }
+}
+
+/// Release without charge if the caller disconnects or shutdown begins before send.
+/// Once the call is in flight, keep reading after a disconnect so the ledger can settle.
+/// If shutdown interrupts the call, record it as unresolved.
 async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiResult<Found> {
     let db = &state.kernel.db;
     let protocol = r.wire.protocol;
     let _queue = r.queue;
-    if gone.is_cancelled() {
-        let released = paid::release(&state, id, Code::Unavailable, "client_disconnect").await;
+    if let Some(outcome) = pre_dispatch_cancel(&gone, &state.shutdown) {
+        let released = paid::release(&state, id, Code::Unavailable, outcome).await;
         r.otel
             .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
         return Err(ApiError::new(released.code));
     }
     if let Err(released) = paid::intend(&state, id).await {
+        r.otel
+            .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
+        return Err(ApiError::new(released.code));
+    }
+    if let Some(outcome) = pre_dispatch_cancel(&gone, &state.shutdown) {
+        let released = paid::release(&state, id, Code::Unavailable, outcome).await;
         r.otel
             .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
         return Err(ApiError::new(released.code));
@@ -299,24 +354,11 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
         secrets_dir: &config.connection_secrets_dir,
         fixtures: config.dev_fixture_providers,
     };
-    // Credentials, signing and the request are prepared first, under their own deadline;
-    // nothing has been sent if that fails or times out, so the hold is released. Then a total
-    // deadline on the send and the answer, like the vector stores: a service that trickles its
-    // answer cannot hold the search past `sql_timeout_ms`.
-    let outcome = match tokio::time::timeout(timeout.min(PREPARE_MAX), prepare(&call)).await {
-        Err(_) => Err(Failure::NotSent("search credentials or signing timed out")),
-        Ok(Err(f)) => Err(f),
-        Ok(Ok(req)) => {
-            let sent = async {
-                let answer = read(req, call.plan.k).await?;
-                parse(&call, &answer).map_err(Failure::Answered)
-            };
-            match tokio::time::timeout(timeout, sent).await {
-                Ok(o) => o,
-                Err(_) => Err(Failure::Sent("managed search timed out")),
-            }
-        }
-    };
+    let outcome = execute_call(&gone, &state.shutdown, timeout, prepare(&call), |req| async {
+        let answer = read(req, call.plan.k).await?;
+        parse(&call, &answer).map_err(Failure::Answered)
+    })
+    .await;
     let terminal = match &outcome {
         Ok(_) => charged(r.price),
         Err(f) => f.terminal(r.price),
@@ -332,10 +374,11 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
     let hits = match outcome {
         Ok(hits) => hits,
         Err(f) => {
+            let req_outcome = f.request_outcome();
             let e = f.error();
             r.otel
                 .record_managed(&state.telemetry, None, settled, Some(e.code.as_str()));
-            requests::finish(db, &state.metrics, id, e.code.as_str()).await;
+            requests::finish(db, &state.metrics, id, req_outcome).await;
             return Err(e);
         }
     };

@@ -34,6 +34,12 @@ pub(super) fn validate_filter(protocol: Protocol, plan: &Plan<'_>) -> ApiResult<
 /// How a managed call ended short of hits, which decides what the ledger keeps.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::search) enum Failure {
+    /// The caller disconnected before the send began.
+    ClientGone,
+    /// The server started shutting down before the send began.
+    ShutdownBeforeSend,
+    /// Shutdown interrupted an in-flight call that may still be billed.
+    Shutdown,
     /// Nothing reached the service: the hold is released.
     NotSent(&'static str),
     /// The request may have arrived (a send error or a non-success status): `unresolved`.
@@ -54,7 +60,14 @@ impl Failure {
 
     pub(super) fn terminal(&self, price: i64) -> Terminal {
         match self {
-            Self::NotSent(_) => Terminal::NoCharge,
+            Self::ClientGone | Self::ShutdownBeforeSend | Self::NotSent(_) => Terminal::NoCharge,
+            Self::Shutdown => Terminal::Unresolved {
+                reason: "shutdown",
+                floor: ledger::Floor {
+                    tokens: 0,
+                    cost: Some(price),
+                },
+            },
             Self::Sent(_) => Terminal::Unresolved {
                 reason: "upstream_failed",
                 floor: ledger::Floor {
@@ -68,12 +81,21 @@ impl Failure {
 
     pub(super) fn error(self) -> ApiError {
         match self {
+            Self::ClientGone | Self::ShutdownBeforeSend | Self::Shutdown => ApiError::new(Code::Unavailable),
             Self::NotSent(cause) => {
                 tracing::warn!(cause, "managed search not sent");
                 ApiError::new(Code::Unavailable)
                     .fix("The search service could not be reached or the request could not be built; ask an operator.")
             }
             Self::Sent(cause) | Self::Answered(cause) => store::failed(cause),
+        }
+    }
+
+    pub(super) fn request_outcome(&self) -> &'static str {
+        match self {
+            Self::ClientGone => "client_disconnect",
+            Self::ShutdownBeforeSend | Self::NotSent(_) | Self::Shutdown => Code::Unavailable.as_str(),
+            Self::Sent(_) | Self::Answered(_) => Code::UpstreamFailed.as_str(),
         }
     }
 }
@@ -169,8 +191,54 @@ mod tests {
 
     #[test]
     fn failures_decide_what_the_ledger_keeps() {
-        assert_eq!(Failure::NotSent("x").terminal(5), Terminal::NoCharge);
-        assert_eq!(Failure::Answered("x").terminal(5), charged(5));
-        assert_eq!(Failure::Sent("x").terminal(5).state(), "unresolved");
+        let unresolved = |reason| Terminal::Unresolved {
+            reason,
+            floor: ledger::Floor {
+                tokens: 0,
+                cost: Some(5),
+            },
+        };
+        for (failure, terminal, outcome, code) in [
+            (
+                Failure::ClientGone,
+                Terminal::NoCharge,
+                "client_disconnect",
+                Code::Unavailable,
+            ),
+            (
+                Failure::ShutdownBeforeSend,
+                Terminal::NoCharge,
+                "unavailable",
+                Code::Unavailable,
+            ),
+            (
+                Failure::Shutdown,
+                unresolved("shutdown"),
+                "unavailable",
+                Code::Unavailable,
+            ),
+            (
+                Failure::NotSent("x"),
+                Terminal::NoCharge,
+                "unavailable",
+                Code::Unavailable,
+            ),
+            (
+                Failure::Sent("x"),
+                unresolved("upstream_failed"),
+                "upstream_failed",
+                Code::UpstreamFailed,
+            ),
+            (
+                Failure::Answered("x"),
+                charged(5),
+                "upstream_failed",
+                Code::UpstreamFailed,
+            ),
+        ] {
+            assert_eq!(failure.terminal(5), terminal, "{failure:?}");
+            assert_eq!(failure.request_outcome(), outcome, "{failure:?}");
+            assert_eq!(failure.error().code, code);
+        }
     }
 }
