@@ -30,8 +30,8 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Ranked Backlog
 
-1. **Waves 1-24 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 25 (Active)**. Consolidate the usage breakdown from 5 Postgres queries to 1. Median latency fell from 7.503958 to 4.936042 ms across all apps and from 4.066291 to 2.888958 ms for one app.
+1. **Waves 1-25 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
+2. **Wave 26 (Active)**. Stream chat accounting JSON into token and byte counters. Median `accounting_chat_tokens` p50 fell from 875 to 708 ns.
 
 ## Decision Log
 
@@ -72,19 +72,18 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 22 | `https://github.com/greglum/kurokeep/pull/123` (`8b78a8a5fad3bf9353dae9d5e3ad7b78239d54a5`) | `gpt-6.2-sol` | Enforced app access for request status and app OpenAPI, documented server errors, and tested revocation. `3/3` server `--bins openapi`, `5/5` server `--test it group_rbac`, `13/13` PR checks. Neon Approve. |
 | 23 | `https://github.com/greglum/kurokeep/pull/124` (`03e8695500b247b088234231f1287ba84407d141`) | `gpt-6.2-sol` | Configured `ecr-login` in `DOCKER_CONFIG` for ECR polling in `deploy/host/pull-update.sh`. `18/18` pull-update probes, all 5 host probe suites, docs, ShellCheck, Compose, invariants, and `13/13` PR checks passed. Neon **Approve** (2 low non-blocking notes). |
 | 24 | `https://github.com/greglum/kurokeep/pull/125` (`ad41bbf0f93563fe4da4da4ee5c3bfefacbeb5a0`) | `gpt-6.2-sol` | Dropped the redundant `resource_requests_api_key_idx` in `migrations/2028_drop_redundant_request_api_key_index.sql`. Invariants, docs, ShellCheck, analytics Postgres tests, Upgrade DB from base migrations, Squawk CI, and `13/13` PR checks passed. Neon **Approve**. |
+| 25 | `https://github.com/greglum/kurokeep/pull/126` (`1045a8ba4ea7ad8f65fcdb1da8a343aa8e7550bc`) | `gpt-6.2-sol` | Consolidated `usage/breakdown` into one query with one snapshot. Statements fell from 5 to 1 and `resource_requests` scans from 4 to 1. Median latency fell 34.2% across all apps (7.503958 to 4.936042 ms) and 29.0% for `app-alpha` (4.066291 to 2.888958 ms), with exact JSON parity including the idle app. All local checks, Postgres checks, and `13/13` PR checks passed. Neon **Approve**. |
 
-### Wave 25 (Active)
+### Wave 26 (Active)
 
-- **Branch** `wave-25/consolidate-usage-breakdown-queries` (from `origin/main` `ad41bbf0f93563fe4da4da4ee5c3bfefacbeb5a0`).
+- **Branch** `wave-26/zero-alloc-accounting-tool-counting` (from `origin/main` `1045a8ba4ea7ad8f65fcdb1da8a343aa8e7550bc`).
 - **Author model** `gpt-6.2-sol`.
-- **Change** Build the full usage breakdown in one statement with one snapshot and one materialized request window. Preserve idle keys, null percentiles, and result limits. Add tie-breakers where the previous sort keys left the order unspecified.
-- **Benchmark** Postgres 17.11 in the pinned `deploy/compose.yaml` pgvector image. Applied all 39 migrations and ran `ANALYZE` after seeding 5,000 requests, 4,533 paid operations, 20 keys (8 idle), and 200 guardrail hits across five apps. Each timing covers the prepared statements and result transfer over loopback for a 30-day window, after 20 warm-ups, with 101 runs per version and filter. Shared buffer hits sum the root plan's hit blocks for each statement from `EXPLAIN (ANALYZE, BUFFERS)`.
-- **Output parity** Exact JSON matched across all apps, for `app-alpha`, and for `app-idle`. The idle app had zero requests and four idle keys with zero totals and null percentiles.
+- **Change** Count tool parameters and structured response formats without allocating JSON strings. Use the same token rules for plain text and streamed JSON.
+- **Benchmark** `accounting_chat_tokens` medians from three runs per version using `make bench-micro ARGS="--iters 10000"`. Median p50 fell 19.1% and median mean fell 17.2%, clearing the 10% gate.
 - **Review and merge** Pending.
-- **Next** Run fresh discovery sweeps after Wave 25. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
+- **Next** Run fresh discovery sweeps after Wave 26. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
 
-| Filter | Statements before to after | `resource_requests` scans before to after | Shared buffer hits before to after | Median latency (ms) before to after | Lower latency |
-| --- | --- | --- | --- | --- | --- |
-| All apps | 5 to 1 | 4 to 1 | 801 to 204 | 7.503958 to 4.936042 | 34.2208% |
-| `app-alpha` | 5 to 1 | 4 to 1 | 801 to 204 | 4.066291 to 2.888958 | 28.9535% |
-| `app-idle` | 5 to 1 | 4 to 1 | 210 to 7 | Not timed | |
+| Version | `p50_ns` | `p95_ns` | `mean_ns` | `ops_per_sec` |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 875 | 916 | 865.0 | 1156078.7 |
+| After | 708 | 750 | 716.6 | 1395473.2 |
