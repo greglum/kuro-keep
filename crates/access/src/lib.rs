@@ -31,7 +31,7 @@ pub use api_key_auth::{ApiKeyAuthState, api_key_layer};
 pub use operator_bearer::{ROUTE_RULES, RouteRule, route_allowed};
 pub use operator_tokens::mint_operator_token;
 pub use principals::bootstrap_operator;
-pub use session::session_layer;
+pub use session::{SessionState, session_layer};
 
 /// State for this crate's handlers.
 #[derive(Clone)]
