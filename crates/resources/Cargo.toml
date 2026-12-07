@@ -52,7 +52,7 @@ aws-sdk-bedrockruntime = { version = "=1.153.0", default-features = false, featu
 ] }
 # SigV4 for Bedrock Knowledge Bases (search/managed/sigv4.rs). Both already in the tree through
 # the AWS SDK; same versions, no new crate.
-aws-sigv4 = { version = "=1.6.4", default-features = false, features = [
+aws-sigv4 = { version = "=1.6.6", default-features = false, features = [
   "sign-http",
   "http1",
 ] }
@@ -61,7 +61,7 @@ aws-smithy-types = { version = "=1.9.5", default-features = false }
 rustix = { workspace = true, features = ["fs"] }
 # Redis search connections: TLS over the egress-checked socket the adapter opens itself
 # (search/resp.rs). Already in the tree through reqwest and the AWS SDK; same versions and provider.
-rustls = { version = "=0.23.46", default-features = false, features = [
+rustls = { version = "=0.23.48", default-features = false, features = [
   "aws_lc_rs",
   "std",
   "tls12",
