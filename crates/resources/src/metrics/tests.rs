@@ -123,22 +123,143 @@ async fn retained_snapshot_reuses_load_until_five_second_expiry() {
 
     let cache = super::SnapshotCache::default();
     let first = cache
-        .get(async { Ok("first snapshot".into()) })
+        .get(|| async { Ok("first snapshot".into()) })
         .await
         .expect("first load");
     let cached = cache
-        .get(async { Err(sqlx::Error::PoolClosed) })
+        .get(|| async { Err(sqlx::Error::PoolClosed) })
         .await
         .expect("fresh cache does not poll the database future");
     assert_eq!(cached, first);
 
     {
-        let mut entry = cache.0.lock().expect("cache lock");
-        entry.as_mut().expect("cached value").0 = Instant::now() - Duration::from_secs(5);
+        let mut state = cache.0.lock().expect("cache lock");
+        state.cached.as_mut().expect("cached value").0 = Instant::now() - Duration::from_secs(5);
     }
     let refreshed = cache
-        .get(async { Ok("new snapshot".into()) })
+        .get(|| async { Ok("new snapshot".into()) })
         .await
         .expect("refresh");
     assert_eq!(&*refreshed, "new snapshot");
+}
+
+#[tokio::test]
+async fn concurrent_cold_scrapes_coalesce_to_one_load() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Notify;
+
+    let cache = Arc::new(super::SnapshotCache::default());
+    let loads = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let leader = {
+        let cache = Arc::clone(&cache);
+        let loads = Arc::clone(&loads);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        tokio::spawn(async move {
+            cache
+                .get(|| {
+                    let loads = Arc::clone(&loads);
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok("shared snapshot".into())
+                    }
+                })
+                .await
+        })
+    };
+
+    entered.notified().await;
+    let mut waiters = Vec::new();
+    for _ in 0..4 {
+        let cache = Arc::clone(&cache);
+        let loads = Arc::clone(&loads);
+        waiters.push(tokio::spawn(async move {
+            cache
+                .get(|| {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    async { Err(sqlx::Error::PoolClosed) }
+                })
+                .await
+        }));
+    }
+    tokio::task::yield_now().await;
+    release.notify_one();
+
+    let first = leader.await.expect("leader join").expect("leader result");
+    assert_eq!(&*first, "shared snapshot");
+    for w in waiters {
+        let got = w.await.expect("waiter join").expect("waiter result");
+        assert_eq!(got, first);
+    }
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn dropped_leader_clears_inflight_so_waiter_recovers() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Notify;
+
+    let cache = Arc::new(super::SnapshotCache::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+
+    let leader = {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&calls);
+        let entered = Arc::clone(&entered);
+        tokio::spawn(async move {
+            cache
+                .get(|| {
+                    let calls = Arc::clone(&calls);
+                    let entered = Arc::clone(&entered);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_one();
+                        std::future::pending::<Result<String, sqlx::Error>>().await
+                    }
+                })
+                .await
+        })
+    };
+
+    entered.notified().await;
+    let waiter = {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&calls);
+        tokio::spawn(async move {
+            cache
+                .get(|| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok("recovered snapshot".into())
+                    }
+                })
+                .await
+        })
+    };
+
+    // Wait briefly for the waiter task to subscribe before aborting the leader.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    leader.abort();
+    let _ = leader.await;
+
+    let recovered = waiter.await.expect("waiter join").expect("recovered result");
+    assert_eq!(&*recovered, "recovered snapshot");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

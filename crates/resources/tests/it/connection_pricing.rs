@@ -250,6 +250,63 @@ async fn paid_models_need_positive_cache_write_rates_when_set() {
         let (s, v) = create(&e, config.clone()).await;
         assert_eq!(s, StatusCode::CREATED, "{config}: {v}");
     }
+
+    // Ending a connection's pricing exemption must fail when any dependent model has
+    // positive base pricing paired with zero cache_write_micros_per_mtok.
+    let exempt = keyless("http://127.0.0.1:9/v1");
+    let (s, _) = e.create_connection(exempt.clone()).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let mut cfg = unpriced(&exempt);
+    cfg[PRICING] = json!({
+        "input_micros_per_mtok": 1,
+        "output_micros_per_mtok": 1,
+        "cache_write_micros_per_mtok": 0,
+    });
+    let res_id = unique("cw");
+    let (s, v) = e
+        .call(
+            "POST",
+            "/api/v1/admin/resources",
+            &[],
+            json!({ "id": res_id, "kind": "model", "display_name": "cw", "config": cfg }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+
+    let patch_path = format!("/api/v1/admin/connections/{}", exempt["id"].as_str().unwrap());
+    let (s, v) = e
+        .call(
+            "PATCH",
+            &patch_path,
+            &[],
+            json!({ "base_url": "http://8.8.8.8:1/v1" }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains(CACHE_WRITE_ERROR), "{v}");
+    assert!(msg.contains(&res_id), "{v}");
+
+    // Updating the model to omit cache_write_micros_per_mtok lets the connection edit succeed.
+    cfg[PRICING] = json!({ "input_micros_per_mtok": 1, "output_micros_per_mtok": 1 });
+    let (s, v) = e
+        .call(
+            "POST",
+            &format!("/api/v1/admin/resources/{res_id}/revisions"),
+            &[],
+            json!({ "config": cfg, "expected_revision": 1 }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = e
+        .call(
+            "PATCH",
+            &patch_path,
+            &[],
+            json!({ "base_url": "http://8.8.8.8:1/v1" }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 #[tokio::test]

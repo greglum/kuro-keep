@@ -155,24 +155,36 @@ const CACHE_WRITE_PRICING: &str =
 const UNPRICED_CALL: &str = "This model resource has no pricing and its connection is not a private, keyless one. An operator must set pricing.";
 
 /// Refuse when a model resource's current revision uses connection `id` without pricing above
-/// zero (`ModelConfig::priced`): called before an edit ends the connection's pricing exemption.
+/// zero (`ModelConfig::priced`) or sets a zero `cache_write_micros_per_mtok`: called before an
+/// edit ends the connection's pricing exemption.
 pub async fn check_priced_users(conn: &mut sqlx::PgConnection, id: &str) -> Result<(), ApiError> {
-    let unpriced: Option<String> = sqlx::query_scalar(
-        "SELECT r.id FROM resources r
+    let unpriced: Option<(String, bool)> = sqlx::query_as(
+        "SELECT r.id,
+                (jsonb_typeof(v.config->'pricing') IS DISTINCT FROM 'object'
+                 OR COALESCE((v.config #>> '{pricing,input_micros_per_mtok}')::bigint, 0) <= 0
+                 OR (COALESCE((v.config #>> '{pricing,output_micros_per_mtok}')::bigint, 0) <= 0
+                     AND (jsonb_typeof(v.config->'generate') = 'object'
+                          OR jsonb_typeof(v.config->'decide') = 'object'))) AS missing_base
+           FROM resources r
            JOIN resource_revisions v ON v.resource_id = r.id AND v.revision = r.current_revision
           WHERE r.kind = 'model' AND v.config->>'connection' = $1
             AND (jsonb_typeof(v.config->'pricing') IS DISTINCT FROM 'object'
                  OR COALESCE((v.config #>> '{pricing,input_micros_per_mtok}')::bigint, 0) <= 0
                  OR (COALESCE((v.config #>> '{pricing,output_micros_per_mtok}')::bigint, 0) <= 0
                      AND (jsonb_typeof(v.config->'generate') = 'object'
-                          OR jsonb_typeof(v.config->'decide') = 'object')))
-          ORDER BY r.id LIMIT 1",
+                          OR jsonb_typeof(v.config->'decide') = 'object'))
+                 OR (jsonb_typeof(v.config->'pricing'->'cache_write_micros_per_mtok') = 'number'
+                     AND (v.config #>> '{pricing,cache_write_micros_per_mtok}')::bigint <= 0))
+          ORDER BY missing_base DESC, r.id LIMIT 1",
     )
     .bind(id)
     .fetch_optional(conn)
     .await?;
     match unpriced {
-        Some(resource) => Err(bad(format!("{PRICING_RULE}; resource {resource:?} has none"))),
+        Some((resource, true)) => Err(bad(format!("{PRICING_RULE}; resource {resource:?} has none"))),
+        Some((resource, false)) => Err(bad(format!(
+            "{CACHE_WRITE_PRICING}; resource {resource:?} sets it to zero"
+        ))),
         None => Ok(()),
     }
 }

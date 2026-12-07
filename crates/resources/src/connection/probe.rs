@@ -10,6 +10,7 @@ use super::{AuthKind, Protocol, Row, Settings, secrets};
 use crate::{egress, model::http_client, search::resp};
 
 const DEADLINE: Duration = Duration::from_secs(5);
+pub(crate) const MAX_CONCURRENT: usize = 8;
 
 #[derive(Serialize, ToSchema)]
 pub struct ConnectionTestResponse {

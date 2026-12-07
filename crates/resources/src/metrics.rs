@@ -18,8 +18,9 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use kernel::{ApiResult, context::Operator};
+use kernel::{ApiError, ApiResult, context::Operator};
 use sqlx::PgPool;
+use tokio::sync::watch;
 
 use crate::{
     accounting::{held_cost, held_states, period_of},
@@ -235,31 +236,100 @@ async fn load_retained_metrics(
 
 const SNAPSHOT_TTL: Duration = Duration::from_secs(5);
 
+type SnapshotInflight = watch::Sender<Option<Result<Arc<str>, ApiError>>>;
+
 #[derive(Default)]
-pub(crate) struct SnapshotCache(Mutex<Option<(Instant, Arc<str>)>>);
+struct SnapshotCacheState {
+    cached: Option<(Instant, Arc<str>)>,
+    inflight: Option<Arc<SnapshotInflight>>,
+}
+
+#[derive(Default)]
+pub(crate) struct SnapshotCache(Mutex<SnapshotCacheState>);
+
+struct SnapshotRefreshGuard<'a> {
+    cache: &'a Mutex<SnapshotCacheState>,
+    tx: Option<Arc<SnapshotInflight>>,
+}
+
+impl SnapshotRefreshGuard<'_> {
+    fn clear_inflight(state: &mut SnapshotCacheState, tx: &Arc<SnapshotInflight>) {
+        if state.inflight.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, tx)) {
+            state.inflight = None;
+        }
+    }
+
+    fn finish(mut self, res: &Result<Arc<str>, ApiError>, now: Instant) {
+        if let Some(tx) = self.tx.take() {
+            let mut state = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Ok(snapshot) = res
+                && state.cached.as_ref().is_none_or(|(at, _)| *at <= now)
+            {
+                state.cached = Some((now, Arc::clone(snapshot)));
+            }
+            Self::clear_inflight(&mut state, &tx);
+            let _ = tx.send(Some(res.clone()));
+        }
+    }
+}
+
+impl Drop for SnapshotRefreshGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let mut state = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            Self::clear_inflight(&mut state, &tx);
+        }
+    }
+}
 
 impl SnapshotCache {
-    async fn get(
-        &self,
-        load: impl Future<Output = Result<String, sqlx::Error>>,
-    ) -> Result<Arc<str>, sqlx::Error> {
-        let cached = {
-            let entry = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            entry
-                .as_ref()
-                .filter(|(at, _)| at.elapsed() < SNAPSHOT_TTL)
-                .map(|(_, snapshot)| Arc::clone(snapshot))
-        };
-        if let Some(snapshot) = cached {
-            return Ok(snapshot);
+    async fn get<F>(&self, mut load: impl FnMut() -> F) -> Result<Arc<str>, ApiError>
+    where
+        F: Future<Output = Result<String, sqlx::Error>>,
+    {
+        loop {
+            enum NextStep {
+                Wait(watch::Receiver<Option<Result<Arc<str>, ApiError>>>),
+                Fetch(Arc<SnapshotInflight>),
+            }
+            let step = {
+                let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some((_, snapshot)) = state
+                    .cached
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed() < SNAPSHOT_TTL)
+                {
+                    return Ok(Arc::clone(snapshot));
+                }
+                if let Some(tx) = state.inflight.as_ref() {
+                    NextStep::Wait(tx.subscribe())
+                } else {
+                    let (tx, _) = watch::channel(None);
+                    let tx = Arc::new(tx);
+                    state.inflight = Some(Arc::clone(&tx));
+                    NextStep::Fetch(tx)
+                }
+            };
+            match step {
+                NextStep::Wait(mut rx) => {
+                    if let Ok(val) = rx.wait_for(Option::is_some).await
+                        && let Some(res) = val.as_ref().cloned()
+                    {
+                        return res;
+                    }
+                    // The inflight leader was dropped before publishing; retry cleanly.
+                }
+                NextStep::Fetch(tx) => {
+                    let guard = SnapshotRefreshGuard {
+                        cache: &self.0,
+                        tx: Some(tx),
+                    };
+                    let res = load().await.map(Arc::<str>::from).map_err(ApiError::from);
+                    guard.finish(&res, Instant::now());
+                    return res;
+                }
+            }
         }
-        let started = Instant::now();
-        let snapshot: Arc<str> = load.await?.into();
-        let mut entry = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if entry.as_ref().is_none_or(|(at, _)| *at <= started) {
-            *entry = Some((Instant::now(), Arc::clone(&snapshot)));
-        }
-        Ok(snapshot)
     }
 }
 
@@ -489,7 +559,7 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
             .map(|((p, s, a), v)| (p.as_str(), s.as_str(), a.as_str(), *v)),
     );
 
-    out.push_str(&state.metrics.retained.get(retained_exposition(db)).await?);
+    out.push_str(&state.metrics.retained.get(|| retained_exposition(db)).await?);
     state.target_health.write_prometheus(&mut out);
     state.telemetry.write_prometheus(&mut out);
 

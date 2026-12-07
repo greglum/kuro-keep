@@ -179,6 +179,8 @@ pub struct Shared {
     pub mcp_discoveries: Arc<Semaphore>,
     /// Bounds concurrent upstream MCP `tools/call` exchanges (`mcp::upstream_call`).
     pub mcp_upstream_calls: Arc<Semaphore>,
+    /// Bounds concurrent outbound `POST /api/v1/admin/connections/{id}/test` probes.
+    pub connection_probes: Arc<Semaphore>,
     /// Bounded monotonic Prometheus counters scoped to this server instance.
     pub metrics: Arc<crate::process_metrics::ProcessMetrics>,
     /// Optional OTLP/HTTP JSON GenAI exporter handle scoped to this server instance.
@@ -213,6 +215,7 @@ impl Shared {
             writer_slots: Arc::new(Semaphore::new(writer_slots)),
             mcp_discoveries: Arc::new(Semaphore::new(crate::mcp_discovery::MAX_CONCURRENT)),
             mcp_upstream_calls: Arc::new(Semaphore::new(crate::mcp::UPSTREAM_CALLS)),
+            connection_probes: Arc::new(Semaphore::new(crate::connection::probe::MAX_CONCURRENT)),
             metrics: Arc::new(crate::process_metrics::ProcessMetrics::new()),
             telemetry,
             guardrail_cache: crate::guardrails::cache::PolicyCache::new(),
