@@ -47,12 +47,7 @@ export function buildGuardrailBody(
     if (rname.length > 64 || hasControlChar(rname)) {
       return { ok: false, error: 'Custom regex name must be 1 to 64 non-control characters.' };
     }
-    if (pat.length > 512) return { ok: false, error: 'Custom regex pattern must be at most 512 characters.' };
-    try {
-      void new RegExp(pat);
-    } catch {
-      return { ok: false, error: 'Custom regex pattern is not valid regular expression syntax.' };
-    }
+    if (Array.from(pat).length > 512) return { ok: false, error: 'Custom regex pattern must be at most 512 characters.' };
     const repl = draft.regexReplacement;
     if (repl && (repl.length > 128 || hasControlChar(repl))) {
       return { ok: false, error: 'Replacement text must be at most 128 non-control characters.' };

@@ -30,8 +30,8 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Ranked Backlog
 
-1. **Waves 1-28 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 29 (Active)**. Drop the unused `paid_operations_period` index.
+1. **Waves 1-29 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
+2. **Wave 30 (Active)**. Accept Rust regex inline flags in the Console guardrail form.
 
 ## Decision Log
 
@@ -76,10 +76,11 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 26 | `https://github.com/greglum/kurokeep/pull/127` (`3ba689f47022e4bafa143a4f67c5f34344c27dd4`) | `gpt-6.2-sol` | Streamed accounting JSON into `TokenCounter` and `ByteCounter` in `crates/resources/src/accounting/pricing.rs`. On `accounting_chat_tokens`, median p50 fell 19.1% (875 to 708 ns) and median mean fell 17.2% (865.0 to 716.6 ns), across three runs per version. `5/5` pricing tests, Clippy, invariants, docs, Gitleaks, and `13/13` PR checks passed. Neon **Approve**. |
 | 27 | `https://github.com/greglum/kurokeep/pull/128` (`0ac5e0b1ebe43452fc0f84c6e3c6373b5bf74ec5`) | `gpt-6.2-sol` | Returned `unavailable` when callers could not confirm `paid::release`. Kept OpenAI and Anthropic gateway errors redacted and added `request_id` to native errors. `198/198` `resources --lib`, `5/5` `ledger_confirmation`, `7/7` `responses`, and `13/13` PR checks passed. Neon **Approve**. |
 | 28 | `https://github.com/greglum/kurokeep/pull/129` (`775f33d2a8c5a533bebc63c6fafdba95df50b8e0`) | `gpt-6.2-sol` | Accepted `mcp:<upstream-id>` in requests and CSV export. Added `mcp_upstream` and `mcp_upstream_tool` audit kinds and 5 missing request outcomes with neutral or error badges. Loaded `/admin/mcp-upstreams` in the Operations Requests filter. 22 Rust tests, 132 Console tests, 500 KB build, Clippy, invariants, docs, Gitleaks, and `13/13` PR checks passed. Neon **Approve**. |
+| 29 | `https://github.com/greglum/kurokeep/pull/130` (`690ff36f6d7f006d19c18dbcbf6f0b0240c8286b`) | `gpt-6.2-sol` | Dropped the unused `paid_operations_period` index in `migrations/2029_drop_unused_paid_operations_period_index.sql`. Invariants, docs, ShellCheck, `6/6` `paid_limits` tests, PostgreSQL 17.11 catalog check, Upgrade DB from base migrations CI, and `13/13` PR checks passed. Neon **Approve**. |
 
-### Wave 29 (Active)
+### Wave 30 (Active)
 
-- **Branch** `wave-29/drop-unused-paid-operations-period-index` (from `origin/main` `775f33d2a8c5a533bebc63c6fafdba95df50b8e0`).
+- **Branch** `wave-30/guardrail-regex-inline-flags` (from `origin/main` `690ff36f6d7f006d19c18dbcbf6f0b0240c8286b`).
 - **Author model** `gpt-6.2-sol`.
-- **Change** Drop the unused `paid_operations_period` index in migration `2029` to reduce write and vacuum work.
-- **Next** Run fresh discovery sweeps after Wave 29. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
+- **Change** Let the server validate guardrail regex syntax and show errors on the pattern field. Count Unicode characters for the Console's 512-character limit.
+- **Next** Run fresh discovery sweeps after Wave 30. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
