@@ -3,7 +3,7 @@
  * Ensures the live table view and audited CSV export always apply the exact same active filters.
  */
 
-import type { Resource } from '../lib/types.ts';
+import type { ModelRoute, Resource } from '../lib/types.ts';
 import type { McpUpstream } from './mcpUpstreamBody.ts';
 
 export const EXPORT_WINDOWS = [7, 30, 90] as const;
@@ -68,9 +68,22 @@ export function requestOutcomeTone(outcome: string): 'ok' | 'neutral' | 'bad' {
   return NEUTRAL_REQUEST_OUTCOMES.has(outcome) ? 'neutral' : 'bad';
 }
 
-export function requestResourceOptions(resources: readonly Resource[], upstreams: readonly McpUpstream[]) {
-  const ids = new Set([...resources.map((r) => r.id), ...upstreams.map((u) => `mcp:${u.id}`)]);
-  return Array.from(ids, (id) => ({ value: id, label: id }));
+export const UNKNOWN_REQUEST_RESOURCE = '_unknown';
+
+export function requestResourceOptions(
+  resources: readonly Resource[],
+  upstreams: readonly McpUpstream[],
+  routes: readonly ModelRoute[] = [],
+) {
+  const ids = new Set([
+    ...resources.map((r) => r.id),
+    ...routes.map((r) => r.id),
+    ...upstreams.map((u) => `mcp:${u.id}`),
+  ]);
+  ids.delete(UNKNOWN_REQUEST_RESOURCE);
+  const options = Array.from(ids, (id) => ({ value: id, label: id }));
+  options.push({ value: UNKNOWN_REQUEST_RESOURCE, label: 'Unknown resource (_unknown)' });
+  return options;
 }
 
 export const AUDIT_TARGET_KINDS = [

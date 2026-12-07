@@ -30,8 +30,8 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Ranked Backlog
 
-1. **Waves 1-33 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 34 (Active)**. Bound refused-resource labels and retained metrics series.
+1. **Waves 1-34 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
+2. **Wave 35 (Active)**. Add model routes and unknown resources to the Console request filter.
 
 ## Decision Log
 
@@ -81,10 +81,11 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 31 | `https://github.com/greglum/kurokeep/pull/132` (`e8e261855ca638c62aa374499130654fae10a66d`) | `gpt-6.2-sol` | Dropped `responses_owner_created_idx` in `migrations/2030_drop_unused_responses_owner_created_index.sql`. `13/13` PR checks passed, including `Upgrade database from base migrations`. Gemini 4 Neon **Approve**. |
 | 32 | `https://github.com/greglum/kurokeep/pull/133` (`a3db0f573019c72a1efe48c4df305cc8e442e312`) | `gpt-6.2-sol` | Omitted blank required PromptPicker variables so the server reports missing values. Used own properties for variable values and defaults. `138/138` Console tests, `500 KB` build, `13/13` PR checks. Gemini 4 Neon **Approve**. |
 | 33 | `https://github.com/greglum/kurokeep/pull/134` (`3b85201d7d5de24d197a919dd97efc652186d414`) | `gpt-6.2-sol` | Fixed the manual restore-copy cleanup command in `docs/RECOVERY.md` for running or stopped `middleware`. `13/13` PR checks. Gemini 4 Neon **Approve**. |
+| 34 | `https://github.com/greglum/kurokeep/pull/135` (`c20410f1039d0c180a5b1f4d169498f23a3eecd4`) | `gpt-6.2-sol` | Normalized unknown or malformed refused resource IDs to `_unknown`. Capped retained Prometheus series in PostgreSQL at `4,096` plus `_other`. `200/200` `resources --lib`, `80/80` `resources --test it`, 24 targeted server tests, and `13/13` PR checks passed. Gemini 4 Neon **Approve**. |
 
-### Wave 34 (Active)
+### Wave 35 (Active)
 
-- **Branch** `wave-34/bound-refused-resource-metrics-cardinality` (from `origin/main` `3b85201d7d5de24d197a919dd97efc652186d414`).
+- **Branch** `wave-35/console-requests-filter-routes-and-unknown` (from `origin/main` `c20410f1039d0c180a5b1f4d169498f23a3eecd4`).
 - **Author model** `gpt-6.2-sol`.
-- **Change** Record refusals for unknown or malformed resource IDs under `_unknown`, and roll excess retained metrics series into `_other`.
+- **Change** Add model routes and `_unknown` to the Console request resource filter for the table and CSV export.
 - **Next** `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
