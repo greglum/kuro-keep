@@ -1,6 +1,6 @@
 //! Per-client token buckets for the unauthenticated sign-in routes, so anonymous traffic cannot
 //! turn into unbounded database writes. In memory and per process; the map size is bounded.
-//! IPv6 clients are keyed by their /64, since one host usually controls a whole /64.
+//! Native IPv6 clients are keyed by their /64, since one host usually controls a whole /64.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -25,7 +25,7 @@ impl Default for RateLimiter {
 }
 
 fn client_key(ip: IpAddr) -> IpAddr {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let s = v6.segments();
             IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
@@ -67,6 +67,27 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn mapped_addresses_use_ipv4_buckets_and_native_ipv6_uses_prefix_buckets() {
+        for (first, second, second_is_allowed) in [
+            ("::ffff:203.0.113.1", "::ffff:203.0.113.2", true),
+            ("::ffff:203.0.113.1", "203.0.113.1", false),
+            ("2001:db8:1:2::1", "2001:db8:1:2:ffff::9", false),
+        ] {
+            let limiter = RateLimiter::new(1, 0, Duration::from_secs(1));
+            let now = Instant::now();
+            let first_key = client_key(first.parse().expect("valid first client IP address"));
+            let second_key = client_key(second.parse().expect("valid second client IP address"));
+            assert!(limiter.take(first_key, now));
+            assert!(!limiter.take(first_key, now));
+            assert_eq!(
+                limiter.take(second_key, now),
+                second_is_allowed,
+                "first={first}, second={second}"
+            );
+        }
+    }
 
     #[test]
     fn a_full_map_evicts_the_least_recently_seen_client() {

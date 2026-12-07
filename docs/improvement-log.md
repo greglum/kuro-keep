@@ -30,9 +30,8 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Ranked Backlog
 
-1. **Waves 1-19 (Completed)**: See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 20 (Active)**: Fail closed when `paid::release` cannot confirm release in `crates/resources/src/threads/owner.rs` and `crates/resources/src/paid.rs` on `wave-20/threads-release-confirmation` from `origin/main` (`82193d143c266b5187d3bdc245d6cf533123178b`).
-3. **Wave 21 (Queued)**: Canonicalize IPv4-mapped IPv6 addresses in `crates/kernel/src/context.rs` (`trusted_proxies`) and `crates/access/src/ratelimit.rs` (`client_key`) (from Neon Wave 19+ discovery audit).
+1. **Waves 1-20 (Completed)**: See [Wave History](#wave-history) for merged PRs, checks, and reviews.
+2. **Wave 21 (Active)**: Canonicalize IPv4-mapped IPv6 addresses in `crates/kernel/src/context.rs` (`trusted_proxies`) and `crates/access/src/ratelimit.rs` (`client_key`) on `wave-21/ipv4-mapped-ipv6-canonicalization` from `origin/main` (`4fdfd0f0bccf4356942d9a8c857161e6ef8a1925`).
 
 ## Decision Log
 
@@ -67,13 +66,14 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 16 | `https://github.com/greglum/kurokeep/pull/117` (`7135c885c0003bd7826303e4ae4fef2b739dd41a`) | `gpt-6.2-sol` | Rejected `dbname` query overrides case-insensitively in `deploy/host/recovery-copy.sh` and `deploy/host/recovery.sh` while preserving remaining query strings, lowered `deploy/host/backup.sh` cap from 8 GiB to S3's 5 GB (`5,000,000,000` bytes) limit and ordered uploads `artifacts.tar` first and `recovery-manifest.json` last, added offline `deploy/host/tests/backup-probe.sh` in `Makefile`, extended `recovery-reenable-probe.sh`, and updated `docs/OPERATIONS.md`. All 5 host probe suites, Compose, Helm/`kubeconform`, `13/13` PR checks, main green. Neon **Approve** (2 low non-blocking notes). |
 | 17 | `https://github.com/greglum/kurokeep/pull/118` (`cf34f2d677eba0ddd358f564a020fd252727ff17`) | `gpt-6.2-sol` | Read `capabilities['model.decide'].max_input_chars` in Workbench Decide and added 200-row cap notices in Console. `129/129` Console tests, `500 KB` bundle, `13/13` PR checks, main green. Neon **Approve** (2 low non-blocking UX notes). |
 | 18 | `https://github.com/greglum/kurokeep/pull/119` (`f124c2dcbfd0815056eaf7940ddcc3414110f7aa`) | `gpt-6.2-sol` | Confirmed `paid_operations` terminal state under `FOR SHARE` before updating `corpus_ingest_jobs` in `crates/resources/src/ingest/settle.rs`, checked `paid::release` confirmation on pending-job creation failure in `crates/resources/src/ingest/mod.rs`, and added 3 real-Postgres tests in `crates/resources/src/ingest/invalid_usage_tests.rs`. `5/5` `ingest::`, `4/4` `corpus_ingestion`, `13/13` PR checks, main green. Neon **Approve** (2 low non-blocking notes). |
-| 19 | `https://github.com/greglum/kurokeep/pull/120` (`82193d143c266b5187d3bdc245d6cf533123178b`) | `gpt-6.2-sol` | Deleted `X-Api-Key` and `Tracestate` in the `(log_fields)` block of `deploy/caddy/Caddyfile` and enforced all six header deletions in `scripts/check-invariants.sh`. Invariants, docs, ShellCheck, Compose config, all 5 host probe suites, `13/13` PR checks. Neon **Approve** (2 low non-blocking notes). |
+| 19 | `https://github.com/greglum/kurokeep/pull/120` (`82193d143c266b5187d3bdc245d6cf533123178b`) | `gpt-6.2-sol` | Deleted `X-Api-Key` and `Tracestate` in the `(log_fields)` block of `deploy/caddy/Caddyfile` and enforced all six header deletions in `scripts/check-invariants.sh`. Invariants, docs, ShellCheck, Compose config, all 5 host probe suites, `13/13` PR checks, main green. Neon **Approve** (2 low non-blocking notes). |
+| 20 | `https://github.com/greglum/kurokeep/pull/121` (`4fdfd0f0bccf4356942d9a8c857161e6ef8a1925`) | `gpt-6.2-sol` | Recorded `"unavailable"` in `requests::finish` in `crates/resources/src/paid.rs` when `paid::release` could not confirm `released_no_charge`. Checked `ReleaseOutcome.confirmed` at all three pre-dispatch `paid::release` call sites in `crates/resources/src/threads/owner.rs` and added a real-Postgres regression test in `crates/resources/tests/it/ledger_confirmation.rs`. `5/5` `ledger_confirmation`, `17/17` `paid`, `5/5` `ingest::`, `13/13` PR checks. Neon **Approve** (2 low non-blocking notes). |
 
-### Wave 20 (Active): Thread release confirmation
+### Wave 21 (Active): IPv4-mapped IPv6 canonicalization
 
-- **Branch**: `wave-20/threads-release-confirmation` (from `origin/main` `82193d143c266b5187d3bdc245d6cf533123178b`)
+- **Branch**: `wave-21/ipv4-mapped-ipv6-canonicalization` (from `origin/main` `4fdfd0f0bccf4356942d9a8c857161e6ef8a1925`)
 - **Author model**: `gpt-6.2-sol`
-- **Design check**: Record `unavailable` when release is unconfirmed. On thread lease failure, return the original error only after release is confirmed. Record the release result in thread telemetry.
-- **Acceptance condition**: A real Postgres test proves an unconfirmed release returns `503` and a confirmed release keeps `409`, with no provider call in either case. Focused Rust, docs, ShellCheck, and invariant checks pass.
+- **Design check**: Match trusted proxy ranges against both the original and canonical address. Canonicalize client addresses before assigning rate-limit buckets.
+- **Acceptance condition**: Tests cover trusted and untrusted peers, both proxy CIDR forms for mapped addresses, separate buckets for distinct IPv4 clients, and shared `/64` buckets for native IPv6 clients. Focused Rust, docs, ShellCheck, and invariant checks pass.
 - **Review / Merge**: Pending.
-- **Next**: Continue with Wave 21 from the Neon discovery audit. The `D1` cross-process disk reservation lock remains deferred. Stop after 3 consecutive waves find no improvement worth a PR.
+- **Next**: Run fresh full-codebase discovery sweeps with Gemini 4 Neon after Wave 21 (`D1` cross-process disk reservation lock remains deferred). Stop after 3 consecutive waves find no improvement worth a PR.
