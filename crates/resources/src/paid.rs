@@ -302,13 +302,16 @@ pub async fn intend(state: &State, id: Uuid) -> Result<(), ReleaseOutcome> {
     }
 }
 
-/// Attempt to release a hold that never reached a provider and close its request row with `outcome`.
+/// Attempt to release a hold before provider dispatch. Record `unavailable` if release is unconfirmed.
 pub async fn release(state: &State, id: Uuid, code: Code, outcome: &str) -> ReleaseOutcome {
     let db = &state.kernel.db;
     let finish = ledger::finish_and_record(db, &state.metrics, id, Terminal::NoCharge).await;
-    if !finish.confirmed {
+    let outcome = if finish.confirmed {
+        outcome
+    } else {
         tracing::error!(request_id = %id, "could not confirm reservation release");
-    }
+        Code::Unavailable.as_str()
+    };
     requests::finish(db, &state.metrics, id, outcome).await;
     ReleaseOutcome {
         code,

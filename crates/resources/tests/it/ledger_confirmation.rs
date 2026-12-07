@@ -84,6 +84,104 @@ fn unavailable(status: StatusCode, body: &Value) {
 }
 
 #[tokio::test]
+async fn thread_turn_fails_closed_when_lease_failure_release_cannot_be_confirmed() {
+    let e = ready().await;
+    sqlx::query("UPDATE apps SET store_threads = true WHERE id = $1")
+        .bind(&e.app)
+        .execute(e.db())
+        .await
+        .expect("enable threads");
+    let res = unique("thread");
+    e.create_resource(&res, "model", e.model_config(8)).await;
+    e.grant(&res, "model.generate").await;
+    let (status, body) = e
+        .call(
+            "POST",
+            "/_mw/api/v1/threads",
+            &[],
+            json!({ "title": "Test thread" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let thread_id: Uuid = serde_json::from_value(body["id"].clone()).expect("thread id");
+
+    // Claim the lease during paid admission, after the branch check has passed.
+    assert!(kernel::id::is_valid_id(&res));
+    let ddl = format!(
+        "CREATE FUNCTION test_claim_thread_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             UPDATE threads
+                SET active_turn_id = gen_random_uuid(), active_turn_expires_at = now() + interval '5 minutes'
+              WHERE id = '{thread_id}';
+             RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER test_claim_thread_lease AFTER INSERT ON paid_operations
+         FOR EACH ROW WHEN (NEW.resource_id = '{res}') EXECUTE FUNCTION test_claim_thread_lease()"
+    );
+    let mut tx = e.db().begin().await.expect("trigger transaction");
+    sqlx::raw_sql(AssertSqlSafe(ddl))
+        .execute(&mut *tx)
+        .await
+        .expect("install lease trigger");
+    tx.commit().await.expect("commit lease trigger");
+
+    let result = AssertUnwindSafe(async {
+        let path = format!("/_mw/api/v1/threads/{thread_id}/turns");
+        let turn = || async {
+            e.call(
+                "POST",
+                &path,
+                &[("idempotency-key", &key())],
+                json!({ "resource": res, "content": "Test turn", "max_tokens": 16 }),
+            )
+            .await
+        };
+
+        let (status, body) = block_transitions(e.db(), &res, true, turn()).await;
+        unavailable(status, &body);
+        let id = e.only_op(&res).await;
+        assert_eq!(body["error"]["request_id"], id.to_string());
+        assert_unavailable_row(&e, id, "reserved").await;
+        assert_eq!(e.rec.total(), 0);
+
+        sqlx::query("UPDATE threads SET active_turn_id = NULL, active_turn_expires_at = NULL WHERE id = $1")
+            .bind(thread_id)
+            .execute(e.db())
+            .await
+            .expect("reset lease");
+        let (status, body) = turn().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "conflict", "{body}");
+        let (state, outcome): (String, String) = sqlx::query_as(
+            "SELECT p.state, r.outcome FROM paid_operations p
+             JOIN resource_requests r ON r.id = p.request_id
+             WHERE p.resource_id = $1 AND p.request_id <> $2",
+        )
+        .bind(&res)
+        .bind(id)
+        .fetch_one(e.db())
+        .await
+        .expect("second turn billing state and request outcome");
+        assert_eq!(state, "released_no_charge");
+        assert_eq!(outcome, "conflict");
+        assert_eq!(e.rec.total(), 0);
+    })
+    .catch_unwind()
+    .await;
+    sqlx::raw_sql(
+        "DROP TRIGGER IF EXISTS test_claim_thread_lease ON paid_operations;
+         DROP FUNCTION IF EXISTS test_claim_thread_lease()",
+    )
+    .execute(e.db())
+    .await
+    .expect("drop lease trigger and function");
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
 async fn embed_fails_closed_when_settlement_cannot_be_confirmed() {
     let e = ready().await;
     let res = unique("emb");

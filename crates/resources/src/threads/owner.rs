@@ -116,8 +116,16 @@ pub(crate) async fn own_turn_lifecycle(
         Ok(consent_gen) => consent_gen,
         Err(e) => {
             let err_code = e.code.as_str();
-            let _ = paid::release(&d.state, request_id, e.code, err_code).await;
-            let _ = ready_tx.send(Err(e));
+            let released = paid::release(&d.state, request_id, e.code, err_code).await;
+            let (error, outcome) = if released.confirmed {
+                (e, err_code)
+            } else {
+                (
+                    ApiError::new(Code::Unavailable).request(request_id),
+                    Code::Unavailable.as_str(),
+                )
+            };
+            let _ = ready_tx.send(Err(error));
             turn_state.telemetry.record_thread_turn(
                 &turn_trace,
                 &turn_app,
@@ -125,14 +133,14 @@ pub(crate) async fn own_turn_lifecycle(
                 turn_thread,
                 request_id,
                 turn_start,
-                Some(err_code),
+                Some(outcome),
             );
             return;
         }
     };
 
     if ready_tx.is_closed() {
-        let _ = paid::release(&d.state, request_id, Code::Unavailable, "client_disconnect").await;
+        let released = paid::release(&d.state, request_id, Code::Unavailable, "client_disconnect").await;
         release_turn_lease(&db, d.thread_id, request_id).await;
         turn_state.telemetry.record_thread_turn(
             &turn_trace,
@@ -141,7 +149,11 @@ pub(crate) async fn own_turn_lifecycle(
             turn_thread,
             request_id,
             turn_start,
-            Some("client_disconnect"),
+            Some(if released.confirmed {
+                "client_disconnect"
+            } else {
+                Code::Unavailable.as_str()
+            }),
         );
         return;
     }
@@ -152,7 +164,7 @@ pub(crate) async fn own_turn_lifecycle(
         .send(Ok((sse_rx, pre_dispatch_cancel.clone().drop_guard())))
         .is_err()
     {
-        let _ = paid::release(&d.state, request_id, Code::Unavailable, "client_disconnect").await;
+        let released = paid::release(&d.state, request_id, Code::Unavailable, "client_disconnect").await;
         release_turn_lease(&db, d.thread_id, request_id).await;
         turn_state.telemetry.record_thread_turn(
             &turn_trace,
@@ -161,7 +173,11 @@ pub(crate) async fn own_turn_lifecycle(
             turn_thread,
             request_id,
             turn_start,
-            Some("client_disconnect"),
+            Some(if released.confirmed {
+                "client_disconnect"
+            } else {
+                Code::Unavailable.as_str()
+            }),
         );
         return;
     }
