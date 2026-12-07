@@ -1,6 +1,5 @@
-//! Real-Postgres tests verifying negative embed usage fails closed as `unresolved` without
-//! marking `corpus_ingest_jobs` as `embedded` or settling negative token counts, and that DB
-//! failures in `fail_invalid_usage` propagate without falsely closing the request row.
+//! Real-Postgres tests for ingest ledger confirmation and negative embed usage.
+//! DB failures in `fail_invalid_usage` leave the request open for recovery.
 
 use std::str::FromStr;
 
@@ -108,6 +107,160 @@ async fn setup_ingest_fixture() -> (String, PgPool, Uuid) {
     .expect("ingest job");
 
     (url, db, request_id)
+}
+
+async fn set_ledger_state(db: &PgPool, request_id: Uuid, state: &str) {
+    sqlx::query("UPDATE paid_operations SET state = $2 WHERE request_id = $1")
+        .bind(request_id)
+        .bind(state)
+        .execute(db)
+        .await
+        .expect("set ledger state");
+}
+
+#[tokio::test]
+async fn settle_embed_outcome_fails_closed_when_ledger_already_released_no_charge() {
+    let (_url, db, request_id) = setup_ingest_fixture().await;
+    set_ledger_state(&db, request_id, "released_no_charge").await;
+    let metrics = ProcessMetrics::new();
+    let mut expected = metrics.snapshot();
+
+    let err = super::settle_embed_outcome(
+        &db,
+        &metrics,
+        request_id,
+        (25, 0),
+        Some(test_pricing()),
+        1,
+        4,
+        Ok(EmbedResult {
+            vectors: vec![vec![1.0; 4]],
+            input_tokens: 12,
+            native: Native::default(),
+        }),
+    )
+    .await
+    .expect_err("released ledger must block vector persistence");
+    assert_eq!(err.code, Code::Unavailable);
+    assert_eq!(err.request_id, Some(request_id));
+
+    let op_state: String = sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1")
+        .bind(request_id)
+        .fetch_one(&db)
+        .await
+        .expect("paid op unchanged");
+    assert_eq!(op_state, "released_no_charge");
+
+    let job: (String, bool, bool) = sqlx::query_as(
+        "SELECT state, pending_vectors IS NULL, usage_json IS NULL
+         FROM corpus_ingest_jobs WHERE request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(&db)
+    .await
+    .expect("job unchanged");
+    assert_eq!(job, ("pending".into(), true, true));
+
+    let (app, resource, operation, outcome): (String, String, String, String) =
+        sqlx::query_as("SELECT app_id, resource_id, operation, outcome FROM resource_requests WHERE id = $1")
+            .bind(request_id)
+            .fetch_one(&db)
+            .await
+            .expect("request closed");
+    assert_eq!(outcome, "unavailable");
+    expected.requests.insert((app, resource, operation, outcome), 1);
+    assert_eq!(metrics.snapshot(), expected);
+}
+
+#[tokio::test]
+async fn settle_embed_outcome_confirms_already_settled_without_double_counting_metrics() {
+    let (_url, db, request_id) = setup_ingest_fixture().await;
+    set_ledger_state(&db, request_id, "settled").await;
+    let metrics = ProcessMetrics::new();
+    let before = metrics.snapshot();
+
+    super::settle_embed_outcome(
+        &db,
+        &metrics,
+        request_id,
+        (25, 0),
+        Some(test_pricing()),
+        1,
+        4,
+        Ok(EmbedResult {
+            vectors: vec![vec![1.0; 4]],
+            input_tokens: 12,
+            native: Native::default(),
+        }),
+    )
+    .await
+    .expect("matching terminal state must allow vector persistence");
+
+    let job: (String, bool) = sqlx::query_as(
+        "SELECT state, pending_vectors IS NOT NULL FROM corpus_ingest_jobs WHERE request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(&db)
+    .await
+    .expect("embedded job");
+    assert_eq!(job, ("embedded".into(), true));
+    assert_eq!(metrics.snapshot(), before);
+}
+
+#[tokio::test]
+async fn no_charge_ingest_paths_fail_closed_when_ledger_already_unresolved() {
+    let (_url, dispatch_db, dispatch_id) = setup_ingest_fixture().await;
+    let (_url, provider_db, provider_id) = setup_ingest_fixture().await;
+    set_ledger_state(&dispatch_db, dispatch_id, "unresolved").await;
+    set_ledger_state(&provider_db, provider_id, "unresolved").await;
+    let metrics = ProcessMetrics::new();
+
+    let dispatch_err =
+        super::release_dispatch_failed(&dispatch_db, &metrics, dispatch_id, Code::Conflict, "conflict")
+            .await
+            .expect("unconfirmed release returns an API error");
+    let provider_err = super::settle_embed_outcome(
+        &provider_db,
+        &metrics,
+        provider_id,
+        (25, 0),
+        Some(test_pricing()),
+        1,
+        4,
+        Err((true, "provider_error")),
+    )
+    .await
+    .expect_err("unconfirmed release must block the job update");
+
+    for (db, request_id, err) in [
+        (&dispatch_db, dispatch_id, dispatch_err),
+        (&provider_db, provider_id, provider_err),
+    ] {
+        assert_eq!(err.code, Code::Unavailable);
+        assert_eq!(err.request_id, Some(request_id));
+
+        let row: (String, String, Option<String>, Option<String>, String) = sqlx::query_as(
+            "SELECT p.state, j.state, j.error_code, j.error_message, r.outcome
+             FROM paid_operations p
+             JOIN corpus_ingest_jobs j ON j.request_id = p.request_id
+             JOIN resource_requests r ON r.id = p.request_id
+             WHERE p.request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(db)
+        .await
+        .expect("ingest state and request outcome");
+        assert_eq!(
+            row,
+            (
+                "unresolved".into(),
+                "pending".into(),
+                None,
+                None,
+                "unavailable".into()
+            )
+        );
+    }
 }
 
 #[tokio::test]
