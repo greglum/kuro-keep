@@ -25,7 +25,7 @@ fn rewrite(node: &Value, f: &impl Fn(&mut Map<String, Value>)) -> Value {
 }
 
 /// A copy without the `maxLength` keyword. Neither OpenAI's Structured Outputs nor Gemini's
-/// `responseJsonSchema` lists it as supported (DECISIONS.md); the middleware enforces it.
+/// `responseJsonSchema` lists it as supported; the middleware enforces it.
 pub fn without_max_length(schema: &Value) -> Value {
     rewrite(schema, &|m| {
         m.remove("maxLength");
@@ -33,7 +33,7 @@ pub fn without_max_length(schema: &Value) -> Value {
 }
 
 /// Gemini's copy: `enum` kept only on `string`, `number` and `integer` nodes, the types its
-/// structured output documents it for (DECISIONS.md). The middleware still enforces the rest.
+/// structured output documents it for. The middleware still enforces the rest.
 pub fn for_gemini(schema: &Value) -> Value {
     rewrite(schema, &|m| {
         let scalar = matches!(

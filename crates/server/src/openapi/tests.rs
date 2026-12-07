@@ -16,6 +16,9 @@ const SOURCES: &[&str] = &[
 ];
 
 const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
+const ALL_ROUTE_METHODS: &[&str] = &[
+    "get", "post", "put", "patch", "delete", "head", "options", "trace", "any", "on",
+];
 
 type Routes = BTreeSet<(String, String)>;
 
@@ -38,7 +41,7 @@ fn call_args(src: &str, open: usize) -> &str {
     panic!("unbalanced route call");
 }
 
-fn mounted() -> Routes {
+fn scan_routes(api_only: bool) -> Routes {
     let mut out = Routes::new();
     for src in SOURCES {
         for (at, _) in src.match_indices(".route(") {
@@ -58,22 +61,40 @@ fn mounted() -> Routes {
             } else {
                 literal.to_owned()
             };
-            if !(path.starts_with("/api/v1/") || path.starts_with("/_mw/api/v1/")) {
+            let is_api = path.starts_with("/api/v1/") || path.starts_with("/_mw/api/v1/");
+            if api_only != is_api {
                 continue;
             }
             let rest = &args[end..];
             let bytes = rest.as_bytes();
-            for m in METHODS {
+            let mut found_any = false;
+            for m in ALL_ROUTE_METHODS {
                 for (i, _) in rest.match_indices(&format!("{m}(")) {
                     let prev = i.checked_sub(1).map(|j| bytes[j]);
                     if !prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':') {
                         out.insert((m.to_string(), path.clone()));
+                        found_any = true;
                     }
+                }
+            }
+            assert!(
+                found_any,
+                "unrecognized route handler registration for {path}: {rest}"
+            );
+        }
+        if !api_only {
+            for marker in [".fallback(", ".fallback_service("] {
+                for _ in src.match_indices(marker) {
+                    out.insert(("fallback".to_owned(), "*".to_owned()));
                 }
             }
         }
     }
     out
+}
+
+fn mounted() -> Routes {
+    scan_routes(true)
 }
 
 fn documented(doc: &openapi::OpenApi) -> Routes {
@@ -128,4 +149,60 @@ fn documents_carry_the_contract_shapes() {
         error.get("field").is_some() && error.get("fix").is_some(),
         "{error}"
     );
+}
+
+#[test]
+fn every_non_openapi_mounted_route_is_accounted_for() {
+    let actual = scan_routes(false);
+    let expected: Routes = [
+        ("get", "/auth/login"),
+        ("get", "/auth/callback"),
+        ("post", "/auth/logout"),
+        ("get", "/_mw/auth/login"),
+        ("get", "/_mw/auth/callback"),
+        ("post", "/_mw/auth/logout"),
+        ("get", "/healthz"),
+        ("get", "/readyz"),
+        ("get", "/v1/models"),
+        ("get", "/v1/models/{model}"),
+        ("post", "/v1/chat/completions"),
+        ("post", "/v1/embeddings"),
+        ("post", "/v1/messages"),
+        ("post", "/v1/responses"),
+        ("get", "/v1/responses/{id}"),
+        ("delete", "/v1/responses/{id}"),
+        ("post", "/mcp"),
+        ("fallback", "*"),
+    ]
+    .into_iter()
+    .map(|(m, p)| (m.to_owned(), p.to_owned()))
+    .collect();
+    let missing: Vec<_> = expected.difference(&actual).collect();
+    let extra: Vec<_> = actual.difference(&expected).collect();
+    assert!(
+        missing.is_empty(),
+        "expected non-OpenAPI routes missing: {missing:?}"
+    );
+    assert!(
+        extra.is_empty(),
+        "unaccounted non-OpenAPI routes mounted: {extra:?}"
+    );
+
+    for (_, path) in &actual {
+        if path.starts_with("/v1/") || path == "/mcp" {
+            let probe = path.replace("{model}", "m1").replace("{id}", "r1");
+            let expected_surface = if path == "/v1/messages" || path.starts_with("/v1/messages/") {
+                kernel::api_key::GatewaySurface::Anthropic
+            } else if path == "/mcp" {
+                kernel::api_key::GatewaySurface::Mcp
+            } else {
+                kernel::api_key::GatewaySurface::OpenAi
+            };
+            assert_eq!(
+                kernel::api_key::classify_path(&probe),
+                Some(expected_surface),
+                "gateway route {path} must classify as {expected_surface:?}"
+            );
+        }
+    }
 }

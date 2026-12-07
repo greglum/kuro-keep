@@ -17,6 +17,7 @@ use super::jwks::{JWKS_REFETCH_GAP, JWKS_TTL};
 #[path = "oidc_tests/token_claims.rs"]
 mod token_claims;
 
+#[allow(clippy::disallowed_methods)]
 fn oidc_with_claim(groups_claim: Option<&str>) -> Oidc {
     Oidc {
         http: reqwest::Client::new(),

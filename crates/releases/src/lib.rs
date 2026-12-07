@@ -1,6 +1,6 @@
 //! Releases: artifact staging and validation, activation and rollback, release-pinned serving,
 //! the public egress guard, operator previews, console static files, backup and the packer.
-//! See docs/RELEASES.md and docs/ARCHITECTURE.md (Operations, HTTP routes) for the contract.
+//! Release archive upload, validation, CAS activation, static serving, and egress quotas.
 
 mod admin;
 mod app_origin;
@@ -93,6 +93,10 @@ pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
         manifests: db::ManifestCache::default(),
         reservations: Arc::default(),
     });
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "streaming release uploads enforce their own byte cap in upload::upload"
+    )]
     let upload = Router::new()
         .route(
             "/api/v1/admin/apps/{app}/releases",

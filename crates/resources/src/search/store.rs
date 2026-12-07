@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// The most restricted-document grants one search sends to a store. More would make the store
-/// filter large; the user is refused instead (SEARCH.md).
+/// filter large; the user is refused instead.
 pub const MAX_RESTRICTED: usize = 1024;
 
 /// Where a store resource's requests go, read at admission.
@@ -150,7 +150,7 @@ impl Plan<'_> {
         match (protocol, self.corpus.metric) {
             (P::Chroma | P::Weaviate | P::Redis, _) => "lower_is_better",
             (P::Qdrant | P::Milvus | P::Pinecone, Some(Metric::Cosine | Metric::Dot)) => "higher_is_better",
-            // Pinecone's references disagree on its euclidean score direction (SEARCH-STORES.md).
+            // Pinecone's references disagree on its euclidean score direction.
             (P::Pinecone, _) => "unknown",
             (P::Qdrant | P::Milvus, Some(Metric::Euclid | Metric::Manhattan)) => "lower_is_better",
             (P::Qdrant | P::Milvus, None) => "unknown",

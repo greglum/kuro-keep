@@ -19,8 +19,15 @@ function authBody(kind: AuthKind, header: string, secret: string): Body {
 export function createBody(spec: PresetSpec, f: FormData, kind: AuthKind): Body | string {
   const body: Body = { id: text(f, 'id'), display_name: text(f, 'display_name'), protocol: spec.protocol };
   if (spec.preset) body['preset'] = spec.preset;
-  if (spec.regionOnly) {
+  if (spec.regionEndpoint) {
     body['region'] = text(f, 'region');
+    if (spec.regionEndpoint === 'optional_override') {
+      const base = text(f, 'base_url');
+      if (base) {
+        body['base_url'] = base;
+        body['allow_private_network'] = f.get('allow_private_network') === 'on';
+      }
+    }
     return body;
   }
   const base = text(f, 'base_url');
@@ -39,13 +46,21 @@ export function patchBody(c: Connection, spec: PresetSpec, f: FormData, kind: Au
   const body: Body = {};
   const name = text(f, 'display_name');
   if (name !== c.display_name) body['display_name'] = name;
-  const fields = spec.regionOnly ? (['region'] as const) : (['base_url', 'api_version'] as const);
+  const fields =
+    spec.regionEndpoint === 'region_only'
+      ? (['region'] as const)
+      : spec.regionEndpoint === 'optional_override'
+        ? (['region', 'base_url'] as const)
+        : (['base_url', 'api_version'] as const);
   for (const field of fields) {
     if (field === 'api_version' && !spec.apiVersion && !c.api_version) continue;
     const v = text(f, field);
     if (v !== (c[field] ?? '')) body[field] = v === '' ? null : v;
   }
-  if (!spec.regionOnly) {
+  if (spec.regionEndpoint === 'optional_override') {
+    const priv = Boolean(text(f, 'base_url')) && f.get('allow_private_network') === 'on';
+    if (priv !== c.allow_private_network) body['allow_private_network'] = priv;
+  } else if (!spec.regionEndpoint) {
     const header = text(f, 'header');
     const secret = text(f, 'secret');
     const headerChanged = kind === 'api_key_header' && header !== (c.auth.header ?? '');

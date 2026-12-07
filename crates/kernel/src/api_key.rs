@@ -159,3 +159,99 @@ impl<S: Send + Sync> FromRequestParts<S> for ApiKeyAuth {
             .ok_or_else(|| ApiError::new(Code::Unauthenticated))
     }
 }
+
+#[cfg(test)]
+mod wire_error_tests {
+    use axum::{body::to_bytes, http::StatusCode};
+    use serde_json::Value;
+
+    use super::{GatewaySurface, gateway_error_response};
+    use crate::error::Code;
+
+    #[tokio::test]
+    async fn gateway_error_response_formats_every_code_on_every_surface() {
+        assert!(!Code::ALL.is_empty());
+        for &code in Code::ALL {
+            let status = code.status();
+            let safe_msg = "Request refused.";
+
+            // OpenAI middleware envelope.
+            let resp = gateway_error_response(
+                GatewaySurface::OpenAi,
+                false,
+                status,
+                "invalid_request_error",
+                code.as_str(),
+                safe_msg,
+            );
+            assert_eq!(resp.status(), status);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 16 * 1024).await.expect("openai body"))
+                    .expect("openai json");
+            assert_eq!(body["error"]["code"], code.as_str());
+            assert_eq!(body["error"]["message"], safe_msg);
+
+            // Anthropic middleware envelope.
+            let resp = gateway_error_response(
+                GatewaySurface::Anthropic,
+                false,
+                status,
+                "invalid_request_error",
+                code.as_str(),
+                safe_msg,
+            );
+            assert_eq!(resp.status(), status);
+            let body: Value = serde_json::from_slice(
+                &to_bytes(resp.into_body(), 16 * 1024)
+                    .await
+                    .expect("anthropic body"),
+            )
+            .expect("anthropic json");
+            assert_eq!(body["type"], "error");
+            assert!(body["error"]["type"].is_string());
+            assert_eq!(body["error"]["message"], safe_msg);
+
+            // Legacy MCP keeps `id: null`.
+            let resp = gateway_error_response(
+                GatewaySurface::Mcp,
+                false,
+                status,
+                "invalid_request_error",
+                code.as_str(),
+                safe_msg,
+            );
+            assert_eq!(resp.status(), status);
+            let body: Value = serde_json::from_slice(
+                &to_bytes(resp.into_body(), 16 * 1024)
+                    .await
+                    .expect("legacy mcp body"),
+            )
+            .expect("legacy mcp json");
+            assert_eq!(body["jsonrpc"], "2.0");
+            assert!(body.get("id").is_some_and(Value::is_null));
+            assert!(body["error"]["code"].is_i64());
+
+            // Modern MCP omits `id`, uses empty body for 403, and never emits `-32002`.
+            let resp = gateway_error_response(
+                GatewaySurface::Mcp,
+                true,
+                status,
+                "invalid_request_error",
+                code.as_str(),
+                safe_msg,
+            );
+            assert_eq!(resp.status(), status);
+            let bytes = to_bytes(resp.into_body(), 16 * 1024)
+                .await
+                .expect("modern mcp body");
+            if status == StatusCode::FORBIDDEN {
+                assert!(bytes.is_empty(), "modern MCP 403 must be empty for {code:?}");
+            } else {
+                let body: Value = serde_json::from_slice(&bytes).expect("modern mcp json");
+                assert_eq!(body["jsonrpc"], "2.0");
+                assert!(body.get("id").is_none(), "modern MCP must omit id for {code:?}");
+                assert_ne!(body["error"]["code"].as_i64(), Some(-32002), "{code:?}");
+            }
+        }
+    }
+}

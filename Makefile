@@ -11,9 +11,9 @@ ARGS ?=
 PREVIEW_VALUES := deploy/helm/kurokeep/examples/preview-ingress.values.yaml
 BEDROCK_VALUES := deploy/helm/kurokeep/examples/bedrock-host-credentials.values.yaml
 
-.PHONY: check test test-rust bench-micro bench-load console-install test-console fmt fmt-check clippy check-rustdoc check-docs check-shell test-probes helm-lint check-kubernetes compose-config audit deny docker-build quickstart demo
+.PHONY: check test test-rust bench-micro bench-load console-install test-console fmt fmt-check clippy check-rustdoc check-invariants check-docs check-shell test-probes helm-lint check-kubernetes compose-config audit deny docker-build quickstart demo
 
-check: fmt-check clippy check-rustdoc test-rust test-console check-docs check-shell
+check: fmt-check clippy check-rustdoc test-rust test-console check-invariants check-docs check-shell
 
 test: test-rust test-console
 
@@ -57,6 +57,9 @@ test-console:
 	npm --prefix console run lint && \
 	npm --prefix console run build && \
 	npm --prefix console test
+
+check-invariants:
+	bash scripts/check-invariants.sh
 
 check-docs:
 	bash scripts/check-docs.sh

@@ -12,8 +12,21 @@ use axum::{
 use serde_json::json;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Code {
+macro_rules! define_codes {
+    ($( $(#[$meta:meta])* $variant:ident ),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Code {
+            $( $(#[$meta])* $variant, )+
+        }
+
+        impl Code {
+            /// Every stable error code, in declaration order.
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+        }
+    };
+}
+
+define_codes! {
     Unauthenticated,
     Forbidden,
     AppContextMismatch,

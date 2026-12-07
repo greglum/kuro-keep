@@ -100,6 +100,10 @@ impl Oidc {
         // No proxy from the environment: sign-in traffic, the client secret included, goes
         // straight to the configured issuer. Its address is operator configuration, so the
         // connection egress resolver (`kurokeep_egress::Pinned`) does not apply.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "operator-configured OIDC issuer client (no proxy, no redirects)"
+        )]
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))

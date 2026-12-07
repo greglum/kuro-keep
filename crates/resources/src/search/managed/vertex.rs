@@ -3,7 +3,7 @@
 //! `relevanceScoreSpec.returnRelevanceScore`. Answer: `results[]`, each with `chunk.content`,
 //! `chunk.relevanceScore` (higher is more relevant) and `chunk.documentMetadata` (`uri`, `title`,
 //! `structData`, which the hit check reads). Auth: an OAuth access token as a bearer secret.
-//! Sources: docs/SEARCH-MANAGED.md.
+//! Vertex AI Search managed retrieval adapter.
 //!
 //! The filter is an expression string: `field: ANY("a", "b")` for text, `field = n` and the
 //! comparisons for numbers, `field = "true"` for booleans, joined with `AND`. Values go through

@@ -22,10 +22,10 @@ export function ConnectionsView({ id, nav }: { id: string | undefined; nav: Comp
   return id ? <ConnectionDetail key={id} id={id} /> : <ConnectionList nav={nav} />;
 }
 
-const endpoint = (c: Connection) => c.base_url ?? (presetOf(c).regionOnly ? c.region : undefined);
+const endpoint = (c: Connection) => c.base_url ?? (presetOf(c).regionEndpoint ? c.region : undefined);
 
 function KeyRef({ c }: { c: Connection }) {
-  if (presetOf(c).regionOnly) return <span>Server host role</span>;
+  if (presetOf(c).regionEndpoint) return <span>Server host role</span>;
   const s = c.auth.secret;
   if (c.auth.kind === 'none' || !s) return <span class="dim">No key</span>;
   return (
@@ -171,7 +171,7 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
           </dd>
         </div>
         <div>
-          <dt>{spec.regionOnly && !c.base_url ? 'Region' : 'Base URL'}</dt>
+          <dt>{spec.regionEndpoint && !c.base_url ? 'Region' : 'Base URL'}</dt>
           <dd>
             <code>{endpoint(c) ?? ''}</code>
           </dd>
@@ -184,7 +184,7 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
             </dd>
           </div>
         )}
-        {spec.regionOnly && c.base_url && (
+        {spec.regionEndpoint && c.base_url && (
           <div>
             <dt>Region</dt>
             <dd>
@@ -192,13 +192,13 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
             </dd>
           </div>
         )}
-        {spec.regionOnly && (
+        {spec.regionEndpoint && (
           <div>
             <dt>Credentials</dt>
             <dd>Server host role</dd>
           </div>
         )}
-        {!spec.regionOnly && (
+        {!spec.regionEndpoint && (
           <div>
             <dt>Key</dt>
             <dd>
@@ -213,7 +213,7 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
             </dd>
           </div>
         )}
-        {(!spec.regionOnly || c.base_url) && (
+        {(!spec.regionEndpoint || c.base_url) && (
           <div>
             <dt>Network</dt>
             <dd>{c.allow_private_network ? 'Private addresses allowed' : 'Public https only'}</dd>

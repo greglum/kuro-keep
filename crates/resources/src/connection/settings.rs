@@ -11,10 +11,24 @@ pub use presets::{completion_tokens, sends_dimensions, structured_output, suppor
 
 use crate::egress;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[serde(rename_all = "snake_case")]
-#[sqlx(type_name = "text", rename_all = "snake_case")]
-pub enum Protocol {
+macro_rules! define_protocols {
+    ($( $(#[$meta:meta])* $variant:ident ),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+        #[serde(rename_all = "snake_case")]
+        #[sqlx(type_name = "text", rename_all = "snake_case")]
+        pub enum Protocol {
+            $( $(#[$meta])* $variant, )+
+        }
+
+        impl Protocol {
+            /// Every supported connection protocol, in declaration order.
+            #[cfg(test)]
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+        }
+    };
+}
+
+define_protocols! {
     OpenaiCompatible,
     Bedrock,
     Anthropic,

@@ -6,7 +6,7 @@
 //! `number` `valueNumber`: Weaviate refuses a mismatch); several are wrapped in `And`, an `in` term and visibility with grants
 //! are `Or`. Answer: `results[]` with `properties` and `metadata.distance` (lower is closer); the
 //! envelope `id` is Weaviate's UUID, so the document id comes from a property. Auth: bearer.
-//! GraphQL is not used (deprecated, and its filters are query text). Sources: docs/SEARCH-STORES.md.
+//! GraphQL is not used (deprecated, and its filters are query text).
 
 use serde_json::{Value, json};
 

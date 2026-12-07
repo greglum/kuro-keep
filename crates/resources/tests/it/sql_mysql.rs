@@ -1,6 +1,6 @@
 //! MySQL SQL resources against a real server. Gated: runs only when `MW_TEST_MYSQL_URL` names
 //! a disposable server as an administrative login (it creates `mw_facts` and the `mw_reader`
-//! login), for example `mysql://root:dev-root-only@127.0.0.1:55433/mysql`. See docs/SQL.md,
+//! login), for example `mysql://root:dev-root-only@127.0.0.1:55433/mysql`. Run against a live MySQL container.
 //! "Running the engine tests".
 
 use std::time::{Duration, Instant};

@@ -28,7 +28,7 @@ use crate::{
     model::{AuthHeader, auth, read_capped},
 };
 
-/// The legacy revision offered: the one docs/ROADMAP.md targets for upstream servers. An upstream
+/// The legacy revision offered to upstream servers. An upstream
 /// may answer an earlier Streamable HTTP revision; `initialize` and `tools/list` are the same in all.
 const REVISION: &str = "2025-11-25";
 /// Legacy revisions accepted, most preferred first.

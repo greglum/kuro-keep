@@ -22,7 +22,20 @@ pub(super) fn validate_filter(protocol: Protocol, plan: &Plan<'_>) -> ApiResult<
     let res = match protocol {
         Protocol::AzureAiSearch => azure::filter(plan).map(|_| ()),
         Protocol::VertexAiSearch => vertex::filter(plan).map(|_| ()),
-        _ => Ok(()),
+        Protocol::BedrockKb
+        | Protocol::OpenaiCompatible
+        | Protocol::Bedrock
+        | Protocol::Anthropic
+        | Protocol::Gemini
+        | Protocol::Cohere
+        | Protocol::Qdrant
+        | Protocol::Opensearch
+        | Protocol::Elasticsearch
+        | Protocol::Chroma
+        | Protocol::Weaviate
+        | Protocol::Milvus
+        | Protocol::Pinecone
+        | Protocol::Redis => Ok(()),
     };
     res.map_err(|msg| {
         ApiError::validation(msg)

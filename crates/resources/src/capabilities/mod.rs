@@ -3,7 +3,7 @@
 //! model's own capability flags). Admission refuses any option outside it with
 //! `422 unsupported_option` naming the field; nothing is dropped. Shown to operators at
 //! `GET /api/v1/admin/resources/{id}/capabilities` and to apps, per granted operation, in
-//! `GET /_mw/api/v1/app`. Contract: docs/CAPABILITIES.md.
+//! `GET /_mw/api/v1/app` capability discovery and refusal rules.
 
 pub mod checks;
 mod discovery;
@@ -306,7 +306,7 @@ pub fn check_generate(
         }
         // Vertex AI does not document that thought tokens count inside `maxOutputTokens`, so a
         // budget that could exceed the output cap (dynamic, or not below it) is refused there:
-        // the reservation counts only the output cap (CAPABILITIES.md).
+        // the reservation counts only the output cap.
         let vertex = matches!(
             shape,
             Shape::Connection {

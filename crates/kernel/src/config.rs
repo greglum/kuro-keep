@@ -42,7 +42,7 @@ pub struct Config {
     #[serde(default)]
     pub dev_fixture_providers: bool,
     /// Allows SQL resources with `engine = "sqlserver"`, refused on save and at use without it.
-    /// The SQL Server adapter has never run against a live server (docs/SQL.md); keep this off in
+    /// The SQL Server adapter has never run against a live server; keep this off in
     /// production configs.
     #[serde(default)]
     pub experimental_sqlserver: bool,

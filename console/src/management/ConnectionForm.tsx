@@ -110,22 +110,12 @@ export function ConnectionForm({
       </label>
       {/* Keyed by preset so a new choice starts from that preset's defaults. */}
       <div key={presetId} class="form">
-        {spec.regionOnly ? (
-          <label class="field">
-            <span>Region</span>
-            <input
-              name="region"
-              required
-              autocomplete="off"
-              spellcheck={false}
-              placeholder="us-west-2"
-              defaultValue={existing?.region ?? ''}
-            />
-          </label>
+        {spec.regionEndpoint ? (
+          <RegionEndpointFields spec={spec} existing={existing} formId={formId} />
         ) : (
           <EndpointFields spec={spec} existing={existing} formId={formId} />
         )}
-        {!spec.regionOnly && (
+        {!spec.regionEndpoint && (
           <fieldset class="field">
             <legend>Key</legend>
             {spec.auth.length > 1 ? (
@@ -197,6 +187,70 @@ export function ConnectionForm({
         {existing ? 'Save changes' : 'Add connection'}
       </FormActions>
     </form>
+  );
+}
+
+function RegionEndpointFields({ spec, existing, formId }: { spec: PresetSpec; existing: Connection | undefined; formId: string }) {
+  const [baseUrl, setBaseUrl] = useState(existing?.base_url ?? '');
+  const [allowPrivate, setAllowPrivate] = useState(
+    Boolean(existing?.base_url?.trim()) && Boolean(existing?.allow_private_network),
+  );
+  const hasBaseUrl = baseUrl.trim().length > 0;
+  return (
+    <>
+      <label class="field">
+        <span>Region</span>
+        <input
+          name="region"
+          required
+          autocomplete="off"
+          spellcheck={false}
+          placeholder="us-west-2"
+          defaultValue={existing?.region ?? ''}
+        />
+      </label>
+      {spec.regionEndpoint === 'optional_override' && (
+        <>
+          <label class="field">
+            <span>Base URL (optional)</span>
+            <input
+              name="base_url"
+              type="url"
+              autocomplete="off"
+              spellcheck={false}
+              placeholder={spec.urlPlaceholder ?? 'https://bedrock-agent-runtime.us-west-2.amazonaws.com'}
+              aria-describedby={`${formId}-base-url-help`}
+              value={baseUrl}
+              onInput={(e) => {
+                const next = e.currentTarget.value;
+                setBaseUrl(next);
+                if (!next.trim()) setAllowPrivate(false);
+              }}
+            />
+            <small id={`${formId}-base-url-help`}>
+              Leave empty for the default regional endpoint. Must use https with no path or port, matching{' '}
+              <code>bedrock-agent-runtime[-fips].&#123;region&#125;.amazonaws.com</code> or{' '}
+              <code>vpce-&#123;id&#125;.bedrock-agent-runtime.&#123;region&#125;.vpce.amazonaws.com</code> (loopback http
+              requires dev fixture mode).
+            </small>
+          </label>
+          <label class="check">
+            <input
+              type="checkbox"
+              name="allow_private_network"
+              checked={hasBaseUrl && allowPrivate}
+              disabled={!hasBaseUrl}
+              onChange={(e) => setAllowPrivate(e.currentTarget.checked)}
+              aria-describedby={`${formId}-private`}
+            />
+            <span>Allow private network addresses</span>
+          </label>
+          <p id={`${formId}-private`} class="small">
+            Available only when an endpoint override URL is set. Link-local and cloud metadata addresses are always refused.
+          </p>
+        </>
+      )}
+    </>
   );
 }
 

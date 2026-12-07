@@ -9,7 +9,7 @@ use aws_sdk_bedrockruntime::{
 use super::*;
 use crate::model::Message;
 
-/// Host-vended credentials (docs/EGRESS.md) need aws-config's `credentials-process` feature,
+/// Host-vended credentials (`docs/BEDROCK-CREDENTIALS.md`) need aws-config's `credentials-process` feature,
 /// which only fails at run time when missing. The same provider must also see a replaced file.
 #[cfg(unix)]
 // `ProfileFiles` is a deprecated alias; its replacement is in `aws-runtime`, not a direct dependency.

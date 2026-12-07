@@ -11,7 +11,7 @@ One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, rea
 - **Zero split-brain between AI and enterprise data:** Replaces five stitched tools (OIDC proxy, LLM gateway, MCP proxy, RAG/SQL backend, static frontend host) with one binary and PostgreSQL, without forcing a fixed chat UI.
 - **Crash-safe pre-dispatch accounting:** Idempotent microdollar holds, RPM/TPM/monthly principal limits, and startup/shutdown reconciliation instead of best-effort post-response logs.
 - **Auditable, low-ops footprint:** `unsafe_code = "forbid"`, linear-time guardrails, SSRF IP pinning, immutable compare-and-set frontend releases, and a 60-second zero-credential local quickstart.
-- **Release status:** The single-replica `v0.5.0` is in development. It adds OTLP tracing, OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`). See [docs/ROADMAP.md](docs/ROADMAP.md) for upcoming upstream MCP federation and `v0.7.0+` milestones.
+- **Release status:** The single-replica `v0.5.0` is in development. It adds OTLP tracing, OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`).
 
 ```
                          +-----------------------------+
@@ -110,13 +110,14 @@ curl http://console.localhost:8080/v1/messages \
 | `crates/kernel` | Config, errors, PostgreSQL pool, origin resolution, extractors, audit writer, `authorize` |
 | `crates/access` | OIDC login, sessions, CSRF, group RBAC, API keys, app and grant management APIs |
 | `crates/releases` | Release archive upload, validation, compare-and-set activation, static serving, egress quotas |
+| `crates/egress` | Outbound endpoint validation, address policy, and DNS pinning |
 | `crates/resources` | Model, vector, managed search, and SQL brokers, guardrails, prompts, threads, microdollar accounting, SSE, `/v1/*` (OpenAI and Anthropic), `/mcp` |
 | `crates/server` | `kurokeep` binary and CLI (`serve`, `migrate`, `check-config`, `bootstrap-operator`, `pack`, `backup`, `verify-backup`, `load-corpus`, `app-ensure`, `release-stage`, `release-status`, `release-activate`; isolated DB/artifact restore uses `deploy/host/recovery.sh`) |
 | `crates/fixtures` | Local dev/test OIDC issuer and deterministic vendor doubles |
 | `console/` | Operator console and Workbench UI built with Vite + Preact |
 | `migrations/` | SQLx schema migrations (`0xxx` kernel, `1xxx` access/releases, `2xxx` resources) |
 | `deploy/` | Multi-arch Dockerfile, Compose stacks, Caddyfile, Helm chart, Kubernetes manifests, host pull-update scripts |
-| `docs/` | Architecture contracts, HTTP routes, operations runbook, recovery guide, and [roadmap](docs/ROADMAP.md) |
+| `docs/` | Operations, recovery, local demo, and upstream MCP reference docs |
 
 ## Development and verification
 
@@ -140,7 +141,8 @@ Individual targets:
 - `make check-rustdoc` builds workspace rustdoc and fails on broken intra-doc links, as CI does
 - `make test-rust` runs Rust workspace tests against an isolated throwaway `pgvector` container (supports `ARGS="-p <crate> <filter>"`)
 - `make test-console` runs console `typecheck`, `lint`, `build`, and `test`
-- `make check-docs` validates paths, env vars, links, and `Makefile` targets across all Markdown docs
+- `make check-invariants` verifies migration immutability, source size caps, and static security invariants
+- `make check-docs` validates paths, env vars, links, and `Makefile` targets across live Markdown docs
 - `make check-shell` runs `shellcheck -S warning` across deployment and CI scripts
 - `make test-probes` runs offline host release/pull-update probes
 - `make helm-lint` and `make compose-config` validate Helm templates and Compose configs
@@ -154,17 +156,11 @@ Individual targets:
 
 ## Documentation
 
-Full index: [docs/README.md](docs/README.md) · AI/agent index: [llms.txt](llms.txt) · Ecosystem & future milestones: [docs/ROADMAP.md](docs/ROADMAP.md)
-
-- [MCP and gateway guide](docs/MCP-AND-GATEWAY.md)
-- [MCP protocol versions](docs/MCP-PROTOCOL-VERSIONS.md)
+- [Operations](docs/OPERATIONS.md)
+- [Bedrock host-vended credentials](docs/BEDROCK-CREDENTIALS.md)
+- [Recovery](docs/RECOVERY.md)
+- [Local demo](docs/LOCAL-DEMO.md)
 - [Upstream MCP registrations](docs/MCP-UPSTREAMS.md)
-- [Architecture and contracts](docs/ARCHITECTURE.md)
-- [HTTP routes (Management)](docs/HTTP-ROUTES.md) and [HTTP routes (App & Gateway)](docs/HTTP-ROUTES-APP.md)
-- [Resources and accounting](docs/RESOURCES-AND-ACCOUNTING.md)
-- [Adapters](docs/ADAPTERS.md), [Connections](docs/CONNECTIONS.md), and [Capabilities](docs/CAPABILITIES.md)
-- [SQL](docs/SQL.md) and [Search](docs/SEARCH.md)
-- [Operations](docs/OPERATIONS.md) and [Recovery](docs/RECOVERY.md)
 
 ## Security, conduct, and contributing
 
