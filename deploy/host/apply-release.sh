@@ -5,9 +5,11 @@
 #   apply-release.sh promote <registry/repo@sha256:...> <verify-host>
 #   apply-release.sh rollback <verify-host>
 #
-# Optional inputs (base64; legacy MW_* aliases remain accepted), staged as *.next and checked before anything live changes:
+# Optional inputs:
+# The base64 files are staged as *.next. Their legacy MW_* aliases still work.
 #   KUROKEEP_CONFIG_B64    new config/middleware.toml
 #   KUROKEEP_SITE_ENV_B64  new site.env (hostnames, ACME email, backup bucket; no secrets)
+#   KUROKEEP_AUTO_UPDATE  skip the current digest and refuse rejected digests when set to 1
 #
 # Layout under /srv/middleware: see docs/OPERATIONS.md. State files:
 #   state/current, state/previous  image references (previous = where a rollback goes)
@@ -41,14 +43,25 @@ esac
 [[ $image =~ $IMAGE_RE ]] || die "image must be a registry reference pinned by digest, got: ${image:-<empty>}"
 [[ $verify_host =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] \
   || die "verify host must be a DNS name"
+auto_update=${KUROKEEP_AUTO_UPDATE:-0}
+[[ $auto_update == 0 || $auto_update == 1 ]] || die "KUROKEEP_AUTO_UPDATE must be 0 or 1, got: $auto_update"
 
 install -d -m 0750 "$STATE" "$ROOT/releases"
 exec 9>"$STATE/promote.lock"
 flock -n 9 || die "another promotion or backup holds $STATE/promote.lock; refusing to run concurrently"
+[[ ! -f $ROOT/.env.failed ]] || die "$ROOT/.env.failed exists after a failed schema promotion; restore per RECOVERY.md before promoting"
 
 digest=${image##*@}
 registry=${image%%/*}
 current=$(cat "$STATE/current" 2>/dev/null || true)
+if [[ $mode == promote && $auto_update == 1 ]]; then
+  if [[ -n $current && $current == "$image" ]]; then
+    log "up to date ($image)"; exit 0
+  fi
+  if [[ -f $STATE/rejected ]] && grep -qxF "$image" "$STATE/rejected"; then
+    die "$image is listed in $STATE/rejected; promote manually if intentional"
+  fi
+fi
 # Once a host runs an image, later images come from the same registry; moving registries is a
 # deliberate host change (edit state/current), not a promote argument.
 if [[ -n $current && $registry != "${current%%/*}" ]]; then
@@ -107,6 +120,8 @@ fi
 # 3. Stage configuration as *.next; the live files change only at the swap.
 config=$ROOT/config/middleware.toml
 site_env=$ROOT/site.env
+oidc_secret=$ROOT/secrets/oidc_client_secret
+use_oidc_secret=$oidc_secret
 stage() { # $1 = base64 content or empty, $2 = live file; prints the file to use
   if [[ -n $1 ]]; then printf '%s' "$1" | base64 -d > "$2.next" || die "bad base64 for $2"; echo "$2.next"
   else [[ -f $2 ]] || die "missing $2 and none supplied"; echo "$2"; fi
@@ -114,7 +129,7 @@ stage() { # $1 = base64 content or empty, $2 = live file; prints the file to use
 install -d -m 0755 "$ROOT/config"
 use_config=$(stage "${KUROKEEP_CONFIG_B64:-${MW_CONFIG_B64:-}}" "$config")
 use_site_env=$(stage "${KUROKEEP_SITE_ENV_B64:-${MW_SITE_ENV_B64:-}}" "$site_env")
-discard_next() { rm -f "$config.next" "$site_env.next"; }
+discard_next() { rm -f "$config.next" "$site_env.next" "$oidc_secret.next"; }
 if grep -q 'REPLACE-' "$use_config" "$use_site_env"; then
   discard_next; die "config or site.env still contains a REPLACE- placeholder"
 fi
@@ -123,24 +138,27 @@ if [[ -n $retired_setting ]]; then
   discard_next
   die "retired site.env setting $retired_setting is no longer supported; rename to KUROKEEP_*"
 fi
-# The OIDC client secret comes from SSM (SecureString) when site.env names a parameter. It goes
-# straight to a 0400 file owned by the middleware uid; it is never printed.
+# Stage the SSM secret in a 0400 file owned by the middleware uid.
 setting() { sed -n "s/^$1=//p" "$use_site_env" | tail -n1; }
 secret_param=$(setting OIDC_SECRET_PARAMETER)
 if [[ -n $secret_param ]]; then
   region=$(setting BACKUP_REGION)
   [[ -n $region ]] || { discard_next; die "site.env names OIDC_SECRET_PARAMETER but no BACKUP_REGION"; }
-  install -d -m 0700 "$ROOT/secrets"
-  tmp=$(umask 077 && mktemp "$ROOT/secrets/.oidc_client_secret.XXXXXX")
+  install -d -m 0700 "$ROOT/secrets" && tmp=$(umask 077; mktemp "$oidc_secret.XXXXXX") \
+    || { discard_next; die "cannot create a temporary file for $oidc_secret"; }
   if ! aws ssm get-parameter --region "$region" --name "$secret_param" --with-decryption \
       --query Parameter.Value --output text 2>/dev/null | tr -d '\n' > "$tmp" || [[ ! -s $tmp ]]; then
     rm -f "$tmp"; discard_next; die "cannot read the OIDC client secret from $secret_param"
   fi
-  chown 10001:10001 "$tmp" && chmod 0400 "$tmp" && mv -f "$tmp" "$ROOT/secrets/oidc_client_secret"
+  if ! { chown 10001:10001 "$tmp" && chmod 0400 "$tmp" && mv -f "$tmp" "$oidc_secret.next"; }; then
+    rm -f "$tmp"; discard_next; die "cannot stage $oidc_secret"
+  fi
+  use_oidc_secret=$oidc_secret.next
 fi
-for s in postgres_password control_db_url sql_reader_url oidc_client_secret; do
+for s in postgres_password control_db_url sql_reader_url; do
   [[ -s $ROOT/secrets/$s ]] || { discard_next; die "missing secret file $ROOT/secrets/$s (see OPERATIONS.md)"; }
 done
+[[ -s $use_oidc_secret ]] || { discard_next; die "missing secret file $use_oidc_secret (see OPERATIONS.md)"; }
 if ! docker run --rm --network none --read-only --user 10001:10001 -e KUROKEEP_ENV=production \
     -v "$use_config:/etc/middleware/middleware.toml:ro" \
     "$image" check-config --config /etc/middleware/middleware.toml >/dev/null; then
@@ -157,12 +175,12 @@ if [[ -n $current ]]; then
   # image and start its stack, so the schema comparison and the pre-promotion backup are real.
   docker image inspect "$current" >/dev/null 2>&1 \
     || docker pull --quiet --platform "$platform" "$current" >/dev/null \
-    || die "cannot pull the current image $current"
+    || { discard_next; die "cannot pull the current image $current"; }
   "${COMPOSE[@]}" ps --status running --services 2>/dev/null | grep -qx middleware \
     || "${COMPOSE[@]}" up -d --wait --wait-timeout 180 \
-    || die "the current release does not start; restore per RECOVERY.md before promoting"
+    || { discard_next; die "the current release does not start; restore per RECOVERY.md before promoting"; }
   cur_schema=$(schema "$current")
-  [[ -n $cur_schema ]] || die "current image has no io.kurokeep.schema (or io.middleware.schema) label"
+  [[ -n $cur_schema ]] || { discard_next; die "current image has no io.kurokeep.schema (or io.middleware.schema) label"; }
 fi
 if [[ -n $current && $new_schema != "$cur_schema" ]]; then
   if [[ $mode == rollback ]]; then
@@ -186,19 +204,41 @@ release_header() {
 expected_release=""
 [[ -n $current ]] && expected_release=$(release_header)
 
-# 5. Swap: config, site.env, .env and the current symlink, keeping *.prev for every one.
+# 5. Back up live files, then swap in the staged files and repoint current.
 previous_link=$(readlink "$ROOT/current" 2>/dev/null || true)
-backup_live() { [[ -f $1 ]] && cp -p "$1" "$1.prev"; return 0; }
-backup_live "$config"; backup_live "$site_env"; backup_live "$ROOT/.env"
-# The server reads its config only at start. Compose recreates a container only when the image or
-# compose settings change, so a config-only change must force the restart.
-config_before=$(cat "$config" "$site_env" 2>/dev/null | sha256sum)
-[[ $use_config == "$config.next" ]] && mv "$config.next" "$config"
-[[ $use_site_env == "$site_env.next" ]] && mv "$site_env.next" "$site_env"
+backup_live() {
+  rm -f "$1.prev"
+  if [[ -f $1 ]]; then
+    (umask 077; cp -p "$1" "$1.prev")
+  fi
+}
+backup_live "$config"; backup_live "$site_env"; backup_live "$ROOT/.env"; backup_live "$oidc_secret"
+config_hash() {
+  local f
+  for f in "$config" "$site_env" "$oidc_secret"; do
+    if [[ -f $f ]]; then cat "$f" || return 1; fi
+    printf '\0'
+  done | sha256sum
+}
+config_before=$(config_hash)
+[[ $use_config == "$config.next" ]] && mv -f "$config.next" "$config"
+[[ $use_site_env == "$site_env.next" ]] && mv -f "$site_env.next" "$site_env"
+[[ $use_oidc_secret == "$oidc_secret.next" ]] && mv -f "$oidc_secret.next" "$oidc_secret"
 chmod 0644 "$config" "$site_env"
 { cat "$site_env"; printf '\nMIDDLEWARE_IMAGE=%s\n' "$image"; } > "$ROOT/.env.next"
 mv "$ROOT/.env.next" "$ROOT/.env"
 ln -sfn "$release_dir" "$ROOT/current.next" && mv -T "$ROOT/current.next" "$ROOT/current"
+
+restore_file() {
+  local f=$1 tmp
+  [[ -f $f.prev ]] || return 0
+  tmp=$(umask 077; mktemp "$f.restore.XXXXXX") || { log "cannot create a temporary file for $f"; return 1; }
+  if ! { cp -p "$f.prev" "$tmp" && mv -f "$tmp" "$f"; }; then
+    rm -f "$tmp"
+    log "cannot restore $f from $f.prev"
+    return 1
+  fi
+}
 
 restore() {
   # Across a schema change the new image may already have migrated the database, and the previous
@@ -218,8 +258,8 @@ restore() {
     printf '%s %s FAILED %s %s (stopped; schema changed)\n' "$(date -u +%FT%TZ)" "$mode" "$image" "$1" >> "$STATE/history"
     exit 1
   fi
-  log "FAILED: $1; restoring the previous release, config and site.env"
-  for f in "$config" "$site_env" "$ROOT/.env"; do [[ -f $f.prev ]] && cp -p "$f.prev" "$f"; done
+  log "FAILED: $1; restoring the previous release and its files"
+  for f in "$config" "$site_env" "$ROOT/.env" "$oidc_secret"; do restore_file "$f" || true; done
   if [[ -n $previous_link ]]; then
     ln -sfn "$previous_link" "$ROOT/current.next" && mv -T "$ROOT/current.next" "$ROOT/current"
     # Restored config files need a restart too, so always recreate here.
@@ -235,7 +275,9 @@ restore() {
 }
 
 recreate=()
-[[ $(cat "$config" "$site_env" 2>/dev/null | sha256sum) != "$config_before" ]] && recreate=(--force-recreate)
+# Compose needs to recreate the container when a mounted file changes.
+config_after=$(config_hash) || restore "cannot read the new configuration"
+[[ $config_after != "$config_before" ]] && recreate=(--force-recreate)
 "${COMPOSE[@]}" up -d --remove-orphans "${recreate[@]}" --wait --wait-timeout 180 \
   || restore "compose did not become healthy"
 # The Caddyfile is bind-mounted through the current symlink, so a running Caddy keeps the file it

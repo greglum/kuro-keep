@@ -18,11 +18,11 @@ the schema and then fails leaves the server and Caddy stopped instead of startin
 image; its output names the recovery set it took first. It also renames `.env` to `.env.failed`,
 so neither a reboot nor another promotion starts the failed image. To recover, run
 `bash /srv/middleware/current/host/recovery.sh recover <stamp>` with the set the promotion named.
-Seeing `.env.failed`, it first puts the previous release back: `config/middleware.toml.prev`,
-`site.env.prev` and `.env.prev` over the live files, `current` pointed at the release of the image
-in `state/current`, and PostgreSQL started. It then restores and promotes as below, running its own
-copy of the script throughout; `.env.failed` is kept as `.env.failed.<stamp>`. If a `*.prev` file
-is missing it refuses and names it.
+When `.env.failed` exists, `recovery.sh` restores `config/middleware.toml.prev`, `site.env.prev` and
+`.env.prev`. It refuses if any of those files is missing. It also restores
+`secrets/oidc_client_secret.prev` when present, repoints `current` to the release in `state/current`,
+and starts PostgreSQL. It then restores and promotes as below using the same copy of the script.
+It keeps `.env.failed` as `.env.failed.<stamp>`.
 
 ## Frontend rollback
 

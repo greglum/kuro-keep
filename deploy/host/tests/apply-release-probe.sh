@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Fault probe for deploy/host/apply-release.sh. Runs the real script against a temporary MW_ROOT
-# with stub docker, curl and sleep first on PATH (no Docker, no host, no AWS), and checks what it
-# leaves behind in four failure cases. Each case prints PASS or FAIL with its evidence.
+# with stub commands first on PATH. Each case prints PASS or FAIL with its evidence.
 #
 #   bash deploy/host/tests/apply-release-probe.sh
 #
@@ -54,7 +53,11 @@ case $1 in
     esac ;;
   create) echo probe-cid ;;
   cp) cp -R "$PROBE_RELEASE_SRC/." "${*: -1}" ;;
-  run) [[ -z ${PROBE_FAIL_CHECK_CONFIG:-} ]] || exit 1 ;;
+  run)
+    if [[ -s $MW_ROOT/secrets/oidc_client_secret.next ]]; then
+      echo "check-config saw staged OIDC secret" >> "$PROBE_CALLS"
+    fi
+    [[ -z ${PROBE_FAIL_CHECK_CONFIG:-} ]] || exit 1 ;;
   *) echo "docker stub: unexpected call: $*" >&2; exit 99 ;;
 esac
 EOF
@@ -70,11 +73,24 @@ echo "sleep $*" >> "$PROBE_CALLS"
 EOF
 cat > "$STUBS/aws" <<'EOF'
 #!/usr/bin/env bash
+if [[ $1 == ssm && $2 == get-parameter ]]; then
+  echo "aws $*" >> "$PROBE_CALLS"
+  [[ ${PROBE_OIDC_SECRET+x} ]] || exit 1
+  printf '%s\n' "$PROBE_OIDC_SECRET"
+  exit 0
+fi
 echo "aws stub: unexpected call: $*" >&2; exit 99
+EOF
+cat > "$STUBS/chown" <<'EOF'
+#!/usr/bin/env bash
+echo "chown $*" >> "$PROBE_CALLS"
+exit 0
 EOF
 chmod +x "$STUBS"/*
 PATH_PREFIX=$STUBS
-[[ -d /opt/homebrew/opt/coreutils/libexec/gnubin ]] && PATH_PREFIX+=:/opt/homebrew/opt/coreutils/libexec/gnubin
+for prefix in /opt/homebrew /usr/local; do
+  [[ -d $prefix/opt/coreutils/libexec/gnubin ]] && PATH_PREFIX+=:$prefix/opt/coreutils/libexec/gnubin
+done
 [[ -d /opt/homebrew/bin ]] && PATH_PREFIX+=:/opt/homebrew/bin
 
 # The deploy files the new image "carries" (what docker cp extracts).
@@ -107,7 +123,7 @@ setup_root() {
 
 # Live state the script must not change when it refuses early.
 snapshot() {
-  (cd "$ROOT" && cat config/middleware.toml site.env .env state/current state/history | sha256sum)
+  (cd "$ROOT" && cat config/middleware.toml site.env .env secrets/oidc_client_secret state/current state/history | sha256sum) || return 1
   readlink "$ROOT/current"
 }
 
@@ -115,7 +131,7 @@ snapshot() {
 run_case() {
   CALLS=$WORK/calls-$1; : > "$CALLS"; shift
   set +e
-  OUT=$(env PATH="$PATH_PREFIX:$PATH" MW_ROOT="$ROOT" PROBE_CALLS="$CALLS" \
+  OUT=$(env -u KUROKEEP_AUTO_UPDATE PATH="$PATH_PREFIX:$PATH" MW_ROOT="$ROOT" PROBE_CALLS="$CALLS" \
     PROBE_UP_COUNT="$ROOT/.probe-up-count" PROBE_RELEASE_SRC="$WORK/new-release-src" \
     PROBE_NEW_IMAGE="$NEW_IMAGE" PROBE_NEW_SCHEMA=7 PROBE_ARCH="$HOST_ARCH" \
     MW_CONFIG_B64="$(printf 'new = true\n' | base64)" MW_SITE_ENV_B64="$(printf 'SITE=new\n' | base64)" \
@@ -134,9 +150,12 @@ no_call() { ! grep -qF -- "$1" "$CALLS"; }
 # The swap's own `up` also forces a recreate (the config changed), so count the full-stack ups.
 ups_with_recreate() { [[ $(grep -cF -- "up -d --remove-orphans --force-recreate --wait" "$CALLS") == "$1" ]]; }
 file_is() { [[ $(cat "$1") == "$2" ]]; }
+file_mode_is() { [[ $(PATH="$PATH_PREFIX:$PATH" stat -c '%a' "$1") == "$2" ]]; }
 link_is() { [[ $(readlink "$ROOT/current") == "$ROOT/releases/$1" ]]; }
 last_history_has() { tail -n1 "$ROOT/state/history" | grep -qF -- "$1"; }
-no_next_files() { ! compgen -G "$ROOT/config/*.next" && ! compgen -G "$ROOT/*.next"; }
+no_next_files() {
+  ! compgen -G "$ROOT/config/*.next" && ! compgen -G "$ROOT/*.next" && ! compgen -G "$ROOT/secrets/*.next"
+}
 
 finish() { # $1 = case name
   if [[ $case_ok == 1 ]]; then echo "PASS $1"; else
@@ -245,5 +264,75 @@ check "no compose command ran" no_call "compose"
 check "config, site.env, .env, current, state unchanged" test "$(snapshot)" == "$before"
 finish "case 7: retired setting with whitespace before equals"
 
-if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 7 cases PASS"
+echo "case 8: bad config discards the staged SSM secret"
+case_ok=1; setup_root 8; before=$(snapshot)
+oidc_site_env=$'OIDC_SECRET_PARAMETER=/prod/oidc\nBACKUP_REGION=us-east-1\n'
+run_case 8 PROBE_OIDC_SECRET=new-secret PROBE_FAIL_CHECK_CONFIG=1 MW_SITE_ENV_B64="$(printf '%s' "$oidc_site_env" | base64)"
+check "exit non-zero" test "$RC" -ne 0
+check "read SSM parameter" has_call "aws ssm get-parameter --region us-east-1 --name /prod/oidc"
+check "secret staged before config validation" has_call "check-config saw staged OIDC secret"
+check "live OIDC secret still holds its original value" file_is "$ROOT/secrets/oidc_client_secret" x
+check "live files and state unchanged" test "$(snapshot)" == "$before"
+check "staged files discarded" no_next_files
+finish "case 8: bad config discards the staged SSM secret"
+
+echo "case 9: secret-only rotation recreates containers and can roll back and retry"
+case_ok=1; setup_root 9
+printf '%s' "$oidc_site_env" > "$ROOT/site.env"
+printf '%s\nMIDDLEWARE_IMAGE=%s\n' "$oidc_site_env" "$OLD_IMAGE" > "$ROOT/.env"
+oidc_secret=$ROOT/secrets/oidc_client_secret
+printf '%s' old-secret > "$oidc_secret"
+chmod 0400 "$oidc_secret"
+NEW_IMAGE=$OLD_IMAGE run_case 9-fail MW_CONFIG_B64= MW_SITE_ENV_B64= PROBE_OIDC_SECRET=new-secret PROBE_FAIL_UP=1
+check "exit non-zero" test "$RC" -ne 0
+check "both failed rotation and rollback forced recreation" ups_with_recreate 2
+check "rollback restored the old secret" file_is "$oidc_secret" old-secret
+check "restored secret has mode 0400" file_mode_is "$oidc_secret" 400
+check "previous secret has mode 0400" file_mode_is "$oidc_secret.prev" 400
+check "staged files discarded" no_next_files
+finish "case 9: failed secret-only rotation"
+
+case_ok=1
+NEW_IMAGE=$OLD_IMAGE run_case 9-retry MW_CONFIG_B64= MW_SITE_ENV_B64= PROBE_OIDC_SECRET=newer-secret
+check "exit 0" test "$RC" -eq 0
+check "retry forced recreation" ups_with_recreate 1
+check "live secret holds the newer value" file_is "$oidc_secret" newer-secret
+check "live secret has mode 0400" file_mode_is "$oidc_secret" 400
+check "previous secret still holds the old value" file_is "$oidc_secret.prev" old-secret
+check "no staged files remain" no_next_files
+finish "case 9: successful secret-only retry"
+
+echo "case 10: failed schema marker blocks promotion before pulling"
+case_ok=1; setup_root 10
+touch "$ROOT/.env.failed"
+run_case 10
+check "exit non-zero" test "$RC" -ne 0
+check "names the schema recovery marker" grep -qF ".env.failed exists after a failed schema promotion" <<<"$OUT"
+check "nothing pulled" no_call "docker pull"
+finish "case 10: failed schema marker"
+
+echo "case 11: automatic and manual promotions use different digest guards"
+case_ok=1; setup_root 11
+NEW_IMAGE=$OLD_IMAGE run_case 11-current KUROKEEP_AUTO_UPDATE=1
+check "automatic promotion exits 0 for the current digest" test "$RC" -eq 0
+check "logs up to date" grep -qF "up to date ($OLD_IMAGE)" <<<"$OUT"
+check "nothing pulled" no_call "docker pull"
+
+printf '%s\n' "$NEW_IMAGE" > "$ROOT/state/rejected"
+run_case 11-rejected KUROKEEP_AUTO_UPDATE=1
+check "automatic promotion refuses a rejected digest" test "$RC" -ne 0
+check "names the rejection" grep -qF "is listed in $ROOT/state/rejected" <<<"$OUT"
+check "nothing pulled" no_call "docker pull"
+
+run_case 11-invalid KUROKEEP_AUTO_UPDATE=true
+check "invalid auto-update setting fails closed" test "$RC" -ne 0
+check "requires 0 or 1" grep -qF "KUROKEEP_AUTO_UPDATE must be 0 or 1, got: true" <<<"$OUT"
+check "nothing pulled" no_call "docker pull"
+
+run_case 11-manual
+check "manual promotion accepts a rejected digest" test "$RC" -eq 0
+check "manual promotion recorded the target digest" file_is "$ROOT/state/current" "$NEW_IMAGE"
+finish "case 11: automatic and manual digest guards"
+
+if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 11 cases PASS"
 else echo "apply-release probe: $failures case(s) FAIL"; exit 1; fi
