@@ -97,7 +97,75 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
         finished: false,
     };
 
-    let stream = futures::stream::unfold(init, |mut st| async move {
+    crate::sse::response(build_stream(init))
+}
+
+fn apply_tool_call_delta(st: &mut StreamFold, d: crate::model::ToolCallDelta) {
+    if d.index >= MAX_TOOLS {
+        push_failed(st, "upstream_failed", "Tool call index exceeded maximum.");
+        return;
+    }
+    close_message_item(st);
+    if st.tool_items.len() <= d.index {
+        st.tool_items.resize_with(d.index + 1, || None);
+    }
+    if st.tool_items[d.index].is_none() {
+        let output_index = st.next_output_index;
+        st.next_output_index += 1;
+        let item_id = generated_id("fc", Uuid::now_v7());
+        let call_id = d.id.unwrap_or_default();
+        let name = d.name.unwrap_or_default();
+        push_sse(
+            &mut st.queue,
+            &mut st.next_seq,
+            "response.output_item.added",
+            json!({
+                "output_index": output_index,
+                "item": { "id": item_id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": name, "arguments": "" },
+            }),
+        );
+        st.tool_items[d.index] = Some(StreamToolItem {
+            output_index,
+            item_id,
+            call_id,
+            name,
+            arguments: String::new(),
+            thought_signature: st.early_invalid_signatures.remove(&d.index).then(String::new),
+        });
+    } else if let Some(slot) = st.tool_items[d.index].as_mut() {
+        if slot.call_id.is_empty()
+            && let Some(id) = d.id
+        {
+            slot.call_id = id;
+        }
+        if slot.name.is_empty()
+            && let Some(name) = d.name
+        {
+            slot.name = name;
+        }
+    }
+    if let Some(sig) = d.thought_signature
+        && let Some(slot) = st.tool_items[d.index].as_mut()
+    {
+        merge_signature_fragment(&mut slot.thought_signature, &sig);
+    }
+    if !d.arguments_delta.is_empty()
+        && let Some(slot) = st.tool_items[d.index].as_mut()
+    {
+        slot.arguments.push_str(&d.arguments_delta);
+        push_sse(
+            &mut st.queue,
+            &mut st.next_seq,
+            "response.function_call_arguments.delta",
+            json!({ "item_id": slot.item_id, "output_index": slot.output_index, "delta": d.arguments_delta }),
+        );
+    }
+}
+
+fn build_stream(
+    init: StreamFold,
+) -> impl futures::Stream<Item = Result<axum::response::sse::Event, Infallible>> + Send {
+    futures::stream::unfold(init, |mut st| async move {
         loop {
             if let Some(ev) = st.queue.pop_front() {
                 return Some((Ok::<_, Infallible>(ev), st));
@@ -133,67 +201,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                         st.early_invalid_signatures.insert(index);
                     }
                 },
-                GuardedEvent::ToolCallDelta(d) => {
-                    if d.index >= MAX_TOOLS {
-                        push_failed(&mut st, "upstream_failed", "Tool call index exceeded maximum.");
-                        continue;
-                    }
-                    close_message_item(&mut st);
-                    if st.tool_items.len() <= d.index {
-                        st.tool_items.resize_with(d.index + 1, || None);
-                    }
-                    if st.tool_items[d.index].is_none() {
-                        let output_index = st.next_output_index;
-                        st.next_output_index += 1;
-                        let item_id = generated_id("fc", Uuid::now_v7());
-                        let call_id = d.id.unwrap_or_default();
-                        let name = d.name.unwrap_or_default();
-                        push_sse(
-                            &mut st.queue,
-                            &mut st.next_seq,
-                            "response.output_item.added",
-                            json!({
-                                "output_index": output_index,
-                                "item": { "id": item_id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": name, "arguments": "" },
-                            }),
-                        );
-                        st.tool_items[d.index] = Some(StreamToolItem {
-                            output_index,
-                            item_id,
-                            call_id,
-                            name,
-                            arguments: String::new(),
-                            thought_signature: st.early_invalid_signatures.remove(&d.index).then(String::new),
-                        });
-                    } else if let Some(slot) = st.tool_items[d.index].as_mut() {
-                        if slot.call_id.is_empty()
-                            && let Some(id) = d.id
-                        {
-                            slot.call_id = id;
-                        }
-                        if slot.name.is_empty()
-                            && let Some(name) = d.name
-                        {
-                            slot.name = name;
-                        }
-                    }
-                    if let Some(sig) = d.thought_signature
-                        && let Some(slot) = st.tool_items[d.index].as_mut()
-                    {
-                        merge_signature_fragment(&mut slot.thought_signature, &sig);
-                    }
-                    if !d.arguments_delta.is_empty()
-                        && let Some(slot) = st.tool_items[d.index].as_mut()
-                    {
-                        slot.arguments.push_str(&d.arguments_delta);
-                        push_sse(
-                            &mut st.queue,
-                            &mut st.next_seq,
-                            "response.function_call_arguments.delta",
-                            json!({ "item_id": slot.item_id, "output_index": slot.output_index, "delta": d.arguments_delta }),
-                        );
-                    }
-                }
+                GuardedEvent::ToolCallDelta(d) => apply_tool_call_delta(&mut st, d),
                 GuardedEvent::Usage {
                     input_tokens,
                     output_tokens,
@@ -290,9 +298,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                 GuardedEvent::StreamError(code) => push_failed(&mut st, code, "Generation failed."),
             }
         }
-    });
-
-    crate::sse::response(stream)
+    })
 }
 
 #[cfg(test)]
@@ -384,5 +390,99 @@ mod tests {
         assert!(dbg.contains("response.failed"));
         assert!(dbg.contains("rate_limit_exceeded"));
         assert!(dbg.contains("after tool"));
+    }
+
+    #[tokio::test]
+    async fn repeated_tool_delta_id_and_name_chunks_are_not_concatenated() {
+        let db = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool");
+        let meta = test_meta();
+        let snap = meta.to_json("in_progress", Value::Array(Vec::new()), None, None, None);
+        let deltas = vec![
+            crate::model::ToolCallDelta {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some("get_weather".into()),
+                arguments_delta: "{\"city\":".into(),
+                thought_signature: None,
+            },
+            crate::model::ToolCallDelta {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some("get_weather".into()),
+                arguments_delta: "\"NYC\"}".into(),
+                thought_signature: None,
+            },
+        ];
+
+        let mut st = StreamFold {
+            inner: Box::pin(futures::stream::empty()),
+            db: db.clone(),
+            meta: Some(meta.clone()),
+            in_progress_snapshot: snap.clone(),
+            queue: VecDeque::new(),
+            next_seq: 0,
+            next_output_index: 0,
+            active_msg: None,
+            completed_msgs: Vec::new(),
+            tool_items: Vec::new(),
+            early_invalid_signatures: HashSet::new(),
+            input_tokens: None,
+            output_tokens: None,
+            breakdown: TokenBreakdown::default(),
+            finished: false,
+        };
+        for d in deltas {
+            apply_tool_call_delta(&mut st, d);
+        }
+        let slot = st.tool_items[0].as_ref().expect("tool slot");
+        assert_eq!(slot.call_id, "call_1");
+        assert_eq!(slot.name, "get_weather");
+        assert_eq!(slot.arguments, "{\"city\":\"NYC\"}");
+
+        // Drive build_stream end-to-end with should_store=false and inspect emitted SSE events.
+        let stream_fold = StreamFold {
+            inner: Box::pin(futures::stream::iter(vec![
+                GuardedEvent::ToolCallDelta(crate::model::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    name: Some("get_weather".into()),
+                    arguments_delta: "{\"city\":".into(),
+                    thought_signature: None,
+                }),
+                GuardedEvent::ToolCallDelta(crate::model::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    name: Some("get_weather".into()),
+                    arguments_delta: "\"NYC\"}".into(),
+                    thought_signature: None,
+                }),
+                GuardedEvent::Done {
+                    finish_reason: Some("tool_calls"),
+                    native: None,
+                },
+            ])),
+            db,
+            meta: Some(meta),
+            in_progress_snapshot: snap,
+            queue: VecDeque::new(),
+            next_seq: 0,
+            next_output_index: 0,
+            active_msg: None,
+            completed_msgs: Vec::new(),
+            tool_items: Vec::new(),
+            early_invalid_signatures: HashSet::new(),
+            input_tokens: None,
+            output_tokens: None,
+            breakdown: TokenBreakdown::default(),
+            finished: false,
+        };
+        let sse_events: Vec<_> = build_stream(stream_fold).collect().await;
+        let dbg = format!("{sse_events:?}");
+        assert!(dbg.contains("call_1"));
+        assert!(dbg.contains("get_weather"));
+        assert!(!dbg.contains("call_1call_1"));
+        assert!(!dbg.contains("get_weatherget_weather"));
     }
 }

@@ -140,6 +140,7 @@ pub fn check_for(c: &VectorConfig, protocol: Protocol) -> Result<(), String> {
 /// A managed search whose grants, corpus, `k` and filter terms passed.
 pub(super) struct Ready {
     pub key: IdemKey,
+    #[expect(dead_code, reason = "RAII semaphore permit held until Ready drops")]
     pub queue: OwnedSemaphorePermit,
     pub revision: i32,
     /// `micros_per_query`.
@@ -328,7 +329,6 @@ fn record_pre_dispatch_release(
 async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiResult<Found> {
     let db = &state.kernel.db;
     let protocol = r.wire.protocol;
-    let _ = &r.queue;
     if let Some(outcome) = pre_dispatch_cancel(&gone, &state.shutdown) {
         let released = paid::release(&state, id, Code::Unavailable, outcome).await;
         return Err(record_pre_dispatch_release(&state, id, &r.otel, released));

@@ -377,8 +377,8 @@ fn parse_body(
 
     let max_tokens = raw
         .max_tokens
-        .or(default_max)
         .or(default_max_tokens)
+        .or(default_max)
         .ok_or_else(|| ApiError::validation("max_tokens is required.").field("max_tokens"))?;
     if max_tokens == 0 || max_tokens > limits.model_max_output_tokens {
         return Err(ApiError::validation(format!(
