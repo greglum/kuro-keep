@@ -3,6 +3,7 @@
 //! cookies), lifecycle revocation (revoke-self, disable, demotion), CLI minting, and recovery purge.
 
 mod matrix;
+mod paging_and_locks;
 
 use std::sync::Arc;
 

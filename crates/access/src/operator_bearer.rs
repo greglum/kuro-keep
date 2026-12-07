@@ -41,15 +41,34 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<(&str, &str)> {
     parse_operator_token(trimmed[7..].trim())
 }
 
+fn decode_percent(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn valid_param(seg: &str) -> bool {
-    if seg.is_empty() || seg == "." || seg == ".." {
+    let Some(decoded) = decode_percent(seg) else {
+        return false;
+    };
+    let b = decoded.as_bytes();
+    if b.is_empty() || b.len() > 128 || decoded == "." || decoded == ".." || b[0] == b'.' {
         return false;
     }
-    let lower = seg.to_ascii_lowercase();
-    if lower == "%2e" || lower == "%2e%2e" || lower.contains("%2f") || lower.contains("%5c") {
-        return false;
-    }
-    !seg.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+    b.iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_' || *c == b'.')
 }
 
 /// Explicit segment-based `(Method, Path)` route and scope allowlist for `kko_` tokens.
@@ -310,6 +329,24 @@ mod tests {
             &Method::POST,
             "/api/v1/admin/connections/..%2fbad/test",
             &[OperatorScope::AdminOps]
+        ));
+        for bad in [
+            "/api/v1/admin/budgets/%2e.",
+            "/api/v1/admin/budgets/.%2e",
+            "/api/v1/admin/budgets/%252e%252e",
+            "/api/v1/admin/budgets/id%00",
+            "/api/v1/admin/budgets/id%0a",
+            "/api/v1/admin/budgets/%zz",
+        ] {
+            assert!(
+                !route_allowed(&Method::GET, bad, &[OperatorScope::AdminRead]),
+                "expected rejection for {bad}"
+            );
+        }
+        assert!(route_allowed(
+            &Method::POST,
+            "/api/v1/admin/apps/app1/releases/v1.0.2/retire",
+            &[OperatorScope::ReleasesPublish]
         ));
     }
 }

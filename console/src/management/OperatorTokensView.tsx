@@ -2,12 +2,13 @@
  * Scoped operator access tokens (`kko_...`): mint short-lived bearer credentials for
  * `kurokeep-ops`, show the secret once on creation, and list/revoke issued tokens.
  */
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction, useLoad } from '../lib/hooks.ts';
 import type { CreatedOperatorToken, OperatorScope, OperatorToken } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { CopyButton, InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
+import { useCursorPager } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import {
@@ -17,18 +18,26 @@ import {
   TTL_PRESETS,
 } from './operatorTokenBody.ts';
 
+interface OperatorTokenPage {
+  items: OperatorToken[];
+  next_cursor?: string | null;
+}
+
 export function OperatorTokensView() {
   const [name, setName] = useState('');
   const [scopes, setScopes] = useState<OperatorScope[]>(['admin.read']);
   const [ttlHours, setTtlHours] = useState(8);
   const [revealed, setRevealed] = useState<CreatedOperatorToken | null>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const revokeNoticeRef = useRef<HTMLParagraphElement>(null);
+  const { cursor, resetPaging, pager } = useCursorPager();
 
   const built = buildOperatorTokenBody({ name, scopes, ttlHours });
 
-  const [list, reload] = useLoad('operator-tokens', (signal) =>
-    request<{ items: OperatorToken[] }>('/admin/operator-tokens', {
+  const [list, reload] = useLoad(`operator-tokens:${cursor ?? ''}`, (signal) =>
+    request<OperatorTokenPage>('/admin/operator-tokens', {
       signal,
-      query: { limit: 200 },
+      query: { limit: 50, ...(cursor ? { cursor } : {}) },
     }),
   );
 
@@ -39,7 +48,10 @@ export function OperatorTokensView() {
         setName('');
         return r;
       }),
-    reload,
+    () => {
+      resetPaging();
+      reload();
+    },
   );
 
   const [revokeState, revokeToken] = useAction(
@@ -47,12 +59,20 @@ export function OperatorTokensView() {
     reload,
   );
 
+  useEffect(() => {
+    if (revokeState.status === 'ok') {
+      revokeNoticeRef.current?.focus({ preventScroll: true });
+    }
+  }, [revokeState.status]);
+
   const fields = useFieldFeedback(createState);
   const toggleScope = (scope: OperatorScope, checked: boolean) => {
     setScopes((prev) => (checked ? (prev.includes(scope) ? prev : [...prev, scope]) : prev.filter((s) => s !== scope)));
   };
 
-  const loginCmd = revealed ? `kurokeep-ops auth login --url ${location.origin} --token ${revealed.token}` : '';
+  const safeLoginCmd = `kurokeep-ops auth login --url ${location.origin} --token-stdin`;
+  const scopesEmpty = scopes.length === 0;
+  const scopesHintId = scopesEmpty ? 'operator-token-scopes-hint' : undefined;
 
   return (
     <>
@@ -75,6 +95,7 @@ export function OperatorTokensView() {
               <span>Name</span>
               <input
                 {...fields.props('name')}
+                ref={nameInputRef}
                 type="text"
                 maxLength={80}
                 placeholder="CI release publisher or laptop CLI"
@@ -100,7 +121,7 @@ export function OperatorTokensView() {
               {fields.error('ttl_hours')}
             </label>
           </div>
-          <fieldset {...fields.props('scopes')} class="field">
+          <fieldset {...fields.props('scopes', scopesHintId)} class="field">
             <legend>Scopes</legend>
             <div class="check-group">
               {OPERATOR_SCOPES.map((s) => (
@@ -114,9 +135,16 @@ export function OperatorTokensView() {
                 </label>
               ))}
             </div>
+            {scopesEmpty && (
+              <p id="operator-token-scopes-hint" class="small" role="status">
+                Select at least one scope.
+              </p>
+            )}
             {fields.error('scopes')}
           </fieldset>
-          {!built.ok && name.trim() !== '' && <p class="small">{built.error}</p>}
+          {!built.ok && !scopesEmpty && name.trim() !== '' && (
+            <p class="small" role="status">{built.error}</p>
+          )}
           <div class="form-actions">
             <SubmitButton busy={createState.status === 'pending'} disabled={!built.ok}>
               Mint token
@@ -134,20 +162,36 @@ export function OperatorTokensView() {
             <p class="notice-title">Copy this token now. It is shown only once.</p>
             <p>
               <code>{revealed.token}</code> <CopyButton text={revealed.token} label="Copy token" />{' '}
-              <button type="button" class="button button-small button-quiet" onClick={() => setRevealed(null)}>
+              <button
+                type="button"
+                class="button button-small button-quiet"
+                onClick={() => {
+                  setRevealed(null);
+                  nameInputRef.current?.focus({ preventScroll: true });
+                }}
+              >
                 Dismiss
               </button>
             </p>
             <p class="small">
-              Sign in with kurokeep-ops: <CopyButton text={loginCmd} label="Copy login command" />
+              Sign in with kurokeep-ops via stdin (paste the copied token at the prompt):{' '}
+              <CopyButton text={safeLoginCmd} label="Copy login command" />
             </p>
-            <pre class="code-block">{loginCmd}</pre>
+            <pre class="code-block">{safeLoginCmd}</pre>
           </div>
         )}
       </Section>
 
       <Section title="Operator tokens" panel={false}>
-        <ActionStatus state={revokeState} pending="Revoking token" />
+        <ActionStatus
+          state={revokeState}
+          pending="Revoking token"
+          success={() => (
+            <p ref={revokeNoticeRef} tabIndex={-1}>
+              Token revoked.
+            </p>
+          )}
+        />
         <Show load={list} label="Loading operator tokens" retry={reload}>
           {(page) =>
             page.items.length === 0 ? (
@@ -155,66 +199,69 @@ export function OperatorTokensView() {
                 <p>No operator tokens have been minted yet.</p>
               </Empty>
             ) : (
-              <DataTable
-                label="Operator tokens table"
-                rows={page.items}
-                rowKey={(t) => t.id}
-                columns={[
-                  {
-                    label: 'Name',
-                    head: true,
-                    wrap: true,
-                    cell: (t) => t.name,
-                  },
-                  {
-                    label: 'Prefix',
-                    cell: (t) => <code>{t.token_prefix}</code>,
-                  },
-                  {
-                    label: 'Scopes',
-                    wrap: true,
-                    cell: (t) => t.scopes.join(', '),
-                  },
-                  {
-                    label: 'Expires',
-                    cell: (t) => <Time value={t.expires_at} />,
-                  },
-                  {
-                    label: 'Last used',
-                    cell: (t) => (t.last_used_at ? <Time value={t.last_used_at} /> : <span class="dim">Never</span>),
-                  },
-                  {
-                    label: 'Status',
-                    cell: (t) => {
-                      const status = operatorTokenStatus(t);
-                      const cls = status === 'Active' ? 'badge badge-ok' : 'badge';
-                      return <span class={cls}>{status}</span>;
+              <>
+                <DataTable
+                  label="Operator tokens table"
+                  rows={page.items}
+                  rowKey={(t) => t.id}
+                  columns={[
+                    {
+                      label: 'Name',
+                      head: true,
+                      wrap: true,
+                      cell: (t) => t.name,
                     },
-                  },
-                  {
-                    label: 'Actions',
-                    actions: true,
-                    hiddenLabel: true,
-                    cell: (t) =>
-                      t.revoked_at ? null : (
-                        <span class="actions">
-                          <InlineConfirm
-                            label={
-                              <>
-                                Revoke<span class="visually-hidden"> {t.name}</span>
-                              </>
-                            }
-                            confirm="Revoke token"
-                            busy={revokeState.status === 'pending'}
-                            onConfirm={() => void revokeToken(t.id)}
-                          >
-                            Calls using {t.token_prefix} stop immediately.
-                          </InlineConfirm>
-                        </span>
-                      ),
-                  },
-                ]}
-              />
+                    {
+                      label: 'Prefix',
+                      cell: (t) => <code>{t.token_prefix}</code>,
+                    },
+                    {
+                      label: 'Scopes',
+                      wrap: true,
+                      cell: (t) => t.scopes.join(', '),
+                    },
+                    {
+                      label: 'Expires',
+                      cell: (t) => <Time value={t.expires_at} />,
+                    },
+                    {
+                      label: 'Last used',
+                      cell: (t) => (t.last_used_at ? <Time value={t.last_used_at} /> : <span class="dim">Never</span>),
+                    },
+                    {
+                      label: 'Status',
+                      cell: (t) => {
+                        const status = operatorTokenStatus(t);
+                        const cls = status === 'Active' ? 'badge badge-ok' : 'badge';
+                        return <span class={cls}>{status}</span>;
+                      },
+                    },
+                    {
+                      label: 'Actions',
+                      actions: true,
+                      hiddenLabel: true,
+                      cell: (t) =>
+                        t.revoked_at ? null : (
+                          <span class="actions">
+                            <InlineConfirm
+                              label={
+                                <>
+                                  Revoke<span class="visually-hidden"> {t.name}</span>
+                                </>
+                              }
+                              confirm="Revoke token"
+                              busy={revokeState.status === 'pending'}
+                              onConfirm={() => void revokeToken(t.id)}
+                            >
+                              Calls using {t.token_prefix} stop immediately.
+                            </InlineConfirm>
+                          </span>
+                        ),
+                    },
+                  ]}
+                />
+                {pager(page.next_cursor, reload)}
+              </>
             )
           }
         </Show>

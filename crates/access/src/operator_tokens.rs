@@ -25,6 +25,7 @@ const MAX_TTL_HOURS: i64 = 720;
 pub(crate) struct ListQuery {
     include_revoked: Option<bool>,
     limit: Option<i64>,
+    cursor: Option<Uuid>,
 }
 
 /// Request body to mint a scoped operator access token (`POST /api/v1/admin/operator-tokens`).
@@ -66,6 +67,8 @@ pub struct OperatorTokenRecord {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OperatorTokenListResponse {
     pub items: Vec<OperatorTokenRecord>,
+    #[schema(value_type = Option<String>)]
+    pub next_cursor: Option<Uuid>,
 }
 
 /// Response body when creating an operator token, including the one-time plaintext secret.
@@ -285,19 +288,28 @@ pub(crate) async fn list(
         return Err(ctx.err(Code::Forbidden));
     }
     let limit = page_limit(q.limit);
+    let fetch_limit = limit.saturating_add(1);
     let include_revoked = q.include_revoked.unwrap_or(true);
-    let items: Vec<OperatorTokenRecord> = sqlx::query_as(
+    let mut items: Vec<OperatorTokenRecord> = sqlx::query_as(
         "SELECT id, name, token_prefix, principal_id, scopes, expires_at, revoked_at, last_used_at, created_at
            FROM operator_tokens
           WHERE ($1::bool OR revoked_at IS NULL)
-          ORDER BY created_at DESC, id DESC
-          LIMIT $2",
+            AND ($2::uuid IS NULL OR id < $2)
+          ORDER BY id DESC
+          LIMIT $3",
     )
     .bind(include_revoked)
-    .bind(limit)
+    .bind(q.cursor)
+    .bind(fetch_limit)
     .fetch_all(&st.kernel.db)
     .await?;
-    Ok(Json(OperatorTokenListResponse { items }))
+    let next_cursor = if items.len() as i64 > limit {
+        items.truncate(usize::try_from(limit).unwrap_or(items.len()));
+        items.last().map(|row| row.id)
+    } else {
+        None
+    };
+    Ok(Json(OperatorTokenListResponse { items, next_cursor }))
 }
 
 #[utoipa::path(
@@ -322,6 +334,19 @@ pub(crate) async fn create(
     }
     let (name, scopes, ttl_hours) = validate_params(&body.name, body.scopes.as_deref(), body.ttl_hours)?;
     let mut tx = st.kernel.db.begin().await?;
+    // Serialize cookie minting against concurrent principal disable/demotion revocations.
+    let eligible: Option<bool> = sqlx::query_scalar(
+        "SELECT is_operator AND disabled_at IS NULL
+           FROM principals
+          WHERE id = $1
+          FOR SHARE",
+    )
+    .bind(actor.principal.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if eligible != Some(true) {
+        return Err(ctx.err(Code::Forbidden));
+    }
     let created = insert_operator_token(
         &mut tx,
         actor.principal.id,

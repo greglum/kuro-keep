@@ -17,5 +17,5 @@ CREATE TABLE operator_tokens (
 );
 
 CREATE INDEX operator_tokens_principal_created ON operator_tokens (principal_id, created_at DESC, id DESC);
-CREATE INDEX operator_tokens_expires_at ON operator_tokens (expires_at) WHERE revoked_at IS NULL;
+CREATE INDEX operator_tokens_expires_at ON operator_tokens (expires_at);
 CREATE INDEX operator_tokens_revoked_at ON operator_tokens (revoked_at) WHERE revoked_at IS NOT NULL;
