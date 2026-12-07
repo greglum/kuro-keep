@@ -5,7 +5,7 @@ use std::{
 
 use super::{
     RouteStrategy,
-    health::{TargetHealth, TargetHealthSummary},
+    health::{HalfOpenProbeGuard, ProbeClaim, TargetHealth, TargetHealthSummary},
     runtime::order_targets,
 };
 
@@ -19,6 +19,7 @@ struct RefTarget {
     consecutive_failures: u32,
     open_until: Option<Instant>,
     probe_until: Option<Instant>,
+    probe_gen: u64,
     ewma_ms: Option<f64>,
     total_successes: u64,
     total_failures: u64,
@@ -75,6 +76,7 @@ fn state_machine_and_ordering_match_reference_model() {
     let ids = ["alpha", "beta", "gamma", "delta", "epsilon"];
     let health = TargetHealth::new();
     let mut model: BTreeMap<String, RefTarget> = BTreeMap::new();
+    let mut active_guards: Vec<(String, u64, HalfOpenProbeGuard)> = Vec::new();
     let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
     let mut now = Instant::now();
 
@@ -100,7 +102,7 @@ fn state_machine_and_ordering_match_reference_model() {
     for step in 0..600 {
         let r = rng.next();
         let target_id = ids[(r as usize) % ids.len()].to_owned();
-        match (r >> 4) % 5 {
+        match (r >> 4) % 7 {
             0 | 1 => {
                 let lat = latency_samples[((r >> 8) as usize) % latency_samples.len()];
                 health.record_success(&target_id, lat, now);
@@ -109,6 +111,7 @@ fn state_machine_and_ordering_match_reference_model() {
                 entry.consecutive_failures = 0;
                 entry.open_until = None;
                 entry.probe_until = None;
+                entry.probe_gen = entry.probe_gen.wrapping_add(1);
                 if lat.is_finite() && lat >= 0.0 {
                     entry.ewma_ms = Some(match entry.ewma_ms {
                         Some(prev) => EWMA_ALPHA.mul_add(lat, (1.0 - EWMA_ALPHA) * prev),
@@ -122,12 +125,50 @@ fn state_machine_and_ordering_match_reference_model() {
                 entry.total_failures += 1;
                 entry.consecutive_failures += 1;
                 entry.probe_until = None;
+                entry.probe_gen = entry.probe_gen.wrapping_add(1);
                 if entry.consecutive_failures >= TRIP_FAILURES {
                     entry.open_until = Some(now + COOLDOWN);
                 }
             }
             3 => {
                 now += advances[((r >> 8) as usize) % advances.len()];
+            }
+            4 => {
+                let claim = health.try_claim_probe(&target_id, now);
+                let model_res = model.get_mut(&target_id).and_then(|st| {
+                    let until = st.open_until?;
+                    if now < until {
+                        return None;
+                    }
+                    if st.probe_until.is_some_and(|p| now < p) {
+                        return Some(None);
+                    }
+                    st.probe_gen = st.probe_gen.wrapping_add(1);
+                    st.probe_until = Some(now + COOLDOWN);
+                    Some(Some(st.probe_gen))
+                });
+                match (claim, model_res) {
+                    (ProbeClaim::NotNeeded, None) => {}
+                    (ProbeClaim::Busy, Some(None)) => {}
+                    (ProbeClaim::Claimed(g), Some(Some(claimed_gen))) => {
+                        active_guards.push((target_id, claimed_gen, g));
+                    }
+                    (got, expected) => panic!("step {step}: claim {got:?} vs {expected:?}"),
+                }
+            }
+            5 => {
+                if !active_guards.is_empty() {
+                    let idx = ((r >> 8) as usize) % active_guards.len();
+                    let (id, probe_gen, mut guard) = active_guards.swap_remove(idx);
+                    if (r >> 12).is_multiple_of(2) {
+                        guard.disarm();
+                    } else if let Some(st) = model.get_mut(&id)
+                        && st.probe_gen == probe_gen
+                    {
+                        st.probe_until = None;
+                    }
+                    drop(guard);
+                }
             }
             _ => {
                 let start = ((r >> 8) as usize) % ids.len();
@@ -144,7 +185,7 @@ fn state_machine_and_ordering_match_reference_model() {
                 let mut pre_deferred = Vec::with_capacity(subset.len());
                 let mut pre_ewma = Vec::with_capacity(subset.len());
                 for id in &subset {
-                    let Some(st) = model.get_mut(id) else {
+                    let Some(st) = model.get(id) else {
                         pre_deferred.push(false);
                         pre_ewma.push(None);
                         continue;
@@ -159,7 +200,6 @@ fn state_machine_and_ordering_match_reference_model() {
                             pre_ewma.push(st.ewma_ms);
                         }
                         Some(_) => {
-                            st.probe_until = Some(now + COOLDOWN);
                             pre_deferred.push(false);
                             pre_ewma.push(None);
                         }

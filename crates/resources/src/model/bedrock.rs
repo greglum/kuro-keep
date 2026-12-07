@@ -74,8 +74,9 @@ fn json_to_document(v: &Value) -> Result<Document, ProviderError> {
             {
                 Ok(Document::Number(Number::Float(f)))
             } else {
-                Err(ProviderError::not_sent(
+                Err(ProviderError::not_sent_with_fault(
                     "bedrock document contains unrepresentable number",
+                    false,
                 ))
             }
         }
@@ -118,14 +119,37 @@ pub fn client_config(
         .build()
 }
 
-fn classify<E, R>(e: SdkError<E, R>) -> ProviderError {
+fn classify_http<E>(e: SdkError<E, aws_sdk_bedrockruntime::config::http::HttpResponse>) -> ProviderError {
     match e {
-        // The request was never built, so nothing was sent.
-        SdkError::ConstructionFailure(_) => ProviderError::not_sent("bedrock request construction failed"),
+        // The request was never built, so nothing was sent and the fault is not the target's.
+        SdkError::ConstructionFailure(_) => {
+            ProviderError::not_sent_with_fault("bedrock request construction failed", false)
+        }
         SdkError::TimeoutError(_) => ProviderError::ambiguous("bedrock timed out"),
         SdkError::DispatchFailure(_) => ProviderError::ambiguous("bedrock dispatch failed"),
         SdkError::ResponseError(_) => ProviderError::ambiguous("bedrock response unreadable"),
-        SdkError::ServiceError(_) => ProviderError::ambiguous("bedrock service error"),
+        SdkError::ServiceError(ctx) => {
+            let target_fault = super::http::is_target_fault_status(ctx.raw().status().as_u16());
+            ProviderError::ambiguous_with_fault("bedrock service error", target_fault)
+        }
+        _ => ProviderError::ambiguous("bedrock request failed"),
+    }
+}
+
+fn classify_stream<R>(
+    e: SdkError<aws_sdk_bedrockruntime::types::error::ConverseStreamOutputError, R>,
+) -> ProviderError {
+    match e {
+        SdkError::ConstructionFailure(_) => {
+            ProviderError::not_sent_with_fault("bedrock request construction failed", false)
+        }
+        SdkError::TimeoutError(_) => ProviderError::ambiguous("bedrock timed out"),
+        SdkError::DispatchFailure(_) => ProviderError::ambiguous("bedrock dispatch failed"),
+        SdkError::ResponseError(_) => ProviderError::ambiguous("bedrock response unreadable"),
+        SdkError::ServiceError(ctx) => {
+            let target_fault = !ctx.err().is_validation_exception();
+            ProviderError::ambiguous_with_fault("bedrock service error", target_fault)
+        }
         _ => ProviderError::ambiguous("bedrock request failed"),
     }
 }
@@ -292,7 +316,7 @@ impl Bedrock {
         let out = Self::converse_request(&self.client, &req)?
             .send()
             .await
-            .map_err(classify)?;
+            .map_err(classify_http)?;
         let start = (
             Some(out.stream),
             VecDeque::<ProviderEvent>::new(),
@@ -316,7 +340,7 @@ impl Bedrock {
                     },
                     // Metadata (usage) follows MessageStop, so `finished` is already true here.
                     Ok(None) => return Some((state.on_end(), (None, VecDeque::new(), state))),
-                    Err(e) => return Some((Err(classify(e)), (None, VecDeque::new(), state))),
+                    Err(e) => return Some((Err(classify_stream(e)), (None, VecDeque::new(), state))),
                 }
             }
         });
@@ -341,9 +365,10 @@ impl Bedrock {
                 .await
                 .map_err(|e| {
                     let first = vectors.is_empty();
-                    let err = classify(e);
+                    let err = classify_http(e);
                     ProviderError {
                         no_charge_proof: first && err.no_charge_proof,
+                        target_fault: err.target_fault,
                     }
                 })?;
             let (vec, item_tokens) = parse_embed_item(out.body().as_ref(), req.dimensions)?;

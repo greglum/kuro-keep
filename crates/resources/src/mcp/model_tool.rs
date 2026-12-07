@@ -160,6 +160,7 @@ pub(crate) async fn call_model_tool(
             buffer: 64,
             pre_dispatch_cancel: None,
             chain_guard: None,
+            probe_guard: None,
         },
     );
     let mut pending = VecDeque::new();

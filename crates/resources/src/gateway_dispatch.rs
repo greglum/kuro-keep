@@ -134,6 +134,7 @@ struct Target<'a> {
     failover_from: Option<Uuid>,
     idem_key: Option<&'a IdemKey>,
     input_tokens: i64,
+    probe_guard: Option<routing::health::HalfOpenProbeGuard>,
 }
 
 async fn try_target(
@@ -153,6 +154,7 @@ async fn try_target(
         failover_from,
         idem_key,
         input_tokens,
+        probe_guard,
     } = target;
     let ask = Ask {
         route_id,
@@ -239,6 +241,7 @@ async fn try_target(
             buffer: if input.stream { generate::BUFFER } else { 64 },
             pre_dispatch_cancel: None,
             chain_guard: input.chain_guard.clone(),
+            probe_guard,
         },
     );
 
@@ -272,6 +275,91 @@ async fn try_target(
         }
     }
     TargetAttempt::Fatal(ApiError::new(Code::UpstreamFailed))
+}
+
+struct DispatchRun<'a> {
+    state: &'a State,
+    ctx: &'a RequestCtx,
+    key: &'a ApiKeyAuth,
+    headers: &'a HeaderMap,
+    input: &'a GatewayDispatchInput,
+    route_scope: Option<&'a str>,
+    route_id: Option<&'a str>,
+    idem_key: Option<&'a IdemKey>,
+    estimated_input_tokens: i64,
+    output_policies: &'a Arc<[PolicySpec]>,
+}
+
+struct AttemptCursor {
+    last_err: Option<ApiError>,
+    failover_from: Option<Uuid>,
+    attempted: bool,
+}
+
+impl AttemptCursor {
+    fn next_ctx(&mut self, ctx: &RequestCtx) -> (RequestCtx, Option<Uuid>) {
+        if !self.attempted {
+            self.attempted = true;
+            return (ctx.clone(), None);
+        }
+        let attempt_ctx = RequestCtx {
+            id: Uuid::now_v7(),
+            origin: ctx.origin.clone(),
+            preview_label: ctx.preview_label.clone(),
+            client_ip: ctx.client_ip,
+            trace: ctx.trace.clone(),
+        };
+        (attempt_ctx, Some(ctx.id))
+    }
+}
+
+async fn run_candidate_attempt(
+    run: &DispatchRun<'_>,
+    cursor: &mut AttemptCursor,
+    pending_hits: &mut Option<PendingInputHits>,
+    target_model: &str,
+    probe_guard: Option<routing::health::HalfOpenProbeGuard>,
+) -> Option<DispatchResult> {
+    let (attempt_ctx, parent_request_id) = cursor.next_ctx(run.ctx);
+    match try_target(
+        run.state,
+        &attempt_ctx,
+        run.key,
+        run.headers,
+        run.input,
+        Target {
+            model: target_model,
+            route_scope: run.route_scope,
+            route_id: run.route_id,
+            parent_request_id,
+            failover_from: cursor.failover_from,
+            idem_key: run.idem_key,
+            input_tokens: run.estimated_input_tokens,
+            probe_guard,
+        },
+        pending_hits,
+    )
+    .await
+    {
+        TargetAttempt::Ready { rx, pending, req_id } => Some(DispatchResult::Ready {
+            rx,
+            pending,
+            req_id,
+            target_model: target_model.to_owned(),
+            route_id: run.route_id.map(str::to_owned),
+            output_policies: Arc::clone(run.output_policies),
+            estimated_input_tokens: run.estimated_input_tokens,
+        }),
+        TargetAttempt::Duplicate(resp) => Some(DispatchResult::Duplicate(resp)),
+        TargetAttempt::Fatal(e) => Some(DispatchResult::Refused(e)),
+        TargetAttempt::Retry { err, released_req_id } => {
+            if let Some(id) = released_req_id {
+                cursor.failover_from = Some(id);
+            }
+            cursor.last_err = Some(err);
+            None
+        }
+    }
 }
 
 /// Resolve route candidates, check idempotent replays, run input guardrails, re-check the size
@@ -405,60 +493,52 @@ pub(crate) async fn execute(
 
     let output_policies = Arc::clone(&pending.output_policies);
     let mut pending_hits = Some(pending);
-
-    let mut last_err: Option<ApiError> = None;
-    let mut failover_from: Option<Uuid> = None;
-    for (idx, target_model) in targets.iter().enumerate() {
-        let attempt_ctx = if idx == 0 {
-            ctx.clone()
-        } else {
-            RequestCtx {
-                id: Uuid::now_v7(),
-                origin: ctx.origin.clone(),
-                preview_label: ctx.preview_label.clone(),
-                client_ip: ctx.client_ip,
-                trace: ctx.trace.clone(),
+    let run = DispatchRun {
+        state,
+        ctx,
+        key,
+        headers,
+        input,
+        route_scope: route_scope.as_deref(),
+        route_id: plan.route_id.as_deref(),
+        idem_key: idem_key.as_ref(),
+        estimated_input_tokens,
+        output_policies: &output_policies,
+    };
+    let mut cursor = AttemptCursor {
+        last_err: None,
+        failover_from: None,
+        attempted: false,
+    };
+    let mut deferred_busy: Vec<String> = Vec::new();
+    for target_model in &targets {
+        let probe_guard = match state
+            .target_health
+            .try_claim_probe(target_model, std::time::Instant::now())
+        {
+            routing::health::ProbeClaim::NotNeeded => None,
+            routing::health::ProbeClaim::Claimed(g) => Some(g),
+            routing::health::ProbeClaim::Busy => {
+                deferred_busy.push(target_model.clone());
+                continue;
             }
         };
-        match try_target(
-            state,
-            &attempt_ctx,
-            key,
-            headers,
-            input,
-            Target {
-                model: target_model,
-                route_scope: route_scope.as_deref(),
-                route_id: plan.route_id.as_deref(),
-                parent_request_id: (idx > 0).then_some(ctx.id),
-                failover_from,
-                idem_key: idem_key.as_ref(),
-                input_tokens: estimated_input_tokens,
-            },
-            &mut pending_hits,
-        )
-        .await
+        if let Some(done) =
+            run_candidate_attempt(&run, &mut cursor, &mut pending_hits, target_model, probe_guard).await
         {
-            TargetAttempt::Ready { rx, pending, req_id } => {
-                return DispatchResult::Ready {
-                    rx,
-                    pending,
-                    req_id,
-                    target_model: target_model.clone(),
-                    route_id: plan.route_id,
-                    output_policies,
-                    estimated_input_tokens,
-                };
-            }
-            TargetAttempt::Duplicate(resp) => return DispatchResult::Duplicate(resp),
-            TargetAttempt::Fatal(e) => return DispatchResult::Refused(e),
-            TargetAttempt::Retry { err, released_req_id } => {
-                if let Some(id) = released_req_id {
-                    failover_from = Some(id);
-                }
-                last_err = Some(err);
-            }
+            return done;
         }
     }
-    DispatchResult::Refused(last_err.unwrap_or_else(|| ApiError::new(Code::UpstreamFailed)))
+    for target_model in &deferred_busy {
+        if let Some(done) =
+            run_candidate_attempt(&run, &mut cursor, &mut pending_hits, target_model, None).await
+        {
+            return done;
+        }
+    }
+    DispatchResult::Refused(
+        cursor
+            .last_err
+            .unwrap_or_else(|| ApiError::new(Code::UpstreamFailed)),
+    )
 }

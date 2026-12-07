@@ -48,27 +48,39 @@ pub enum ProviderEvent {
     Done,
 }
 
-/// A provider failure. The cause is logged where it happens; callers see only whether the
-/// failure proves that no request reached the provider (so no charge can exist).
+/// A provider failure. The cause is logged where it happens; callers see whether the
+/// failure proves no request reached the provider (`no_charge_proof`) and whether the failure
+/// reflects upstream/target health (`target_fault`) rather than caller input validation.
 #[derive(Debug, Clone, Copy)]
 pub struct ProviderError {
     pub no_charge_proof: bool,
+    pub target_fault: bool,
 }
 
 impl ProviderError {
     /// `cause` is a fixed description: provider errors can echo prompts or bodies, so their
     /// text is never logged.
     pub fn ambiguous(cause: &'static str) -> Self {
-        tracing::warn!(cause, "model provider failed");
+        Self::ambiguous_with_fault(cause, true)
+    }
+
+    pub fn ambiguous_with_fault(cause: &'static str, target_fault: bool) -> Self {
+        tracing::warn!(cause, target_fault, "model provider failed");
         Self {
             no_charge_proof: false,
+            target_fault,
         }
     }
 
     pub fn not_sent(cause: &'static str) -> Self {
-        tracing::warn!(cause, "model request was not sent");
+        Self::not_sent_with_fault(cause, true)
+    }
+
+    pub fn not_sent_with_fault(cause: &'static str, target_fault: bool) -> Self {
+        tracing::warn!(cause, target_fault, "model request was not sent");
         Self {
             no_charge_proof: true,
+            target_fault,
         }
     }
 }

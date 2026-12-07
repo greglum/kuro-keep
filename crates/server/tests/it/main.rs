@@ -10,6 +10,7 @@ mod admin_diagnostics;
 mod admin_operator_wiring;
 mod analytics_and_export;
 mod anthropic_messages;
+mod circuit_breaker_probes;
 mod conversation_threads;
 mod embeddings_guardrails;
 mod group_rbac;

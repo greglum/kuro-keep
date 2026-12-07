@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     fmt::Write as _,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -23,6 +23,7 @@ struct TargetStats {
     consecutive_failures: u32,
     open_until: Option<Instant>,
     probe_until: Option<Instant>,
+    probe_gen: u64,
     last_seen: Option<Instant>,
     ewma_ms: Option<f64>,
     total_successes: u64,
@@ -46,14 +47,59 @@ pub struct TargetHealthSummary {
     pub total_failures: u64,
 }
 
+#[derive(Clone)]
 pub struct TargetHealth {
-    targets: Mutex<HashMap<String, TargetStats>>,
+    targets: Arc<Mutex<HashMap<String, TargetStats>>>,
+}
+
+impl std::fmt::Debug for TargetHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TargetHealth").finish_non_exhaustive()
+    }
+}
+
+/// Dispatch-scoped ownership of a single half-open probe slot. Dropping without [`Self::disarm`]
+/// releases `probe_until` immediately so preflight refusals, cancellations, or non-target 4xx
+/// errors never burn the 30-second probe window.
+#[derive(Debug)]
+pub(crate) struct HalfOpenProbeGuard {
+    health: TargetHealth,
+    resource_id: String,
+    probe_gen: u64,
+    disarmed: bool,
+}
+
+impl HalfOpenProbeGuard {
+    pub(crate) fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for HalfOpenProbeGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut map = self.health.lock();
+        if let Some(stats) = map.get_mut(&self.resource_id)
+            && stats.probe_gen == self.probe_gen
+        {
+            stats.probe_until = None;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ProbeClaim {
+    NotNeeded,
+    Claimed(HalfOpenProbeGuard),
+    Busy,
 }
 
 impl TargetHealth {
     pub fn new() -> Self {
         Self {
-            targets: Mutex::new(HashMap::new()),
+            targets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -87,6 +133,7 @@ impl TargetHealth {
         stats.consecutive_failures = 0;
         stats.open_until = None;
         stats.probe_until = None;
+        stats.probe_gen = stats.probe_gen.wrapping_add(1);
         if latency_ms.is_finite() && latency_ms >= 0.0 {
             stats.ewma_ms = Some(match stats.ewma_ms {
                 Some(prev) => EWMA_ALPHA.mul_add(latency_ms, (1.0 - EWMA_ALPHA) * prev),
@@ -103,16 +150,17 @@ impl TargetHealth {
         stats.total_failures = stats.total_failures.saturating_add(1);
         stats.consecutive_failures = stats.consecutive_failures.saturating_add(1);
         stats.probe_until = None;
+        stats.probe_gen = stats.probe_gen.wrapping_add(1);
         if stats.consecutive_failures >= TRIP_FAILURES {
             stats.open_until = Some(now.checked_add(COOLDOWN).unwrap_or(now));
         }
     }
 
     pub(crate) fn snapshot_for_ordering(&self, targets: &[String], now: Instant) -> Vec<OrderingSnapshot> {
-        let mut map = self.lock();
+        let map = self.lock();
         targets
             .iter()
-            .map(|id| match map.get_mut(id) {
+            .map(|id| match map.get(id) {
                 Some(stats) => match stats.open_until {
                     Some(until) if now < until => OrderingSnapshot {
                         defer_to_tail: true,
@@ -125,7 +173,6 @@ impl TargetHealth {
                                 ewma_ms: stats.ewma_ms,
                             }
                         } else {
-                            stats.probe_until = Some(now.checked_add(COOLDOWN).unwrap_or(now));
                             OrderingSnapshot {
                                 defer_to_tail: false,
                                 ewma_ms: None,
@@ -143,6 +190,31 @@ impl TargetHealth {
                 },
             })
             .collect()
+    }
+
+    /// Claim exclusive half-open probe ownership right before dispatching to `resource_id`.
+    pub(crate) fn try_claim_probe(&self, resource_id: &str, now: Instant) -> ProbeClaim {
+        let mut map = self.lock();
+        let Some(stats) = map.get_mut(resource_id) else {
+            return ProbeClaim::NotNeeded;
+        };
+        let Some(until) = stats.open_until else {
+            return ProbeClaim::NotNeeded;
+        };
+        if now < until {
+            return ProbeClaim::NotNeeded;
+        }
+        if stats.probe_until.is_some_and(|p| now < p) {
+            return ProbeClaim::Busy;
+        }
+        stats.probe_gen = stats.probe_gen.wrapping_add(1);
+        stats.probe_until = Some(now.checked_add(COOLDOWN).unwrap_or(now));
+        ProbeClaim::Claimed(HalfOpenProbeGuard {
+            health: self.clone(),
+            resource_id: resource_id.to_owned(),
+            probe_gen: stats.probe_gen,
+            disarmed: false,
+        })
     }
 
     #[cfg(test)]
@@ -205,6 +277,16 @@ impl TargetHealth {
             "total_successes": 0,
             "total_failures": 0,
         })
+    }
+
+    #[doc(hidden)]
+    pub fn trip_half_open_for_test(&self, resource_id: &str) {
+        let past = Instant::now()
+            .checked_sub(COOLDOWN + Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        for _ in 0..TRIP_FAILURES {
+            self.record_failure(resource_id, past);
+        }
     }
 
     pub fn write_prometheus(&self, out: &mut String) {
@@ -394,22 +476,47 @@ mod tests {
         health.record_success("healthy", 10.0, t0);
         for _ in 0..3 {
             health.record_failure("flaky", t0);
+            health.record_failure("secondary", t0);
         }
         let half = t0 + Duration::from_secs(30);
-        let first = order_targets(
+
+        // Read-only ordering must not burn probe windows for flaky or unprobed secondary targets.
+        let ordered = order_targets(
             Some(RouteStrategy::Failover),
-            &["flaky".into(), "healthy".into()],
+            &["flaky".into(), "secondary".into(), "healthy".into()],
             &health,
             half,
         );
-        assert_eq!(first, vec!["flaky", "healthy"]);
-        let second = order_targets(
+        assert_eq!(ordered, vec!["flaky", "secondary", "healthy"]);
+        let ordered_again = order_targets(
             Some(RouteStrategy::Failover),
-            &["flaky".into(), "healthy".into()],
+            &["flaky".into(), "secondary".into(), "healthy".into()],
             &health,
             half,
         );
-        assert_eq!(second, vec!["healthy", "flaky"]);
+        assert_eq!(ordered_again, vec!["flaky", "secondary", "healthy"]);
+
+        let guard = match health.try_claim_probe("flaky", half) {
+            ProbeClaim::Claimed(g) => g,
+            other => panic!("expected first claim on flaky, got {other:?}"),
+        };
+        assert!(matches!(health.try_claim_probe("flaky", half), ProbeClaim::Busy));
+        // Secondary remained unclaimed during flaky's probe claim.
+        let secondary_ordered = order_targets(
+            Some(RouteStrategy::Failover),
+            &["flaky".into(), "secondary".into(), "healthy".into()],
+            &health,
+            half,
+        );
+        assert_eq!(secondary_ordered, vec!["secondary", "healthy", "flaky"]);
+
+        // Dropping an un-disarmed guard releases probe_until immediately (e.g., preflight/cancel).
+        drop(guard);
+        let mut reclaimed = match health.try_claim_probe("flaky", half) {
+            ProbeClaim::Claimed(g) => g,
+            other => panic!("expected reclaim after drop, got {other:?}"),
+        };
+        reclaimed.disarm();
         health.record_failure("flaky", half);
         assert_eq!(health.state_name("flaky", half), "open");
 

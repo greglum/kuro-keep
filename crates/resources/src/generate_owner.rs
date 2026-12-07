@@ -53,16 +53,27 @@ async fn emit_release_error(state: &State, tx: &mpsc::Sender<StreamMsg>, release
     .await;
 }
 
+pub(crate) struct StreamOwnerArgs {
+    pub ticket: Ticket,
+    pub req: GenerateRequest,
+    pub start: serde_json::Value,
+    pub tx: mpsc::Sender<StreamMsg>,
+    pub pre_dispatch_cancel: Option<CancellationToken>,
+    pub chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
+    pub probe_guard: Option<crate::routing::health::HalfOpenProbeGuard>,
+}
+
 /// The owner: dispatch, stream, then record the terminal state exactly once.
-pub(crate) async fn own_stream(
-    state: State,
-    t: Ticket,
-    req: GenerateRequest,
-    start: serde_json::Value,
-    tx: mpsc::Sender<StreamMsg>,
-    pre_dispatch_cancel: Option<CancellationToken>,
-    chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
-) {
+pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
+    let StreamOwnerArgs {
+        ticket: t,
+        req,
+        start,
+        tx,
+        pre_dispatch_cancel,
+        chain_guard,
+        probe_guard,
+    } = args;
     let db = &state.kernel.db;
     let id = t.request_id;
     let timer = crate::telemetry::record::ChatTimer::start(&req);
@@ -121,12 +132,20 @@ pub(crate) async fn own_stream(
     let Driven {
         usage,
         end,
+        target_fault,
         client,
         deltas,
         native,
         ttft_secs,
     } = drive(&state, &t, req, &tx, timer.started).await;
-    record_target_health(&state, &t.resource_id, end, upstream_started.elapsed());
+    record_target_health(
+        &state,
+        &t.resource_id,
+        end,
+        target_fault,
+        probe_guard,
+        upstream_started.elapsed(),
+    );
     drop(slot);
     let breakdown = native.token_breakdown();
     let terminal = end.terminal(
@@ -213,19 +232,34 @@ fn record_target_health(
     state: &State,
     resource_id: &str,
     end: crate::ledger::End,
+    target_fault: bool,
+    mut probe_guard: Option<crate::routing::health::HalfOpenProbeGuard>,
     elapsed: std::time::Duration,
 ) {
     let now = std::time::Instant::now();
     match end {
         crate::ledger::End::Done => {
+            if let Some(guard) = probe_guard.as_mut() {
+                guard.disarm();
+            }
             state
                 .target_health
                 .record_success(resource_id, elapsed.as_secs_f64() * 1000.0, now);
         }
+        crate::ledger::End::Failed { .. } if !target_fault => {
+            // Caller-caused 4xx validation rejections leave circuit health untouched and release
+            // any held half-open probe slot without burning the 30-second probe window.
+            drop(probe_guard);
+        }
         crate::ledger::End::Failed { .. } | crate::ledger::End::EndedEarly | crate::ledger::End::Deadline => {
+            if let Some(guard) = probe_guard.as_mut() {
+                guard.disarm();
+            }
             state.target_health.record_failure(resource_id, now);
         }
-        crate::ledger::End::Disconnected | crate::ledger::End::SlowClient | crate::ledger::End::Shutdown => {}
+        crate::ledger::End::Disconnected | crate::ledger::End::SlowClient | crate::ledger::End::Shutdown => {
+            drop(probe_guard);
+        }
     }
 }
 
@@ -234,6 +268,8 @@ struct Driven {
     usage: Option<(i64, i64)>,
     /// How the provider stream ended (never `Disconnected` or `SlowClient`).
     end: End,
+    /// True when an upstream/transport failure should count against target circuit health.
+    target_fault: bool,
     /// `Disconnected` or `SlowClient` once the client stopped taking events.
     client: Option<End>,
     deltas: usize,
@@ -254,6 +290,7 @@ async fn drive(
     let mut out = Driven {
         usage: None,
         end: End::EndedEarly,
+        target_fault: true,
         client: None,
         deltas: 0,
         native: Native::default(),
@@ -268,6 +305,7 @@ async fn drive(
                 Ok(s) => break s,
                 Err(e) => {
                     out.end = End::Failed { no_charge: e.no_charge_proof };
+                    out.target_fault = e.target_fault;
                     return out;
                 }
             },
@@ -346,6 +384,7 @@ async fn drive(
                 out.end = End::Failed {
                     no_charge: e.no_charge_proof,
                 };
+                out.target_fault = e.target_fault;
                 return out;
             }
             None => return out,
