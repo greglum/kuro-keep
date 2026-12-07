@@ -77,6 +77,7 @@ fn bedrock_requests_build_with_retries_disabled() {
         parallel_tool_calls: None,
         trace: None,
         cache: Default::default(),
+        sampling: Default::default(),
     };
     let built = Bedrock::converse_request(&client, &req).expect("valid request");
     let input = built.as_input();

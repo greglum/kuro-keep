@@ -55,6 +55,12 @@ struct MessagesBody {
     #[serde(default)]
     stream: bool,
     #[serde(default)]
+    temperature: Option<Value>,
+    #[serde(default)]
+    top_p: Option<Value>,
+    #[serde(default)]
+    stop_sequences: Option<Value>,
+    #[serde(default)]
     kurokeep: Option<KurokeepExt>,
     #[serde(
         default,
@@ -119,6 +125,7 @@ pub(super) struct ParsedMessages {
     pub provider_options: Option<ProviderOptions>,
     pub max_tokens: u32,
     pub stream: bool,
+    pub sampling: crate::model::sampling::SamplingParams,
 }
 
 impl ParsedMessages {
@@ -455,6 +462,11 @@ fn parse_body(
         .field("messages"));
     }
 
+    let sampling = crate::model::sampling::SamplingParams {
+        temperature: crate::model::sampling::parse_temperature(raw.temperature)?,
+        top_p: crate::model::sampling::parse_top_p(raw.top_p)?,
+        stop: crate::model::sampling::parse_stop(raw.stop_sequences, "stop_sequences")?,
+    };
     let provider_options = raw.thinking.map(|t| ProviderOptions {
         anthropic: Some(AnthropicOptions { thinking: Some(t) }),
         ..Default::default()
@@ -471,6 +483,7 @@ fn parse_body(
         provider_options,
         max_tokens,
         stream: raw.stream,
+        sampling,
     })
 }
 
@@ -492,6 +505,7 @@ pub(super) fn request_hash(anthropic_version: &str, parsed: &ParsedMessages) -> 
         parsed.stream,
     ))
     .map_err(ApiError::internal)?;
+    let bytes = crate::model::sampling::merge_hash(bytes, &parsed.sampling)?;
     Ok(sha256_hex(bytes))
 }
 

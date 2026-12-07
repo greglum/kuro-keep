@@ -51,6 +51,10 @@ struct ResponsesBody {
     #[serde(default)]
     metadata: Option<Value>,
     #[serde(default)]
+    temperature: Option<Value>,
+    #[serde(default)]
+    top_p: Option<Value>,
+    #[serde(default)]
     kurokeep: Option<KurokeepExt>,
     #[serde(
         default,
@@ -130,6 +134,7 @@ pub(crate) struct ParsedRequest {
     pub metadata: Map<String, Value>,
     pub tool_chars: usize,
     pub format_chars: usize,
+    pub sampling: crate::model::sampling::SamplingParams,
 }
 
 pub(crate) fn bad(msg: impl Into<String>, field: &'static str) -> ApiError {
@@ -372,5 +377,10 @@ pub(super) async fn parse_request(
         metadata: parse_metadata(raw.metadata)?,
         tool_chars,
         format_chars,
+        sampling: crate::model::sampling::SamplingParams {
+            temperature: crate::model::sampling::parse_temperature(raw.temperature)?,
+            top_p: crate::model::sampling::parse_top_p(raw.top_p)?,
+            stop: Vec::new(),
+        },
     })
 }

@@ -238,6 +238,14 @@ fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
             super::ResponseFormat::JsonSchema(rs) => crate::decide::provider_schema::for_gemini(&rs.schema),
         };
     }
+    super::sampling::apply_under(
+        &mut body,
+        &req.sampling,
+        "generationConfig",
+        "temperature",
+        "topP",
+        "stopSequences",
+    );
     Ok(body)
 }
 

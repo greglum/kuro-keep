@@ -203,6 +203,7 @@ pub(crate) fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
             body["tool_choice"] = val;
         }
     }
+    super::sampling::apply_flat(&mut body, &req.sampling, "temperature", "top_p", "stop_sequences");
     Ok(body)
 }
 
@@ -317,6 +318,7 @@ mod tests {
             parallel_tool_calls: Some(false),
             trace: None,
             cache: Default::default(),
+            sampling: Default::default(),
         };
         let b = body(&req).expect("valid body");
         assert_eq!(b["tool_choice"]["type"], "any");

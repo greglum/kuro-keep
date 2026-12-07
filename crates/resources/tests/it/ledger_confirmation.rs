@@ -469,6 +469,8 @@ async fn generate_records_unavailable_and_blocks_failover_when_ledger_unconfirme
         scopes: vec![Operation::ModelGenerate],
         tpm_limit: None,
         monthly_budget_micros: None,
+        rpm_limit: None,
+        rpm_remaining: None,
     };
     let gateway = async |path, input| {
         let mut req = e.request("POST", path, false, &[("idempotency-key", &key())], input);

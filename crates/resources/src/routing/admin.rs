@@ -47,7 +47,7 @@ pub async fn list(
     Params(q): Params<AppListQuery>,
 ) -> ApiResult<Json<Value>> {
     let (app_id, limit) = q.into_parts()?;
-    let items: Vec<Value> = sqlx::query_scalar(
+    let mut items: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object(
                 'id', id, 'display_name', display_name, 'app_id', app_id,
                 'strategy', strategy, 'targets', targets, 'enabled', enabled,
@@ -62,6 +62,7 @@ pub async fn list(
     .bind(limit)
     .fetch_all(&state.kernel.db)
     .await?;
+    super::health::enrich_route_items(&state.target_health, &mut items);
     Ok(Json(json!({ "items": items })))
 }
 

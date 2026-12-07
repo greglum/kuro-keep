@@ -134,6 +134,7 @@ pub(crate) async fn own_stream(
         return;
     }
     let bound = (request_input_bound(&req), i64::from(req.max_tokens));
+    let upstream_started = std::time::Instant::now();
     let Driven {
         usage,
         end,
@@ -142,6 +143,7 @@ pub(crate) async fn own_stream(
         native,
         ttft_secs,
     } = drive(&state, &t, req, &tx, timer.started).await;
+    record_target_health(&state, &t.resource_id, end, upstream_started.elapsed());
     drop(slot);
     let breakdown = native.token_breakdown();
     let terminal = end.terminal(
@@ -221,6 +223,26 @@ pub(crate) async fn own_stream(
             },
         };
         let _ = send(&state, &tx, last).await;
+    }
+}
+
+fn record_target_health(
+    state: &State,
+    resource_id: &str,
+    end: crate::ledger::End,
+    elapsed: std::time::Duration,
+) {
+    let now = std::time::Instant::now();
+    match end {
+        crate::ledger::End::Done => {
+            state
+                .target_health
+                .record_success(resource_id, elapsed.as_secs_f64() * 1000.0, now);
+        }
+        crate::ledger::End::Failed { .. } | crate::ledger::End::EndedEarly | crate::ledger::End::Deadline => {
+            state.target_health.record_failure(resource_id, now);
+        }
+        crate::ledger::End::Disconnected | crate::ledger::End::SlowClient | crate::ledger::End::Shutdown => {}
     }
 }
 

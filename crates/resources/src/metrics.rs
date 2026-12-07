@@ -486,6 +486,7 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
     );
 
     out.push_str(&state.metrics.retained.get(retained_exposition(db)).await?);
+    state.target_health.write_prometheus(&mut out);
     state.telemetry.write_prometheus(&mut out);
 
     Ok((

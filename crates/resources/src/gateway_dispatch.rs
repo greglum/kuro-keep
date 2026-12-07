@@ -60,6 +60,7 @@ pub(crate) struct GatewayDispatchInput {
     pub stream: bool,
     pub raw_input_hash: String,
     pub has_tool_history: bool,
+    pub sampling: crate::model::sampling::SamplingParams,
 }
 
 impl GatewayDispatchInput {
@@ -178,6 +179,7 @@ async fn try_target(
             input.has_tool_history,
         )?;
         capabilities::checks::check_response_format(shape, input.response_format.as_ref())?;
+        capabilities::checks::check_sampling(shape, &input.sampling, input.provider_options.as_ref())?;
         capabilities::check_generate(m, shape, input.provider_options.as_ref(), max_tokens)
     };
     let admit_res = match idem_key {
@@ -230,6 +232,7 @@ async fn try_target(
             parallel_tool_calls: input.parallel_tool_calls,
             response_format: input.response_format.clone(),
             cache,
+            sampling: input.sampling.clone(),
         },
         json!({}),
         if input.stream { generate::BUFFER } else { 64 },
@@ -291,7 +294,13 @@ pub(crate) async fn execute(
         Ok(p) => p,
         Err(e) => return DispatchResult::Refused(e),
     };
-    if plan.targets.is_empty() {
+    let targets = routing::runtime::order_targets(
+        plan.strategy,
+        &plan.targets,
+        &state.target_health,
+        std::time::Instant::now(),
+    );
+    if targets.is_empty() {
         let ask = Ask {
             route_id: plan.route_id.as_deref(),
             ..Ask::for_api_key(ctx, key, &input.model, Operation::ModelGenerate)
@@ -309,13 +318,13 @@ pub(crate) async fn execute(
 
     let ask = Ask {
         route_id: plan.route_id.as_deref(),
-        ..Ask::for_api_key(ctx, key, &plan.targets[0], Operation::ModelGenerate)
+        ..Ask::for_api_key(ctx, key, &targets[0], Operation::ModelGenerate)
     };
     let refuse = |e: ApiError| requests::refused(&state.kernel.db, &state.metrics, &ask, e);
     let route_scope = plan.route_id.as_deref().map(|r| format!("route:{r}"));
     let (dup_scope, dup_rev) = match route_scope.as_deref() {
         Some(scope) => (scope, 0),
-        None => (plan.targets[0].as_str(), plan.primary_revision.unwrap_or(0)),
+        None => (targets[0].as_str(), plan.primary_revision.unwrap_or(0)),
     };
     let idem_key = if headers.contains_key("idempotency-key") {
         match paid::key(state, headers) {
@@ -396,7 +405,7 @@ pub(crate) async fn execute(
 
     let mut last_err: Option<ApiError> = None;
     let mut failover_from: Option<Uuid> = None;
-    for (idx, target_model) in plan.targets.iter().enumerate() {
+    for (idx, target_model) in targets.iter().enumerate() {
         let attempt_ctx = if idx == 0 {
             ctx.clone()
         } else {

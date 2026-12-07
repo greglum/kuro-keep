@@ -269,6 +269,7 @@ async fn own(
         parallel_tool_calls: None,
         trace: state.telemetry.outbound_trace(&span_trace),
         cache: Default::default(),
+        sampling: Default::default(),
     };
     let bound = (request_input_bound(&req), i64::from(req.max_tokens));
     let (usage, end, text, native) = drive(&state, &t, req).await;

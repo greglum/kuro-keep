@@ -39,6 +39,7 @@ fn wire_for(p: ParsedMessages, pricing: Option<&Pricing>) -> Value {
         parallel_tool_calls: p.parallel_tool_calls,
         trace: None,
         cache,
+        sampling: Default::default(),
     };
     anthropic::body(&req).expect("body")
 }

@@ -92,19 +92,25 @@ pub async fn create(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let plain = |resp: Response| {
+        crate::gateway_meta::apply(
+            resp,
+            crate::gateway_meta::Stamp::from_key(ctx.id, &key, None, None),
+        )
+    };
     if !key.allows(Operation::ModelGenerate) {
-        return openai_error(ApiError::with_message(
+        return plain(openai_error(ApiError::with_message(
             Code::Forbidden,
             "This API key lacks the model.generate scope.",
-        ));
+        )));
     }
     // Check app membership before parsing prompts so unauthorized principals cannot probe prompts.
     if let Err(e) = gateway_dispatch::check_app_access(&state, &key).await {
-        return openai_error(e);
+        return plain(openai_error(e));
     }
     let parsed = match parse_request(&state, &key.app_id, &headers, &body).await {
         Ok(p) => p,
-        Err(e) => return openai_error(e),
+        Err(e) => return plain(openai_error(e)),
     };
     let storage = match prepare_storage(
         &state,
@@ -116,12 +122,13 @@ pub async fn create(
     .await
     {
         Ok(s) => s,
-        Err(e) => return openai_error(e),
+        Err(e) => return plain(openai_error(e)),
     };
+    let sampling = parsed.sampling.clone();
     let store_flag = parsed.store;
     let assembled = match assemble_turn(&state.kernel.config.limits, parsed, &storage.ancestors) {
         Ok(a) => a,
-        Err(e) => return openai_error(e),
+        Err(e) => return plain(openai_error(e)),
     };
     let hash_bytes = match serde_json::to_vec(&(
         "openai.responses.v1",
@@ -141,8 +148,11 @@ pub async fn create(
         assembled.max_output_tokens,
         assembled.stream,
     )) {
-        Ok(b) => b,
-        Err(e) => return openai_error(ApiError::internal(e)),
+        Ok(b) => match crate::model::sampling::merge_hash(b, &sampling) {
+            Ok(bytes) => bytes,
+            Err(e) => return plain(openai_error(e)),
+        },
+        Err(e) => return plain(openai_error(ApiError::internal(e))),
     };
     let chain_guard = storage.previous_response_id.map(|_| store::ResponseChainGuard {
         app_id: key.app_id.clone(),
@@ -167,6 +177,7 @@ pub async fn create(
         stream: assembled.stream,
         raw_input_hash: sha256_hex(hash_bytes),
         has_tool_history: assembled.has_tool_history,
+        sampling,
     };
 
     match gateway_dispatch::execute(&state, &ctx, &key, &headers, &mut dispatch).await {
@@ -187,6 +198,8 @@ pub async fn create(
             let instructions = assembled
                 .instructions_seg_idx
                 .and_then(|idx| dispatch.system_segments.get(idx).cloned());
+            let route_hdr = route_id.clone();
+            let target_hdr = target_model.clone();
             let meta = ResponseMeta {
                 response_id: Uuid::now_v7(),
                 created_at: OffsetDateTime::now_utc(),
@@ -194,7 +207,7 @@ pub async fn create(
                 target_model,
                 route_id,
                 request_id: req_id,
-                app_id: key.app_id,
+                app_id: key.app_id.clone(),
                 principal_id: key.principal.id,
                 api_key_id: Some(key.id),
                 previous_response_id: storage.previous_response_id,
@@ -211,8 +224,8 @@ pub async fn create(
                 reasoning: assembled.reasoning,
                 metadata: Value::Object(assembled.metadata),
             };
-            if dispatch.stream {
-                return stream_response(StreamParams {
+            let resp = if dispatch.stream {
+                stream_response(StreamParams {
                     rx,
                     pending,
                     db: state.kernel.db.clone(),
@@ -220,20 +233,30 @@ pub async fn create(
                     output_policies,
                     response_format: dispatch.response_format,
                     meta,
-                });
-            }
-            collect_json_response(
-                &state,
-                meta,
-                &output_policies,
-                dispatch.response_format.as_ref(),
-                &mut rx,
-                &mut pending,
+                })
+            } else {
+                collect_json_response(
+                    &state,
+                    meta,
+                    &output_policies,
+                    dispatch.response_format.as_ref(),
+                    &mut rx,
+                    &mut pending,
+                )
+                .await
+            };
+            crate::gateway_meta::apply(
+                resp,
+                crate::gateway_meta::Stamp::from_key(
+                    ctx.id,
+                    &key,
+                    route_hdr.as_deref(),
+                    Some(target_hdr.as_str()),
+                ),
             )
-            .await
         }
-        DispatchResult::Duplicate(resp) => resp,
-        DispatchResult::Refused(err) => openai_error(err),
+        DispatchResult::Duplicate(resp) => plain(resp),
+        DispatchResult::Refused(err) => plain(openai_error(err)),
     }
 }
 

@@ -184,6 +184,8 @@ pub struct Shared {
     pub telemetry: Arc<crate::telemetry::Telemetry>,
     /// Compiled enabled guardrail policies; admin writes invalidate it after commit.
     pub(crate) guardrail_cache: crate::guardrails::cache::PolicyCache,
+    /// Passive per-target circuit breaker and EWMA latency. Process-local, not durable.
+    pub target_health: crate::routing::health::TargetHealth,
 }
 
 pub type State = Arc<Shared>;
@@ -213,6 +215,7 @@ impl Shared {
             metrics: Arc::new(crate::process_metrics::ProcessMetrics::new()),
             telemetry,
             guardrail_cache: crate::guardrails::cache::PolicyCache::new(),
+            target_health: crate::routing::health::TargetHealth::new(),
             kernel,
         })
     }

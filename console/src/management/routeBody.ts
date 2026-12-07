@@ -1,7 +1,7 @@
 /**
  * Validation and request-body builder for model routing aliases.
  */
-import type { RouteStrategy, RouteTarget } from '../lib/types.ts';
+import type { RouteStrategy, RouteTarget, TargetHealth } from '../lib/types.ts';
 import {
   hasControlChar,
   ID_RULE_TEXT,
@@ -23,6 +23,23 @@ export interface RouteDraft {
   strategy: RouteStrategy;
   targets: TargetDraft[];
   enabled: boolean;
+}
+
+export function healthLabel(state: TargetHealth['state'] | string): string {
+  if (state === 'open') return 'Open';
+  if (state === 'half_open') return 'Half-open';
+  return 'Closed';
+}
+
+export function healthBadge(state: TargetHealth['state'] | string): string {
+  if (state === 'open') return 'badge badge-bad';
+  if (state === 'half_open') return 'badge badge-off';
+  return 'badge badge-ok';
+}
+
+export function formatEwmaMs(ms: number | null | undefined): string | null {
+  if (ms == null || !Number.isFinite(ms)) return null;
+  return `${Math.round(ms)} ms`;
 }
 
 export function buildRouteBody(

@@ -41,20 +41,26 @@ pub async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let plain = |resp: Response| {
+        crate::gateway_meta::apply(
+            resp,
+            crate::gateway_meta::Stamp::from_key(ctx.id, &key, None, None),
+        )
+    };
     if !key.allows(Operation::ModelGenerate) {
-        return openai_error(ApiError::with_message(
+        return plain(openai_error(ApiError::with_message(
             Code::Forbidden,
             "This API key lacks the model.generate scope.",
-        ));
+        )));
     }
     // Check app membership before parsing prompts so unauthorized principals cannot probe prompts
     // by referencing `x-kurokeep-prompt` or `kurokeep.prompt_id`.
     if let Err(e) = gateway_dispatch::check_app_access(&state, &key).await {
-        return openai_error(e);
+        return plain(openai_error(e));
     }
     let parsed = match parse_and_prepare(&state, &key.app_id, &headers, &body).await {
         Ok(p) => p,
-        Err(e) => return openai_error(e),
+        Err(e) => return plain(openai_error(e)),
     };
     // Fingerprint the original request before input guardrails redact fields, so two distinct
     // bodies that redact to the same placeholder still trigger 409 idempotency conflict.
@@ -85,8 +91,11 @@ pub async fn chat_completions(
         ))
     };
     let raw_input_hash = match hash_bytes {
-        Ok(b) => sha256_hex(b),
-        Err(e) => return openai_error(ApiError::internal(e)),
+        Ok(b) => match crate::model::sampling::merge_hash(b, &parsed.sampling) {
+            Ok(bytes) => sha256_hex(bytes),
+            Err(e) => return plain(openai_error(e)),
+        },
+        Err(e) => return plain(openai_error(ApiError::internal(e))),
     };
     let has_tool_history = parsed.has_tool_history();
     let include_usage = parsed.include_usage;
@@ -106,6 +115,7 @@ pub async fn chat_completions(
         stream: parsed.stream,
         raw_input_hash,
         has_tool_history,
+        sampling: parsed.sampling,
     };
 
     match gateway_dispatch::execute(&state, &ctx, &key, &headers, &mut dispatch).await {
@@ -121,8 +131,10 @@ pub async fn chat_completions(
             let cmpl_id = format!("chatcmpl-{}", req_id.simple());
             let created = time::OffsetDateTime::now_utc().unix_timestamp();
 
-            if dispatch.stream {
-                return stream_chat_response(StreamParams {
+            let route_hdr = route_id.clone();
+            let target_hdr = target_model.clone();
+            let resp = if dispatch.stream {
+                stream_chat_response(StreamParams {
                     rx,
                     pending,
                     id: cmpl_id,
@@ -132,34 +144,43 @@ pub async fn chat_completions(
                     db: state.kernel.db.clone(),
                     metrics: state.metrics.clone(),
                     request_id: req_id,
-                    app_id: key.app_id,
+                    app_id: key.app_id.clone(),
                     principal_id: key.principal.id,
                     api_key_id: Some(key.id),
                     output_policies,
                     response_format: dispatch.response_format,
                     route_id,
                     target_model,
-                });
-            }
-
-            collect_json_response(
-                &state,
-                &key,
-                &dispatch.model,
-                route_id.as_deref(),
-                &target_model,
-                req_id,
-                cmpl_id,
-                created,
-                &output_policies,
-                dispatch.response_format.as_ref(),
-                &mut rx,
-                &mut pending,
+                })
+            } else {
+                collect_json_response(
+                    &state,
+                    &key,
+                    &dispatch.model,
+                    route_id.as_deref(),
+                    &target_model,
+                    req_id,
+                    cmpl_id,
+                    created,
+                    &output_policies,
+                    dispatch.response_format.as_ref(),
+                    &mut rx,
+                    &mut pending,
+                )
+                .await
+            };
+            crate::gateway_meta::apply(
+                resp,
+                crate::gateway_meta::Stamp::from_key(
+                    ctx.id,
+                    &key,
+                    route_hdr.as_deref(),
+                    Some(target_hdr.as_str()),
+                ),
             )
-            .await
         }
-        DispatchResult::Duplicate(resp) => resp,
-        DispatchResult::Refused(err) => openai_error(err),
+        DispatchResult::Duplicate(resp) => plain(resp),
+        DispatchResult::Refused(err) => plain(openai_error(err)),
     }
 }
 

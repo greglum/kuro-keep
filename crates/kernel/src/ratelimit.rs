@@ -76,14 +76,27 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
             .contains_key(key)
     }
 
-    /// Take one token under `(cap, refill_tokens)` at `now`, returning `Err(retry_after_secs)`
-    /// when empty.
-    pub fn take(&self, key: K, cap: u32, refill_tokens: u32, now: Instant) -> Result<(), u64> {
-        match self.take_n(key, 1, cap, refill_tokens, now) {
-            Ok(()) => Ok(()),
+    /// Take one token under `(cap, refill_tokens)` at `now`, returning remaining whole tokens on
+    /// success or `Err(retry_after_secs)` when empty.
+    pub fn take_returning_remaining(
+        &self,
+        key: K,
+        cap: u32,
+        refill_tokens: u32,
+        now: Instant,
+    ) -> Result<u32, u64> {
+        match self.take_n_inner(key, 1, cap, refill_tokens, now) {
+            Ok(rem) => Ok(rem),
             Err(BucketErr::RetryAfter(s)) => Err(s),
             Err(BucketErr::ExceedsCap) => Err(1),
         }
+    }
+
+    /// Take one token under `(cap, refill_tokens)` at `now`, returning `Err(retry_after_secs)`
+    /// when empty.
+    pub fn take(&self, key: K, cap: u32, refill_tokens: u32, now: Instant) -> Result<(), u64> {
+        self.take_returning_remaining(key, cap, refill_tokens, now)
+            .map(|_| ())
     }
 
     /// Take `cost` tokens under `(cap, refill_tokens)` at `now`.
@@ -95,8 +108,19 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
         refill_tokens: u32,
         now: Instant,
     ) -> Result<(), BucketErr> {
+        self.take_n_inner(key, cost, cap, refill_tokens, now).map(|_| ())
+    }
+
+    fn take_n_inner(
+        &self,
+        key: K,
+        cost: u64,
+        cap: u32,
+        refill_tokens: u32,
+        now: Instant,
+    ) -> Result<u32, BucketErr> {
         if cost == 0 {
-            return Ok(());
+            return Ok(self.whole_remaining(&key, now).unwrap_or(cap));
         }
         if cost > u64::from(cap) {
             return Err(BucketErr::ExceedsCap);
@@ -112,6 +136,10 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
                 map.remove(&oldest);
             }
         }
+        let whole_left = |credits: u128| -> u32 {
+            let whole = credits.checked_div(self.period_ns).unwrap_or(0);
+            u32::try_from(whole).unwrap_or(u32::MAX)
+        };
         match map.get_mut(&key) {
             Some(b) => {
                 b.capacity = capacity;
@@ -120,7 +148,7 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
                 b.at = b.at.max(now);
                 if let Some(remaining) = b.credits.checked_sub(debit) {
                     b.credits = remaining;
-                    Ok(())
+                    Ok(whole_left(remaining))
                 } else if refill_tokens > 0 {
                     let wait_ns = debit
                         .saturating_sub(b.credits)
@@ -132,18 +160,27 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
                 }
             }
             None => {
+                let remaining = capacity.saturating_sub(debit);
                 map.insert(
                     key,
                     Bucket {
-                        credits: capacity.saturating_sub(debit),
+                        credits: remaining,
                         capacity,
                         refill_tokens,
                         at: now,
                     },
                 );
-                Ok(())
+                Ok(whole_left(remaining))
             }
         }
+    }
+
+    /// Whole tokens left after refill at `now`. `None` when the key has no bucket.
+    pub fn whole_remaining(&self, key: &K, now: Instant) -> Option<u32> {
+        let map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let bucket = map.get(key)?;
+        let whole = bucket.refilled(now).checked_div(self.period_ns)?;
+        u32::try_from(whole).ok()
     }
 
     /// Return `amount` tokens to an existing bucket (clamped to its capacity) when a provisional
@@ -208,5 +245,15 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn take_returning_remaining_reports_atomic_remainder() {
+        let buckets = TokenBuckets::new(8, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert_eq!(buckets.take_returning_remaining(1u32, 3, 3, t0), Ok(2));
+        assert_eq!(buckets.take_returning_remaining(1u32, 3, 3, t0), Ok(1));
+        assert_eq!(buckets.take_returning_remaining(1u32, 3, 3, t0), Ok(0));
+        assert!(buckets.take_returning_remaining(1u32, 3, 3, t0).is_err());
     }
 }

@@ -138,6 +138,9 @@ pub struct ApiKeyAuth {
     pub scopes: Vec<Operation>,
     pub tpm_limit: Option<i32>,
     pub monthly_budget_micros: Option<i64>,
+    pub rpm_limit: Option<i32>,
+    /// Requests still available in the current RPM window after this request was admitted.
+    pub rpm_remaining: Option<u32>,
 }
 
 impl ApiKeyAuth {
