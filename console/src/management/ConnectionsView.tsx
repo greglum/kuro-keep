@@ -160,7 +160,7 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
       onChange();
     },
   );
-  const [test, runTest] = useAction(() =>
+  const [test, runTest, resetTest] = useAction(() =>
     request<ConnectionTestResponse>(`/admin/connections/${encodeURIComponent(c.id)}/test`, { method: 'POST' }),
   );
   const spec = presetOf(c);
@@ -295,6 +295,7 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
           <ConnectionForm
             existing={c}
             onDone={() => {
+              resetTest();
               setEditing(false);
               setSaved('Saved. The next request uses the new settings.');
               onChange();

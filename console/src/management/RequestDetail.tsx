@@ -1,4 +1,4 @@
-import { useRef } from 'preact/hooks';
+import { useEffect, useRef } from 'preact/hooks';
 import { Time } from '../components/Controls.tsx';
 import { Section } from '../components/Page.tsx';
 import { Show } from '../components/State.tsx';
@@ -11,7 +11,12 @@ import { exactDollars } from './accountingBody.ts';
 import { loadRequestDetail, requestDetailHref } from './requestDiagnostics.ts';
 
 export function RequestLookup({ id }: { id?: string | undefined }) {
-  const input = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!inputRef.current) return;
+    inputRef.current.value = id ?? '';
+    inputRef.current.setCustomValidity('');
+  }, [id]);
   return (
     <form
       class="form"
@@ -19,7 +24,7 @@ export function RequestLookup({ id }: { id?: string | undefined }) {
       aria-label="Look up request"
       onSubmit={(e) => {
         e.preventDefault();
-        const field = input.current;
+        const field = inputRef.current;
         if (!field) return;
         if (!field.value.trim()) {
           field.setCustomValidity('Enter a request ID.');
@@ -32,7 +37,7 @@ export function RequestLookup({ id }: { id?: string | undefined }) {
       <label class="field">
         <span>Request ID</span>
         <input
-          ref={input}
+          ref={inputRef}
           defaultValue={id ?? ''}
           required
           autoComplete="off"
@@ -69,6 +74,9 @@ function Ledger({ ledger, id }: { ledger: LedgerDetail; id: string }) {
 
 export function RequestDetail({ id }: { id: string }) {
   const [load, reload] = useLoad(id, (signal) => loadRequestDetail(id, signal));
+  useEffect(() => {
+    document.getElementById('s-request-details')?.focus({ preventScroll: true });
+  }, [id]);
   return (
     <Section title="Request details" panel={false} aside={<a href={href('operations', 'requests')}>All requests</a>}>
       <Show load={load} label="Loading request details" retry={reload}>

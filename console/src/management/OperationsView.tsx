@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'preact/hooks';
 import { Page, Section, SubNav } from '../components/Page.tsx';
 import { GuardrailsView } from './GuardrailsView.tsx';
 import { AuditTable } from './AuditTable.tsx';
@@ -18,6 +19,15 @@ const SECTIONS = [
 
 export function OperationsView({ route }: { route: string[] }) {
   const section = SECTIONS.find((s) => s.id === route[0]) ?? SECTIONS[0];
+  const requestId = section?.id === 'requests' ? route[1] : undefined;
+  const prevRequestIdRef = useRef<string | undefined>(requestId);
+  useEffect(() => {
+    const prev = prevRequestIdRef.current;
+    prevRequestIdRef.current = requestId;
+    if (section?.id === 'requests' && prev && !requestId) {
+      document.getElementById('s-requests')?.focus({ preventScroll: true });
+    }
+  }, [section?.id, requestId]);
   if (!section) return null;
   const auditTarget = section.id === 'audit' ? auditTargetPreset(route.slice(1)) : null;
   return (
@@ -26,7 +36,7 @@ export function OperationsView({ route }: { route: string[] }) {
       {section.id === 'requests' && (
         <>
           <Section title="Requests" panel={false}>
-            <RequestLookup key={route[1] ?? ''} id={route[1]} />
+            <RequestLookup id={route[1]} />
             {!route[1] && <RequestsTable />}
           </Section>
           {route[1] && <RequestDetail id={route[1]} />}
