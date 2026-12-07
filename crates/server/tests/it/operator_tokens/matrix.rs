@@ -53,7 +53,9 @@ fn expected_allowed(scope: OperatorScope, method: &str, template: &str) -> bool 
                 && matches!(
                     template,
                     "/api/v1/me"
+                        | "/api/v1/admin/overview"
                         | "/api/v1/admin/requests"
+                        | "/api/v1/admin/requests/{id}"
                         | "/api/v1/admin/operations"
                         | "/api/v1/admin/usage"
                         | "/api/v1/admin/usage/breakdown"
@@ -83,6 +85,7 @@ fn expected_allowed(scope: OperatorScope, method: &str, template: &str) -> bool 
         OperatorScope::AdminOps => matches!(
             (method, template),
             ("post", "/api/v1/admin/operations/{id}/reconcile")
+                | ("post", "/api/v1/admin/connections/{id}/test")
                 | ("delete", "/api/v1/admin/guardrails/locks/{id}")
                 | ("post", "/api/v1/admin/api-keys/{id}/revoke")
         ),

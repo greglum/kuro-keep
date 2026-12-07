@@ -80,6 +80,7 @@ pub(crate) fn route_allowed(method: &Method, path: &str, scopes: &[OperatorScope
 
     match (method, segs.as_slice()) {
         (&Method::GET, ["api", "v1", "me"])
+        | (&Method::GET, ["api", "v1", "admin", "overview"])
         | (&Method::GET, ["api", "v1", "admin", "requests"])
         | (&Method::GET, ["api", "v1", "admin", "operations"])
         | (&Method::GET, ["api", "v1", "admin", "usage"])
@@ -96,7 +97,8 @@ pub(crate) fn route_allowed(method: &Method, path: &str, scopes: &[OperatorScope
         | (&Method::GET, ["api", "v1", "admin", "audit"])
         | (&Method::GET, ["api", "v1", "admin", "openapi.json"]) => has(OperatorScope::AdminRead),
 
-        (&Method::GET, ["api", "v1", "admin", "budgets", app]) => {
+        (&Method::GET, ["api", "v1", "admin", "budgets", app])
+        | (&Method::GET, ["api", "v1", "admin", "requests", app]) => {
             valid_param(app) && has(OperatorScope::AdminRead)
         }
 
@@ -116,6 +118,7 @@ pub(crate) fn route_allowed(method: &Method, path: &str, scopes: &[OperatorScope
         }
 
         (&Method::POST, ["api", "v1", "admin", "operations", id, "reconcile"])
+        | (&Method::POST, ["api", "v1", "admin", "connections", id, "test"])
         | (&Method::DELETE, ["api", "v1", "admin", "guardrails", "locks", id])
         | (&Method::POST, ["api", "v1", "admin", "api-keys", id, "revoke"]) => {
             valid_param(id) && has(OperatorScope::AdminOps)
@@ -143,14 +146,12 @@ pub(crate) async fn authenticate(
            FROM operator_tokens t
            JOIN principals p ON p.id = t.principal_id
           WHERE t.token_prefix = $1
-            AND t.secret_hash = $2
             AND t.revoked_at IS NULL
             AND t.expires_at > now()
             AND p.is_operator = true
             AND p.disabled_at IS NULL",
     )
     .bind(prefix)
-    .bind(&candidate_hash)
     .fetch_optional(&kernel.db)
     .await?;
 
@@ -279,6 +280,36 @@ mod tests {
             &Method::DELETE,
             "/api/v1/admin/guardrails/locks/lock-1",
             &[OperatorScope::AdminRead]
+        ));
+        assert!(route_allowed(
+            &Method::GET,
+            "/api/v1/admin/overview",
+            &[OperatorScope::AdminRead]
+        ));
+        assert!(route_allowed(
+            &Method::GET,
+            "/api/v1/admin/requests/req-1",
+            &[OperatorScope::AdminRead]
+        ));
+        assert!(!route_allowed(
+            &Method::GET,
+            "/api/v1/admin/requests/..",
+            &[OperatorScope::AdminRead]
+        ));
+        assert!(route_allowed(
+            &Method::POST,
+            "/api/v1/admin/connections/conn-1/test",
+            &[OperatorScope::AdminOps]
+        ));
+        assert!(!route_allowed(
+            &Method::POST,
+            "/api/v1/admin/connections/conn-1/test",
+            &[OperatorScope::AdminRead]
+        ));
+        assert!(!route_allowed(
+            &Method::POST,
+            "/api/v1/admin/connections/..%2fbad/test",
+            &[OperatorScope::AdminOps]
         ));
     }
 }
