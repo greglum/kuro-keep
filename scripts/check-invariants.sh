@@ -348,6 +348,44 @@ for entry in preset_json:
             f"console/src/management/connectionPresets.ts: preset '{pid}' from connectionPresets.json is not wired via server('{pid}')."
         )
 
+caddy_path = Path("deploy/caddy/Caddyfile")
+required_log_redactions = {
+    "request>headers>Cookie delete",
+    "request>headers>Authorization delete",
+    "request>headers>X-Api-Key delete",
+    "request>headers>X-Csrf-Token delete",
+    "request>headers>Tracestate delete",
+    "resp_headers>Set-Cookie delete",
+}
+# Preserve quoted patterns and placeholders when counting block braces.
+caddy_token_re = re.compile(r'"(?:\\.|[^"\\])*"|`[^`]*`|#.*|[^\s#]+')
+caddy_lines = caddy_path.read_text(encoding="utf-8").splitlines() if caddy_path.is_file() else []
+log_directives = set()
+depth = 0
+for line in caddy_lines:
+    tokens = caddy_token_re.findall(line)
+    if tokens and tokens[-1].startswith("#"):
+        tokens.pop()
+    if depth == 0:
+        if tokens == ["(log_fields)", "{"]:
+            depth = 1
+        continue
+
+    for token in tokens:
+        if token == "{":
+            depth += 1
+        elif token == "}":
+            depth -= 1
+            if depth == 0:
+                break
+    if depth == 0:
+        for directive in sorted(required_log_redactions - log_directives):
+            violations.append(f"{caddy_path}: (log_fields) is missing '{directive}'")
+        break
+    log_directives.add(" ".join(tokens))
+else:
+    violations.append(f"{caddy_path}: could not find a complete (log_fields) block")
+
 if violations:
     raise SystemExit("\n".join(violations))
 

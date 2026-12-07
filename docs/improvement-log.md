@@ -30,8 +30,10 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Ranked Backlog
 
-1. **Waves 1-17 (Completed)**: See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 18 (Active)**: Fail-closed ingest ledger confirmation on `wave-18/ingest-ledger-confirmation` from `origin/main` (`cf34f2d677eba0ddd358f564a020fd252727ff17`).
+1. **Waves 1-18 (Completed)**: See [Wave History](#wave-history) for merged PRs, checks, and reviews.
+2. **Wave 19 (Active)**: Redact `X-Api-Key` and `Tracestate` in Caddy edge access logs (`deploy/caddy/Caddyfile`, `scripts/check-invariants.sh`) on `wave-19/caddy-log-redaction` from `origin/main` (`f124c2dcbfd0815056eaf7940ddcc3414110f7aa`).
+3. **Wave 20 (Queued)**: Confirm `paid::release` in `crates/resources/src/threads/owner.rs` (from Neon Wave 19+ discovery audit).
+4. **Wave 21 (Queued)**: Canonicalize IPv4-mapped IPv6 addresses in `crates/kernel/src/context.rs` (`trusted_proxies`) and `crates/access/src/ratelimit.rs` (`client_key`) (from Neon Wave 19+ discovery audit).
 
 ## Decision Log
 
@@ -64,13 +66,14 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 14 | `https://github.com/greglum/kurokeep/pull/115` (`439de714fd4063f809c674a78622e3b19cdd9e2a`) | `gpt-6.2-sol` | Committed `releases.state = 'validated'` and the `release.upload` success audit inside one Postgres transaction in `crates/releases/src/stage.rs`, removed the separate audit call from `crates/releases/src/upload.rs`, and added blocked-claim and trigger-rollback retry tests in `crates/releases/tests/it/restart.rs`. `194/194` local `releases`+`server` tests, `13/13` PR checks, main green. Neon **Approve** (1 low non-blocking test nit skipped). |
 | 15 | `https://github.com/greglum/kurokeep/pull/116` (`0f1027cb3b98a373c2266f1b0047f086069a4bed`) | `gpt-6.2-sol` | Staged SSM `secrets/oidc_client_secret` as `.next`, included it in Compose recreate hashing and `0400` `.prev` rollback in `deploy/host/apply-release.sh` and `deploy/host/recovery.sh`, enforced `.env.failed`, `state/current`, and `state/rejected` guards under `promote.lock` (`KUROKEEP_AUTO_UPDATE=1` from `deploy/host/pull-update.sh`), and synced probes and docs. All 4 host probe suites, Compose, Helm/`kubeconform`, `13/13` PR checks, main green. Neon **Approve** (3 low non-blocking notes). |
 | 16 | `https://github.com/greglum/kurokeep/pull/117` (`7135c885c0003bd7826303e4ae4fef2b739dd41a`) | `gpt-6.2-sol` | Rejected `dbname` query overrides case-insensitively in `deploy/host/recovery-copy.sh` and `deploy/host/recovery.sh` while preserving remaining query strings, lowered `deploy/host/backup.sh` cap from 8 GiB to S3's 5 GB (`5,000,000,000` bytes) limit and ordered uploads `artifacts.tar` first and `recovery-manifest.json` last, added offline `deploy/host/tests/backup-probe.sh` in `Makefile`, extended `recovery-reenable-probe.sh`, and updated `docs/OPERATIONS.md`. All 5 host probe suites, Compose, Helm/`kubeconform`, `13/13` PR checks, main green. Neon **Approve** (2 low non-blocking notes). |
-| 17 | `https://github.com/greglum/kurokeep/pull/118` (`cf34f2d677eba0ddd358f564a020fd252727ff17`) | `gpt-6.2-sol` | Read `capabilities['model.decide'].max_input_chars` in Workbench Decide and added 200-row cap notices in Console. `129/129` Console tests, `500 KB` bundle, `13/13` PR checks. Neon **Approve** (2 low non-blocking UX notes). |
+| 17 | `https://github.com/greglum/kurokeep/pull/118` (`cf34f2d677eba0ddd358f564a020fd252727ff17`) | `gpt-6.2-sol` | Read `capabilities['model.decide'].max_input_chars` in Workbench Decide and added 200-row cap notices in Console. `129/129` Console tests, `500 KB` bundle, `13/13` PR checks, main green. Neon **Approve** (2 low non-blocking UX notes). |
+| 18 | `https://github.com/greglum/kurokeep/pull/119` (`f124c2dcbfd0815056eaf7940ddcc3414110f7aa`) | `gpt-6.2-sol` | Confirmed `paid_operations` terminal state under `FOR SHARE` before updating `corpus_ingest_jobs` in `crates/resources/src/ingest/settle.rs`, checked `paid::release` confirmation on pending-job creation failure in `crates/resources/src/ingest/mod.rs`, and added 3 real-Postgres tests in `crates/resources/src/ingest/invalid_usage_tests.rs`. `5/5` `ingest::`, `4/4` `corpus_ingestion`, `13/13` PR checks. Neon **Approve** (2 low non-blocking notes). |
 
-### Wave 18 (Active): Fail-closed ingest ledger confirmation
+### Wave 19 (Active): Caddy access log redaction
 
-- **Branch**: `wave-18/ingest-ledger-confirmation` (from `origin/main` `cf34f2d677eba0ddd358f564a020fd252727ff17`)
+- **Branch**: `wave-19/caddy-log-redaction` (from `origin/main` `f124c2dcbfd0815056eaf7940ddcc3414110f7aa`)
 - **Author model**: `gpt-6.2-sol`
-- **Design check**: Confirm the terminal ledger state before changing the ingest job in the same transaction. Return `unavailable` when the state cannot be confirmed. A matching terminal state allows the job update without counting settlement twice.
-- **Acceptance condition**: Rust format, resources Clippy and rustdoc, real-Postgres ingest and corpus ingestion tests, docs, ShellCheck, and repository invariants pass.
+- **Design check**: Delete `X-Api-Key` and `Tracestate` in the field filter shared by all access loggers. Require all six sensitive header deletions inside the `(log_fields)` block.
+- **Acceptance condition**: Repository invariants, docs, ShellCheck, Compose config checks, and offline host probes pass.
 - **Review / Merge**: Pending.
-- **Next**: Run fresh full-codebase discovery sweeps with Gemini 4 Neon after Wave 18 (`D1` cross-process disk reservation lock remains deferred). Stop after 3 consecutive waves find no improvement worth a PR.
+- **Next**: Continue with Waves 20 and 21 from the Neon discovery audit. The `D1` cross-process disk reservation lock remains deferred. Stop after 3 consecutive waves find no improvement worth a PR.

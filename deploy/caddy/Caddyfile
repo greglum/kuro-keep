@@ -14,8 +14,8 @@
 # The certificate authority must be allowed by the domain's CAA records (see docs/OPERATIONS.md).
 
 # One field filter for every logger. Logs omit query strings, preview exchange tokens, cookies,
-# credentials, CSRF tokens and client-supplied forwarding headers. The connecting address is kept,
-# truncated to IPv4 /24 or IPv6 /48.
+# credentials (Authorization and X-Api-Key), CSRF tokens, raw Tracestate, and client-supplied
+# forwarding headers. The connecting address is truncated to IPv4 /24 or IPv6 /48.
 (log_fields) {
 	format filter {
 		wrap json
@@ -23,7 +23,9 @@
 			request>uri regexp "(/_preview/)[^?#]*|[?].*$" "${1}"
 			request>headers>Cookie delete
 			request>headers>Authorization delete
+			request>headers>X-Api-Key delete
 			request>headers>X-Csrf-Token delete
+			request>headers>Tracestate delete
 			request>headers>X-Forwarded-For delete
 			request>headers>X-Forwarded-Proto delete
 			request>headers>X-Forwarded-Host delete
