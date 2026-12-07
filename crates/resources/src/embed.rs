@@ -104,7 +104,7 @@ async fn own(
                 None,
                 Some(released.code.as_str()),
             );
-            return Err(ApiError::new(released.code));
+            return Err(ApiError::new(released.code).request(id));
         }
     };
     let bound = (text_bound(inputs.iter().map(String::as_str)), 0);

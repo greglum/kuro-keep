@@ -21,21 +21,39 @@ async fn ready() -> Env {
     e
 }
 
-async fn block_transitions<T>(
+enum TransitionFault {
+    Settle,
+    Release,
+    SkipDispatch,
+    RevokeChain,
+}
+
+async fn fail_transition<T>(
     db: &PgPool,
     resource: &str,
-    block_dispatch_and_release: bool,
+    fault: TransitionFault,
     call: impl Future<Output = T>,
 ) -> T {
     assert!(kernel::id::is_valid_id(resource));
-    let states = if block_dispatch_and_release {
-        "'dispatched', 'released_no_charge'"
-    } else {
-        "'settled'"
+    let (states, before_raise) = match fault {
+        TransitionFault::Settle => ("'settled'", ""),
+        TransitionFault::Release => ("'released_no_charge'", ""),
+        TransitionFault::SkipDispatch => (
+            "'dispatched', 'released_no_charge'",
+            "IF NEW.state = 'dispatched' THEN RETURN NULL; END IF;",
+        ),
+        TransitionFault::RevokeChain => (
+            "'dispatched', 'released_no_charge'",
+            "IF NEW.state = 'dispatched' THEN
+                 UPDATE apps SET threads_generation = threads_generation + 1 WHERE id = NEW.app_id;
+                 RETURN NEW;
+             END IF;",
+        ),
     };
     let ddl = format!(
         "CREATE FUNCTION test_block_paid_transition() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
+             {before_raise}
              RAISE EXCEPTION 'test blocked paid transition';
          END;
          $$;
@@ -138,7 +156,7 @@ async fn thread_turn_fails_closed_when_lease_failure_release_cannot_be_confirmed
             .await
         };
 
-        let (status, body) = block_transitions(e.db(), &res, true, turn()).await;
+        let (status, body) = fail_transition(e.db(), &res, TransitionFault::Release, turn()).await;
         unavailable(status, &body);
         let id = e.only_op(&res).await;
         assert_eq!(body["error"]["request_id"], id.to_string());
@@ -192,7 +210,7 @@ async fn embed_fails_closed_when_settlement_cannot_be_confirmed() {
     let headers = [("idempotency-key", idem.as_str())];
     let call = || e.call("POST", &path, &headers, json!({ "inputs": ["test"] }));
 
-    let (status, body) = block_transitions(e.db(), &res, false, call()).await;
+    let (status, body) = fail_transition(e.db(), &res, TransitionFault::Settle, call()).await;
     unavailable(status, &body);
     let id = e.only_op(&res).await;
     assert_eq!(body["error"]["request_id"], id.to_string());
@@ -203,6 +221,19 @@ async fn embed_fails_closed_when_settlement_cannot_be_confirmed() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["duplicate"], true);
     assert_eq!(body["billing_state"], "dispatched");
+    assert_eq!(e.rec.total(), 1);
+
+    let (status, body) = fail_transition(
+        e.db(),
+        &res,
+        TransitionFault::SkipDispatch,
+        e.embed(&res, &["test"]),
+    )
+    .await;
+    unavailable(status, &body);
+    let id = e.only_op(&res).await;
+    assert_eq!(body["error"]["request_id"], id.to_string());
+    assert_unavailable_row(&e, id, "reserved").await;
     assert_eq!(e.rec.total(), 1);
 }
 
@@ -248,10 +279,10 @@ async fn decide_fails_closed_when_settlement_cannot_be_confirmed() {
     let path = format!("/_mw/api/v1/models/{res}/decide");
     let input = json!({ "input": r#"[[reply]]{"result":"spam"}"# });
     let idem = key();
-    let (status, body) = block_transitions(
+    let (status, body) = fail_transition(
         e.db(),
         &res,
-        false,
+        TransitionFault::Settle,
         e.call("POST", &path, &[("idempotency-key", &idem)], input.clone()),
     )
     .await;
@@ -268,10 +299,25 @@ async fn decide_fails_closed_when_settlement_cannot_be_confirmed() {
     assert_eq!(hits().await.expect("guardrail hits"), 0);
 
     // The same provider output hits the policy once settlement is allowed.
-    let (status, body) = e.call("POST", &path, &[("idempotency-key", &key())], input).await;
+    let (status, body) = e
+        .call("POST", &path, &[("idempotency-key", &key())], input.clone())
+        .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"]["field"], "guardrail", "{body}");
     assert_eq!(hits().await.expect("guardrail hits"), 1);
+
+    let (status, body) = fail_transition(
+        e.db(),
+        &res,
+        TransitionFault::SkipDispatch,
+        e.call("POST", &path, &[("idempotency-key", &key())], input),
+    )
+    .await;
+    unavailable(status, &body);
+    let id = e.only_op(&res).await;
+    assert_eq!(body["error"]["request_id"], id.to_string());
+    assert_unavailable_row(&e, id, "reserved").await;
+    assert_eq!(rec.total(), 2);
 }
 
 #[tokio::test]
@@ -318,10 +364,10 @@ async fn managed_search_fails_closed_when_settlement_cannot_be_confirmed() {
 
     let path = format!("/_mw/api/v1/search/{res}/query");
     let idem = key();
-    let (status, body) = block_transitions(
+    let (status, body) = fail_transition(
         e.db(),
         &res,
-        false,
+        TransitionFault::Settle,
         e.call(
             "POST",
             &path,
@@ -363,7 +409,13 @@ async fn generate_records_unavailable_and_blocks_failover_when_ledger_unconfirme
     e.create_resource(&first, "model", e.model_config(8)).await;
     e.grant(&first, "model.generate").await;
     let prompt = "Test ledger confirmation";
-    let (status, events, id) = block_transitions(e.db(), &first, false, e.generate(&first, prompt)).await;
+    let (status, events, id) = fail_transition(
+        e.db(),
+        &first,
+        TransitionFault::Settle,
+        e.generate(&first, prompt),
+    )
+    .await;
     assert_unavailable_stream(status, &events);
     assert_unavailable_row(&e, id.expect("request id"), "dispatched").await;
     assert_eq!(e.rec.total(), 1);
@@ -404,14 +456,7 @@ async fn generate_records_unavailable_and_blocks_failover_when_ledger_unconfirme
     .execute(e.db())
     .await
     .expect("key row");
-    let mut req = e.request(
-        "POST",
-        "/v1/chat/completions",
-        false,
-        &[("idempotency-key", &key())],
-        json!({ "model": route, "messages": [{ "role": "user", "content": prompt }], "max_tokens": 16 }),
-    );
-    req.extensions_mut().insert(Some(ApiKeyAuth {
+    let auth = ApiKeyAuth {
         id: api_key,
         principal: Principal {
             id: e.user,
@@ -424,19 +469,41 @@ async fn generate_records_unavailable_and_blocks_failover_when_ledger_unconfirme
         scopes: vec![Operation::ModelGenerate],
         tpm_limit: None,
         monthly_budget_micros: None,
-    }));
+    };
+    let gateway = async |path, input| {
+        let mut req = e.request("POST", path, false, &[("idempotency-key", &key())], input);
+        req.extensions_mut().insert(Some(auth.clone()));
+        let resp = e.send(req).await;
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1 << 22).await.expect("gateway body");
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).expect("gateway JSON"),
+        )
+    };
 
-    let ((status, events, id), resp) = block_transitions(e.db(), &first, true, async {
-        let native = e.generate(&first, prompt).await;
-        (native, e.send(req).await)
-    })
+    let (status, events, id) = fail_transition(
+        e.db(),
+        &first,
+        TransitionFault::SkipDispatch,
+        e.generate(&first, prompt),
+    )
     .await;
     // Native SSE exposes usage events. The gateway's failover behavior proves no_charge is false.
     assert_unavailable_stream(status, &events);
     assert_unavailable_row(&e, id.expect("request id"), "reserved").await;
-    let status = resp.status();
-    let bytes = to_bytes(resp.into_body(), 1 << 22).await.expect("gateway body");
-    let body = serde_json::from_slice(&bytes).expect("gateway JSON");
+    let (status, body) = fail_transition(
+        e.db(),
+        &first,
+        TransitionFault::SkipDispatch,
+        gateway(
+            "/v1/chat/completions",
+            json!({
+                "model": route, "messages": [{ "role": "user", "content": prompt }], "max_tokens": 16
+            }),
+        ),
+    )
+    .await;
     unavailable(status, &body);
     let id =
         sqlx::query_scalar("SELECT id FROM resource_requests WHERE api_key_id = $1 AND resource_id = $2")
@@ -448,4 +515,30 @@ async fn generate_records_unavailable_and_blocks_failover_when_ledger_unconfirme
     assert_unavailable_row(&e, id, "reserved").await;
     assert_eq!(e.rec.total(), 1);
     assert_eq!(backup_rec.total(), 0);
+
+    sqlx::query("UPDATE apps SET store_threads = true WHERE id = $1")
+        .bind(&e.app)
+        .execute(e.db())
+        .await
+        .expect("enable response storage");
+    let (status, body) = gateway(
+        "/v1/responses",
+        json!({ "model": first, "input": prompt, "store": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = fail_transition(
+        e.db(),
+        &first,
+        TransitionFault::RevokeChain,
+        gateway(
+            "/v1/responses",
+            json!({ "model": first, "input": prompt, "previous_response_id": body["id"] }),
+        ),
+    )
+    .await;
+    unavailable(status, &body);
+    let id = e.only_op(&first).await;
+    assert_unavailable_row(&e, id, "dispatched").await;
+    assert_eq!(e.rec.total(), 2);
 }

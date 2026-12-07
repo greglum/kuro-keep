@@ -341,7 +341,7 @@ async fn upsert_inner(
     {
         let released = paid::release(state, ticket.request_id, e.code, e.code.as_str()).await;
         if !released.confirmed {
-            return Err(ApiError::new(Code::Unavailable).request(ticket.request_id));
+            return Err(ApiError::new(released.code).request(ticket.request_id));
         }
         return Err(e);
     }

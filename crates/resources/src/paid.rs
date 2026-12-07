@@ -275,6 +275,7 @@ pub async fn dispatch_or_err(
 #[must_use = "callers must inspect confirmation before reporting or acting on a no-charge release"]
 pub struct ReleaseOutcome {
     pub code: Code,
+    pub outcome: &'static str,
     pub confirmed: bool,
 }
 
@@ -303,18 +304,19 @@ pub async fn intend(state: &State, id: Uuid) -> Result<(), ReleaseOutcome> {
 }
 
 /// Attempt to release a hold before provider dispatch. Record `unavailable` if release is unconfirmed.
-pub async fn release(state: &State, id: Uuid, code: Code, outcome: &str) -> ReleaseOutcome {
+pub async fn release(state: &State, id: Uuid, code: Code, outcome: &'static str) -> ReleaseOutcome {
     let db = &state.kernel.db;
     let finish = ledger::finish_and_record(db, &state.metrics, id, Terminal::NoCharge).await;
-    let outcome = if finish.confirmed {
-        outcome
+    let (code, outcome) = if finish.confirmed {
+        (code, outcome)
     } else {
         tracing::error!(request_id = %id, "could not confirm reservation release");
-        Code::Unavailable.as_str()
+        (Code::Unavailable, Code::Unavailable.as_str())
     };
     requests::finish(db, &state.metrics, id, outcome).await;
     ReleaseOutcome {
         code,
+        outcome,
         confirmed: finish.confirmed,
     }
 }
