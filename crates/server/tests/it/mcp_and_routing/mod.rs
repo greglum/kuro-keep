@@ -5,6 +5,7 @@
 
 mod modern;
 mod protocol;
+mod refused_metrics;
 
 use axum::http::{Method, StatusCode, header};
 use serde_json::{Value, json};

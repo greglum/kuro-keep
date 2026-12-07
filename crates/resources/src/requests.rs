@@ -16,6 +16,8 @@ use crate::{
     process_metrics::ProcessMetrics,
 };
 
+pub(crate) const UNKNOWN_RESOURCE: &str = "_unknown";
+
 pub struct Admitted {
     pub snapshot: GrantSnapshot,
     pub release: Option<String>,
@@ -122,26 +124,43 @@ pub async fn admit(db: &PgPool, metrics: &ProcessMetrics, ask: &Ask<'_>) -> ApiR
 /// Record a refused request (outside the rolled-back transaction) and return the error.
 pub async fn refused(db: &PgPool, metrics: &ProcessMetrics, ask: &Ask<'_>, e: ApiError) -> ApiError {
     let outcome = e.code.as_str();
-    let recorded = sqlx::query(
-        "INSERT INTO resource_requests
+    let candidate = (kernel::id::is_valid_id(ask.resource)
+        || ask
+            .resource
+            .strip_prefix("mcp:")
+            .is_some_and(kernel::id::is_valid_id))
+    .then_some(ask.resource);
+    let recorded = sqlx::query_scalar::<_, String>(
+        "WITH resolved AS (
+             SELECT CASE
+                 WHEN $4::text IS NOT NULL AND (
+                     EXISTS (SELECT 1 FROM resources WHERE id = $4)
+                     OR EXISTS (SELECT 1 FROM model_routes WHERE id = $4)
+                     OR ($4 LIKE 'mcp:%' AND EXISTS (SELECT 1 FROM mcp_upstreams WHERE id = substr($4, 5)))
+                 ) THEN $4 ELSE $8
+             END AS resource_id
+         )
+         INSERT INTO resource_requests
            (id, app_id, principal_id, resource_id, operation, outcome, finished_at, duration_ms, api_key_id)
-         VALUES ($1, $2, $3, $4, $5, $6, now(), 0, $7)
-         ON CONFLICT (id) DO NOTHING",
+         SELECT $1, $2, $3, resource_id, $5, $6, now(), 0, $7 FROM resolved
+         ON CONFLICT (id) DO NOTHING
+         RETURNING resource_id",
     )
     .bind(ask.ctx.id)
     .bind(ask.app)
     .bind(ask.principal)
-    .bind(ask.resource)
+    .bind(candidate)
     .bind(ask.op.as_str())
     .bind(outcome)
     .bind(ask.api_key_id)
-    .execute(db)
+    .bind(UNKNOWN_RESOURCE)
+    .fetch_optional(db)
     .await;
     match recorded {
-        Ok(done) if done.rows_affected() == 1 => {
-            metrics.record_request(ask.app, ask.resource, ask.op.as_str(), outcome);
+        Ok(Some(recorded_resource)) => {
+            metrics.record_request(ask.app, &recorded_resource, ask.op.as_str(), outcome);
         }
-        Ok(_) => {}
+        Ok(None) => {}
         Err(err) => {
             tracing::warn!(kind = %crate::state::db_kind(&err), request_id = %ask.ctx.id, "could not record refused request");
         }
