@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { Resource } from '../src/lib/types.ts';
+import type { ModelRoute, Resource } from '../src/lib/types.ts';
 import type { McpUpstream } from '../src/management/mcpUpstreamBody.ts';
 import {
   auditTargetPreset,
@@ -47,14 +47,16 @@ test('request filters keep table query and CSV export payloads in sync and omit 
   });
 });
 
-test('MCP resource filters preserve the upstream ID in the table query and CSV export', () => {
-  const filters = { ...EMPTY_REQUEST_FILTERS, resource: 'mcp:example' };
-  assert.equal(hasRequestFilters(filters), true);
-  assert.equal(buildRequestsQuery(filters, undefined, 50).resource, 'mcp:example');
-  assert.deepEqual(buildRequestsExportBody(filters, 30, 5000), { days: 30, limit: 5000, resource: 'mcp:example' });
+test('MCP and unknown resource filters preserve their values in the table query and CSV export', () => {
+  for (const resource of ['mcp:example', '_unknown']) {
+    const filters = { ...EMPTY_REQUEST_FILTERS, resource };
+    assert.equal(hasRequestFilters(filters), true);
+    assert.equal(buildRequestsQuery(filters, undefined, 50).resource, resource);
+    assert.deepEqual(buildRequestsExportBody(filters, 30, 5000), { days: 30, limit: 5000, resource });
+  }
 });
 
-test('resource options keep resource and upstream IDs distinct and deduplicate in input order', () => {
+test('resource options deduplicate resources, model routes, and MCP upstreams in order and append unknown', () => {
   const resource: Resource = {
     id: 'example',
     kind: 'model',
@@ -62,6 +64,16 @@ test('resource options keep resource and upstream IDs distinct and deduplicate i
     enabled: true,
     current_revision: 1,
     capabilities: [],
+  };
+  const route: ModelRoute = {
+    id: 'route',
+    display_name: 'Model route',
+    app_id: null,
+    strategy: 'failover',
+    targets: [{ resource_id: resource.id, weight: 1 }],
+    enabled: true,
+    created_at: '2026-12-06T00:00:00Z',
+    updated_at: '2026-12-06T00:00:00Z',
   };
   const upstream: McpUpstream = {
     id: 'example',
@@ -73,11 +85,17 @@ test('resource options keep resource and upstream IDs distinct and deduplicate i
     updated_at: '2026-12-06T00:00:00Z',
   };
   assert.deepEqual(
-    requestResourceOptions([resource, { ...resource, id: 'another' }, resource], [upstream, upstream]),
+    requestResourceOptions(
+      [resource, { ...resource, id: 'another' }, resource],
+      [upstream, upstream],
+      [{ ...route, id: resource.id }, route],
+    ),
     [
       { value: 'example', label: 'example' },
       { value: 'another', label: 'another' },
+      { value: 'route', label: 'route' },
       { value: 'mcp:example', label: 'mcp:example' },
+      { value: '_unknown', label: 'Unknown resource (_unknown)' },
     ],
   );
 });

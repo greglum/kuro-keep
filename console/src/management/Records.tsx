@@ -13,7 +13,7 @@ import {
 } from '../lib/api.ts';
 import { billing, count, short } from '../lib/format.ts';
 import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
-import type { App, RequestRecord, Resource } from '../lib/types.ts';
+import type { App, ModelRoute, RequestRecord, Resource } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
 import { useCursorPager } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
@@ -69,6 +69,9 @@ export function RequestsTable() {
   const appSelectRef = useRef<HTMLSelectElement | null>(null);
   const [appsLoad] = useLoadAll<App>('requests-filter-apps', '/admin/apps');
   const [resLoad] = useLoadAll<Resource>('requests-filter-resources', '/admin/resources');
+  const [routesLoad] = useLoad('requests-filter-routes', (signal) =>
+    request<{ items: ModelRoute[] }>('/admin/routes', { signal, query: { limit: 200 } }),
+  );
   const [upstreamsLoad] = useLoadAll<McpUpstream>('requests-filter-mcp-upstreams', '/admin/mcp-upstreams');
   const { load, reload, pager, resetPaging } = usePaged<RequestRecord>(
     '/admin/requests',
@@ -83,6 +86,7 @@ export function RequestsTable() {
 
   const apps = appsLoad.status === 'ok' ? appsLoad.data.items : [];
   const resources = resLoad.status === 'ok' ? resLoad.data.items : [];
+  const routes = routesLoad.status === 'ok' ? routesLoad.data.items : [];
   const upstreams = upstreamsLoad.status === 'ok' ? upstreamsLoad.data.items : [];
   const filtered = hasRequestFilters(filters);
   const update = (patch: Partial<RequestFilters>) => {
@@ -110,7 +114,7 @@ export function RequestsTable() {
             <span>Resource</span>
             <select value={filters.resource} onChange={(e) => update({ resource: e.currentTarget.value })}>
               <option value="">All resources</option>
-              {requestResourceOptions(resources, upstreams).map(({ value, label }) => (
+              {requestResourceOptions(resources, upstreams, routes).map(({ value, label }) => (
                 <option key={value} value={value}>
                   {label}
                 </option>
