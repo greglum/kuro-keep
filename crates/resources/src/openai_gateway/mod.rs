@@ -71,11 +71,18 @@ pub(crate) fn openai_error(err: ApiError) -> Response {
     };
     let param = err.field.as_deref().map(|f| f.trim_start_matches('/'));
     let msg = err.message.unwrap_or_else(|| fallback.to_owned());
-    let mut error = json!({ "message": msg, "type": err_type, "param": param, "code": code_str });
-    if let Some(request_id) = err.request_id {
-        error["request_id"] = json!(request_id);
-    }
-    let mut resp = (status, Json(json!({ "error": error }))).into_response();
+    let mut resp = (
+        status,
+        Json(json!({
+            "error": {
+                "message": msg,
+                "type": err_type,
+                "param": param,
+                "code": code_str,
+            }
+        })),
+    )
+        .into_response();
     if let Some(secs) = err.retry_after_secs
         && let Ok(v) = HeaderValue::from_str(&secs.to_string())
     {

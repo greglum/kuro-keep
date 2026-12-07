@@ -79,5 +79,5 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 - **Branch** `wave-27/normalize-unconfirmed-paid-release` (from `origin/main` `3ba689f47022e4bafa143a4f67c5f34344c27dd4`).
 - **Author model** `gpt-6.2-sol`.
-- **Change** Use `unavailable` in errors, telemetry, and request records across all `paid::release` callers when the ledger cannot confirm release. Include request IDs on paid HTTP errors and require confirmation for no-charge usage and failover.
+- **Change** Use `unavailable` in errors, telemetry, and request records across all `paid::release` callers when the ledger cannot confirm release. Include request IDs on native paid HTTP errors and require confirmation for no-charge usage and failover.
 - **Next** Run fresh discovery sweeps after Wave 27. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.

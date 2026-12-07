@@ -513,7 +513,6 @@ async fn generate_records_unavailable_and_blocks_failover_when_ledger_unconfirme
             .await
             .expect("first gateway attempt");
     assert_unavailable_row(&e, id, "reserved").await;
-    assert_eq!(body["error"]["request_id"], id.to_string());
     assert_eq!(e.rec.total(), 1);
     assert_eq!(backup_rec.total(), 0);
 
@@ -540,7 +539,6 @@ async fn generate_records_unavailable_and_blocks_failover_when_ledger_unconfirme
     .await;
     unavailable(status, &body);
     let id = e.only_op(&first).await;
-    assert_eq!(body["error"]["request_id"], id.to_string());
     assert_unavailable_row(&e, id, "dispatched").await;
     assert_eq!(e.rec.total(), 2);
 }
