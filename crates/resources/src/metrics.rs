@@ -22,7 +22,7 @@ use kernel::{ApiResult, context::Operator};
 use sqlx::PgPool;
 
 use crate::{
-    accounting::period_of,
+    accounting::{held_cost, held_states, period_of},
     process_metrics::{MAX_SERIES, OTHER},
     state::State,
 };
@@ -81,7 +81,7 @@ pub(crate) fn escape_label(s: &str) -> String {
     out
 }
 
-fn write_header(out: &mut String, name: &str, kind: &str, help: &str) {
+pub(crate) fn write_header(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
 }
 
@@ -278,7 +278,7 @@ async fn retained_exposition(db: &PgPool) -> Result<String, sqlx::Error> {
         .fetch_one(db)
         .await?;
     let period = period_of(time::OffsetDateTime::now_utc());
-    let budgets: Vec<BudgetUtilRow> = sqlx::query_as(
+    let budgets: Vec<BudgetUtilRow> = sqlx::query_as(concat!(
         "SELECT b.app_id,
                 b.token_limit,
                 b.cost_limit_micros,
@@ -289,13 +289,17 @@ async fn retained_exposition(db: &PgPool) -> Result<String, sqlx::Error> {
            LEFT JOIN (
                 SELECT app_id,
                        COALESCE(SUM(est_tokens), 0) AS tokens,
-                       COALESCE(SUM(COALESCE(est_cost_micros, 0)), 0) AS cost
+                       ",
+        held_cost!(),
+        " AS cost
                   FROM paid_operations
-                 WHERE state IN ('reserved', 'dispatched', 'unresolved')
+                 WHERE ",
+        held_states!(),
+        "
                  GROUP BY app_id
            ) h ON h.app_id = b.app_id
           ORDER BY b.app_id",
-    )
+    ))
     .bind(period)
     .fetch_all(db)
     .await?;

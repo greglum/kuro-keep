@@ -16,7 +16,7 @@ use crate::{
 
 fn parse(body: Value) -> kernel::ApiResult<ParsedMessages> {
     let raw = serde_json::from_value(body).expect("body shape");
-    parse_body(raw, None, &Limits::default())
+    parse_body(raw, None, None, &Limits::default())
 }
 
 /// The wire body for a target with `pricing`, mirroring `GatewayDispatchInput::cache_for`.

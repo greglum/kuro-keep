@@ -20,6 +20,20 @@ impl SamplingParams {
     pub fn is_unset(&self) -> bool {
         self.temperature.is_none() && self.top_p.is_none() && self.stop.is_empty()
     }
+
+    /// Parse optional `temperature`, `top_p`, and `stop` values from a gateway request body.
+    pub fn parse(
+        temperature: Option<Value>,
+        top_p: Option<Value>,
+        stop: Option<Value>,
+        stop_field: &'static str,
+    ) -> ApiResult<Self> {
+        Ok(Self {
+            temperature: parse_temperature(temperature)?,
+            top_p: parse_top_p(top_p)?,
+            stop: parse_stop(stop, stop_field)?,
+        })
+    }
 }
 
 pub fn parse_temperature(raw: Option<Value>) -> ApiResult<Option<f32>> {
@@ -101,25 +115,6 @@ pub fn apply_flat(body: &mut Value, sampling: &SamplingParams, temperature: &str
     }
 }
 
-pub fn apply_under(
-    body: &mut Value,
-    sampling: &SamplingParams,
-    parent: &str,
-    temperature: &str,
-    top_p: &str,
-    stop: &str,
-) {
-    if let Some(value) = sampling.temperature {
-        body[parent][temperature] = json!(value);
-    }
-    if let Some(value) = sampling.top_p {
-        body[parent][top_p] = json!(value);
-    }
-    if !sampling.stop.is_empty() {
-        body[parent][stop] = json!(sampling.stop);
-    }
-}
-
 fn parse_unit(raw: Option<Value>, min: f32, max: f32, field: &'static str) -> ApiResult<Option<f32>> {
     let Some(raw) = raw.filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -191,5 +186,155 @@ mod tests {
             parse_stop(Some(json!("END")), "stop").expect("stop"),
             vec!["END".to_owned()]
         );
+    }
+
+    #[test]
+    fn unset_inputs_preserve_hash_bytes_and_each_field_diverges() {
+        let legacy = serde_json::to_vec(&("model", 16u32, false)).expect("json");
+        for (temp, top_p, stop) in [
+            (None, None, None),
+            (Some(Value::Null), Some(Value::Null), Some(Value::Null)),
+            (Some(Value::Null), Some(Value::Null), Some(json!([]))),
+        ] {
+            let parsed = SamplingParams::parse(temp, top_p, stop, "stop").expect("parse");
+            assert!(parsed.is_unset());
+            assert_eq!(merge_hash(legacy.clone(), &parsed).expect("hash"), legacy);
+        }
+
+        let only_temp = merge_hash(
+            legacy.clone(),
+            &SamplingParams {
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+        )
+        .expect("hash");
+        let only_top_p = merge_hash(
+            legacy.clone(),
+            &SamplingParams {
+                top_p: Some(0.5),
+                ..Default::default()
+            },
+        )
+        .expect("hash");
+        let only_stop = merge_hash(
+            legacy.clone(),
+            &SamplingParams {
+                stop: vec!["END".into()],
+                ..Default::default()
+            },
+        )
+        .expect("hash");
+
+        for mutated in [&only_temp, &only_top_p, &only_stop] {
+            assert_ne!(mutated, &legacy);
+        }
+        assert_ne!(only_temp, only_top_p);
+        assert_ne!(only_temp, only_stop);
+        assert_ne!(only_top_p, only_stop);
+    }
+
+    #[test]
+    fn neg_zero_top_p_and_multibyte_utf8_stop_byte_bounds() {
+        let zero = parse_top_p(Some(json!(-0.0)))
+            .expect("neg zero top_p")
+            .expect("some");
+        assert!(zero == 0.0 && zero.is_sign_positive());
+
+        let exact_utf8 = "é".repeat(64);
+        assert_eq!(exact_utf8.len(), MAX_STOP_BYTES);
+        assert_eq!(
+            parse_stop(Some(json!(exact_utf8)), "stop_sequences").expect("128 UTF-8 bytes"),
+            vec![exact_utf8]
+        );
+
+        let too_long_2byte = format!("{}a", "é".repeat(64));
+        assert_eq!(too_long_2byte.len(), MAX_STOP_BYTES + 1);
+        assert!(parse_stop(Some(json!(too_long_2byte)), "stop_sequences").is_err());
+
+        let too_long_4byte = format!("{}a", "🦀".repeat(32));
+        assert_eq!(too_long_4byte.len(), MAX_STOP_BYTES + 1);
+        assert!(parse_stop(Some(json!(too_long_4byte)), "stop_sequences").is_err());
+    }
+
+    fn sample_request(sampling: SamplingParams) -> super::super::GenerateRequest {
+        super::super::GenerateRequest {
+            model: "test-model".into(),
+            system: None,
+            messages: vec![super::super::Message::text(super::super::Role::User, "hi")],
+            max_tokens: 16,
+            request_hash: "req-hash".into(),
+            response_format: None,
+            provider_options: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
+            trace: None,
+            cache: super::super::cache::CacheBreakpoints::default(),
+            sampling,
+        }
+    }
+
+    #[test]
+    fn adapters_place_and_omit_sampling_wire_keys() {
+        let unset = sample_request(SamplingParams::default());
+        let openai_unset = super::super::openai::chat_body(&unset, false, false);
+        let anthropic_unset = super::super::anthropic::body(&unset).expect("anthropic");
+        let gemini_unset = super::super::gemini::body(&unset).expect("gemini");
+        let cohere_unset = super::super::cohere::chat_body(&unset);
+        let bedrock_unset = super::super::bedrock::inference_config(&unset, 16);
+
+        for k in ["temperature", "top_p", "stop"] {
+            assert!(openai_unset.get(k).is_none(), "openai unset had {k}");
+        }
+        for k in ["temperature", "top_p", "stop_sequences"] {
+            assert!(anthropic_unset.get(k).is_none(), "anthropic unset had {k}");
+        }
+        for k in ["temperature", "topP", "stopSequences"] {
+            assert!(
+                gemini_unset["generationConfig"].get(k).is_none(),
+                "gemini unset had {k}"
+            );
+        }
+        for k in ["temperature", "p", "stop_sequences"] {
+            assert!(cohere_unset.get(k).is_none(), "cohere unset had {k}");
+        }
+        assert!(bedrock_unset.temperature().is_none());
+        assert!(bedrock_unset.top_p().is_none());
+        assert!(bedrock_unset.stop_sequences().is_empty());
+
+        let set = sample_request(SamplingParams {
+            temperature: Some(0.5),
+            top_p: Some(0.75),
+            stop: vec!["STOP".into()],
+        });
+        let mut flat = json!({});
+        apply_flat(&mut flat, &set.sampling, "t", "p", "s");
+        assert_eq!(flat, json!({ "t": 0.5, "p": 0.75, "s": ["STOP"] }));
+
+        let openai_set = super::super::openai::chat_body(&set, false, false);
+        assert_eq!(openai_set["temperature"], 0.5);
+        assert_eq!(openai_set["top_p"], 0.75);
+        assert_eq!(openai_set["stop"], json!(["STOP"]));
+
+        let anthropic_set = super::super::anthropic::body(&set).expect("anthropic");
+        assert_eq!(anthropic_set["temperature"], 0.5);
+        assert_eq!(anthropic_set["top_p"], 0.75);
+        assert_eq!(anthropic_set["stop_sequences"], json!(["STOP"]));
+
+        let gemini_set = super::super::gemini::body(&set).expect("gemini");
+        assert_eq!(gemini_set["generationConfig"]["temperature"], 0.5);
+        assert_eq!(gemini_set["generationConfig"]["topP"], 0.75);
+        assert_eq!(gemini_set["generationConfig"]["stopSequences"], json!(["STOP"]));
+
+        let cohere_set = super::super::cohere::chat_body(&set);
+        assert_eq!(cohere_set["temperature"], 0.5);
+        assert_eq!(cohere_set["p"], 0.75);
+        assert_eq!(cohere_set["stop_sequences"], json!(["STOP"]));
+
+        let bedrock_set = super::super::bedrock::inference_config(&set, 16);
+        assert_eq!(bedrock_set.temperature(), Some(0.5));
+        assert_eq!(bedrock_set.top_p(), Some(0.75));
+        assert_eq!(bedrock_set.stop_sequences(), &["STOP".to_owned()]);
     }
 }

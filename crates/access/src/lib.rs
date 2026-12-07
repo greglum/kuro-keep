@@ -28,6 +28,7 @@ use kernel::Kernel;
 
 pub use admin_apps::ensure_app;
 pub use api_key_auth::{ApiKeyAuthState, api_key_layer};
+pub use operator_bearer::{ROUTE_RULES, RouteRule, route_allowed};
 pub use operator_tokens::mint_operator_token;
 pub use principals::bootstrap_operator;
 pub use session::session_layer;
@@ -202,4 +203,15 @@ pub async fn prune(kernel: &Kernel) {
 pub(crate) fn random_token() -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+}
+
+/// Generate a `<tag><8-char-prefix>.<secret>` bearer token and its SHA-256 hex digest.
+pub(crate) fn generate_prefixed_token(tag: &str) -> (String, String, String) {
+    use base64::Engine;
+    let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let prefix = format!("{tag}{}", enc.encode(rand::random::<[u8; 6]>()));
+    let secret = enc.encode(rand::random::<[u8; 24]>());
+    let full = format!("{prefix}.{secret}");
+    let hash = kernel::sha256_hex(&full);
+    (prefix, full, hash)
 }

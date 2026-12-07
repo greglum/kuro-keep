@@ -24,6 +24,8 @@ where
         .into_response();
     resp.headers_mut()
         .insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert("x-accel-buffering", axum::http::HeaderValue::from_static("no"));
     resp
 }
 

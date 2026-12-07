@@ -8,6 +8,7 @@ import { asApiError } from '../lib/loadState.ts';
 import type { PromptRenderResult, PromptRevision } from '../lib/types.ts';
 import { SubmitButton } from '../components/Controls.tsx';
 import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
+import { setPromptVar } from '../app/promptPickerVars.ts';
 import { buildRenderBody, resolveRenderTarget, type RenderTarget } from './promptBody.ts';
 
 export function PromptRenderPreview({
@@ -91,7 +92,7 @@ export function PromptRenderPreview({
                 value={Object.hasOwn(renderVars, v.name) ? (renderVars[v.name] ?? '') : ''}
                 onInput={(e) => {
                   const nextVal = e.currentTarget.value;
-                  setRenderVars((prev) => Object.fromEntries([...Object.entries(prev), [v.name, nextVal]]));
+                  setRenderVars((prev) => setPromptVar(prev, v.name, nextVal));
                 }}
               />
               {fields.error(`/variables/${v.name}`)}

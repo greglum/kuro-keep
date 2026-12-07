@@ -65,10 +65,14 @@ export const GROUPS: Group[] = [
 ];
 
 /** Routes from before the catalog named kinds; they open the matching group. */
-const OLD_ROUTES: Record<string, GroupId> = { model: 'language', vector: 'search', sql: 'sql' };
+const OLD_ROUTES = new Map<string, GroupId>([
+  ['model', 'language'],
+  ['vector', 'search'],
+  ['sql', 'sql'],
+]);
 
 export function groupFor(segment: string | undefined): Group {
-  const id = (segment && OLD_ROUTES[segment]) || segment;
+  const id = (segment && OLD_ROUTES.get(segment)) || segment;
   return GROUPS.find((g) => g.id === id) ?? (GROUPS[0] as Group);
 }
 

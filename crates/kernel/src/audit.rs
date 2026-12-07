@@ -5,6 +5,34 @@ use serde_json::{Value, json};
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
+/// Canonical audit target kinds accepted by `audit::record` and mirrored by the Console
+/// Operations -> Audit filter (`AUDIT_TARGET_KINDS`).
+pub const TARGET_KINDS: &[&str] = &[
+    "api_key",
+    "app",
+    "audit",
+    "connection",
+    "corpus",
+    "corpus_document",
+    "grant",
+    "group",
+    "guardrail_lock",
+    "guardrail_policy",
+    "mcp_upstream",
+    "mcp_upstream_tool",
+    "model_route",
+    "operator_token",
+    "origin",
+    "paid_operation",
+    "principal",
+    "principal_budget",
+    "prompt",
+    "release",
+    "requests",
+    "resource",
+    "session",
+];
+
 #[derive(Debug, Clone, Copy)]
 pub enum Outcome {
     Success,
@@ -96,6 +124,11 @@ impl<'a> Event<'a> {
 }
 
 pub async fn record<'e>(db: impl PgExecutor<'e>, e: Event<'_>) -> Result<(), sqlx::Error> {
+    debug_assert!(
+        TARGET_KINDS.contains(&e.target_kind),
+        "unregistered audit target_kind: {}",
+        e.target_kind
+    );
     sqlx::query(
         "INSERT INTO audit_events (actor_principal, action, target_kind, target_id, outcome, request_id, detail)
          VALUES ($1, $2, $3, $4, $5, $6, $7)",

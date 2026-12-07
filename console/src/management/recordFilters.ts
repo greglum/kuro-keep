@@ -100,6 +100,7 @@ export const AUDIT_TARGET_KINDS = [
   'mcp_upstream',
   'mcp_upstream_tool',
   'model_route',
+  'operator_token',
   'origin',
   'paid_operation',
   'principal',
@@ -217,7 +218,8 @@ export function buildAuditExportBody(
   return body;
 }
 
-/** Deterministic loader key that never collides on values containing delimiter characters. */
-export function recordsLoaderKey(prefix: string, params: Record<string, string | number | undefined>): string {
-  return `${prefix}:${JSON.stringify(params)}`;
+export function formatRequestOutcome(outcome: string): string {
+  return outcome === 'ok' ? 'OK' : outcome.replace(/_/g, ' ');
 }
+
+export { recordsLoaderKey } from '../lib/api.ts';

@@ -210,7 +210,7 @@ impl TargetHealth {
     pub fn write_prometheus(&self, out: &mut String) {
         let now = Instant::now();
         let snap = self.snapshot(now);
-        let _ = writeln_help(
+        crate::metrics::write_header(
             out,
             "kurokeep_target_circuit_open",
             "gauge",
@@ -221,7 +221,7 @@ impl TargetHealth {
             let open = u8::from(row.state == "open");
             let _ = writeln!(out, "kurokeep_target_circuit_open{{resource_id=\"{id}\"}} {open}");
         }
-        let _ = writeln_help(
+        crate::metrics::write_header(
             out,
             "kurokeep_target_ewma_ms",
             "gauge",
@@ -287,11 +287,6 @@ fn json_summary(summary: &TargetHealthSummary) -> Value {
         "total_successes": summary.total_successes,
         "total_failures": summary.total_failures,
     })
-}
-
-fn writeln_help(out: &mut String, name: &str, kind: &str, help: &str) -> std::fmt::Result {
-    writeln!(out, "# HELP {name} {help}")?;
-    writeln!(out, "# TYPE {name} {kind}")
 }
 
 #[cfg(test)]

@@ -76,3 +76,19 @@ test('readParams keeps an optional bool unset unless the user picks true or fals
   form.set('b-active', 'false');
   assert.deepEqual(readParams(form, params, 'b-'), { params: { active: false, strict: true } });
 });
+
+test('readParams treats prototype key names as plain own properties without polluting objects', () => {
+  const protoKeys = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty'];
+  const params = protoKeys.map((name) => ({ name, type: 'string' as const, required: true }));
+  const form = new FormData();
+  for (const key of protoKeys) form.set(`p-${key}`, `val-${key}`);
+
+  const parsed = readParams(form, params, 'p-');
+  assert.ok('params' in parsed);
+  for (const key of protoKeys) {
+    assert.equal(Object.hasOwn(parsed.params, key), true, key);
+    assert.equal(parsed.params[key], `val-${key}`, key);
+  }
+  assert.equal(Object.getPrototypeOf(parsed.params), Object.prototype);
+  assert.equal(({} as Record<string, unknown>).hasOwnProperty, Object.prototype.hasOwnProperty);
+});

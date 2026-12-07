@@ -87,8 +87,16 @@ impl Terminal {
     }
 }
 
+/// Outcome of attempting to persist dispatch intent before calling an upstream provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "callers must release and abort dispatch when mark_dispatched is Stale"]
+pub enum DispatchIntent {
+    Marked,
+    Stale,
+}
+
 /// Persist dispatch intent. Must commit before the provider call.
-pub async fn mark_dispatched(db: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+pub async fn mark_dispatched(db: &PgPool, id: Uuid) -> Result<DispatchIntent, sqlx::Error> {
     let n = sqlx::query(
         "UPDATE paid_operations SET state = 'dispatched', dispatched_at = now()
           WHERE request_id = $1 AND state = 'reserved'",
@@ -97,7 +105,11 @@ pub async fn mark_dispatched(db: &PgPool, id: Uuid) -> Result<bool, sqlx::Error>
     .execute(db)
     .await?
     .rows_affected();
-    Ok(n == 1)
+    Ok(if n == 1 {
+        DispatchIntent::Marked
+    } else {
+        DispatchIntent::Stale
+    })
 }
 
 /// Follows a `moved AS (UPDATE paid_operations ... RETURNING app_id, resource_id, period, state,
@@ -133,6 +145,7 @@ pub struct SettledRow {
 
 /// Outcome of a `ledger::finish` or `ledger::reconcile` state transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "callers must inspect confirmation and record settled metrics"]
 pub struct Transition {
     pub changed: bool,
     pub settled: Option<SettledRow>,

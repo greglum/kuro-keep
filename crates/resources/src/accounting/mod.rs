@@ -340,14 +340,15 @@ async fn deployment_ceiling(conn: &mut PgConnection, period: Date, cost: i64, ce
         .bind(CEILING_LOCK)
         .execute(&mut *conn)
         .await?;
-    let used: i64 = sqlx::query_scalar(
+    let used: i64 =
+        sqlx::query_scalar(concat!(
         "SELECT (COALESCE((SELECT SUM(settled_cost_micros) FROM paid_app_period_totals WHERE period = $1), 0)
-               + COALESCE((SELECT SUM(COALESCE(est_cost_micros, 0)) FROM paid_operations
-                            WHERE state IN ('reserved', 'dispatched', 'unresolved')), 0))::bigint",
-    )
-    .bind(period)
-    .fetch_one(&mut *conn)
-    .await?;
+               + COALESCE((SELECT ", held_cost!(), " FROM paid_operations
+                            WHERE ", held_states!(), "), 0))::bigint",
+    ))
+        .bind(period)
+        .fetch_one(&mut *conn)
+        .await?;
     if used.saturating_add(cost) > i64::try_from(ceiling).unwrap_or(i64::MAX) {
         tracing::warn!("paid call refused: deployment monthly model spend ceiling reached");
         return Err(ApiError::with_message(
@@ -390,7 +391,7 @@ async fn principal_budget(
             "Pricing is not configured for this model, so this user's monthly spend limit cannot be enforced.",
         ));
     }
-    let (used_tokens, used_cost): (i64, i64) = sqlx::query_as(
+    let (used_tokens, used_cost): (i64, i64) = sqlx::query_as(concat!(
         "SELECT COALESCE(SUM(
                     CASE WHEN state = 'settled' THEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
                          ELSE est_tokens
@@ -405,8 +406,10 @@ async fn principal_budget(
           WHERE app_id = $1
             AND principal_id = $2
             AND ((state = 'settled' AND period = $3)
-                 OR state IN ('reserved', 'dispatched', 'unresolved'))",
-    )
+                 OR ",
+        held_states!(),
+        ")",
+    ))
     .bind(app)
     .bind(principal)
     .bind(period)

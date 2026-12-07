@@ -14,12 +14,14 @@ use axum::{
 use kernel::{
     Kernel,
     api_key::{
-        ApiKeyAuth, GatewaySurface, classify_path, gateway_error_response as gateway_err, mcp_modern_headers,
+        ApiKeyAuth, GatewaySurface, HEADER_RATELIMIT_LIMIT, HEADER_RATELIMIT_REMAINING, HEADER_REQUEST_ID,
+        classify_path, gateway_error_response as gateway_err, mcp_modern_headers,
     },
     audit::{self, Actor},
     authz::Operation,
     config::OriginKind,
     context::{Principal, RequestCtx},
+    operator_token::{parse_prefixed_token, strip_bearer},
     ratelimit::TokenBuckets,
     sha256_hex,
 };
@@ -102,52 +104,47 @@ struct KeyRow {
 }
 
 fn parse_raw_token(token: &str) -> Option<(&str, &str)> {
-    let (prefix, secret) = token.split_once('.')?;
-    let suffix = prefix.strip_prefix("kkp_")?;
-    let prefix_ok = suffix.len() == 8
-        && suffix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    let secret_ok = (16..=128).contains(&secret.len()) && secret.is_ascii();
-    (prefix_ok && secret_ok).then_some((token, prefix))
+    parse_prefixed_token(token, "kkp_")
 }
 
-fn parse_bearer_token(raw: &str) -> Option<(&str, &str)> {
-    let trimmed = raw.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
-        return None;
-    }
-    parse_raw_token(trimmed[7..].trim())
-}
-
-fn extract_gateway_token(headers: &HeaderMap, surface: GatewaySurface) -> Result<(&str, &str), &'static str> {
-    let mut bearer: Option<(&str, &str)> = None;
-    for val in headers.get_all(header::AUTHORIZATION) {
-        let raw = val.to_str().map_err(|_| "Invalid or missing API key.")?;
-        let parsed = parse_bearer_token(raw).ok_or("Invalid or missing API key.")?;
-        if let Some(prev) = bearer {
+fn collect_consistent_header_token<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+    parse: impl Fn(&'a str) -> Option<(&'a str, &'a str)>,
+    invalid_msg: &'static str,
+) -> Result<Option<(&'a str, &'a str)>, &'static str> {
+    let mut found: Option<(&'a str, &'a str)> = None;
+    for val in headers.get_all(name) {
+        let raw = val.to_str().map_err(|_| invalid_msg)?;
+        let parsed = parse(raw).ok_or(invalid_msg)?;
+        if let Some(prev) = found {
             if !constant_time_eq(prev.0.as_bytes(), parsed.0.as_bytes()) {
                 return Err("Conflicting API key headers.");
             }
         } else {
-            bearer = Some(parsed);
+            found = Some(parsed);
         }
     }
+    Ok(found)
+}
 
-    let mut x_api_key: Option<(&str, &str)> = None;
-    if surface == GatewaySurface::Anthropic {
-        for val in headers.get_all("x-api-key") {
-            let raw = val.to_str().map_err(|_| "Invalid API key.")?;
-            let parsed = parse_raw_token(raw.trim()).ok_or("Invalid API key.")?;
-            if let Some(prev) = x_api_key {
-                if !constant_time_eq(prev.0.as_bytes(), parsed.0.as_bytes()) {
-                    return Err("Conflicting API key headers.");
-                }
-            } else {
-                x_api_key = Some(parsed);
-            }
-        }
-    }
+fn extract_gateway_token(headers: &HeaderMap, surface: GatewaySurface) -> Result<(&str, &str), &'static str> {
+    let bearer = collect_consistent_header_token(
+        headers,
+        header::AUTHORIZATION.as_str(),
+        |raw| strip_bearer(raw).and_then(parse_raw_token),
+        "Invalid or missing API key.",
+    )?;
+    let x_api_key = if surface == GatewaySurface::Anthropic {
+        collect_consistent_header_token(
+            headers,
+            "x-api-key",
+            |raw| parse_raw_token(raw.trim()),
+            "Invalid API key.",
+        )?
+    } else {
+        None
+    };
 
     match (bearer, x_api_key) {
         (Some(b), Some(x)) => {
@@ -358,15 +355,15 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
                 for (name, val) in [
                     (header::RETRY_AFTER, retry_after.to_string()),
                     (
-                        header::HeaderName::from_static("x-ratelimit-limit-requests"),
+                        header::HeaderName::from_static(HEADER_RATELIMIT_LIMIT),
                         rpm.to_string(),
                     ),
                     (
-                        header::HeaderName::from_static("x-ratelimit-remaining-requests"),
+                        header::HeaderName::from_static(HEADER_RATELIMIT_REMAINING),
                         "0".to_owned(),
                     ),
                     (
-                        header::HeaderName::from_static("x-kurokeep-request-id"),
+                        header::HeaderName::from_static(HEADER_REQUEST_ID),
                         ctx.id.to_string(),
                     ),
                 ] {

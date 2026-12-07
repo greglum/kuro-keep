@@ -32,7 +32,7 @@ use crate::{
         output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
     },
     model::{StreamMsg, tools::parse_arguments_object},
-    openai_gateway::stream::{attach_routing_headers, collected_failure_error},
+    openai_gateway::stream::collected_failure_error,
     state::State,
 };
 
@@ -122,7 +122,7 @@ pub async fn messages(
     if let Err(e) = gateway_dispatch::check_app_access(&state, &key).await {
         return plain(anthropic_error(e));
     }
-    let parsed = match parse::parse_and_prepare(&state, &key.app_id, &headers, &body).await {
+    let parsed = match parse::parse_and_prepare(&state, &key.app_id, &headers, &body, None).await {
         Ok(p) => p,
         Err(e) => return plain(anthropic_error(e)),
     };
@@ -161,8 +161,6 @@ pub async fn messages(
             estimated_input_tokens,
         } => {
             let msg_id = format!("msg_{}", req_id.simple());
-            let route_hdr = route_id.clone();
-            let target_hdr = target_model.clone();
             let resp = if dispatch.stream {
                 stream_messages_response(StreamParams {
                     rx,
@@ -178,16 +176,12 @@ pub async fn messages(
                     api_key_id: Some(key.id),
                     output_policies,
                     response_format: None,
-                    route_id,
-                    target_model,
                 })
             } else {
                 collect_json_response(
                     &state,
                     &key,
                     &dispatch.model,
-                    route_id.as_deref(),
-                    &target_model,
                     req_id,
                     msg_id,
                     &output_policies,
@@ -201,8 +195,8 @@ pub async fn messages(
                 crate::gateway_meta::Stamp::from_key(
                     ctx.id,
                     &key,
-                    route_hdr.as_deref(),
-                    Some(target_hdr.as_str()),
+                    route_id.as_deref(),
+                    Some(target_model.as_str()),
                 ),
             )
         }
@@ -216,8 +210,6 @@ async fn collect_json_response(
     state: &State,
     key: &ApiKeyAuth,
     public_model: &str,
-    route_id: Option<&str>,
-    target_model: &str,
     req_id: Uuid,
     msg_id: String,
     output_policies: &[PolicySpec],
@@ -262,7 +254,7 @@ async fn collect_json_response(
                 }));
             }
             let stop_reason = map_stop_reason(finish_reason, !tool_calls.is_empty());
-            let mut resp = Json(json!({
+            Json(json!({
                 "id": msg_id,
                 "type": "message",
                 "role": "assistant",
@@ -272,9 +264,7 @@ async fn collect_json_response(
                 "stop_sequence": Value::Null,
                 "usage": anthropic_usage_json(input_tokens.unwrap_or(0), output_tokens.unwrap_or(0), breakdown),
             }))
-            .into_response();
-            attach_routing_headers(&mut resp, route_id, target_model);
-            resp
+            .into_response()
         }
         failed => anthropic_error(collected_failure_error(failed)),
     }

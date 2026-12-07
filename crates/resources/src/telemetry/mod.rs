@@ -165,11 +165,12 @@ impl Telemetry {
     /// Append the Prometheus drop counter line without inflating `metrics.rs`.
     pub fn write_prometheus(&self, out: &mut String) {
         use std::fmt::Write;
-        let _ = writeln!(
+        crate::metrics::write_header(
             out,
-            "# HELP kurokeep_telemetry_dropped_total OTLP telemetry spans or metric batches dropped since process start."
+            "kurokeep_telemetry_dropped_total",
+            "counter",
+            "OTLP telemetry spans or metric batches dropped since process start.",
         );
-        let _ = writeln!(out, "# TYPE kurokeep_telemetry_dropped_total counter");
         let _ = writeln!(out, "kurokeep_telemetry_dropped_total {}", self.dropped_total());
     }
 

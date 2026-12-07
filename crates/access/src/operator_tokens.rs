@@ -1,12 +1,11 @@
 //! Scoped operator access token management (`/api/v1/admin/operator-tokens*`) and host CLI minting.
 
 use axum::{Json, extract::State, http::StatusCode};
-use base64::Engine;
 use kernel::{
     ApiError, ApiResult, Body, Code, Kernel, Params, PathArgs,
     audit::{self, Event, Outcome},
     context::{Operator, OperatorScope, RequestCtx, SessionAuth},
-    page_limit, sha256_hex,
+    page_limit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -154,11 +153,7 @@ async fn insert_operator_token(
     source: &str,
 ) -> Result<CreatedOperatorToken, sqlx::Error> {
     let id = Uuid::now_v7();
-    let prefix_rand = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 6]>());
-    let token_prefix = format!("kko_{prefix_rand}");
-    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
-    let full_token = format!("{token_prefix}.{secret}");
-    let secret_hash = sha256_hex(&full_token);
+    let (token_prefix, full_token, secret_hash) = crate::generate_prefixed_token("kko_");
     let expires_at = OffsetDateTime::now_utc() + time::Duration::hours(ttl_hours);
 
     let record: OperatorTokenRecord = sqlx::query_as(
@@ -362,6 +357,45 @@ pub(crate) async fn create(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+async fn revoke_token_row(
+    tx: &mut PgConnection,
+    token_id: Uuid,
+    actor_id: Uuid,
+    request_id: Uuid,
+    action: &str,
+    known_prefix: Option<&str>,
+) -> ApiResult<bool> {
+    let row: Option<(bool, String)> = sqlx::query_as(
+        "SELECT revoked_at IS NULL, token_prefix FROM operator_tokens WHERE id = $1 FOR UPDATE",
+    )
+    .bind(token_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((was_active, row_prefix)) = row else {
+        return Ok(false);
+    };
+    sqlx::query("UPDATE operator_tokens SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1")
+        .bind(token_id)
+        .execute(&mut *tx)
+        .await?;
+    if was_active {
+        let target_id = token_id.to_string();
+        let prefix = known_prefix.unwrap_or(&row_prefix);
+        audit::record(
+            &mut *tx,
+            Event::success(
+                actor_id,
+                request_id,
+                action,
+                ("operator_token", &target_id),
+                json!({ "token_prefix": prefix }),
+            ),
+        )
+        .await?;
+    }
+    Ok(true)
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/admin/operator-tokens/{id}/revoke",
@@ -383,32 +417,17 @@ pub(crate) async fn revoke(
         return Err(ctx.err(Code::Forbidden));
     }
     let mut tx = st.kernel.db.begin().await?;
-    let row: Option<(bool, String)> = sqlx::query_as(
-        "SELECT revoked_at IS NULL, token_prefix FROM operator_tokens WHERE id = $1 FOR UPDATE",
+    if !revoke_token_row(
+        &mut tx,
+        id,
+        actor.principal.id,
+        ctx.id,
+        "operator_token.revoke",
+        None,
     )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((was_active, token_prefix)) = row else {
+    .await?
+    {
         return Err(ctx.err(Code::NotFound));
-    };
-    sqlx::query("UPDATE operator_tokens SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    if was_active {
-        let target_id = id.to_string();
-        audit::record(
-            &mut *tx,
-            Event::success(
-                actor.principal.id,
-                ctx.id,
-                "operator_token.revoke",
-                ("operator_token", &target_id),
-                json!({ "token_prefix": token_prefix }),
-            ),
-        )
-        .await?;
     }
     tx.commit().await?;
     Ok(Json(RevokeOperatorTokenResponse { id, revoked: true }))
@@ -440,31 +459,15 @@ pub(crate) async fn revoke_self(
         ));
     };
     let mut tx = st.kernel.db.begin().await?;
-    let was_active: Option<bool> =
-        sqlx::query_scalar("SELECT revoked_at IS NULL FROM operator_tokens WHERE id = $1 FOR UPDATE")
-            .bind(token_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if let Some(was_active) = was_active {
-        sqlx::query("UPDATE operator_tokens SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1")
-            .bind(token_id)
-            .execute(&mut *tx)
-            .await?;
-        if was_active {
-            let target_id = token_id.to_string();
-            audit::record(
-                &mut *tx,
-                Event::success(
-                    actor.principal.id,
-                    ctx.id,
-                    "operator_token.revoke_self",
-                    ("operator_token", &target_id),
-                    json!({ "token_prefix": token_prefix }),
-                ),
-            )
-            .await?;
-        }
-    }
+    revoke_token_row(
+        &mut tx,
+        token_id,
+        actor.principal.id,
+        ctx.id,
+        "operator_token.revoke_self",
+        Some(&token_prefix),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(RevokeSelfResponse {
         revoked: true,

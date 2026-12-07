@@ -39,10 +39,7 @@ use crate::{
         output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
     },
     model::{Message, ResponseFormat, StreamMsg},
-    openai_gateway::{
-        openai_error,
-        stream::{attach_routing_headers, collected_failure_error},
-    },
+    openai_gateway::{openai_error, stream::collected_failure_error},
     state::State,
     threads::guard::require_threads_enabled,
 };
@@ -198,14 +195,12 @@ pub async fn create(
             let instructions = assembled
                 .instructions_seg_idx
                 .and_then(|idx| dispatch.system_segments.get(idx).cloned());
-            let route_hdr = route_id.clone();
             let target_hdr = target_model.clone();
             let meta = ResponseMeta {
                 response_id: Uuid::now_v7(),
                 created_at: OffsetDateTime::now_utc(),
                 public_model: dispatch.model,
                 target_model,
-                route_id,
                 request_id: req_id,
                 app_id: key.app_id.clone(),
                 principal_id: key.principal.id,
@@ -250,7 +245,7 @@ pub async fn create(
                 crate::gateway_meta::Stamp::from_key(
                     ctx.id,
                     &key,
-                    route_hdr.as_deref(),
+                    route_id.as_deref(),
                     Some(target_hdr.as_str()),
                 ),
             )
@@ -293,8 +288,6 @@ async fn collect_json_response(
                 (Some(i), Some(o)) => Some(responses_usage_json(i, o, breakdown)),
                 _ => None,
             };
-            let route_id = meta.route_id.clone();
-            let target_model = meta.target_model.clone();
             let resp_json = meta.to_json(
                 status,
                 output_items.clone(),
@@ -316,9 +309,7 @@ async fn collect_json_response(
             {
                 return openai_error(err);
             }
-            let mut resp = Json(resp_json).into_response();
-            attach_routing_headers(&mut resp, route_id.as_deref(), &target_model);
-            resp
+            Json(resp_json).into_response()
         }
         failed => openai_error(collected_failure_error(failed)),
     }

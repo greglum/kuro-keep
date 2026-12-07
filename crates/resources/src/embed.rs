@@ -17,7 +17,7 @@ use kernel::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::{sync::oneshot, time::sleep_until};
+use tokio::time::sleep_until;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -57,15 +57,12 @@ pub async fn run(
     purpose: EmbedPurpose,
     finish_row: bool,
 ) -> ApiResult<Embedded> {
-    let gone = CancellationToken::new();
-    let _caller = gone.clone().drop_guard();
-    let (otx, orx) = oneshot::channel();
-    let st = state.clone();
-    state.tracker.spawn(async move {
-        let _ = otx.send(own(st, t, inputs, purpose, finish_row, gone).await);
-    });
-    orx.await
-        .map_err(|_| ApiError::internal("embed owner ended without a result"))?
+    paid::run_tracked(
+        state,
+        |st, gone| own(st, t, inputs, purpose, finish_row, gone),
+        || ApiError::internal("embed owner ended without a result"),
+    )
+    .await
 }
 
 async fn own(

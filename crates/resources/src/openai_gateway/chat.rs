@@ -18,8 +18,7 @@ use super::{
     openai_error,
     parse::parse_and_prepare,
     stream::{
-        StreamParams, attach_routing_headers, collected_failure_error, map_finish_reason, openai_usage_json,
-        stream_chat_response,
+        StreamParams, collected_failure_error, map_finish_reason, openai_usage_json, stream_chat_response,
     },
     tools::openai_tool_calls_json,
 };
@@ -131,8 +130,6 @@ pub async fn chat_completions(
             let cmpl_id = format!("chatcmpl-{}", req_id.simple());
             let created = time::OffsetDateTime::now_utc().unix_timestamp();
 
-            let route_hdr = route_id.clone();
-            let target_hdr = target_model.clone();
             let resp = if dispatch.stream {
                 stream_chat_response(StreamParams {
                     rx,
@@ -149,16 +146,12 @@ pub async fn chat_completions(
                     api_key_id: Some(key.id),
                     output_policies,
                     response_format: dispatch.response_format,
-                    route_id,
-                    target_model,
                 })
             } else {
                 collect_json_response(
                     &state,
                     &key,
                     &dispatch.model,
-                    route_id.as_deref(),
-                    &target_model,
                     req_id,
                     cmpl_id,
                     created,
@@ -174,8 +167,8 @@ pub async fn chat_completions(
                 crate::gateway_meta::Stamp::from_key(
                     ctx.id,
                     &key,
-                    route_hdr.as_deref(),
-                    Some(target_hdr.as_str()),
+                    route_id.as_deref(),
+                    Some(target_model.as_str()),
                 ),
             )
         }
@@ -189,8 +182,6 @@ async fn collect_json_response(
     state: &State,
     key: &ApiKeyAuth,
     public_model: &str,
-    route_id: Option<&str>,
-    target_model: &str,
     req_id: Uuid,
     cmpl_id: String,
     created: i64,
@@ -238,7 +229,7 @@ async fn collect_json_response(
                 (Some(i), Some(o)) => Some(openai_usage_json(i, o, breakdown)),
                 _ => None,
             };
-            let mut resp = Json(json!({
+            Json(json!({
                 "id": cmpl_id,
                 "object": "chat.completion",
                 "created": created,
@@ -250,9 +241,7 @@ async fn collect_json_response(
                 }],
                 "usage": usage,
             }))
-            .into_response();
-            attach_routing_headers(&mut resp, route_id, target_model);
-            resp
+            .into_response()
         }
         failed => openai_error(collected_failure_error(failed)),
     }

@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { groupFor, providerOf, resourceHref } from '../src/management/catalog.ts';
 import { presetOf } from '../src/management/connectionPresets.ts';
+import { storeTemplate } from '../src/management/resourceConfig.ts';
+import { setPromptVar } from '../src/app/promptPickerVars.ts';
 
 const resource = (kind: 'model' | 'sql' | 'vector', capabilities: string[], config?: Record<string, unknown>) => ({
   id: 'r',
@@ -41,4 +43,17 @@ test('providerOf names the engine, the connection, or why it is not known', () =
   assert.equal(providerOf(resource('model', [], { connection: 'c1' }), connections), presetOf(conn as never).label);
   assert.equal(providerOf(resource('model', [], { provider: 'bedrock' }), none), 'Amazon Bedrock');
   assert.equal(providerOf(resource('model', []), none), 'Unknown provider');
+});
+
+test('groupFor, storeTemplate, and setPromptVar handle prototype-colliding keys safely', () => {
+  const protoKeys = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty'];
+  const defaultTemplate = storeTemplate(undefined);
+  for (const key of protoKeys) {
+    assert.equal(groupFor(key).id, 'language', key);
+    assert.deepEqual(storeTemplate(key), defaultTemplate, key);
+    const updated = setPromptVar({}, key, `safe-${key}`);
+    assert.equal(Object.hasOwn(updated, key), true, key);
+    assert.equal(updated[key], `safe-${key}`, key);
+    assert.equal(Object.getPrototypeOf(updated), Object.prototype, key);
+  }
 });

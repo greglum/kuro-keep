@@ -13,13 +13,13 @@ export const REF = /^(env:(?:KUROKEEP|MW)_[A-Za-z0-9_]+|file:\/\S+)$/;
 /** Stores whose corpora need `vector_field`; Qdrant and Weaviate take it only for a named vector. */
 const NEEDS_VECTOR_FIELD: ReadonlySet<string> = new Set(['opensearch', 'elasticsearch', 'milvus', 'redis']);
 /** A placeholder collection per store where the generic name would not save. */
-const COLLECTION: Partial<Record<string, string>> = {
-  chroma: '00000000-0000-0000-0000-000000000000',
-  pinecone: '__default__',
-  weaviate: 'Handbook',
-  bedrock_kb: 'KB12345678',
-  vertex_ai_search: 'default_search',
-};
+const COLLECTION = new Map<string, string>([
+  ['chroma', '00000000-0000-0000-0000-000000000000'],
+  ['pinecone', '__default__'],
+  ['weaviate', 'Handbook'],
+  ['bedrock_kb', 'KB12345678'],
+  ['vertex_ai_search', 'default_search'],
+]);
 export const MANAGED: ReadonlySet<string> = new Set(['azure_ai_search', 'bedrock_kb', 'vertex_ai_search']);
 
 /** A starting corpus mapping for a new store resource on `protocol`, shaped so it passes that
@@ -35,7 +35,7 @@ export function storeTemplate(protocol: string | undefined): Record<string, unkn
       {
         id: 'handbook',
         title: 'Handbook',
-        collection: (protocol && COLLECTION[protocol]) ?? 'handbook',
+        collection: (protocol && COLLECTION.get(protocol)) ?? 'handbook',
         ...(protocol && NEEDS_VECTOR_FIELD.has(protocol) ? { vector_field: 'embedding' } : {}),
         ...(!managed
           ? { embedding_resource: 'embedding-model', embedding_model: 'model-name', model_version: '1', dimension: 1024 }

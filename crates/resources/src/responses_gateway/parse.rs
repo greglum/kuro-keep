@@ -377,10 +377,6 @@ pub(super) async fn parse_request(
         metadata: parse_metadata(raw.metadata)?,
         tool_chars,
         format_chars,
-        sampling: crate::model::sampling::SamplingParams {
-            temperature: crate::model::sampling::parse_temperature(raw.temperature)?,
-            top_p: crate::model::sampling::parse_top_p(raw.top_p)?,
-            stop: Vec::new(),
-        },
+        sampling: crate::model::sampling::SamplingParams::parse(raw.temperature, raw.top_p, None, "stop")?,
     })
 }

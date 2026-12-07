@@ -351,6 +351,11 @@ export function nextCursor(page: Page<unknown>): string | null {
   return page.next_cursor ?? page.cursor ?? null;
 }
 
+/** Deterministic loader key that never collides on values containing delimiter characters. */
+export function recordsLoaderKey(prefix: string, params: Record<string, string | number | undefined>): string {
+  return `${prefix}:${JSON.stringify(params)}`;
+}
+
 /** Every list the console reads whole stops here (200 rows a page) and says so. */
 const MAX_PAGES = 50;
 

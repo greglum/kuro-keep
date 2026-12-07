@@ -352,18 +352,20 @@ pub(super) async fn parse_and_prepare(
     app_id: &str,
     headers: &HeaderMap,
     body: &[u8],
+    default_max_tokens: Option<u32>,
 ) -> ApiResult<ParsedMessages> {
     let raw_str = check_raw_json_body(body, MAX_RAW_JSON_DEPTH)?;
     let mut raw: MessagesBody =
         serde_json::from_str(raw_str).map_err(|_| ApiError::validation("Invalid JSON body for messages."))?;
     let rendered = resolve_prompt(state, app_id, headers, raw.kurokeep.take(), raw.retired_prompt).await?;
-    parse_body(raw, rendered, &state.kernel.config.limits)
+    parse_body(raw, rendered, default_max_tokens, &state.kernel.config.limits)
 }
 
 /// Everything after prompt resolution, which is the only step that needs the database.
 fn parse_body(
     raw: MessagesBody,
     rendered: Option<RenderedPrompt>,
+    default_max_tokens: Option<u32>,
     limits: &Limits,
 ) -> ApiResult<ParsedMessages> {
     let (prompt_sys, prompt_usr, default_model, default_max) = match rendered {
@@ -375,6 +377,7 @@ fn parse_body(
 
     let max_tokens = raw
         .max_tokens
+        .or(default_max_tokens)
         .or(default_max)
         .ok_or_else(|| ApiError::validation("max_tokens is required.").field("max_tokens"))?;
     if max_tokens == 0 || max_tokens > limits.model_max_output_tokens {
@@ -462,11 +465,12 @@ fn parse_body(
         .field("messages"));
     }
 
-    let sampling = crate::model::sampling::SamplingParams {
-        temperature: crate::model::sampling::parse_temperature(raw.temperature)?,
-        top_p: crate::model::sampling::parse_top_p(raw.top_p)?,
-        stop: crate::model::sampling::parse_stop(raw.stop_sequences, "stop_sequences")?,
-    };
+    let sampling = crate::model::sampling::SamplingParams::parse(
+        raw.temperature,
+        raw.top_p,
+        raw.stop_sequences,
+        "stop_sequences",
+    )?;
     let provider_options = raw.thinking.map(|t| ProviderOptions {
         anthropic: Some(AnthropicOptions { thinking: Some(t) }),
         ..Default::default()

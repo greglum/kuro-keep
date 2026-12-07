@@ -357,11 +357,8 @@ pub(super) async fn parse_and_prepare(
     let (tools, tool_choice, tool_chars) =
         parse_tools_and_choice(raw.tools, raw.tool_choice, limits.model_max_input_chars)?;
     let (response_format, format_chars) = parse_response_format(raw.response_format)?;
-    let sampling = crate::model::sampling::SamplingParams {
-        temperature: crate::model::sampling::parse_temperature(raw.temperature)?,
-        top_p: crate::model::sampling::parse_top_p(raw.top_p)?,
-        stop: crate::model::sampling::parse_stop(raw.stop, "stop")?,
-    };
+    let sampling =
+        crate::model::sampling::SamplingParams::parse(raw.temperature, raw.top_p, raw.stop, "stop")?;
     if raw.parallel_tool_calls.is_some() && tools.is_empty() {
         return Err(
             ApiError::validation("parallel_tool_calls requires at least one tool.")

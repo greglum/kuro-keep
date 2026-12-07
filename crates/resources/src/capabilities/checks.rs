@@ -257,4 +257,249 @@ mod tests {
             .is_ok()
         );
     }
+
+    #[test]
+    fn check_response_format_matrix_across_protocols_and_presets() {
+        let all_presets = [
+            Preset::Openai,
+            Preset::AzureOpenai,
+            Preset::Ollama,
+            Preset::Vllm,
+            Preset::HfTgi,
+            Preset::HfTei,
+            Preset::Anthropic,
+            Preset::GeminiApi,
+            Preset::VertexAi,
+            Preset::Cohere,
+            Preset::Qdrant,
+            Preset::Opensearch,
+            Preset::Elasticsearch,
+            Preset::Chroma,
+            Preset::Weaviate,
+            Preset::Milvus,
+            Preset::Pinecone,
+            Preset::Redis,
+            Preset::AzureAiSearch,
+            Preset::BedrockKb,
+            Preset::VertexAiSearch,
+        ];
+        // Compile-time exhaustiveness guard over every Preset variant.
+        let _ = |p: Preset| match p {
+            Preset::Openai | Preset::AzureOpenai | Preset::Ollama | Preset::Vllm | Preset::HfTgi => {}
+            Preset::HfTei | Preset::Anthropic | Preset::GeminiApi | Preset::VertexAi => {}
+            Preset::Cohere | Preset::Qdrant | Preset::Opensearch | Preset::Elasticsearch => {}
+            Preset::Chroma | Preset::Weaviate | Preset::Milvus | Preset::Pinecone | Preset::Redis => {}
+            Preset::AzureAiSearch | Preset::BedrockKb | Preset::VertexAiSearch => {}
+        };
+
+        let mut shapes = vec![Shape::Bedrock, Shape::Fixture];
+        for &protocol in Protocol::ALL {
+            shapes.push(Shape::Connection {
+                protocol,
+                preset: None,
+            });
+            for preset in all_presets {
+                shapes.push(Shape::Connection {
+                    protocol,
+                    preset: Some(preset),
+                });
+            }
+        }
+
+        let simple_schema = serde_json::json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "required": ["name"],
+            "additionalProperties": false
+        });
+        let max_len_schema = serde_json::json!({
+            "type": "object",
+            "properties": { "name": { "type": "string", "maxLength": 10 } }
+        });
+        let non_scalar_enum_schema = serde_json::json!({
+            "type": "object",
+            "properties": { "x": { "enum": [{ "nested": 1 }] } }
+        });
+
+        let schema_fmt = |schema: serde_json::Value, strict: bool| {
+            ResponseFormat::JsonSchema(crate::model::ResponseSchema {
+                name: "out".into(),
+                description: None,
+                schema,
+                strict,
+            })
+        };
+
+        for shape in shapes {
+            assert!(check_response_format(shape, None).is_ok());
+
+            let (supported, supports_strict, is_gemini) = match shape {
+                Shape::Connection {
+                    protocol: Protocol::OpenaiCompatible,
+                    preset: Some(Preset::Openai | Preset::Vllm),
+                } => (true, true, false),
+                Shape::Connection {
+                    protocol: Protocol::OpenaiCompatible,
+                    preset: Some(Preset::Ollama),
+                } => (true, false, false),
+                Shape::Connection {
+                    protocol: Protocol::Gemini,
+                    ..
+                } => (true, false, true),
+                _ => (false, false, false),
+            };
+
+            assert_eq!(
+                check_response_format(shape, Some(&ResponseFormat::JsonObject)).is_ok(),
+                supported,
+                "{shape:?} JsonObject"
+            );
+            assert_eq!(
+                check_response_format(shape, Some(&schema_fmt(simple_schema.clone(), false))).is_ok(),
+                supported,
+                "{shape:?} strict=false"
+            );
+            assert_eq!(
+                check_response_format(shape, Some(&schema_fmt(simple_schema.clone(), true))).is_ok(),
+                supported && supports_strict,
+                "{shape:?} strict=true"
+            );
+            assert!(
+                check_response_format(shape, Some(&schema_fmt(max_len_schema.clone(), false))).is_err(),
+                "{shape:?} maxLength must fail"
+            );
+            assert_eq!(
+                check_response_format(shape, Some(&schema_fmt(non_scalar_enum_schema.clone(), false)))
+                    .is_ok(),
+                supported && !is_gemini,
+                "{shape:?} non-scalar enum"
+            );
+        }
+    }
+
+    #[test]
+    fn check_sampling_covers_adaptive_disabled_bedrock_conn_and_cohere_bounds() {
+        let anthropic = Shape::Connection {
+            protocol: Protocol::Anthropic,
+            preset: None,
+        };
+        let adaptive = ProviderOptions {
+            anthropic: Some(AnthropicOptions {
+                thinking: Some(Thinking::Adaptive {}),
+            }),
+            ..Default::default()
+        };
+        let disabled = ProviderOptions {
+            anthropic: Some(AnthropicOptions {
+                thinking: Some(Thinking::Disabled {}),
+            }),
+            ..Default::default()
+        };
+
+        assert!(
+            check_sampling(
+                anthropic,
+                &SamplingParams {
+                    temperature: Some(0.5),
+                    ..Default::default()
+                },
+                Some(&adaptive),
+            )
+            .is_err()
+        );
+        assert!(
+            check_sampling(
+                anthropic,
+                &SamplingParams {
+                    top_p: Some(0.9),
+                    ..Default::default()
+                },
+                Some(&adaptive),
+            )
+            .is_err()
+        );
+        assert!(
+            check_sampling(
+                anthropic,
+                &SamplingParams {
+                    temperature: Some(1.0),
+                    ..Default::default()
+                },
+                Some(&adaptive),
+            )
+            .is_ok()
+        );
+        assert!(
+            check_sampling(
+                anthropic,
+                &SamplingParams {
+                    temperature: Some(0.5),
+                    top_p: Some(0.9),
+                    ..Default::default()
+                },
+                Some(&disabled),
+            )
+            .is_ok()
+        );
+
+        let bedrock_conn = Shape::Connection {
+            protocol: Protocol::Bedrock,
+            preset: None,
+        };
+        assert_eq!(
+            check_sampling(
+                bedrock_conn,
+                &SamplingParams {
+                    temperature: Some(1.1),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect_err("bedrock conn temp > 1.0")
+            .code,
+            Code::UnsupportedCapability
+        );
+        assert!(
+            check_sampling(
+                bedrock_conn,
+                &SamplingParams {
+                    temperature: Some(1.0),
+                    ..Default::default()
+                },
+                None,
+            )
+            .is_ok()
+        );
+
+        let cohere = Shape::Connection {
+            protocol: Protocol::Cohere,
+            preset: None,
+        };
+        for (top_p, want_ok) in [(0.009, false), (0.01, true), (0.99, true), (0.991, false)] {
+            assert_eq!(
+                check_sampling(
+                    cohere,
+                    &SamplingParams {
+                        top_p: Some(top_p),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .is_ok(),
+                want_ok,
+                "cohere top_p={top_p}"
+            );
+        }
+
+        // Unset sampling always passes regardless of shape or thinking options.
+        for &protocol in Protocol::ALL {
+            let s = Shape::Connection {
+                protocol,
+                preset: None,
+            };
+            assert!(check_sampling(s, &SamplingParams::default(), Some(&adaptive)).is_ok());
+        }
+        assert!(check_sampling(Shape::Bedrock, &SamplingParams::default(), None).is_ok());
+        assert!(check_sampling(Shape::Fixture, &SamplingParams::default(), None).is_ok());
+    }
 }

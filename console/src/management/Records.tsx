@@ -9,13 +9,12 @@ import {
   nextCursor,
   request,
   type CsvDownloadResult,
-  type Page as ListPage,
 } from '../lib/api.ts';
 import { billing, count, tail } from '../lib/format.ts';
 import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import type { App, ModelRoute, RequestRecord, Resource } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
-import { useCursorPager } from '../components/CursorPager.tsx';
+import { usePaged } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
 import { requestDetailHref } from './requestDiagnostics.ts';
@@ -25,8 +24,8 @@ import {
   buildRequestsQuery,
   EMPTY_REQUEST_FILTERS,
   EXPORT_WINDOWS,
+  formatRequestOutcome,
   hasRequestFilters,
-  recordsLoaderKey,
   REQUEST_OUTCOMES,
   requestOutcomeTone,
   requestResourceOptions,
@@ -37,20 +36,9 @@ import {
 export const LIMIT = 50;
 export const EXPORT_LIMIT = 5000;
 
-export function usePaged<T>(path: string, query: Record<string, string | number | undefined>) {
-  const { cursor, resetPaging, pager: renderPager } = useCursorPager();
-  const fullQuery = { ...query, limit: LIMIT, cursor };
-  const key = recordsLoaderKey(path, fullQuery);
-  const [load, reload] = useLoad(key, (signal) => request<ListPage<T>>(path, { signal, query: fullQuery }));
-  const pager = (next: string | null | undefined) => renderPager(next, reload);
-  return { load, reload, pager, resetPaging };
-}
-
 const OUTCOME_BADGES = { ok: 'badge-ok', neutral: 'badge-off', bad: 'badge-bad' };
 const outcomeOf = (o: string) => (
-  <span class={`badge ${OUTCOME_BADGES[requestOutcomeTone(o)]}`}>
-    {o === 'ok' ? 'OK' : o.replace(/_/g, ' ')}
-  </span>
+  <span class={`badge ${OUTCOME_BADGES[requestOutcomeTone(o)]}`}>{formatRequestOutcome(o)}</span>
 );
 
 export function exportNotice(r: CsvDownloadResult): string {
@@ -128,7 +116,7 @@ export function RequestsTable() {
               <option value="">All outcomes</option>
               {REQUEST_OUTCOMES.map((o) => (
                 <option key={o} value={o}>
-                  {o === 'ok' ? 'OK' : o.replace(/_/g, ' ')}
+                  {formatRequestOutcome(o)}
                 </option>
               ))}
             </select>

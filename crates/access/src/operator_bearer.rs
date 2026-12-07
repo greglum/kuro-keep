@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, Method, header};
 use kernel::{
     ApiError, Code, Kernel,
     context::{OperatorScope, Principal, RequestCtx, Session, SessionAuth, SessionKind},
-    operator_token::parse_operator_token,
+    operator_token::{parse_operator_token, strip_bearer},
     sha256_hex,
 };
 use time::OffsetDateTime;
@@ -34,11 +34,7 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<(&str, &str)> {
     if vals.next().is_some() {
         return None;
     }
-    let trimmed = raw.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
-        return None;
-    }
-    parse_operator_token(trimmed[7..].trim())
+    strip_bearer(raw).and_then(parse_operator_token)
 }
 
 fn decode_percent(seg: &str) -> Option<String> {
@@ -71,10 +67,190 @@ fn valid_param(seg: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_' || *c == b'.')
 }
 
+/// One route pattern and the operator scopes accepted on it (`&[]` accepts any valid scope).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteRule {
+    pub method: &'static str,
+    pub template: &'static str,
+    pub any_scope: &'static [OperatorScope],
+}
+
+const READ: &[OperatorScope] = &[OperatorScope::AdminRead];
+const METRICS: &[OperatorScope] = &[OperatorScope::MetricsScrape];
+const RELEASES: &[OperatorScope] = &[OperatorScope::ReleasesPublish];
+const READ_OR_RELEASES: &[OperatorScope] = &[OperatorScope::AdminRead, OperatorScope::ReleasesPublish];
+const OPS: &[OperatorScope] = &[OperatorScope::AdminOps];
+
+/// Canonical operator bearer route and scope allowlist shared by enforcement and contract tests.
+pub const ROUTE_RULES: &[RouteRule] = &[
+    RouteRule {
+        method: "POST",
+        template: "/api/v1/admin/operator-tokens/revoke-self",
+        any_scope: &[],
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/me",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/overview",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/requests",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/operations",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/usage",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/usage/breakdown",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/apps",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/resources",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/connections",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/routes",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/prompts",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/api-keys",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/guardrails",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/guardrails/locks",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/mcp-upstreams",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/audit",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/openapi.json",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/budgets/{app}",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/requests/{id}",
+        any_scope: READ,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/apps/{app}/releases",
+        any_scope: READ_OR_RELEASES,
+    },
+    RouteRule {
+        method: "GET",
+        template: "/api/v1/admin/metrics",
+        any_scope: METRICS,
+    },
+    RouteRule {
+        method: "POST",
+        template: "/api/v1/admin/apps/{app}/releases",
+        any_scope: RELEASES,
+    },
+    RouteRule {
+        method: "POST",
+        template: "/api/v1/admin/apps/{app}/activate",
+        any_scope: RELEASES,
+    },
+    RouteRule {
+        method: "POST",
+        template: "/api/v1/admin/apps/{app}/releases/{release}/retire",
+        any_scope: RELEASES,
+    },
+    RouteRule {
+        method: "POST",
+        template: "/api/v1/admin/operations/{id}/reconcile",
+        any_scope: OPS,
+    },
+    RouteRule {
+        method: "POST",
+        template: "/api/v1/admin/connections/{id}/test",
+        any_scope: OPS,
+    },
+    RouteRule {
+        method: "DELETE",
+        template: "/api/v1/admin/guardrails/locks/{id}",
+        any_scope: OPS,
+    },
+    RouteRule {
+        method: "POST",
+        template: "/api/v1/admin/api-keys/{id}/revoke",
+        any_scope: OPS,
+    },
+];
+
+fn matches_template(template: &str, segs: &[&str]) -> bool {
+    let mut tpl_iter = template.trim_start_matches('/').split('/');
+    for &seg in segs {
+        let Some(pat) = tpl_iter.next() else {
+            return false;
+        };
+        if pat.starts_with('{') && pat.ends_with('}') {
+            if !valid_param(seg) {
+                return false;
+            }
+        } else if pat != seg {
+            return false;
+        }
+    }
+    tpl_iter.next().is_none()
+}
+
 /// Explicit segment-based `(Method, Path)` route and scope allowlist for `kko_` tokens.
 /// Runs before `next.run(req)` so `ManagementSession` handlers (such as release mutations)
 /// are gated by scope even though they do not use the `Operator` extractor.
-pub(crate) fn route_allowed(method: &Method, path: &str, scopes: &[OperatorScope]) -> bool {
+pub fn route_allowed(method: &Method, path: &str, scopes: &[OperatorScope]) -> bool {
     if scopes.is_empty() {
         return false;
     }
@@ -86,65 +262,11 @@ pub(crate) fn route_allowed(method: &Method, path: &str, scopes: &[OperatorScope
         return false;
     }
 
-    if *method == Method::POST
-        && matches!(
-            segs.as_slice(),
-            ["api", "v1", "admin", "operator-tokens", "revoke-self"]
-        )
-    {
-        return true;
-    }
-
-    let has = |needed: OperatorScope| scopes.contains(&needed);
-
-    match (method, segs.as_slice()) {
-        (&Method::GET, ["api", "v1", "me"])
-        | (&Method::GET, ["api", "v1", "admin", "overview"])
-        | (&Method::GET, ["api", "v1", "admin", "requests"])
-        | (&Method::GET, ["api", "v1", "admin", "operations"])
-        | (&Method::GET, ["api", "v1", "admin", "usage"])
-        | (&Method::GET, ["api", "v1", "admin", "usage", "breakdown"])
-        | (&Method::GET, ["api", "v1", "admin", "apps"])
-        | (&Method::GET, ["api", "v1", "admin", "resources"])
-        | (&Method::GET, ["api", "v1", "admin", "connections"])
-        | (&Method::GET, ["api", "v1", "admin", "routes"])
-        | (&Method::GET, ["api", "v1", "admin", "prompts"])
-        | (&Method::GET, ["api", "v1", "admin", "api-keys"])
-        | (&Method::GET, ["api", "v1", "admin", "guardrails"])
-        | (&Method::GET, ["api", "v1", "admin", "guardrails", "locks"])
-        | (&Method::GET, ["api", "v1", "admin", "mcp-upstreams"])
-        | (&Method::GET, ["api", "v1", "admin", "audit"])
-        | (&Method::GET, ["api", "v1", "admin", "openapi.json"]) => has(OperatorScope::AdminRead),
-
-        (&Method::GET, ["api", "v1", "admin", "budgets", app])
-        | (&Method::GET, ["api", "v1", "admin", "requests", app]) => {
-            valid_param(app) && has(OperatorScope::AdminRead)
-        }
-
-        (&Method::GET, ["api", "v1", "admin", "apps", app, "releases"]) => {
-            valid_param(app) && (has(OperatorScope::AdminRead) || has(OperatorScope::ReleasesPublish))
-        }
-
-        (&Method::GET, ["api", "v1", "admin", "metrics"]) => has(OperatorScope::MetricsScrape),
-
-        (&Method::POST, ["api", "v1", "admin", "apps", app, "releases"])
-        | (&Method::POST, ["api", "v1", "admin", "apps", app, "activate"]) => {
-            valid_param(app) && has(OperatorScope::ReleasesPublish)
-        }
-
-        (&Method::POST, ["api", "v1", "admin", "apps", app, "releases", release, "retire"]) => {
-            valid_param(app) && valid_param(release) && has(OperatorScope::ReleasesPublish)
-        }
-
-        (&Method::POST, ["api", "v1", "admin", "operations", id, "reconcile"])
-        | (&Method::POST, ["api", "v1", "admin", "connections", id, "test"])
-        | (&Method::DELETE, ["api", "v1", "admin", "guardrails", "locks", id])
-        | (&Method::POST, ["api", "v1", "admin", "api-keys", id, "revoke"]) => {
-            valid_param(id) && has(OperatorScope::AdminOps)
-        }
-
-        _ => false,
-    }
+    ROUTE_RULES.iter().any(|rule| {
+        rule.method == method.as_str()
+            && matches_template(rule.template, &segs)
+            && (rule.any_scope.is_empty() || rule.any_scope.iter().any(|needed| scopes.contains(needed)))
+    })
 }
 
 pub(crate) async fn authenticate(

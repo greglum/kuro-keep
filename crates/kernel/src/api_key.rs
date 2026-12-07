@@ -16,6 +16,10 @@ use crate::{
     error::{ApiError, Code},
 };
 
+pub const HEADER_REQUEST_ID: &str = "x-kurokeep-request-id";
+pub const HEADER_RATELIMIT_LIMIT: &str = "x-ratelimit-limit-requests";
+pub const HEADER_RATELIMIT_REMAINING: &str = "x-ratelimit-remaining-requests";
+
 /// Gateway protocol surface for API key authentication and wire error formatting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewaySurface {

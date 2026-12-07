@@ -56,10 +56,17 @@ pub enum SessionAuth {
     },
 }
 
-/// Parse a raw `kko_<8chars>.<secret>` operator token into `(raw_token, token_prefix)`.
-pub fn parse_operator_token(token: &str) -> Option<(&str, &str)> {
+/// Strip an HTTP `Bearer <token>` header value (ASCII case-insensitive), returning the trimmed token.
+pub fn strip_bearer(header: &str) -> Option<&str> {
+    let trimmed = header.trim();
+    let head = trimmed.as_bytes().get(..7)?;
+    head.eq_ignore_ascii_case(b"bearer ").then(|| trimmed[7..].trim())
+}
+
+/// Parse `<prefix_tag><8chars>.<16..=128 graphic ASCII secret>` into `(raw_token, key_prefix)`.
+pub fn parse_prefixed_token<'a>(token: &'a str, prefix_tag: &str) -> Option<(&'a str, &'a str)> {
     let (prefix, secret) = token.split_once('.')?;
-    let suffix = prefix.strip_prefix("kko_")?;
+    let suffix = prefix.strip_prefix(prefix_tag)?;
     let prefix_ok = suffix.len() == 8
         && suffix
             .bytes()
@@ -68,9 +75,14 @@ pub fn parse_operator_token(token: &str) -> Option<(&str, &str)> {
     (prefix_ok && secret_ok).then_some((token, prefix))
 }
 
+/// Parse a raw `kko_<8chars>.<secret>` operator token into `(raw_token, token_prefix)`.
+pub fn parse_operator_token(token: &str) -> Option<(&str, &str)> {
+    parse_prefixed_token(token, "kko_")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{OperatorScope, parse_operator_token};
+    use super::{OperatorScope, parse_operator_token, parse_prefixed_token, strip_bearer};
 
     #[test]
     fn operator_scope_round_trips_strings() {
@@ -88,5 +100,20 @@ mod tests {
         assert_eq!(parse_operator_token("kko_short.secret_token_1234567890"), None);
         assert_eq!(parse_operator_token("kko_Ab12_-xy.short"), None);
         assert_eq!(parse_operator_token("kko_Ab12_-xy.has space_1234567890"), None);
+    }
+
+    #[test]
+    fn strip_bearer_and_prefixed_token_handle_edge_inputs() {
+        assert_eq!(strip_bearer("  bearer   tok123  "), Some("tok123"));
+        assert_eq!(strip_bearer("Bearer "), None);
+        assert_eq!(strip_bearer("\u{00e9}\u{00e9}\u{00e9}x"), None);
+        assert_eq!(
+            parse_prefixed_token("kkp_Ab12_-xy.secret_token_1234567890", "kkp_"),
+            Some(("kkp_Ab12_-xy.secret_token_1234567890", "kkp_Ab12_-xy"))
+        );
+        assert_eq!(
+            parse_prefixed_token("kkp_Ab12_-xy.has\tcontrol_1234567890", "kkp_"),
+            None
+        );
     }
 }

@@ -28,9 +28,10 @@ use kernel::{
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use tokio::{
-    sync::OwnedSemaphorePermit,
+    sync::{OwnedSemaphorePermit, oneshot},
     time::{Instant, timeout_at},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -38,7 +39,7 @@ use crate::{
     capabilities::Shape,
     config::{ModelConfig, ResourceConfig, load_revision, model_timeout},
     connection::{self, Settings},
-    ledger::{self, Terminal},
+    ledger::{self, DispatchIntent, Terminal},
     model::Provider,
     process_metrics::ProcessMetrics,
     requests::{self, Ask},
@@ -242,8 +243,8 @@ pub async fn dispatch_or_err(
         },
     };
     match ledger::mark_dispatched(&state.kernel.db, id).await {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(DispatchIntent::Marked) => {}
+        Ok(DispatchIntent::Stale) => {
             drop(slot);
             return Err((Code::Conflict, "conflict"));
         }
@@ -294,13 +295,34 @@ pub async fn dispatch(
 /// Persist dispatch intent, or attempt to release the hold (nothing has been sent).
 pub async fn intend(state: &State, id: Uuid) -> Result<(), ReleaseOutcome> {
     match ledger::mark_dispatched(&state.kernel.db, id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(release(state, id, Code::Conflict, "conflict").await),
+        Ok(DispatchIntent::Marked) => Ok(()),
+        Ok(DispatchIntent::Stale) => Err(release(state, id, Code::Conflict, "conflict").await),
         Err(e) => {
             tracing::error!(kind = %crate::state::db_kind(&e), "could not persist dispatch intent");
             Err(release(state, id, Code::Unavailable, "unavailable").await)
         }
     }
+}
+
+/// Spawn an owner task on `state.tracker` with a drop-cancelled pre-dispatch token.
+/// Dropping this future cancels `gone`; once the owner starts sending, it completes and settles.
+pub(crate) async fn run_tracked<T, Fut>(
+    state: &State,
+    own: impl FnOnce(State, CancellationToken) -> Fut,
+    on_dropped: fn() -> ApiError,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    Fut: Future<Output = ApiResult<T>> + Send + 'static,
+{
+    let gone = CancellationToken::new();
+    let _caller = gone.clone().drop_guard();
+    let (otx, orx) = oneshot::channel();
+    let fut = own(state.clone(), gone);
+    state.tracker.spawn(async move {
+        let _ = otx.send(fut.await);
+    });
+    orx.await.map_err(|_| on_dropped())?
 }
 
 /// Attempt to release a hold before provider dispatch. Record `unavailable` if release is unconfirmed.
