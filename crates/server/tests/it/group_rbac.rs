@@ -2,11 +2,17 @@
 //! group CRUD, membership management, group_app + group_resource + group corpus grants, immediate
 //! revocation on member removal or group deletion, and OIDC-vs-manual membership preservation.
 
-use axum::http::{Method, StatusCode};
+use axum::{
+    http::{Method, StatusCode},
+    middleware::from_fn_with_state,
+};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
 use crate::gp_support::{self, json_of, setup};
+
+#[path = "../../src/openapi.rs"]
+mod openapi;
 
 #[tokio::test]
 async fn group_rbac_grants_authorize_and_revoke_immediately() {
@@ -291,7 +297,17 @@ async fn group_rbac_grants_authorize_and_revoke_immediately() {
 
 #[tokio::test]
 async fn revoking_only_app_access_blocks_mcp_discovery_and_browser_prompts() {
-    let h = setup().await;
+    let mut h = setup().await;
+    // The shared harness mounts crate routes. OpenAPI is mounted by the server binary.
+    h.router = h.router.merge(
+        openapi::router()
+            .layer(from_fn_with_state(h.kernel.clone(), access::session_layer))
+            .layer(from_fn_with_state(
+                h.kernel.clone(),
+                kernel::context::resolve_origin,
+            ))
+            .with_state(h.kernel.clone()),
+    );
 
     // Create a prompt scoped to this app so prompt list/render have real data to protect.
     let prompt_id = format!("grp-pr-{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -325,6 +341,18 @@ async fn revoking_only_app_access_blocks_mcp_discovery_and_browser_prompts() {
         .execute(&h.db)
         .await
         .expect("direct resource grant");
+    let req_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resource_requests (id, app_id, principal_id, resource_id, resource_revision, operation, outcome)
+         VALUES ($1, $2, $3, $4, 1, 'model.generate', 'ok')",
+    )
+    .bind(req_id)
+    .bind(&h.app_id)
+    .bind(user_id)
+    .bind(&h.model_id)
+    .execute(&h.db)
+    .await
+    .expect("request row");
     let sess_tok = format!("sess-{}", Uuid::new_v4().simple());
     sqlx::query("INSERT INTO sessions (id, token_hash, principal_id, kind, app_id, host, csrf_token, expires_at) VALUES ($1,$2,$3,'app',$4,$5,$6,now() + interval '1 hour')")
         .bind(Uuid::new_v4())
@@ -407,6 +435,30 @@ async fn revoking_only_app_access_blocks_mcp_discovery_and_browser_prompts() {
         .await;
     assert_eq!(s2, StatusCode::OK);
 
+    let request_path = format!("/_mw/api/v1/requests/{req_id}");
+    let openapi_path = "/_mw/api/v1/openapi.json";
+    let (request_status, request_body) = h
+        .send(h.req(
+            Method::GET,
+            &h.app_host,
+            &request_path,
+            &[("cookie", &user_cookie)],
+            None,
+        ))
+        .await;
+    assert_eq!(request_status, StatusCode::OK);
+    assert_eq!(json_of(&request_body)["id"], req_id.to_string());
+    let (openapi_status, _) = h
+        .send(h.req(
+            Method::GET,
+            &h.app_host,
+            openapi_path,
+            &[("cookie", &user_cookie)],
+            None,
+        ))
+        .await;
+    assert_eq!(openapi_status, StatusCode::OK);
+
     // Revoke ONLY group_app (retaining API key, browser session, and direct resource grant).
     assert_eq!(
         h.admin(
@@ -435,17 +487,12 @@ async fn revoking_only_app_access_blocks_mcp_discovery_and_browser_prompts() {
         assert!(v["error"].is_object(), "{method} must fail closed: {v}");
     }
 
-    // Browser prompt list and render both return 403 Forbidden.
-    let (ps_after, _) = h
-        .send(h.req(
-            Method::GET,
-            &h.app_host,
-            "/_mw/api/v1/prompts",
-            &[("cookie", &user_cookie)],
-            None,
-        ))
-        .await;
-    assert_eq!(ps_after, StatusCode::FORBIDDEN);
+    for path in ["/_mw/api/v1/prompts", &request_path, openapi_path] {
+        let (status, _) = h
+            .send(h.req(Method::GET, &h.app_host, path, &[("cookie", &user_cookie)], None))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
     let origin = format!("http://{}", h.app_host);
     let (pr_after, _) = h
         .send(h.req(

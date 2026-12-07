@@ -8,13 +8,14 @@ use std::sync::OnceLock;
 
 use axum::{
     Router,
+    extract::State,
     http::header,
     response::{IntoResponse, Response},
     routing::get,
 };
 use kernel::{
-    Kernel,
-    context::{AppSession, Operator},
+    ApiResult, Code, Kernel,
+    context::{AppSession, Operator, RequestCtx},
 };
 use utoipa::{
     OpenApi,
@@ -66,10 +67,20 @@ fn json(cell: &'static OnceLock<String>, build: fn() -> openapi::OpenApi) -> Res
 /// This document.
 #[utoipa::path(get, path = "/_mw/api/v1/openapi.json", tag = "app",
     responses((status = 200, description = "The app surface's OpenAPI document", body = serde_json::Value),
-              (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody)))]
-async fn app_document(_app: AppSession) -> Response {
+              (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody),
+              (status = "5XX", description = "Unavailable or internal error", body = kernel::openapi::ErrorBody)))]
+async fn app_document(
+    State(kernel): State<Kernel>,
+    ctx: RequestCtx,
+    session: AppSession,
+) -> ApiResult<Response> {
+    let mut conn = kernel.db.acquire().await?;
+    if !kernel::authz::has_app_access(&mut conn, session.session.principal.id, &session.app_id).await? {
+        return Err(ctx.err(Code::Forbidden));
+    }
+    drop(conn);
     static DOC: OnceLock<String> = OnceLock::new();
-    json(&DOC, app)
+    Ok(json(&DOC, app))
 }
 
 /// This document.
@@ -88,4 +99,5 @@ pub fn router() -> Router<Kernel> {
 }
 
 #[cfg(test)]
+#[path = "openapi/tests.rs"]
 mod tests;

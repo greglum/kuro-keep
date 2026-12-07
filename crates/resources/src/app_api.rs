@@ -129,6 +129,11 @@ pub async fn request_status(
     app: AppSession,
     PathArgs(id): PathArgs<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    let mut conn = state.kernel.db.acquire().await?;
+    if !kernel::authz::has_app_access(&mut conn, app.session.principal.id, &app.app_id).await? {
+        return Err(ctx.err(Code::Forbidden));
+    }
+    drop(conn);
     let row = request_row(
         &state.kernel.db,
         id,
