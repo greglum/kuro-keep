@@ -203,6 +203,8 @@ async fn lock_error_rechecks_duplicate_key_and_enforces_grant_on_replay() {
         api_key_id: None,
         key_monthly_budget_micros: None,
         key_tpm_limit: None,
+        route_id: None,
+        parent_request_id: None,
     };
     let mut texts1 = vec!["Approve".to_owned()];
     let res1 = prepare_or_recheck_texts_cached(

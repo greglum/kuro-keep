@@ -269,6 +269,8 @@ async fn upsert_inner(
         api_key_id: None,
         key_monthly_budget_micros: None,
         key_tpm_limit: None,
+        route_id: None,
+        parent_request_id: None,
     };
     let spec = Spec {
         resource: &embedding_resource,

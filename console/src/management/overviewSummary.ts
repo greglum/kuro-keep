@@ -1,90 +1,54 @@
-/**
- * Pure helpers for the operator Overview: the gateway and governance card, and the allowance warning.
- */
-import type { ApiKey, GuardrailLock, GuardrailPolicy, ModelRoute, PromptSummary, UsageBreakdown, UsageRow } from '../lib/types.ts';
+import { request } from '../lib/api.ts';
+import { count, dollars } from '../lib/format.ts';
+import { href } from '../lib/router.ts';
+import type { AdminOverviewResponse, UsageRow } from '../lib/types.ts';
 import { exactDollars } from './accountingBody.ts';
-import { apiKeyStatus } from './apiKeyBody.ts';
 
-/** The `limit` Overview asks every admin list for. */
+/** Maximum page size for usage and principal budgets. */
 export const LIST_LIMIT = 200;
 
-export interface GatewayOverviewInput {
-  keys: ApiKey[];
-  routes: ModelRoute[];
-  prompts: PromptSummary[];
-  policies: GuardrailPolicy[];
-  locks: GuardrailLock[];
-  breakdown: UsageBreakdown;
+export function loadAdminOverview(signal: AbortSignal) {
+  return request<AdminOverviewResponse>('/admin/overview', { signal });
 }
 
-export interface GatewayOverviewSummary {
-  activeKeys: number;
-  totalKeys: number;
-  enabledRoutes: number;
-  totalRoutes: number;
-  enabledPrompts: number;
-  totalPrompts: number;
-  enabledGuardrails: number;
-  totalGuardrails: number;
-  activeLocks: number;
-  requests30d: number;
-  costMicros30d: number;
-  guardrailEvents30d: number;
-  /** True when a list reached its 200-row request limit, so its counts may be lower bounds. */
-  keysCapped: boolean;
-  routesCapped: boolean;
-  promptsCapped: boolean;
-  guardrailsCapped: boolean;
-  locksCapped: boolean;
-  /** True when the hit table stopped at its 100-row cap. */
-  guardrailHitsTruncated: boolean;
-}
-
-export function summarizeGateway(input: GatewayOverviewInput, nowMs: number = Date.now()): GatewayOverviewSummary {
-  const activeKeys = input.keys.filter((k) => apiKeyStatus(k, nowMs) === 'Active').length;
-  const enabledRoutes = input.routes.filter((r) => r.enabled).length;
-  const enabledPrompts = input.prompts.filter((p) => p.enabled).length;
-  const enabledGuardrails = input.policies.filter((g) => g.enabled).length;
-  const activeLocks = input.locks.filter((l) => !l.cleared_at).length;
-
-  let requests30d = 0;
-  let costMicros30d = 0;
-  const summary = input.breakdown.summary;
-  if (summary) {
-    requests30d = summary.requests;
-    costMicros30d = summary.cost_micros;
-  } else {
-    for (const row of input.breakdown.by_model) {
-      requests30d += row.requests;
-      costMicros30d += row.cost_micros;
-    }
-  }
-
-  let guardrailEvents30d = 0;
-  for (const hit of input.breakdown.guardrail_hits) {
-    guardrailEvents30d += hit.events;
-  }
-
-  return {
-    activeKeys,
-    totalKeys: input.keys.length,
-    enabledRoutes,
-    totalRoutes: input.routes.length,
-    enabledPrompts,
-    totalPrompts: input.prompts.length,
-    enabledGuardrails,
-    totalGuardrails: input.policies.length,
-    activeLocks,
-    requests30d,
-    costMicros30d,
-    guardrailEvents30d,
-    keysCapped: input.keys.length >= LIST_LIMIT,
-    routesCapped: input.routes.length >= LIST_LIMIT,
-    promptsCapped: input.prompts.length >= LIST_LIMIT,
-    guardrailsCapped: input.policies.length >= LIST_LIMIT,
-    locksCapped: input.locks.length >= LIST_LIMIT,
-    guardrailHitsTruncated: input.breakdown.guardrail_hits.length >= 100,
-  };
+export function gatewayOverviewRows({ gateway, guardrails, traffic_30d: traffic }: AdminOverviewResponse) {
+  return [
+    {
+      id: 'keys',
+      area: 'Virtual API keys',
+      detail: `${count(gateway.active_keys)} active of ${count(gateway.total_keys)}`,
+      to: href('access', 'keys'),
+      linkLabel: 'Manage keys',
+    },
+    {
+      id: 'routing',
+      area: 'Model routing aliases',
+      detail: `${count(gateway.enabled_routes)} enabled of ${count(gateway.total_routes)}`,
+      to: href('resources', 'routing'),
+      linkLabel: 'Configure routes',
+    },
+    {
+      id: 'prompts',
+      area: 'Prompt registry',
+      detail: `${count(gateway.enabled_prompts)} enabled of ${count(gateway.total_prompts)}`,
+      to: href('resources', 'prompts'),
+      linkLabel: 'Manage prompts',
+    },
+    {
+      id: 'guardrails',
+      area: 'Guardrails and lockouts',
+      detail: `${count(guardrails.enabled_policies)} enabled of ${count(guardrails.total_policies)} · ${count(guardrails.active_locks)} active ${guardrails.active_locks === 1 ? 'lockout' : 'lockouts'}`,
+      to: href('operations', 'guardrails'),
+      linkLabel: 'Inspect guardrails',
+    },
+    {
+      id: 'usage',
+      area: '30-day governed traffic',
+      detail: `${count(traffic.requests)} requests · ${count(traffic.errors)} errors · ${count(traffic.settled_tokens)} settled tokens · ${dollars(traffic.cost_micros)} charged · ${count(traffic.guardrail_hits)} guardrail hits`,
+      to: href('operations', 'usage'),
+      linkLabel: 'Usage breakdown',
+    },
+  ];
 }
 
 /** Held cost beside a settled charge. Empty when nothing is held. */

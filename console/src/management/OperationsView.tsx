@@ -2,6 +2,7 @@ import { Page, Section, SubNav } from '../components/Page.tsx';
 import { GuardrailsView } from './GuardrailsView.tsx';
 import { AuditTable } from './AuditTable.tsx';
 import { RequestsTable } from './Records.tsx';
+import { RequestDetail, RequestLookup } from './RequestDetail.tsx';
 import { auditTargetPreset } from './recordFilters.ts';
 import { href } from '../lib/router.ts';
 import { UsagePanel } from './Usage.tsx';
@@ -23,9 +24,13 @@ export function OperationsView({ route }: { route: string[] }) {
     <Page title="Operations" intro={<p>Requests, spending against allowances, unresolved charges, guardrails and audit.</p>}>
       <SubNav label="Operations sections" base="operations" current={section.id} items={SECTIONS} />
       {section.id === 'requests' && (
-        <Section title="Requests" panel={false}>
-          <RequestsTable />
-        </Section>
+        <>
+          <Section title="Requests" panel={false}>
+            <RequestLookup key={route[1] ?? ''} id={route[1]} />
+            {!route[1] && <RequestsTable />}
+          </Section>
+          {route[1] && <RequestDetail id={route[1]} />}
+        </>
       )}
       {section.id === 'usage' && <UsagePanel />}
       {section.id === 'unresolved' && <UnresolvedPanel />}

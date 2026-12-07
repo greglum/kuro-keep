@@ -9,7 +9,7 @@ import { useState } from 'preact/hooks';
 import { request, requestAll } from '../lib/api.ts';
 import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import { href, navigate } from '../lib/router.ts';
-import type { Connection, Resource } from '../lib/types.ts';
+import type { Connection, ConnectionTestResponse, Resource } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
@@ -160,6 +160,9 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
       onChange();
     },
   );
+  const [test, runTest] = useAction(() =>
+    request<ConnectionTestResponse>(`/admin/connections/${encodeURIComponent(c.id)}/test`, { method: 'POST' }),
+  );
   const spec = presetOf(c);
   return (
     <Section title="Settings">
@@ -230,6 +233,14 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
         <button
           type="button"
           class="button button-small"
+          aria-disabled={test.status === 'pending' || undefined}
+          onClick={() => void runTest()}
+        >
+          Test connection
+        </button>
+        <button
+          type="button"
+          class="button button-small"
           aria-expanded={editing}
           aria-controls={`conn-form-${c.id}`}
           onClick={() => {
@@ -269,6 +280,14 @@ function ConnectionPanel({ c, onChange }: { c: Connection; onChange: () => void 
         )}
       </div>
       <ActionStatus state={toggle} pending="Saving" />
+      <ActionStatus state={test} pending="Testing connection" />
+      <div role="status">
+        {test.status === 'ok' && (
+          <p class={`notice notice-${test.data.ok ? 'ok' : 'warn'}`}>
+            {test.data.detail} ({test.data.latency_ms} ms)
+          </p>
+        )}
+      </div>
       <Announce text={saved} />
       {editing && (
         <div id={`conn-form-${c.id}`} class="card-form">

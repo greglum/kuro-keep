@@ -5,7 +5,13 @@ mod breakdown;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    future::Future,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::State as AxState,
@@ -227,11 +233,37 @@ async fn load_retained_metrics(
     Ok((reqs, paid, hits))
 }
 
-/// `GET /api/v1/admin/metrics`: Prometheus text exposition metrics for operator scraping.
-#[utoipa::path(get, path = "/api/v1/admin/metrics", tag = "usage", responses((status = 200, description = "Prometheus exposition metrics", content_type = "text/plain", body = String), (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody)))]
-pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiResult<Response> {
-    let db = &state.kernel.db;
-    let snap = state.metrics.snapshot();
+const SNAPSHOT_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(crate) struct SnapshotCache(Mutex<Option<(Instant, Arc<str>)>>);
+
+impl SnapshotCache {
+    async fn get(
+        &self,
+        load: impl Future<Output = Result<String, sqlx::Error>>,
+    ) -> Result<Arc<str>, sqlx::Error> {
+        let cached = {
+            let entry = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            entry
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < SNAPSHOT_TTL)
+                .map(|(_, snapshot)| Arc::clone(snapshot))
+        };
+        if let Some(snapshot) = cached {
+            return Ok(snapshot);
+        }
+        let started = Instant::now();
+        let snapshot: Arc<str> = load.await?.into();
+        let mut entry = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if entry.as_ref().is_none_or(|(at, _)| *at <= started) {
+            *entry = Some((Instant::now(), Arc::clone(&snapshot)));
+        }
+        Ok(snapshot)
+    }
+}
+
+async fn retained_exposition(db: &PgPool) -> Result<String, sqlx::Error> {
     let (reqs, paid, hits) = load_retained_metrics(db, MAX_SERIES as i64).await?;
 
     // The four simple counts share one round trip.
@@ -269,43 +301,6 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
     .await?;
 
     let mut out = String::with_capacity(4096);
-    write_req(
-        &mut out,
-        "kurokeep_requests_total",
-        "counter",
-        "Governed resource and gateway requests since process start.",
-        snap.requests
-            .iter()
-            .map(|((a, r, o, oc), v)| (a.as_str(), r.as_str(), o.as_str(), oc.as_str(), *v)),
-    );
-    write_tok(
-        &mut out,
-        "kurokeep_tokens_total",
-        "counter",
-        "Accounted input and output tokens since process start.",
-        snap.tokens
-            .iter()
-            .map(|((a, r, d), v)| (a.as_str(), r.as_str(), *d, *v)),
-    );
-    write_cost(
-        &mut out,
-        "kurokeep_cost_micros_total",
-        "counter",
-        "Accounted cost in USD microdollars since process start.",
-        snap.cost_micros
-            .iter()
-            .map(|((a, r), v)| (a.as_str(), r.as_str(), *v)),
-    );
-    write_guard(
-        &mut out,
-        "kurokeep_guardrail_events_total",
-        "counter",
-        "Guardrail policy matches recorded since process start.",
-        snap.guardrail_events
-            .iter()
-            .map(|((p, s, a), v)| (p.as_str(), s.as_str(), a.as_str(), *v)),
-    );
-
     let mut durations: BTreeMap<(String, String, String), (i64, i64)> = BTreeMap::new();
     for r in &reqs {
         if r.duration_ms_count > 0 {
@@ -444,6 +439,53 @@ pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiRes
         }
     }
 
+    Ok(out)
+}
+
+/// `GET /api/v1/admin/metrics`: Prometheus text exposition metrics for operator scraping.
+#[utoipa::path(get, path = "/api/v1/admin/metrics", tag = "usage", responses((status = 200, description = "Prometheus exposition metrics", content_type = "text/plain", body = String), (status = "4XX", description = "Refused", body = kernel::openapi::ErrorBody), (status = "5XX", description = "Unavailable", body = kernel::openapi::ErrorBody)))]
+pub async fn prometheus(AxState(state): AxState<State>, _op: Operator) -> ApiResult<Response> {
+    let db = &state.kernel.db;
+    let snap = state.metrics.snapshot();
+    let mut out = String::with_capacity(4096);
+    write_req(
+        &mut out,
+        "kurokeep_requests_total",
+        "counter",
+        "Governed resource and gateway requests since process start.",
+        snap.requests
+            .iter()
+            .map(|((a, r, o, oc), v)| (a.as_str(), r.as_str(), o.as_str(), oc.as_str(), *v)),
+    );
+    write_tok(
+        &mut out,
+        "kurokeep_tokens_total",
+        "counter",
+        "Accounted input and output tokens since process start.",
+        snap.tokens
+            .iter()
+            .map(|((a, r, d), v)| (a.as_str(), r.as_str(), *d, *v)),
+    );
+    write_cost(
+        &mut out,
+        "kurokeep_cost_micros_total",
+        "counter",
+        "Accounted cost in USD microdollars since process start.",
+        snap.cost_micros
+            .iter()
+            .map(|((a, r), v)| (a.as_str(), r.as_str(), *v)),
+    );
+    write_guard(
+        &mut out,
+        "kurokeep_guardrail_events_total",
+        "counter",
+        "Guardrail policy matches recorded since process start.",
+        snap.guardrail_events
+            .iter()
+            .map(|((p, s, a), v)| (p.as_str(), s.as_str(), a.as_str(), *v)),
+    );
+
+    out.push_str(&state.metrics.retained.get(retained_exposition(db)).await?);
     state.telemetry.write_prometheus(&mut out);
 
     Ok((

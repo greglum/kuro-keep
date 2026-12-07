@@ -6,6 +6,7 @@ mod mcp_support;
 mod otel_support;
 mod responses_support;
 
+mod admin_diagnostics;
 mod admin_operator_wiring;
 mod analytics_and_export;
 mod anthropic_messages;

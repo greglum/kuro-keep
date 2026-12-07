@@ -4,6 +4,7 @@
 //! Secrets are references scoped by `secrets`; responses show them as `{ref, set}`.
 
 mod azure;
+pub(crate) mod probe;
 pub mod secrets;
 mod settings;
 

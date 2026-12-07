@@ -12,7 +12,9 @@ mod admin_ledger;
 mod admin_mcp_grants;
 mod admin_mcp_tools;
 mod admin_mcp_upstreams;
+mod admin_overview;
 mod admin_principal_budgets;
+mod admin_request_detail;
 mod admin_resources;
 mod admin_sql;
 mod anthropic_gateway;
@@ -159,6 +161,10 @@ fn router(state: state::State) -> Router<Kernel> {
             patch(admin_connections::patch),
         )
         .route(
+            &format!("{admin}/connections/{{id}}/test"),
+            post(admin_connections::test),
+        )
+        .route(
             &format!("{admin}/mcp-upstreams"),
             get(admin_mcp_upstreams::list).post(admin_mcp_upstreams::create),
         )
@@ -234,7 +240,12 @@ fn router(state: state::State) -> Router<Kernel> {
                 .post(admin_corpus::grant)
                 .delete(admin_corpus::revoke),
         )
+        .route(&format!("{admin}/overview"), get(admin_overview::get))
         .route(&format!("{admin}/requests"), get(admin_ledger::requests))
+        .route(
+            &format!("{admin}/requests/{{id}}"),
+            get(admin_request_detail::get),
+        )
         .route(
             &format!("{admin}/requests/export"),
             post(admin_export::export_requests),
