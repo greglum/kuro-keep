@@ -30,8 +30,9 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Ranked Backlog
 
-1. **Waves 1-30 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 31 (Active)**. Drop the unused `responses_owner_created_idx` index.
+1. **Waves 1-31 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
+2. **Wave 32 (Active)**. Fix prompt picker validation and prototype-safe variable handling.
+3. **Wave 33 (Queued)**. Fix the restore cleanup command in `docs/RECOVERY.md`.
 
 ## Decision Log
 
@@ -78,10 +79,11 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 28 | `https://github.com/greglum/kurokeep/pull/129` (`775f33d2a8c5a533bebc63c6fafdba95df50b8e0`) | `gpt-6.2-sol` | Accepted `mcp:<upstream-id>` in requests and CSV export. Added `mcp_upstream` and `mcp_upstream_tool` audit kinds and 5 missing request outcomes with neutral or error badges. Loaded `/admin/mcp-upstreams` in the Operations Requests filter. 22 Rust tests, 132 Console tests, 500 KB build, Clippy, invariants, docs, Gitleaks, and `13/13` PR checks passed. Neon **Approve**. |
 | 29 | `https://github.com/greglum/kurokeep/pull/130` (`690ff36f6d7f006d19c18dbcbf6f0b0240c8286b`) | `gpt-6.2-sol` | Dropped the unused `paid_operations_period` index in `migrations/2029_drop_unused_paid_operations_period_index.sql`. Invariants, docs, ShellCheck, `6/6` `paid_limits` tests, PostgreSQL 17.11 catalog check, Upgrade DB from base migrations CI, and `13/13` PR checks passed. Neon **Approve**. |
 | 30 | `https://github.com/greglum/kurokeep/pull/131` (`b188409bbcd4354a14c6d38ae3999b1ebc63b8b4`) | `gpt-6.2-sol` | Removed `new RegExp(pat)` so the server validates Rust regex syntax. Switched the length check to `Array.from(pat).length > 512` in `console/src/management/guardrailBody.ts`, with tests in `console/test/guardrails.test.ts`. `13/13` PR checks passed. Gemini 4 Neon **Approve**. |
+| 31 | `https://github.com/greglum/kurokeep/pull/132` (`e8e261855ca638c62aa374499130654fae10a66d`) | `gpt-6.2-sol` | Dropped `responses_owner_created_idx` in `migrations/2030_drop_unused_responses_owner_created_index.sql`. `13/13` PR checks passed, including `Upgrade database from base migrations`. Gemini 4 Neon **Approve**. |
 
-### Wave 31 (Active)
+### Wave 32 (Active)
 
-- **Branch** `wave-31/drop-unused-responses-owner-created-index` (from `origin/main` `b188409bbcd4354a14c6d38ae3999b1ebc63b8b4`).
+- **Branch** `wave-32/prompt-picker-validation-and-prototype-safety` (from `origin/main` `e8e261855ca638c62aa374499130654fae10a66d`).
 - **Author model** `gpt-6.2-sol`.
-- **Change** Drop `responses_owner_created_idx` in `migrations/2030_drop_unused_responses_owner_created_index.sql`.
-- **Next** Run fresh discovery sweeps after Wave 31. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
+- **Change** Omit blank Workbench prompt variables so the server can apply defaults and report missing required values. Use own properties for prompt variable values and revision defaults.
+- **Next** Wave 33 covers the restore cleanup command in `docs/RECOVERY.md`. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
