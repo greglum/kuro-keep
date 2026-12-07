@@ -62,6 +62,36 @@ async fn usage_breakdown_percentiles_prometheus_metrics_and_csv_exports() {
         .await;
     assert_eq!(ks, StatusCode::CREATED, "{kv}");
     let api_key = kv["token"].as_str().expect("token").to_owned();
+    let path = "/api/v1/admin/usage/breakdown?days=7";
+    let scoped_path = format!("{path}&app_id={}", h.app_id);
+    let (status, idle) = h.admin(Method::GET, &scoped_path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{idle}");
+    assert_eq!(
+        idle["summary"],
+        json!({
+            "requests": 0, "ok_requests": 0, "errors": 0, "settled_tokens": 0,
+            "cost_micros": 0, "p50_ms": null, "p95_ms": null
+        })
+    );
+    for field in ["by_model", "by_day", "guardrail_hits"] {
+        assert_eq!(idle[field], json!([]), "{field}");
+    }
+    let idle_key = idle["by_key"]
+        .as_array()
+        .expect("by_key array")
+        .iter()
+        .find(|key| key["name"] == "analytics-key")
+        .expect("idle key");
+    for field in [
+        "requests",
+        "errors",
+        "settled_tokens",
+        "cost_micros",
+        "p50_ms",
+        "p95_ms",
+    ] {
+        assert_eq!(idle_key.get(field), idle["summary"].get(field), "{field}");
+    }
 
     for i in 0..2 {
         let req = Request::builder()
@@ -85,13 +115,7 @@ async fn usage_breakdown_percentiles_prometheus_metrics_and_csv_exports() {
     }
 
     // 1. Enriched usage breakdown: summary, p50_ms, p95_ms, ok_requests, and by_day.
-    let (bs, bv) = h
-        .admin(
-            Method::GET,
-            &format!("/api/v1/admin/usage/breakdown?days=7&app_id={}", h.app_id),
-            Value::Null,
-        )
-        .await;
+    let (bs, bv) = h.admin(Method::GET, &scoped_path, Value::Null).await;
     assert_eq!(bs, StatusCode::OK, "{bv}");
     assert_eq!(bv["window_days"], 7);
     assert_eq!(bv["summary"]["requests"], 2);
@@ -121,6 +145,13 @@ async fn usage_breakdown_percentiles_prometheus_metrics_and_csv_exports() {
     let by_day = bv["by_day"].as_array().expect("by_day array");
     assert_eq!(by_day.len(), 1, "{bv}");
     assert_eq!(by_day[0]["requests"], 2);
+    let (status, all) = h.admin(Method::GET, path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all, bv);
+    let (_, other) = h
+        .admin(Method::GET, &format!("{path}&app_id=missing-app"), Value::Null)
+        .await;
+    assert_eq!(other["summary"], idle["summary"]);
 
     // 2. Prometheus metrics include retained-window duration gauges and stored threads gauge.
     let (ms, _mh, metrics_text) = admin_raw(&h, Method::GET, "/api/v1/admin/metrics", false, None).await;
