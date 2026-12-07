@@ -300,7 +300,7 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit
-      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Install pinned cargo-deny and kubeconform
         run: |
           set -euo pipefail
@@ -358,7 +358,7 @@ jobs:
           tags: kurokeep:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - run: |
           docker run --rm --network none --read-only --entrypoint sh kurokeep:ci -c \
             'kurokeep check-config --config /app/share/middleware.example.toml &&
