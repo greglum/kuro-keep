@@ -53,16 +53,27 @@ async fn emit_release_error(state: &State, tx: &mpsc::Sender<StreamMsg>, release
     .await;
 }
 
+pub(crate) struct StreamOwnerArgs {
+    pub ticket: Ticket,
+    pub req: GenerateRequest,
+    pub start: serde_json::Value,
+    pub tx: mpsc::Sender<StreamMsg>,
+    pub pre_dispatch_cancel: Option<CancellationToken>,
+    pub chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
+    pub probe_guard: Option<crate::routing::health::HalfOpenProbeGuard>,
+}
+
 /// The owner: dispatch, stream, then record the terminal state exactly once.
-pub(crate) async fn own_stream(
-    state: State,
-    t: Ticket,
-    req: GenerateRequest,
-    start: serde_json::Value,
-    tx: mpsc::Sender<StreamMsg>,
-    pre_dispatch_cancel: Option<CancellationToken>,
-    chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
-) {
+pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
+    let StreamOwnerArgs {
+        ticket: t,
+        req,
+        start,
+        tx,
+        pre_dispatch_cancel,
+        chain_guard,
+        probe_guard,
+    } = args;
     let db = &state.kernel.db;
     let id = t.request_id;
     let timer = crate::telemetry::record::ChatTimer::start(&req);
@@ -121,12 +132,20 @@ pub(crate) async fn own_stream(
     let Driven {
         usage,
         end,
+        target_fault,
         client,
         deltas,
         native,
         ttft_secs,
     } = drive(&state, &t, req, &tx, timer.started).await;
-    record_target_health(&state, &t.resource_id, end, upstream_started.elapsed());
+    record_target_health(
+        &state.target_health,
+        &t.resource_id,
+        end,
+        target_fault,
+        probe_guard,
+        upstream_started.elapsed(),
+    );
     drop(slot);
     let breakdown = native.token_breakdown();
     let terminal = end.terminal(
@@ -210,22 +229,35 @@ pub(crate) async fn own_stream(
 }
 
 fn record_target_health(
-    state: &State,
+    health: &crate::routing::health::TargetHealth,
     resource_id: &str,
     end: crate::ledger::End,
+    target_fault: bool,
+    mut probe_guard: Option<crate::routing::health::HalfOpenProbeGuard>,
     elapsed: std::time::Duration,
 ) {
     let now = std::time::Instant::now();
     match end {
         crate::ledger::End::Done => {
-            state
-                .target_health
-                .record_success(resource_id, elapsed.as_secs_f64() * 1000.0, now);
+            if let Some(guard) = probe_guard.as_mut() {
+                guard.disarm();
+            }
+            health.record_success(resource_id, elapsed.as_secs_f64() * 1000.0, now);
+        }
+        crate::ledger::End::Failed { .. } if !target_fault => {
+            // Caller-caused 4xx validation rejections leave circuit health untouched and release
+            // any held half-open probe slot without burning the 30-second probe window.
+            drop(probe_guard);
         }
         crate::ledger::End::Failed { .. } | crate::ledger::End::EndedEarly | crate::ledger::End::Deadline => {
-            state.target_health.record_failure(resource_id, now);
+            if let Some(guard) = probe_guard.as_mut() {
+                guard.disarm();
+            }
+            health.record_failure(resource_id, now);
         }
-        crate::ledger::End::Disconnected | crate::ledger::End::SlowClient | crate::ledger::End::Shutdown => {}
+        crate::ledger::End::Disconnected | crate::ledger::End::SlowClient | crate::ledger::End::Shutdown => {
+            drop(probe_guard);
+        }
     }
 }
 
@@ -234,6 +266,8 @@ struct Driven {
     usage: Option<(i64, i64)>,
     /// How the provider stream ended (never `Disconnected` or `SlowClient`).
     end: End,
+    /// True when an upstream/transport failure should count against target circuit health.
+    target_fault: bool,
     /// `Disconnected` or `SlowClient` once the client stopped taking events.
     client: Option<End>,
     deltas: usize,
@@ -254,6 +288,7 @@ async fn drive(
     let mut out = Driven {
         usage: None,
         end: End::EndedEarly,
+        target_fault: true,
         client: None,
         deltas: 0,
         native: Native::default(),
@@ -268,6 +303,7 @@ async fn drive(
                 Ok(s) => break s,
                 Err(e) => {
                     out.end = End::Failed { no_charge: e.no_charge_proof };
+                    out.target_fault = e.target_fault;
                     return out;
                 }
             },
@@ -346,9 +382,64 @@ async fn drive(
                 out.end = End::Failed {
                     no_charge: e.no_charge_proof,
                 };
+                out.target_fault = e.target_fault;
                 return out;
             }
             None => return out,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::routing::health::{ProbeClaim, TargetHealth};
+
+    #[test]
+    fn record_target_health_covers_all_end_outcomes_and_probe_release() {
+        let cases = [
+            (End::Done, true, "closed", true),
+            (End::Failed { no_charge: false }, false, "half_open", false),
+            (End::Failed { no_charge: false }, true, "open", true),
+            (End::EndedEarly, true, "open", true),
+            (End::Deadline, true, "open", true),
+            (End::Disconnected, true, "half_open", false),
+            (End::SlowClient, true, "half_open", false),
+            (End::Shutdown, true, "half_open", false),
+        ];
+        for (end, target_fault, expected_state, consumes_half_open) in cases {
+            let health = TargetHealth::new();
+            health.trip_half_open_for_test("tgt");
+            let now = std::time::Instant::now();
+            assert_eq!(health.state_name("tgt", now), "half_open");
+            let guard = match health.try_claim_probe("tgt", now) {
+                ProbeClaim::Claimed(g) => g,
+                other => panic!("expected Claimed for {end:?}, got {other:?}"),
+            };
+            record_target_health(
+                &health,
+                "tgt",
+                end,
+                target_fault,
+                Some(guard),
+                Duration::from_millis(25),
+            );
+            let after = std::time::Instant::now();
+            assert_eq!(health.state_name("tgt", after), expected_state, "end={end:?}");
+            let reclaim = health.try_claim_probe("tgt", after);
+            if consumes_half_open {
+                assert!(
+                    matches!(reclaim, ProbeClaim::NotNeeded),
+                    "end={end:?} got {reclaim:?}"
+                );
+            } else {
+                assert!(
+                    matches!(reclaim, ProbeClaim::Claimed(_)),
+                    "end={end:?} must release half-open probe immediately, got {reclaim:?}"
+                );
+            }
         }
     }
 }

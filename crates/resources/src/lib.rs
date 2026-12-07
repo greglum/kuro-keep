@@ -104,6 +104,11 @@ impl Handle {
             .shutdown(grace.min(Duration::from_secs(5)))
             .await;
     }
+
+    #[doc(hidden)]
+    pub fn trip_half_open_for_test(&self, resource_id: &str) {
+        self.state.target_health.trip_half_open_for_test(resource_id);
+    }
 }
 
 /// Startup recovery, then the router and shutdown handle. Every paid operation still `reserved` or

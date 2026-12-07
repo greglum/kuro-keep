@@ -193,6 +193,7 @@ pub(crate) async fn own_turn_lifecycle(
             buffer: BUFFER,
             pre_dispatch_cancel: Some(pre_dispatch_cancel.clone()),
             chain_guard: None,
+            probe_guard: None,
         },
     );
 

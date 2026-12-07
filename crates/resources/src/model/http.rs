@@ -38,10 +38,18 @@ fn http_kind(e: &reqwest::Error) -> &'static str {
     }
 }
 
+/// HTTP statuses treated as target health faults rather than caller request validation errors.
+pub(crate) fn is_target_fault_status(status: u16) -> bool {
+    !matches!(status, 400 | 409 | 413 | 422)
+}
+
 /// A send failure. Only a failure to connect (refused, DNS, egress policy, TLS handshake) or to
-/// build the request proves that no request bytes reached the provider.
+/// build the request proves that no request bytes reached the provider. Local builder failures
+/// are caller/request issues rather than target health faults.
 pub(crate) fn send_error(e: reqwest::Error) -> ProviderError {
-    if e.is_connect() || e.is_builder() {
+    if e.is_builder() {
+        ProviderError::not_sent_with_fault(http_kind(&e), false)
+    } else if e.is_connect() {
         ProviderError::not_sent(http_kind(&e))
     } else {
         ProviderError::ambiguous(http_kind(&e))
@@ -51,11 +59,13 @@ pub(crate) fn send_error(e: reqwest::Error) -> ProviderError {
 /// A non-success status. The request arrived, so it is ambiguous; the body is never read
 /// because it can echo the prompt.
 pub(crate) fn status_error(status: reqwest::StatusCode) -> ProviderError {
-    ProviderError::ambiguous(match status.as_u16() {
+    let code = status.as_u16();
+    let cause = match code {
         429 => "provider rate limited the request",
         400..=499 => "provider rejected the request",
         _ => "provider returned a server error",
-    })
+    };
+    ProviderError::ambiguous_with_fault(cause, is_target_fault_status(code))
 }
 
 /// Read a whole response body, refusing one larger than `cap` bytes. Too large is ambiguous:
@@ -134,5 +144,34 @@ mod tests {
             .expect("fixture redirect");
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         server.abort();
+    }
+
+    #[test]
+    fn status_error_classifies_caller_vs_target_faults() {
+        for caller in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::CONFLICT,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            let err = status_error(caller);
+            assert!(!err.no_charge_proof, "status {caller}");
+            assert!(!err.target_fault, "status {caller} should not fault target");
+        }
+        for target in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let err = status_error(target);
+            assert!(!err.no_charge_proof, "status {target}");
+            assert!(err.target_fault, "status {target} should fault target");
+        }
     }
 }

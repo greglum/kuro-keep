@@ -400,3 +400,45 @@ fn stream_state_completes_zero_arg_tools_and_preserves_metadata_after_stop() {
         ]
     );
 }
+
+#[test]
+fn bedrock_error_classification_separates_caller_validation_from_target_faults() {
+    use aws_sdk_bedrockruntime::{
+        config::http::HttpResponse,
+        types::error::{ConverseStreamOutputError, ThrottlingException, ValidationException},
+    };
+    use aws_smithy_runtime_api::http::StatusCode;
+    use aws_smithy_types::body::SdkBody;
+
+    let http_err = |code: u16| {
+        let resp = HttpResponse::new(StatusCode::try_from(code).expect("status"), SdkBody::empty());
+        classify_http(SdkError::<ValidationException, HttpResponse>::service_error(
+            ValidationException::builder().message("bad").build(),
+            resp,
+        ))
+    };
+    assert!(!http_err(400).target_fault);
+    assert!(!http_err(422).target_fault);
+    assert!(http_err(429).target_fault);
+    assert!(http_err(500).target_fault);
+    assert!(http_err(503).target_fault);
+
+    let constructed =
+        classify_http(SdkError::<ValidationException, HttpResponse>::construction_failure("bad input"));
+    assert!(constructed.no_charge_proof);
+    assert!(!constructed.target_fault);
+
+    let stream_val = classify_stream(SdkError::<ConverseStreamOutputError, ()>::service_error(
+        ConverseStreamOutputError::ValidationException(ValidationException::builder().message("bad").build()),
+        (),
+    ));
+    assert!(!stream_val.target_fault);
+
+    let stream_throttle = classify_stream(SdkError::<ConverseStreamOutputError, ()>::service_error(
+        ConverseStreamOutputError::ThrottlingException(
+            ThrottlingException::builder().message("slow down").build(),
+        ),
+        (),
+    ));
+    assert!(stream_throttle.target_fault);
+}

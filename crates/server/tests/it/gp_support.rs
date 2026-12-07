@@ -34,6 +34,7 @@ pub struct Harness {
     pub model_id: String,
     pub key_id: String,
     pub token: String,
+    pub res_handle: resources::Handle,
 }
 
 pub async fn setup() -> Harness {
@@ -89,7 +90,7 @@ pub async fn setup() -> Harness {
         db: db.clone(),
     };
     let access_routes = access::init(kernel.clone()).await.expect("access");
-    let (resource_routes, _res_handle) = resources::init(kernel.clone()).await.expect("resources");
+    let (resource_routes, res_handle) = resources::init(kernel.clone()).await.expect("resources");
     let (releases_routes, _handle) = releases::init(kernel.clone()).await.expect("releases");
     let router = Router::new()
         .merge(access_routes)
@@ -148,6 +149,7 @@ pub async fn setup() -> Harness {
         model_id: model_id.clone(),
         key_id: String::new(),
         token: String::new(),
+        res_handle,
     };
 
     let model_cfg = json!({

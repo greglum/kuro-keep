@@ -80,6 +80,7 @@ pub(crate) struct StreamLaunch<'a> {
     pub buffer: usize,
     pub pre_dispatch_cancel: Option<CancellationToken>,
     pub chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
+    pub probe_guard: Option<crate::routing::health::HalfOpenProbeGuard>,
 }
 
 /// Launch a tracked `own_stream` task for a paid model ticket.
@@ -109,12 +110,15 @@ pub(crate) fn spawn_model_stream(
     let (tx, rx) = mpsc::channel::<StreamMsg>(launch.buffer);
     state.tracker.spawn(owner::own_stream(
         state.clone(),
-        ticket,
-        req,
-        launch.start,
-        tx,
-        launch.pre_dispatch_cancel,
-        launch.chain_guard,
+        owner::StreamOwnerArgs {
+            ticket,
+            req,
+            start: launch.start,
+            tx,
+            pre_dispatch_cancel: launch.pre_dispatch_cancel,
+            chain_guard: launch.chain_guard,
+            probe_guard: launch.probe_guard,
+        },
     ));
     (model, rx)
 }
@@ -165,6 +169,7 @@ pub async fn handler(
             buffer: BUFFER,
             pre_dispatch_cancel: None,
             chain_guard: None,
+            probe_guard: None,
         },
     );
     let stream = guard_stream(
