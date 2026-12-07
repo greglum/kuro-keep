@@ -239,8 +239,9 @@ PY
   exit 0
 fi
 
-if [[ -r $ROOT/secrets/control_db_url ]] && grep -q "/$RESTORE_DB\([?]\|$\)" "$ROOT/secrets/control_db_url"; then
-  die "the live control_db_url already names $RESTORE_DB (a promoted restore)"
+if [[ -r $ROOT/secrets/control_db_url ]]; then
+  cur_db=$(live_db) || die "cannot read the live database name from secrets/control_db_url"
+  [[ $cur_db != "$RESTORE_DB" ]] || die "the live control_db_url already names $RESTORE_DB (a promoted restore)"
 fi
 has_copy_db() { [[ -n $(sql -d postgres -c "SELECT 1 FROM pg_database WHERE datname = '$RESTORE_DB'") ]]; }
 
@@ -271,10 +272,13 @@ if [[ $mode == promote ]]; then
   # Both files are worked out before either is written. The URL is a secret: never printed.
   python3 -I - "$url" "$conf" "$RESTORE_DB" "$RESTORE_DIR" <<'PY' || { /bin/cp -p -- "$url.pre-restore" "$url"; /bin/cp -p -- "$conf.pre-restore" "$conf"; die "promotion edits failed; both files are back as they were"; }
 import re, sys
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 url, conf, db, copy = sys.argv[1:]
 with open(url) as f:
-    new_url = urlunsplit(urlsplit(f.read().strip())._replace(path="/" + db)) + "\n"
+    parsed = urlsplit(f.read().strip())
+if any(k.lower() == "dbname" for k, _ in parse_qsl(parsed.query, keep_blank_values=True)):
+    sys.exit("recovery: secrets/control_db_url must not set a dbname query parameter")
+new_url = urlunsplit(parsed._replace(path="/" + db)) + "\n"
 with open(conf) as f:
     text = f.read()
 for key in ("artifacts", "staging"):

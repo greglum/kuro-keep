@@ -70,8 +70,17 @@ fetch_set() {
 live_db() {
   local url=$ROOT/secrets/control_db_url name
   [[ -e $url ]] || { echo mw_control; return; }
-  name=$(python3 -I -c 'import sys; from urllib.parse import urlsplit
-print(urlsplit(open(sys.argv[1]).read().strip()).path.lstrip("/"))' "$url") || return 1
+  name=$(python3 -I - "$url" <<'PY'
+import sys
+from urllib.parse import parse_qsl, urlsplit
+
+with open(sys.argv[1]) as f:
+    parsed = urlsplit(f.read().strip())
+if any(k.lower() == "dbname" for k, _ in parse_qsl(parsed.query, keep_blank_values=True)):
+    sys.exit("recovery: secrets/control_db_url must not set a dbname query parameter")
+print(parsed.path.lstrip("/"))
+PY
+  ) || return 1
   [[ $name =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || return 1
   echo "$name"
 }

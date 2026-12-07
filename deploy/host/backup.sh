@@ -56,12 +56,13 @@ KUROKEEP_LOCK_HELD=1 MW_LOCK_HELD=1 bash "$(dirname "$0")/recovery.sh" set "$in_
 # and only that copy is checked, hashed and uploaded. The copy sits on the data volume, not
 # /tmp, because artifacts.tar can be larger than the tmpfs.
 # The container controls what `cat` returns (a link to /dev/zero reads forever), so each copy is
-# capped at half the free space on the data volume, at most 8 GiB, and refused when it is larger.
+# capped at half the free space on the data volume, at most 5 GB (5,000,000,000 bytes,
+# S3's single PutObject limit). Upload the manifest last so it marks a complete set.
 copy=$(mktemp -d "$ROOT/state/backup-upload.XXXXXX")
 trap 'rm -rf -- "$copy"' EXIT
-for f in recovery-manifest.json control.dump artifacts.tar; do
+for f in artifacts.tar control.dump recovery-manifest.json; do
   avail=$(df --output=avail -B1 "$copy" | tail -n1)
-  cap=$(( avail / 2 < 8589934592 ? avail / 2 : 8589934592 ))
+  cap=$(( avail / 2 < 5000000000 ? avail / 2 : 5000000000 ))
   if ! "${compose[@]}" exec -T middleware cat -- "$in_container/$f" </dev/null \
     | head -c $((cap + 1)) >"$copy/$f"; then
     (( $(stat -c %s "$copy/$f") <= cap )) || die "$f is larger than $cap bytes; nothing more uploaded"

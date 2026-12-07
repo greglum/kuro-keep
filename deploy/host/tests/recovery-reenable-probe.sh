@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Offline probe for the idempotency wait in deploy/host/recovery.sh (reenable and the reenable
-# timer that promote schedules), using stub compose, systemctl and systemd-run.
+# Offline probe for recovery.sh's idempotency wait and live database URL checks, using
+# stub compose, systemctl and systemd-run.
 # Usage: bash deploy/host/tests/recovery-reenable-probe.sh
 set -euo pipefail
 
@@ -99,10 +99,40 @@ check "reenable refuses when the config does not parse" \
   '[[ $RC -ne 0 && $OUT == *"cannot parse"* ]] && ! grep -q "UPDATE resources" "$CALLS"'
 
 # promote schedules reenable after the same window: 172800 + 60 skew + 60 margin.
-setup timer "$TWO_DAYS" mw_control
+setup timer "$TWO_DAYS" 'mw_control?sslmode=require&application_name=kuro%20keep&application_name='
 run_case promote "$STAMP" --grants-as-of-snapshot
 check "promote schedules reenable after the indented two-day window" \
-  '[[ $RC -eq 0 ]] && grep -q "^systemd-run .*--on-active=172920s" "$CALLS"'
+  '[[ $RC -eq 0 &&
+       $(cat "$ROOT/secrets/control_db_url") == "postgres://mw_control@postgres/mw_restore?sslmode=require&application_name=kuro%20keep&application_name=" ]] &&
+     grep -q "^systemd-run .*--on-active=172920s" "$CALLS"'
+
+for mode in promote drill restore; do
+  setup "$mode-dbname" "$TWO_DAYS" 'mw_control?sslmode=require&DBNAME=other'
+  run_case "$mode" "$STAMP" --grants-as-of-snapshot
+  check "$mode rejects DBNAME before touching containers or changing files" \
+    '[[ $RC -ne 0 && $OUT == *"secrets/control_db_url must not set a dbname query parameter"* &&
+         $OUT != *"postgres://"* && ! -s $CALLS &&
+         $(cat "$ROOT/secrets/control_db_url") == "postgres://mw_control@postgres/mw_control?sslmode=require&DBNAME=other" &&
+         ! -e $ROOT/secrets/control_db_url.pre-restore && ! -e $ROOT/config/middleware.toml.pre-restore ]] &&
+       cmp -s "$ROOT/config/middleware.toml" <(printf "%s" "$TWO_DAYS")'
+done
+
+setup reenable-dbname "$TWO_DAYS" 'mw_restore?dbname=mw_control'
+hours_ago 49 > "$ROOT/state/restore-$STAMP.promoted"
+run_case reenable "$STAMP"
+check "reenable rejects dbname before updating resources" \
+  '[[ $RC -ne 0 && $OUT == *"secrets/control_db_url must not set a dbname query parameter"* &&
+       $OUT != *"postgres://"* && -f $ROOT/state/restore-$STAMP.held ]] && ! grep -q "UPDATE resources" "$CALLS"'
+
+setup already-promoted "$TWO_DAYS" 'mw_restore?sslmode=require'
+run_case promote "$STAMP"
+check "promote rejects a URL that already names the restored database" \
+  '[[ $RC -ne 0 && $OUT == *"the live control_db_url already names mw_restore"* && ! -s $CALLS ]]'
+
+setup preserve-query "$TWO_DAYS" 'mw_control?sslmode=require'
+run_case promote "$STAMP" --grants-as-of-snapshot
+check "promote preserves sslmode when changing the database path" \
+  '[[ $RC -eq 0 && $(cat "$ROOT/secrets/control_db_url") == "postgres://mw_control@postgres/mw_restore?sslmode=require" ]]'
 
 if ((failures > 0)); then
   echo "recovery-reenable-probe: $failures case(s) failed" >&2

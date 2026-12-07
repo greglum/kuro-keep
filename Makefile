@@ -72,6 +72,7 @@ test-probes:
 	bash deploy/host/tests/pull-update-probe.sh
 	bash deploy/host/tests/recovery-reenable-probe.sh
 	bash deploy/host/tests/recovery-fetch-probe.sh
+	bash deploy/host/tests/backup-probe.sh
 
 helm-lint:
 	helm lint deploy/helm/kurokeep
