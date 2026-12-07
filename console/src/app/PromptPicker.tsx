@@ -8,6 +8,8 @@ import { useAction, useLoad } from '../lib/hooks.ts';
 import type { PromptRenderResult, PromptSummary } from '../lib/types.ts';
 import { ActionStatus, useFieldFeedback } from '../components/State.tsx';
 
+const PROMPT_LIST_LIMIT = 200;
+
 function initialVars(prompt: PromptSummary): Record<string, string> {
   const out: Record<string, string> = {};
   for (const v of prompt.variables) {
@@ -43,6 +45,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
 
   const fields = useFieldFeedback(renderState);
   if (loaded.status !== 'ok' || items.length === 0 || !active) return null;
+  const capped = items.length >= PROMPT_LIST_LIMIT;
 
   const choose = (nextId: string) => {
     setSelectedId(nextId);
@@ -53,7 +56,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
 
   return (
     <details class="disclosure">
-      <summary>Load from Prompt Registry ({items.length})</summary>
+      <summary>Load from Prompt Registry ({items.length}{capped ? '+' : ''})</summary>
       <div class="form">
         <label class="field">
           <span>Template</span>
@@ -66,6 +69,7 @@ export function PromptPicker({ onApply }: { onApply: (rendered: PromptRenderResu
           </select>
           {active.description && <small>{active.description}</small>}
         </label>
+        {capped && <p class="small dim">Showing the first {PROMPT_LIST_LIMIT} prompts (the endpoint limit).</p>}
         {active.variables.length > 0 && (
           <div class="form-grid">
             {active.variables.map((v) => {

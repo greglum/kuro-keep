@@ -11,6 +11,7 @@ import { ActionStatus, Empty, RequestId, useFieldFeedback } from '../components/
 import { SubmitButton, submitOnModEnter } from '../components/Controls.tsx';
 import { ModelSelect } from './GeneratePanel.tsx';
 import { runDecide } from './calls.ts';
+import { decideMaxInputChars, exceedsInputChars } from './modelLimits.ts';
 
 export function decideChoices(resources: AppResource[]): AppResource[] {
   return resources.filter((r) => r.kind === 'model' && r.operations.includes('model.decide'));
@@ -91,7 +92,10 @@ function Usage({ r }: { r: DecideResult }) {
 export function DecidePanel({ resources }: { resources: AppResource[] }) {
   const models = decideChoices(resources);
   const [model, setModel] = useState(models[0]?.id ?? '');
-  const [state, run] = useAction((id: string, input: string, context: string) => runDecide(id, input, context));
+  const [input, setInput] = useState('');
+  const [context, setContext] = useState('');
+  const [inputError, setInputError] = useState('');
+  const [state, run] = useAction(runDecide);
   const fields = useFieldFeedback(state);
   if (models.length === 0)
     return (
@@ -100,7 +104,9 @@ export function DecidePanel({ resources }: { resources: AppResource[] }) {
       </Empty>
     );
   const selected = models.some((m) => m.id === model) ? model : (models[0]?.id ?? '');
-  const kind = models.find((m) => m.id === selected)?.decide_output?.kind;
+  const resource = models.find((m) => m.id === selected);
+  const kind = resource?.decide_output?.kind;
+  const maxInputChars = decideMaxInputChars(resource);
   const invalid = state.status === 'error' && state.error.code === 'decision_invalid' ? state.error : null;
   return (
     <>
@@ -111,25 +117,73 @@ export function DecidePanel({ resources }: { resources: AppResource[] }) {
       </p>
       <form
         class="form"
+        noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          const f = new FormData(e.currentTarget);
-          void run(selected, String(f.get('input') ?? ''), String(f.get('context') ?? '').trim());
+          const trimmedContext = context.trim();
+          if (input.trim() === '') {
+            setInputError('Enter input text before running a decision.');
+            return;
+          }
+          if (exceedsInputChars([input, trimmedContext], maxInputChars)) {
+            setInputError(`Input and context together must stay within ${count(maxInputChars)} characters.`);
+            return;
+          }
+          setInputError('');
+          void run(selected, input, trimmedContext);
         }}
       >
         <label class="field">
           <span>Input</span>
-          <textarea {...fields.props('input', 'dec-keys')} name="input" rows={4} required maxLength={20000} onKeyDown={submitOnModEnter} />
+          <textarea
+            {...fields.props('input', 'dec-keys dec-cap')}
+            name="input"
+            rows={4}
+            required
+            maxLength={maxInputChars}
+            value={input}
+            onInput={(e) => {
+              setInput(e.currentTarget.value);
+              if (inputError) setInputError('');
+            }}
+            onKeyDown={submitOnModEnter}
+          />
           <small id="dec-keys">Ctrl+Enter or Command+Enter runs it.</small>
           {fields.error('input')}
         </label>
         <label class="field">
           <span>Context (optional)</span>
-          <textarea name="context" rows={3} maxLength={20000} onKeyDown={submitOnModEnter} />
+          <textarea
+            name="context"
+            rows={3}
+            maxLength={maxInputChars}
+            value={context}
+            onInput={(e) => {
+              setContext(e.currentTarget.value);
+              if (inputError) setInputError('');
+            }}
+            onKeyDown={submitOnModEnter}
+            aria-describedby="dec-cap"
+          />
           <small>Background the model reads before the input.</small>
         </label>
+        <p class="small" id="dec-cap">
+          Input and context together can be at most {count(maxInputChars)} characters.
+        </p>
+        {inputError && (
+          <p class="field-error" role="alert">
+            {inputError}
+          </p>
+        )}
         <div class="form-row">
-          <ModelSelect models={models} value={selected} onChange={setModel} />
+          <ModelSelect
+            models={models}
+            value={selected}
+            onChange={(next) => {
+              setModel(next);
+              if (inputError) setInputError('');
+            }}
+          />
         </div>
         <div class="form-actions">
           <SubmitButton busy={state.status === 'pending'}>{state.status === 'pending' ? 'Deciding…' : 'Decide'}</SubmitButton>

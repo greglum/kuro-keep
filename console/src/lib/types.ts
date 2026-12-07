@@ -349,6 +349,9 @@ export interface AppResource {
       options?: { max_tokens?: { minimum?: number; maximum?: number } };
       max_input_chars?: number;
     };
+    'model.decide'?: {
+      max_input_chars?: number;
+    };
   };
 }
 

@@ -257,6 +257,9 @@ function NeedsYou({
       ) : failed ? null : (
         <p class="all-clear">Nothing needs you. No unresolved charges, no releases waiting, every app enabled and serving.</p>
       )}
+      {spend.status === 'ok' && spend.data.items.length >= LIST_LIMIT && (
+        <p class="small dim">Allowance warnings checked the first {LIST_LIMIT} apps (the usage endpoint limit).</p>
+      )}
       {failures.map(([l, retry], i) => (l.status === 'error' ? <ErrorNotice key={i} error={l.error} retry={retry} /> : null))}
     </Section>
   );
