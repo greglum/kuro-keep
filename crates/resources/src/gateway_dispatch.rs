@@ -252,7 +252,7 @@ async fn try_target(
                         released_req_id: Some(req_id),
                     }
                 } else {
-                    TargetAttempt::Fatal(err)
+                    TargetAttempt::Fatal(err.request(req_id))
                 };
             }
         }

@@ -253,7 +253,7 @@ async fn own(
                 None,
                 Some(released.code.as_str()),
             );
-            return Err(ApiError::new(released.code));
+            return Err(ApiError::new(released.code).request(id));
         }
     };
     let req = GenerateRequest {

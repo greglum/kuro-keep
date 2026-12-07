@@ -115,15 +115,11 @@ pub(crate) async fn own_turn_lifecycle(
     {
         Ok(consent_gen) => consent_gen,
         Err(e) => {
-            let err_code = e.code.as_str();
-            let released = paid::release(&d.state, request_id, e.code, err_code).await;
-            let (error, outcome) = if released.confirmed {
-                (e, err_code)
+            let released = paid::release(&d.state, request_id, e.code, e.code.as_str()).await;
+            let error = if released.confirmed {
+                e
             } else {
-                (
-                    ApiError::new(Code::Unavailable).request(request_id),
-                    Code::Unavailable.as_str(),
-                )
+                ApiError::new(released.code).request(request_id)
             };
             let _ = ready_tx.send(Err(error));
             turn_state.telemetry.record_thread_turn(
@@ -133,7 +129,7 @@ pub(crate) async fn own_turn_lifecycle(
                 turn_thread,
                 request_id,
                 turn_start,
-                Some(outcome),
+                Some(released.outcome),
             );
             return;
         }
@@ -149,11 +145,7 @@ pub(crate) async fn own_turn_lifecycle(
             turn_thread,
             request_id,
             turn_start,
-            Some(if released.confirmed {
-                "client_disconnect"
-            } else {
-                Code::Unavailable.as_str()
-            }),
+            Some(released.outcome),
         );
         return;
     }
@@ -173,11 +165,7 @@ pub(crate) async fn own_turn_lifecycle(
             turn_thread,
             request_id,
             turn_start,
-            Some(if released.confirmed {
-                "client_disconnect"
-            } else {
-                Code::Unavailable.as_str()
-            }),
+            Some(released.outcome),
         );
         return;
     }

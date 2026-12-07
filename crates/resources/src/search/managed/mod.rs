@@ -324,18 +324,18 @@ async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiRe
         let released = paid::release(&state, id, Code::Unavailable, outcome).await;
         r.otel
             .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
-        return Err(ApiError::new(released.code));
+        return Err(ApiError::new(released.code).request(id));
     }
     if let Err(released) = paid::intend(&state, id).await {
         r.otel
             .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
-        return Err(ApiError::new(released.code));
+        return Err(ApiError::new(released.code).request(id));
     }
     if let Some(outcome) = pre_dispatch_cancel(&gone, &state.shutdown) {
         let released = paid::release(&state, id, Code::Unavailable, outcome).await;
         r.otel
             .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
-        return Err(ApiError::new(released.code));
+        return Err(ApiError::new(released.code).request(id));
     }
     let plan = Plan {
         corpus: &r.corpus,

@@ -30,8 +30,8 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Ranked Backlog
 
-1. **Waves 1-25 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 26 (Active)**. Stream chat accounting JSON into token and byte counters. Median `accounting_chat_tokens` p50 fell from 875 to 708 ns.
+1. **Waves 1-26 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
+2. **Wave 27 (Active)**. Report `unavailable` across paid callers when a release cannot be confirmed.
 
 ## Decision Log
 
@@ -73,17 +73,11 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 23 | `https://github.com/greglum/kurokeep/pull/124` (`03e8695500b247b088234231f1287ba84407d141`) | `gpt-6.2-sol` | Configured `ecr-login` in `DOCKER_CONFIG` for ECR polling in `deploy/host/pull-update.sh`. `18/18` pull-update probes, all 5 host probe suites, docs, ShellCheck, Compose, invariants, and `13/13` PR checks passed. Neon **Approve** (2 low non-blocking notes). |
 | 24 | `https://github.com/greglum/kurokeep/pull/125` (`ad41bbf0f93563fe4da4da4ee5c3bfefacbeb5a0`) | `gpt-6.2-sol` | Dropped the redundant `resource_requests_api_key_idx` in `migrations/2028_drop_redundant_request_api_key_index.sql`. Invariants, docs, ShellCheck, analytics Postgres tests, Upgrade DB from base migrations, Squawk CI, and `13/13` PR checks passed. Neon **Approve**. |
 | 25 | `https://github.com/greglum/kurokeep/pull/126` (`1045a8ba4ea7ad8f65fcdb1da8a343aa8e7550bc`) | `gpt-6.2-sol` | Consolidated `usage/breakdown` into one query with one snapshot. Statements fell from 5 to 1 and `resource_requests` scans from 4 to 1. Median latency fell 34.2% across all apps (7.503958 to 4.936042 ms) and 29.0% for `app-alpha` (4.066291 to 2.888958 ms), with exact JSON parity including the idle app. All local checks, Postgres checks, and `13/13` PR checks passed. Neon **Approve**. |
+| 26 | `https://github.com/greglum/kurokeep/pull/127` (`3ba689f47022e4bafa143a4f67c5f34344c27dd4`) | `gpt-6.2-sol` | Streamed accounting JSON into `TokenCounter` and `ByteCounter` in `crates/resources/src/accounting/pricing.rs`. On `accounting_chat_tokens`, median p50 fell 19.1% (875 to 708 ns) and median mean fell 17.2% (865.0 to 716.6 ns), across three runs per version. `5/5` pricing tests, Clippy, invariants, docs, Gitleaks, and `13/13` PR checks passed. Neon **Approve**. |
 
-### Wave 26 (Active)
+### Wave 27 (Active)
 
-- **Branch** `wave-26/zero-alloc-accounting-tool-counting` (from `origin/main` `1045a8ba4ea7ad8f65fcdb1da8a343aa8e7550bc`).
+- **Branch** `wave-27/normalize-unconfirmed-paid-release` (from `origin/main` `3ba689f47022e4bafa143a4f67c5f34344c27dd4`).
 - **Author model** `gpt-6.2-sol`.
-- **Change** Count tool parameters and structured response formats without allocating JSON strings. Use the same token rules for plain text and streamed JSON.
-- **Benchmark** `accounting_chat_tokens` medians from three runs per version using `make bench-micro ARGS="--iters 10000"`. Median p50 fell 19.1% and median mean fell 17.2%, clearing the 10% gate.
-- **Review and merge** Pending.
-- **Next** Run fresh discovery sweeps after Wave 26. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
-
-| Version | `p50_ns` | `p95_ns` | `mean_ns` | `ops_per_sec` |
-| --- | ---: | ---: | ---: | ---: |
-| Before | 875 | 916 | 865.0 | 1156078.7 |
-| After | 708 | 750 | 716.6 | 1395473.2 |
+- **Change** Use `unavailable` in errors, telemetry, and request records across all `paid::release` callers when the ledger cannot confirm release. Include request IDs on paid HTTP errors and require confirmation for no-charge usage and failover.
+- **Next** Run fresh discovery sweeps after Wave 27. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.

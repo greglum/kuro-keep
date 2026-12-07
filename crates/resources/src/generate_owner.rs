@@ -57,7 +57,7 @@ pub(crate) async fn own_stream(
         Err(released) => {
             state
                 .telemetry
-                .record_chat_drop(&t, &timer, released.code.as_str(), released.confirmed);
+                .record_chat_drop(&t, &timer, released.outcome, released.confirmed);
             let _ = send(&state, &tx, StreamMsg::Start(start)).await;
             if released.confirmed {
                 let _ = send(
@@ -88,11 +88,10 @@ pub(crate) async fn own_stream(
         && let Err(err_code) = crate::responses_gateway::store::revalidate_chain_at_dispatch(db, guard).await
     {
         drop(slot);
-        let outcome = "pre_dispatch_revoked";
-        let released = paid::release(&state, id, err_code, outcome).await;
+        let released = paid::release(&state, id, err_code, "pre_dispatch_revoked").await;
         state
             .telemetry
-            .record_chat_drop(&t, &timer, outcome, released.confirmed);
+            .record_chat_drop(&t, &timer, released.outcome, released.confirmed);
         if released.confirmed {
             let _ = send(
                 &state,
@@ -110,7 +109,7 @@ pub(crate) async fn own_stream(
             &state,
             &tx,
             StreamMsg::Error {
-                code: err_code.as_str(),
+                code: released.code.as_str(),
                 no_charge: released.confirmed,
             },
         )
@@ -131,7 +130,7 @@ pub(crate) async fn own_stream(
         let released = paid::release(&state, id, Code::Unavailable, outcome).await;
         state
             .telemetry
-            .record_chat_drop(&t, &timer, outcome, released.confirmed);
+            .record_chat_drop(&t, &timer, released.outcome, released.confirmed);
         return;
     }
     let bound = (request_input_bound(&req), i64::from(req.max_tokens));
