@@ -79,7 +79,7 @@ fn takes_output_dimension(model: &str) -> bool {
         .is_some_and(|major| major >= 4)
 }
 
-fn chat_body(req: &GenerateRequest) -> Value {
+pub(crate) fn chat_body(req: &GenerateRequest) -> Value {
     let mut body = json!({
         "model": req.model,
         "messages": chat_messages(req),

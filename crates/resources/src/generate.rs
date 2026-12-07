@@ -66,146 +66,55 @@ pub(crate) fn upstream_model_name(config: &ResourceConfig, fallback: &str) -> St
     }
 }
 
+/// Parameters to launch a tracked `own_stream` task for a paid model ticket.
+pub(crate) struct StreamLaunch<'a> {
+    pub ticket: Ticket,
+    pub config: &'a ResourceConfig,
+    pub fallback_model: &'a str,
+    pub system: Option<String>,
+    pub messages: Vec<Message>,
+    pub max_tokens: u32,
+    pub provider_options: Option<ProviderOptions>,
+    pub tool_params: ToolParams,
+    pub start: Value,
+    pub buffer: usize,
+    pub pre_dispatch_cancel: Option<CancellationToken>,
+    pub chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
+}
+
 /// Launch a tracked `own_stream` task for a paid model ticket.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_model_stream(
     state: &State,
-    ticket: Ticket,
-    config: &ResourceConfig,
-    fallback_model: &str,
-    system: Option<String>,
-    messages: Vec<Message>,
-    max_tokens: u32,
-    provider_options: Option<ProviderOptions>,
-    tool_params: ToolParams,
-    start: Value,
-    buffer: usize,
+    launch: StreamLaunch<'_>,
 ) -> (String, mpsc::Receiver<StreamMsg>) {
-    spawn_model_stream_inner(
-        state,
-        ticket,
-        config,
-        fallback_model,
-        system,
-        messages,
-        max_tokens,
-        provider_options,
-        tool_params,
-        start,
-        buffer,
-        None,
-        None,
-    )
-}
-
-/// Launch a tracked `own_stream` task with a dispatch-time continuation chain guard.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_guarded_model_stream(
-    state: &State,
-    ticket: Ticket,
-    config: &ResourceConfig,
-    fallback_model: &str,
-    system: Option<String>,
-    messages: Vec<Message>,
-    max_tokens: u32,
-    provider_options: Option<ProviderOptions>,
-    tool_params: ToolParams,
-    start: Value,
-    buffer: usize,
-    chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
-) -> (String, mpsc::Receiver<StreamMsg>) {
-    spawn_model_stream_inner(
-        state,
-        ticket,
-        config,
-        fallback_model,
-        system,
-        messages,
-        max_tokens,
-        provider_options,
-        tool_params,
-        start,
-        buffer,
-        None,
-        chain_guard,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_model_stream_with_cancel(
-    state: &State,
-    ticket: Ticket,
-    config: &ResourceConfig,
-    fallback_model: &str,
-    system: Option<String>,
-    messages: Vec<Message>,
-    max_tokens: u32,
-    provider_options: Option<ProviderOptions>,
-    tool_params: ToolParams,
-    start: Value,
-    buffer: usize,
-    pre_dispatch_cancel: Option<CancellationToken>,
-) -> (String, mpsc::Receiver<StreamMsg>) {
-    spawn_model_stream_inner(
-        state,
-        ticket,
-        config,
-        fallback_model,
-        system,
-        messages,
-        max_tokens,
-        provider_options,
-        tool_params,
-        start,
-        buffer,
-        pre_dispatch_cancel,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_model_stream_inner(
-    state: &State,
-    mut ticket: Ticket,
-    config: &ResourceConfig,
-    fallback_model: &str,
-    system: Option<String>,
-    messages: Vec<Message>,
-    max_tokens: u32,
-    provider_options: Option<ProviderOptions>,
-    tool_params: ToolParams,
-    start: Value,
-    buffer: usize,
-    pre_dispatch_cancel: Option<CancellationToken>,
-    chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
-) -> (String, mpsc::Receiver<StreamMsg>) {
+    let mut ticket = launch.ticket;
     ticket.trace = ticket.trace.child();
     let trace = state.telemetry.outbound_trace(&ticket.trace);
-    let model = upstream_model_name(config, fallback_model);
+    let model = upstream_model_name(launch.config, launch.fallback_model);
     let req = GenerateRequest {
         model: model.clone(),
-        system,
-        messages,
-        max_tokens,
+        system: launch.system,
+        messages: launch.messages,
+        max_tokens: launch.max_tokens,
         request_hash: ticket.request_hash.clone(),
-        response_format: tool_params.response_format,
-        provider_options,
-        tools: tool_params.tools,
-        tool_choice: tool_params.tool_choice,
-        parallel_tool_calls: tool_params.parallel_tool_calls,
+        response_format: launch.tool_params.response_format,
+        provider_options: launch.provider_options,
+        tools: launch.tool_params.tools,
+        tool_choice: launch.tool_params.tool_choice,
+        parallel_tool_calls: launch.tool_params.parallel_tool_calls,
         trace,
-        cache: tool_params.cache,
-        sampling: tool_params.sampling,
+        cache: launch.tool_params.cache,
+        sampling: launch.tool_params.sampling,
     };
-    let (tx, rx) = mpsc::channel::<StreamMsg>(buffer);
+    let (tx, rx) = mpsc::channel::<StreamMsg>(launch.buffer);
     state.tracker.spawn(owner::own_stream(
         state.clone(),
         ticket,
         req,
-        start,
+        launch.start,
         tx,
-        pre_dispatch_cancel,
-        chain_guard,
+        launch.pre_dispatch_cancel,
+        launch.chain_guard,
     ));
     (model, rx)
 }
@@ -243,16 +152,20 @@ pub async fn handler(
     });
     let (_, rx) = spawn_model_stream(
         &state,
-        ticket,
-        &req.admitted.config,
-        "",
-        req.parsed.system,
-        req.parsed.messages,
-        req.parsed.max_tokens,
-        req.parsed.provider_options,
-        ToolParams::default(),
-        start,
-        BUFFER,
+        StreamLaunch {
+            ticket,
+            config: &req.admitted.config,
+            fallback_model: "",
+            system: req.parsed.system,
+            messages: req.parsed.messages,
+            max_tokens: req.parsed.max_tokens,
+            provider_options: req.parsed.provider_options,
+            tool_params: ToolParams::default(),
+            start,
+            buffer: BUFFER,
+            pre_dispatch_cancel: None,
+            chain_guard: None,
+        },
     );
     let stream = guard_stream(
         rx,

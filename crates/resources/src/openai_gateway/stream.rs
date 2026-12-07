@@ -3,10 +3,7 @@
 
 use std::{collections::VecDeque, convert::Infallible, pin::Pin, sync::Arc};
 
-use axum::{
-    http::HeaderValue,
-    response::{Response, sse::Event},
-};
+use axum::response::{Response, sse::Event};
 use futures::{Stream, StreamExt};
 use kernel::{ApiError, Code};
 use serde_json::json;
@@ -56,6 +53,7 @@ pub(super) fn map_finish_reason(r: Option<&'static str>) -> &'static str {
 pub(crate) fn error_from_stream_code(code: &str) -> ApiError {
     match code {
         "forbidden" => ApiError::new(Code::Forbidden),
+        "conflict" => ApiError::new(Code::Conflict),
         "not_found" => ApiError::with_message(Code::NotFound, "Previous response not found."),
         "overloaded" => ApiError::new(Code::Overloaded),
         "unavailable" => ApiError::new(Code::Unavailable),
@@ -94,8 +92,6 @@ pub(super) struct StreamParams {
     pub api_key_id: Option<Uuid>,
     pub output_policies: std::sync::Arc<[PolicySpec]>,
     pub response_format: Option<crate::model::ResponseFormat>,
-    pub route_id: Option<String>,
-    pub target_model: String,
 }
 
 struct StreamFold {
@@ -174,21 +170,7 @@ fn push_finish(st: &mut StreamFold, reason: &'static str, with_usage: bool) {
     st.finished = true;
 }
 
-pub(crate) fn attach_routing_headers(resp: &mut Response, route_id: Option<&str>, target_model: &str) {
-    let h = resp.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(target_model) {
-        h.insert("x-kurokeep-model", v);
-    }
-    if let Some(r) = route_id
-        && let Ok(v) = HeaderValue::from_str(r)
-    {
-        h.insert("x-kurokeep-route", v);
-    }
-}
-
 pub(super) fn stream_chat_response(p: StreamParams) -> Response {
-    let route_id = p.route_id;
-    let target_model = p.target_model;
     let inner = Box::pin(guard_stream(
         p.rx,
         p.pending,
@@ -325,9 +307,5 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
             }
         }
     });
-    let mut resp = crate::sse::response(stream);
-    resp.headers_mut()
-        .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    attach_routing_headers(&mut resp, route_id.as_deref(), &target_model);
-    resp
+    crate::sse::response(stream)
 }

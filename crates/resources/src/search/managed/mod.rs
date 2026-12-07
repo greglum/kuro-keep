@@ -32,7 +32,9 @@ use kernel::{
     authz::{Operation, authorize},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::sync::OwnedSemaphorePermit;
+#[cfg(test)]
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -250,19 +252,16 @@ pub(super) async fn run(
         .await));
     }
     // The reservation is committed: from here an owner task ends it, as `embed::run` does.
-    let gone = CancellationToken::new();
-    let _caller = gone.clone().drop_guard();
-    let (otx, orx) = oneshot::channel();
-    let st = state.clone();
     let id = ask.ctx.id;
     row.disarm();
     *telemetry_owned = true;
-    state.tracker.spawn(async move {
-        let _ = otx.send(own(st, id, r, gone).await);
-    });
-    orx.await
-        .map_err(|_| ApiError::internal("managed search owner ended without a result"))?
-        .map(Ok)
+    paid::run_tracked(
+        state,
+        |st, gone| own(st, id, r, gone),
+        || ApiError::internal("managed search owner ended without a result"),
+    )
+    .await
+    .map(Ok)
 }
 
 fn pre_dispatch_cancel(gone: &CancellationToken, shutdown: &CancellationToken) -> Option<&'static str> {
@@ -313,37 +312,35 @@ where
     }
 }
 
+fn record_pre_dispatch_release(
+    state: &State,
+    id: Uuid,
+    otel: &crate::telemetry::record::SearchSpanCtx,
+    released: paid::ReleaseOutcome,
+) -> ApiError {
+    otel.record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
+    ApiError::new(released.code).request(id)
+}
+
 /// Release without charge if the caller disconnects or shutdown begins before send.
 /// Once the call is in flight, keep reading after a disconnect so the ledger can settle.
 /// If shutdown interrupts the call, record it as unresolved.
 async fn own(state: State, id: Uuid, r: Ready, gone: CancellationToken) -> ApiResult<Found> {
     let db = &state.kernel.db;
     let protocol = r.wire.protocol;
-    let _queue = r.queue;
+    let _ = &r.queue;
     if let Some(outcome) = pre_dispatch_cancel(&gone, &state.shutdown) {
         let released = paid::release(&state, id, Code::Unavailable, outcome).await;
-        r.otel
-            .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
-        return Err(ApiError::new(released.code).request(id));
+        return Err(record_pre_dispatch_release(&state, id, &r.otel, released));
     }
     if let Err(released) = paid::intend(&state, id).await {
-        r.otel
-            .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
-        return Err(ApiError::new(released.code).request(id));
+        return Err(record_pre_dispatch_release(&state, id, &r.otel, released));
     }
     if let Some(outcome) = pre_dispatch_cancel(&gone, &state.shutdown) {
         let released = paid::release(&state, id, Code::Unavailable, outcome).await;
-        r.otel
-            .record_managed(&state.telemetry, None, None, Some(released.code.as_str()));
-        return Err(ApiError::new(released.code).request(id));
+        return Err(record_pre_dispatch_release(&state, id, &r.otel, released));
     }
-    let plan = Plan {
-        corpus: &r.corpus,
-        vector: &[],
-        k: r.k,
-        terms: &r.terms,
-        restricted: &r.restricted,
-    };
+    let plan = r.plan();
     let config = &state.kernel.config;
     let timeout = Duration::from_millis(config.limits.sql_timeout_ms);
     let call = Call {

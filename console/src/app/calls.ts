@@ -44,13 +44,13 @@ export function readParams(
   params: SqlParam[],
   prefix: string,
 ): { params: Record<string, ParamValue> } | { error: string } {
-  const out: Record<string, ParamValue> = {};
+  const entries: [string, ParamValue][] = [];
   for (const p of params) {
     const r = coerce(p, form.get(`${prefix}${p.name}`));
     if ('error' in r) return r;
-    out[p.name] = r.value;
+    entries.push([p.name, r.value]);
   }
-  return { params: out };
+  return { params: Object.fromEntries(entries) };
 }
 
 export function runSql(resource: string, operation: string, params: Record<string, ParamValue>, signal?: AbortSignal) {

@@ -99,7 +99,7 @@ impl Gemini {
     }
 }
 
-fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
+pub(crate) fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
     let mut contents: Vec<Value> = Vec::with_capacity(req.messages.len());
     let mut pending_calls: Vec<(&str, &str)> = Vec::new();
     let mut pending_results: Vec<(Option<&str>, &str, &str)> = Vec::new();
@@ -238,10 +238,9 @@ fn body(req: &GenerateRequest) -> Result<Value, ProviderError> {
             super::ResponseFormat::JsonSchema(rs) => crate::decide::provider_schema::for_gemini(&rs.schema),
         };
     }
-    super::sampling::apply_under(
-        &mut body,
+    super::sampling::apply_flat(
+        &mut body["generationConfig"],
         &req.sampling,
-        "generationConfig",
         "temperature",
         "topP",
         "stopSequences",

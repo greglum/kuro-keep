@@ -75,7 +75,7 @@ impl OpenAi {
 /// `max_tokens`); vLLM, Ollama and TGI take `max_tokens`. A decision's schema goes out as
 /// `response_format: {type: "json_schema", json_schema: {name, schema, strict}}` only when the
 /// preset accepts it (`structured`); otherwise the prompt alone carries the contract.
-fn chat_body(req: &GenerateRequest, max_completion_tokens: bool, structured: bool) -> Value {
+pub(crate) fn chat_body(req: &GenerateRequest, max_completion_tokens: bool, structured: bool) -> Value {
     let cap = if max_completion_tokens {
         "max_completion_tokens"
     } else {

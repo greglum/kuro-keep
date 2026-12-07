@@ -1,14 +1,13 @@
 //! Virtual API key management routes (`/api/v1/admin/api-keys*`).
 
 use axum::{Json, extract::State, http::StatusCode};
-use base64::Engine;
 use kernel::{
     ApiError, ApiResult, Body, Code, Params, PathArgs,
     audit::{self, Event},
     authz::Operation,
     context::{Operator, RequestCtx},
     id::is_valid_id,
-    page_limit, sha256_hex,
+    page_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -193,11 +192,7 @@ pub(crate) async fn create(
     let (name, scopes, expires_at) = validate_create(&body)?;
 
     let id = Uuid::now_v7();
-    let prefix_rand = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 6]>());
-    let key_prefix = format!("kkp_{prefix_rand}");
-    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
-    let full_token = format!("{key_prefix}.{secret}");
-    let secret_hash = sha256_hex(&full_token);
+    let (key_prefix, full_token, secret_hash) = crate::generate_prefixed_token("kkp_");
 
     let mut tx = st.kernel.db.begin().await?;
     // Share-lock parent rows inside the transaction so concurrent deletion produces 404, not 500.

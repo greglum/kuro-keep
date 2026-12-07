@@ -19,7 +19,6 @@ pub(super) struct ResponseMeta {
     pub created_at: OffsetDateTime,
     pub public_model: String,
     pub target_model: String,
-    pub route_id: Option<String>,
     pub request_id: Uuid,
     pub app_id: String,
     pub principal_id: Uuid,

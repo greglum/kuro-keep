@@ -5,9 +5,10 @@ import { useAction, useLoadAll } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { AuditEvent, Principal } from '../lib/types.ts';
 import { Time } from '../components/Controls.tsx';
+import { usePaged } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Announce, Empty, Show } from '../components/State.tsx';
-import { exactDollars } from './accountingBody.ts';
+import { safeExactDollars } from './accountingBody.ts';
 import {
   AUDIT_TARGET_KINDS,
   buildAuditExportBody,
@@ -20,7 +21,7 @@ import {
   type AuditTargetKind,
   type ExportDays,
 } from './recordFilters.ts';
-import { EXPORT_LIMIT, LIMIT, exportNotice, parseDays, usePaged } from './Records.tsx';
+import { EXPORT_LIMIT, LIMIT, exportNotice, parseDays } from './Records.tsx';
 
 function outcomeBadge(outcome: AuditEvent['outcome']) {
   return outcome === 'success' ? <span class="badge badge-ok">Succeeded</span> : <span class="badge badge-off">Refused</span>;
@@ -56,7 +57,7 @@ function detailValue(key: string, value: unknown): string {
     return key.endsWith('_micros') || key.endsWith('_tokens') ? 'Not recorded' : 'null';
   }
   if (typeof value === 'number') {
-    if (key.endsWith('_micros')) return Number.isSafeInteger(value) ? exactDollars(value) : INEXACT;
+    if (key.endsWith('_micros')) return safeExactDollars(value, INEXACT);
     return Math.abs(value) > Number.MAX_SAFE_INTEGER ? INEXACT : String(value);
   }
   if (key === 'to' && typeof value === 'string') return billing(value);

@@ -21,7 +21,7 @@ import { resourceHref } from './catalog.ts';
 
 interface Fleet {
   apps: App[];
-  releases: Record<string, ReleaseList | null>;
+  releases: Map<string, ReleaseList | null>;
   resources: Resource[];
 }
 
@@ -40,8 +40,7 @@ export function OverviewView() {
         ),
       ),
     );
-    const releases: Fleet['releases'] = {};
-    a.data.items.forEach((app, i) => (releases[app.id] = lists[i] ?? null));
+    const releases = new Map(a.data.items.map((app, i) => [app.id, lists[i] ?? null]));
     return { data: { apps: a.data.items, releases, resources: r.data.items } as Fleet, requestId: a.requestId };
   });
   const [spend, reloadSpend] = useLoad('ov-spend', loadUsage);
@@ -119,7 +118,7 @@ function NeedsYou({
   if (fleet.status === 'ok') {
     const { apps, releases, resources } = fleet.data;
     for (const app of apps) {
-      const list = releases[app.id];
+      const list = releases.get(app.id);
       const ready = list ? readyRelease(list) : null;
       if (list && ready)
         items.push(

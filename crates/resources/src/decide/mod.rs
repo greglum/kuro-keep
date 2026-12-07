@@ -38,7 +38,7 @@ use kernel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{sync::oneshot, time::sleep_until};
+use tokio::time::sleep_until;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -206,15 +206,12 @@ async fn run(
     principal_id: Uuid,
     output_policies: Arc<[PolicySpec]>,
 ) -> ApiResult<(Value, Terminal, Native)> {
-    let gone = CancellationToken::new();
-    let _caller = gone.clone().drop_guard();
-    let (otx, orx) = oneshot::channel();
-    let st = state.clone();
-    state.tracker.spawn(async move {
-        let _ = otx.send(own(st, t, body, principal_id, output_policies, gone).await);
-    });
-    orx.await
-        .map_err(|_| ApiError::internal("decide owner ended without a result"))?
+    paid::run_tracked(
+        state,
+        |st, gone| own(st, t, body, principal_id, output_policies, gone),
+        || ApiError::internal("decide owner ended without a result"),
+    )
+    .await
 }
 
 async fn own(

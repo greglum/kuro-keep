@@ -225,3 +225,164 @@ fn committed_operator_openapi_matches_live_document() {
         "docs/openapi-operator.json is out of date; regenerate with UPDATE_OPENAPI=1 cargo test -p server committed_operator_openapi_matches_live_document"
     );
 }
+
+#[test]
+fn operator_bearer_allowlist_and_cookie_only_partition_documented_routes() {
+    use axum::http::Method;
+    use kernel::context::OperatorScope;
+
+    let doc = documented(&operator());
+    let cookie_only: Routes = [
+        ("delete", "/api/v1/admin/budgets/{app}/principals/{principal_id}"),
+        ("delete", "/api/v1/admin/corpus-grants"),
+        ("delete", "/api/v1/admin/grants"),
+        ("delete", "/api/v1/admin/groups/{id}"),
+        ("delete", "/api/v1/admin/groups/{id}/members/{principal_id}"),
+        ("delete", "/api/v1/admin/guardrails/{id}"),
+        ("delete", "/api/v1/admin/mcp-upstreams/{id}"),
+        ("delete", "/api/v1/admin/mcp-upstreams/{id}/grants"),
+        ("delete", "/api/v1/admin/prompts/{id}"),
+        (
+            "delete",
+            "/api/v1/admin/resources/{id}/documents/{corpus}/{document_id}",
+        ),
+        ("delete", "/api/v1/admin/routes/{id}"),
+        ("get", "/api/v1/admin/budgets/{app}/principals"),
+        ("get", "/api/v1/admin/corpus-grants"),
+        ("get", "/api/v1/admin/grants"),
+        ("get", "/api/v1/admin/groups"),
+        ("get", "/api/v1/admin/groups/{id}/members"),
+        ("get", "/api/v1/admin/guardrails/hits"),
+        ("get", "/api/v1/admin/mcp-upstreams/{id}/grants"),
+        ("get", "/api/v1/admin/mcp-upstreams/{id}/tools"),
+        ("get", "/api/v1/admin/operator-tokens"),
+        ("get", "/api/v1/admin/principals"),
+        ("get", "/api/v1/admin/prompts/{id}"),
+        ("get", "/api/v1/admin/resources/{id}/capabilities"),
+        ("get", "/api/v1/admin/resources/{id}/corpora"),
+        ("get", "/api/v1/admin/resources/{id}/documents"),
+        ("get", "/api/v1/admin/resources/{id}/schema"),
+        ("patch", "/api/v1/admin/apps/{app}"),
+        ("patch", "/api/v1/admin/connections/{id}"),
+        ("patch", "/api/v1/admin/groups/{id}"),
+        ("patch", "/api/v1/admin/guardrails/{id}"),
+        ("patch", "/api/v1/admin/mcp-upstreams/{id}"),
+        ("patch", "/api/v1/admin/mcp-upstreams/{id}/tools/{tool}"),
+        ("patch", "/api/v1/admin/principals/{id}"),
+        ("patch", "/api/v1/admin/prompts/{id}"),
+        ("patch", "/api/v1/admin/resources/{id}"),
+        ("patch", "/api/v1/admin/routes/{id}"),
+        ("post", "/api/v1/admin/api-keys"),
+        ("post", "/api/v1/admin/apps"),
+        ("post", "/api/v1/admin/audit/export"),
+        ("post", "/api/v1/admin/connections"),
+        ("post", "/api/v1/admin/corpus-grants"),
+        ("post", "/api/v1/admin/grants"),
+        ("post", "/api/v1/admin/groups"),
+        ("post", "/api/v1/admin/groups/{id}/members"),
+        ("post", "/api/v1/admin/guardrails"),
+        ("post", "/api/v1/admin/guardrails/evaluate"),
+        ("post", "/api/v1/admin/mcp-upstreams"),
+        ("post", "/api/v1/admin/mcp-upstreams/{id}/approve-tools"),
+        ("post", "/api/v1/admin/mcp-upstreams/{id}/discover"),
+        ("post", "/api/v1/admin/mcp-upstreams/{id}/grants"),
+        ("post", "/api/v1/admin/mcp-upstreams/{id}/sync"),
+        ("post", "/api/v1/admin/operator-tokens"),
+        ("post", "/api/v1/admin/operator-tokens/{id}/revoke"),
+        ("post", "/api/v1/admin/previews"),
+        ("post", "/api/v1/admin/principals/{id}/disable"),
+        ("post", "/api/v1/admin/principals/{id}/enable"),
+        ("post", "/api/v1/admin/prompts"),
+        ("post", "/api/v1/admin/prompts/{id}/render"),
+        ("post", "/api/v1/admin/requests/export"),
+        ("post", "/api/v1/admin/resources"),
+        ("post", "/api/v1/admin/resources/{id}/documents"),
+        ("post", "/api/v1/admin/resources/{id}/dry-run"),
+        ("post", "/api/v1/admin/resources/{id}/revisions"),
+        ("post", "/api/v1/admin/routes"),
+        ("put", "/api/v1/admin/budgets/{app}"),
+        ("put", "/api/v1/admin/budgets/{app}/principals/{principal_id}"),
+        ("put", "/api/v1/admin/prompts/{id}"),
+    ]
+    .into_iter()
+    .map(|(m, p)| (m.to_owned(), p.to_owned()))
+    .collect();
+
+    let mut bearer_routes = Routes::new();
+    for rule in access::ROUTE_RULES {
+        let key = (rule.method.to_ascii_lowercase(), rule.template.to_owned());
+        assert!(
+            bearer_routes.insert(key.clone()),
+            "duplicate ROUTE_RULES entry: {key:?}"
+        );
+        assert!(
+            doc.contains(&key),
+            "ROUTE_RULES entry missing from operator OpenAPI (typo or removed route?): {key:?}"
+        );
+    }
+
+    let overlap: Vec<_> = bearer_routes.intersection(&cookie_only).collect();
+    assert!(
+        overlap.is_empty(),
+        "routes in both ROUTE_RULES and cookie_only: {overlap:?}"
+    );
+
+    let partition: Routes = bearer_routes.union(&cookie_only).cloned().collect();
+    let unclassified: Vec<_> = doc.difference(&partition).collect();
+    let stale_cookie: Vec<_> = cookie_only.difference(&doc).collect();
+    assert!(
+        unclassified.is_empty(),
+        "new operator OpenAPI routes must be classified in ROUTE_RULES or cookie_only: {unclassified:?}"
+    );
+    assert!(
+        stale_cookie.is_empty(),
+        "stale entries in cookie_only no longer in OpenAPI: {stale_cookie:?}"
+    );
+
+    let fill = |tpl: &str, seg: &str| {
+        let mut out = String::new();
+        let mut rest = tpl;
+        while let Some(open) = rest.find('{') {
+            let close = open + rest[open..].find('}').expect("closing brace");
+            out.push_str(&rest[..open]);
+            out.push_str(seg);
+            rest = &rest[close + 1..];
+        }
+        out.push_str(rest);
+        out
+    };
+
+    let long_seg = "a".repeat(129);
+    for rule in access::ROUTE_RULES {
+        let method = Method::from_bytes(rule.method.as_bytes()).expect("valid method");
+        let concrete = fill(rule.template, "valid-1");
+        assert!(!access::route_allowed(&method, &concrete, &[]));
+        assert!(access::route_allowed(&method, &concrete, &OperatorScope::ALL));
+        if rule.template.contains('{') {
+            for bad in [
+                ".",
+                "..",
+                "%2e%2e",
+                "%252e%252e",
+                "..%2fbad",
+                "id%00",
+                "",
+                &long_seg,
+            ] {
+                let path = fill(rule.template, bad);
+                assert!(
+                    !access::route_allowed(&method, &path, &OperatorScope::ALL),
+                    "expected rejection for {method} {path}"
+                );
+            }
+        }
+    }
+    for (m, tpl) in &cookie_only {
+        let method = Method::from_bytes(m.to_ascii_uppercase().as_bytes()).expect("valid method");
+        let concrete = fill(tpl, "valid-1");
+        assert!(
+            !access::route_allowed(&method, &concrete, &OperatorScope::ALL),
+            "cookie-only route unexpectedly allowed for bearer tokens: {m} {tpl}"
+        );
+    }
+}

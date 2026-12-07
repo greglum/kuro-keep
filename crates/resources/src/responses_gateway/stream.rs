@@ -6,7 +6,7 @@ use std::{
     convert::Infallible,
 };
 
-use axum::{http::HeaderValue, response::Response};
+use axum::response::Response;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -26,7 +26,6 @@ use crate::{
         ResponseFormat, StreamMsg, TokenBreakdown,
         tools::{MAX_TOOLS, generated_id, merge_signature_fragment},
     },
-    openai_gateway::stream::attach_routing_headers,
     process_metrics::ProcessMetrics,
 };
 use fold::{
@@ -47,8 +46,6 @@ pub(super) struct StreamParams {
 }
 
 pub(super) fn stream_response(p: StreamParams) -> Response {
-    let route_id = p.meta.route_id.clone();
-    let target_model = p.meta.target_model.clone();
     let inner = Box::pin(guard_stream(
         p.rx,
         p.pending,
@@ -169,11 +166,15 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
                             thought_signature: st.early_invalid_signatures.remove(&d.index).then(String::new),
                         });
                     } else if let Some(slot) = st.tool_items[d.index].as_mut() {
-                        if let Some(id) = d.id {
-                            slot.call_id.push_str(&id);
+                        if slot.call_id.is_empty()
+                            && let Some(id) = d.id
+                        {
+                            slot.call_id = id;
                         }
-                        if let Some(name) = d.name {
-                            slot.name.push_str(&name);
+                        if slot.name.is_empty()
+                            && let Some(name) = d.name
+                        {
+                            slot.name = name;
                         }
                     }
                     if let Some(sig) = d.thought_signature
@@ -291,11 +292,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
         }
     });
 
-    let mut resp = crate::sse::response(stream);
-    resp.headers_mut()
-        .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    attach_routing_headers(&mut resp, route_id.as_deref(), &target_model);
-    resp
+    crate::sse::response(stream)
 }
 
 #[cfg(test)]
@@ -311,7 +308,6 @@ mod tests {
             created_at: OffsetDateTime::UNIX_EPOCH,
             public_model: "m1".into(),
             target_model: "m1".into(),
-            route_id: None,
             request_id: Uuid::nil(),
             app_id: "app1".into(),
             principal_id: Uuid::nil(),

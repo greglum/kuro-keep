@@ -147,16 +147,20 @@ pub(crate) async fn call_model_tool(
     let req_id = ticket.request_id;
     let (_, mut rx) = generate::spawn_model_stream(
         state,
-        ticket,
-        &admitted.config,
-        resource,
-        system,
-        messages,
-        max_tokens,
-        None,
-        crate::model::tools::ToolParams::default(),
-        json!({}),
-        64,
+        generate::StreamLaunch {
+            ticket,
+            config: &admitted.config,
+            fallback_model: resource,
+            system,
+            messages,
+            max_tokens,
+            provider_options: None,
+            tool_params: crate::model::tools::ToolParams::default(),
+            start: json!({}),
+            buffer: 64,
+            pre_dispatch_cancel: None,
+            chain_guard: None,
+        },
     );
     let mut pending = VecDeque::new();
     let guard = OutputGuardRef {

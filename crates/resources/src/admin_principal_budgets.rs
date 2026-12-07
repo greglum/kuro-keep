@@ -10,7 +10,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{accounting::period_of, state::State};
+use crate::{
+    accounting::{held_states, period_of},
+    state::State,
+};
 
 #[utoipa::path(
     get,
@@ -30,7 +33,7 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     kernel::id::require_existing_app(&state.kernel.db, &app).await?;
     let period = period_of(time::OffsetDateTime::now_utc());
-    let items: Vec<Value> = sqlx::query_scalar(
+    let items: Vec<Value> = sqlx::query_scalar(concat!(
         "SELECT jsonb_build_object(
                   'app_id', pb.app_id,
                   'principal_id', pb.principal_id,
@@ -60,12 +63,14 @@ pub async fn list(
                  WHERE app_id = pb.app_id
                    AND principal_id = pb.principal_id
                    AND ((state = 'settled' AND period = $2)
-                        OR state IN ('reserved', 'dispatched', 'unresolved'))
+                        OR ",
+        held_states!(),
+        ")
            ) u ON true
           WHERE pb.app_id = $1
           ORDER BY p.subject ASC, pb.principal_id ASC
           LIMIT 200",
-    )
+    ))
     .bind(&app)
     .bind(period)
     .fetch_all(&state.kernel.db)

@@ -185,6 +185,14 @@ test('audit presets require both a supported target kind and an ID', () => {
     targetKind: 'mcp_upstream_tool',
     targetId: 'example/tool',
   });
+  assert.deepEqual(auditTargetPreset(['operator_token', 'tok-1']), {
+    targetKind: 'operator_token',
+    targetId: 'tok-1',
+  });
+  for (const key of ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty']) {
+    assert.equal(auditTargetPreset([key, 'example']), null, key);
+    assert.equal(requestOutcomeTone(key), 'bad', key);
+  }
   assert.equal(auditTargetPreset(['guardrail_policy']), null);
   assert.equal(auditTargetPreset(['unknown', 'example']), null);
   assert.equal(auditTargetPreset(['paid_operation', 'example', 'extra']), null);

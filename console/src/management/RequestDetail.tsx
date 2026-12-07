@@ -7,7 +7,8 @@ import { billing, count } from '../lib/format.ts';
 import { useLoad } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
 import type { LedgerDetail } from '../lib/types.ts';
-import { exactDollars } from './accountingBody.ts';
+import { safeExactDollars } from './accountingBody.ts';
+import { formatRequestOutcome } from './recordFilters.ts';
 import { loadRequestDetail, requestDetailHref } from './requestDiagnostics.ts';
 
 export function RequestLookup({ id }: { id?: string | undefined }) {
@@ -52,7 +53,7 @@ export function RequestLookup({ id }: { id?: string | undefined }) {
   );
 }
 
-const money = (value: number) => Number.isSafeInteger(value) ? exactDollars(value) : 'Amount too large to display';
+const money = (value: number) => safeExactDollars(value, 'Amount too large to display');
 
 function Ledger({ ledger, id }: { ledger: LedgerDetail; id: string }) {
   return (
@@ -111,7 +112,7 @@ export function RequestDetail({ id }: { id: string }) {
                 {
                   label: 'Outcome', cell: (a) => (
                     <>
-                      <div>{a.outcome === 'ok' ? 'OK' : a.outcome.replace(/_/g, ' ')}</div>
+                      <div>{formatRequestOutcome(a.outcome)}</div>
                       <Time value={a.started_at} />
                       {a.duration_ms !== null && <div>{count(a.duration_ms)} ms</div>}
                     </>

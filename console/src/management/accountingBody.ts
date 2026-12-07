@@ -55,6 +55,11 @@ export function exactDollars(value: number, symbol = '$'): string {
   return `${value < 0 ? '-' : ''}${symbol}${whole}.${String(fraction).padStart(6, '0').replace(/0{1,4}$/, '')}`;
 }
 
+/** Exact microdollars when safely representable in JS numbers, otherwise the view's fallback text. */
+export function safeExactDollars(value: number, fallback: string): string {
+  return Number.isSafeInteger(value) ? exactDollars(value) : fallback;
+}
+
 export function budgetBody(f: FormData): Pick<Budget, 'token_limit' | 'cost_limit_micros' | 'max_concurrent'> {
   const cost = text(f, 'cost');
   return {

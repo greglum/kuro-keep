@@ -20,6 +20,7 @@ const MAX_KEY_TPM_BUCKETS: usize = 10_000;
 
 /// Refunds a provisional per-key TPM debit if the enclosing reservation transaction fails to
 /// commit or is cancelled before `commit()` is called.
+#[must_use = "callers must hold TpmDebit across the reservation transaction and call commit() after commit"]
 pub struct TpmDebit {
     state: State,
     key_id: Uuid,

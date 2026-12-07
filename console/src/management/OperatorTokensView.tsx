@@ -3,12 +3,12 @@
  * `kurokeep-ops`, show the secret once on creation, and list/revoke issued tokens.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { request } from '../lib/api.ts';
-import { useAction, useLoad } from '../lib/hooks.ts';
+import { nextCursor, request } from '../lib/api.ts';
+import { useAction } from '../lib/hooks.ts';
 import type { CreatedOperatorToken, OperatorScope, OperatorToken } from '../lib/types.ts';
 import { Section } from '../components/Page.tsx';
 import { CopyButton, InlineConfirm, SubmitButton, Time } from '../components/Controls.tsx';
-import { useCursorPager } from '../components/CursorPager.tsx';
+import { usePaged } from '../components/CursorPager.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import {
@@ -18,11 +18,6 @@ import {
   TTL_PRESETS,
 } from './operatorTokenBody.ts';
 
-interface OperatorTokenPage {
-  items: OperatorToken[];
-  next_cursor?: string | null;
-}
-
 export function OperatorTokensView() {
   const [name, setName] = useState('');
   const [scopes, setScopes] = useState<OperatorScope[]>(['admin.read']);
@@ -30,16 +25,8 @@ export function OperatorTokensView() {
   const [revealed, setRevealed] = useState<CreatedOperatorToken | null>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const revokeNoticeRef = useRef<HTMLParagraphElement>(null);
-  const { cursor, firstPage, resetPaging, pager } = useCursorPager();
-
   const built = buildOperatorTokenBody({ name, scopes, ttlHours });
-
-  const [list, reload] = useLoad(`operator-tokens:${cursor ?? ''}`, (signal) =>
-    request<OperatorTokenPage>('/admin/operator-tokens', {
-      signal,
-      query: { limit: 50, ...(cursor ? { cursor } : {}) },
-    }),
-  );
+  const { load: list, reload, firstPage, pager, resetPaging } = usePaged<OperatorToken>('/admin/operator-tokens', {});
 
   const [createState, createToken, resetCreate] = useAction(
     (body: { name: string; scopes: OperatorScope[]; ttl_hours: number }) =>
@@ -266,7 +253,7 @@ export function OperatorTokensView() {
                   ]}
                 />
               )}
-              {pager(page.next_cursor, reload)}
+              {pager(nextCursor(page))}
             </>
           )}
         </Show>

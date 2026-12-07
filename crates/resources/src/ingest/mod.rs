@@ -350,16 +350,13 @@ async fn upsert_inner(
 
     // Tracked owner task: cancellation before dispatch releases with no charge; once dispatched,
     // settles billing + saves vectors atomically in one transaction and commits to pgvector.
-    let gone = CancellationToken::new();
-    let _caller = gone.clone().drop_guard();
-    let st = state.clone();
     let ctx_id = ctx.id;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    state.tracker.spawn(async move {
-        let out = own_ingest(&st, actor, ctx_id, ticket, chunks, gone).await;
-        let _ = tx.send(out);
-    });
-    rx.await.map_err(|_| ApiError::new(Code::Unavailable))?
+    paid::run_tracked(
+        state,
+        move |st, gone| async move { own_ingest(&st, actor, ctx_id, ticket, chunks, gone).await },
+        || ApiError::new(Code::Unavailable),
+    )
+    .await
 }
 
 async fn own_ingest(

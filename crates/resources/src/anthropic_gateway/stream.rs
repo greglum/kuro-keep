@@ -3,10 +3,7 @@
 
 use std::{collections::VecDeque, convert::Infallible, pin::Pin, sync::Arc};
 
-use axum::{
-    http::HeaderValue,
-    response::{Response, sse::Event},
-};
+use axum::response::{Response, sse::Event};
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -19,7 +16,7 @@ use crate::{
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
     model::{ResponseFormat, StreamMsg, TokenBreakdown, tools::MAX_TOOLS},
-    openai_gateway::stream::{attach_routing_headers, error_from_stream_code},
+    openai_gateway::stream::error_from_stream_code,
     process_metrics::ProcessMetrics,
     sse::event as sse_event,
 };
@@ -100,8 +97,6 @@ pub(super) struct StreamParams {
     pub api_key_id: Option<Uuid>,
     pub output_policies: std::sync::Arc<[PolicySpec]>,
     pub response_format: Option<ResponseFormat>,
-    pub route_id: Option<String>,
-    pub target_model: String,
 }
 
 struct StreamFold {
@@ -363,8 +358,6 @@ impl StreamFold {
 }
 
 pub(super) fn stream_messages_response(p: StreamParams) -> Response {
-    let route_id = p.route_id;
-    let target_model = p.target_model;
     let inner = Box::pin(guard_stream(
         p.rx,
         p.pending,
@@ -442,11 +435,7 @@ pub(super) fn stream_messages_response(p: StreamParams) -> Response {
             }
         }
     });
-    let mut resp = crate::sse::response(stream);
-    resp.headers_mut()
-        .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    attach_routing_headers(&mut resp, route_id.as_deref(), &target_model);
-    resp
+    crate::sse::response(stream)
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ use converse_stream::StreamState;
 
 mod converse_stream;
 
-fn inference_config(req: &GenerateRequest, max_tokens: i32) -> InferenceConfiguration {
+pub(crate) fn inference_config(req: &GenerateRequest, max_tokens: i32) -> InferenceConfiguration {
     let mut config = InferenceConfiguration::builder().max_tokens(max_tokens);
     config = config.set_temperature(req.sampling.temperature);
     config = config.set_top_p(req.sampling.top_p);

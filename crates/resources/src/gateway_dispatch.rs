@@ -217,26 +217,29 @@ async fn try_target(
         guard.strip_foreign_signatures(target_model, &mut messages);
     }
     let cache = input.cache_for(&admitted.config);
-    let (_, mut rx) = generate::spawn_guarded_model_stream(
+    let (_, mut rx) = generate::spawn_model_stream(
         state,
-        ticket,
-        &admitted.config,
-        target_model,
-        input.system.clone(),
-        messages,
-        input.max_tokens,
-        input.provider_options.clone(),
-        crate::model::tools::ToolParams {
-            tools: input.tools.clone(),
-            tool_choice: input.tool_choice.clone(),
-            parallel_tool_calls: input.parallel_tool_calls,
-            response_format: input.response_format.clone(),
-            cache,
-            sampling: input.sampling.clone(),
+        generate::StreamLaunch {
+            ticket,
+            config: &admitted.config,
+            fallback_model: target_model,
+            system: input.system.clone(),
+            messages,
+            max_tokens: input.max_tokens,
+            provider_options: input.provider_options.clone(),
+            tool_params: crate::model::tools::ToolParams {
+                tools: input.tools.clone(),
+                tool_choice: input.tool_choice.clone(),
+                parallel_tool_calls: input.parallel_tool_calls,
+                response_format: input.response_format.clone(),
+                cache,
+                sampling: input.sampling.clone(),
+            },
+            start: json!({}),
+            buffer: if input.stream { generate::BUFFER } else { 64 },
+            pre_dispatch_cancel: None,
+            chain_guard: input.chain_guard.clone(),
         },
-        json!({}),
-        if input.stream { generate::BUFFER } else { 64 },
-        input.chain_guard.clone(),
     );
 
     let mut pending = VecDeque::new();

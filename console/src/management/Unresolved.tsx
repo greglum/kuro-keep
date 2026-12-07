@@ -11,14 +11,21 @@ import { useAction, useLoad, type ActionState } from '../lib/hooks.ts';
 import { asApiError } from '../lib/loadState.ts';
 import type { PaidOperation } from '../lib/types.ts';
 
-const REASONS: Record<string, string> = { client_disconnect: 'the client disconnected' };
-const reasonText = (r: string) => REASONS[r] ?? r.replace(/_/g, ' ');
+const REASONS = new Map<string, string>([['client_disconnect', 'the client disconnected']]);
+const reasonText = (r: string) => REASONS.get(r) ?? r.replace(/_/g, ' ');
 import { Section } from '../components/Page.tsx';
 import { CopyButton, SubmitButton } from '../components/Controls.tsx';
 import { ActionStatus, Announce, Empty, ErrorNotice, Show, useFieldFeedback } from '../components/State.tsx';
 import { Dialog } from '../components/Dialog.tsx';
 import { AuditHistoryLink } from './AuditTable.tsx';
-import { exactDollars, MAX_COST_DOLLARS, reconcileBody, type Outcome, type ReconcileBody } from './accountingBody.ts';
+import {
+  exactDollars,
+  MAX_COST_DOLLARS,
+  reconcileBody,
+  safeExactDollars,
+  type Outcome,
+  type ReconcileBody,
+} from './accountingBody.ts';
 
 const IDLE: ActionState<never> = { status: 'idle' };
 
@@ -353,11 +360,7 @@ function ReconcileForm({
 /** What will be sent, beside the estimate held when the list was loaded. */
 function ReviewFacts({ op, body }: { op: PaidOperation; body: Readonly<ReconcileBody> }) {
   const heldCost = op.est_cost_micros;
-  const estimate = heldCost == null
-    ? 'no cost estimate'
-    : Number.isSafeInteger(heldCost)
-      ? exactDollars(heldCost)
-      : 'cost estimate cannot be shown exactly';
+  const estimate = heldCost == null ? 'no cost estimate' : safeExactDollars(heldCost, 'cost estimate cannot be shown exactly');
   const facts: [string, string][] = [
     ['App', op.app_id],
     ['Operation', `${op.operation} on ${op.resource_id}`],

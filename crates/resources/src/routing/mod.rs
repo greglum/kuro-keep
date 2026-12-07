@@ -2,6 +2,8 @@
 
 pub mod admin;
 pub mod health;
+#[cfg(test)]
+mod health_tests;
 pub mod runtime;
 
 use std::collections::HashSet;

@@ -17,7 +17,7 @@ use super::store::{PersistArgs, acquire_turn_lease, commit_turn, release_turn_le
 use crate::{
     capabilities::ProviderOptions,
     config::ResourceConfig,
-    generate::{BUFFER, spawn_model_stream_with_cancel},
+    generate::{BUFFER, StreamLaunch, spawn_model_stream},
     guardrails::{
         engine::{MAX_EVAL_BYTES, PolicySpec},
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
@@ -178,19 +178,22 @@ pub(crate) async fn own_turn_lifecycle(
         "release": d.release,
         "resource_revision": d.ticket.revision,
     });
-    let (_, rx) = spawn_model_stream_with_cancel(
+    let (_, rx) = spawn_model_stream(
         &d.state,
-        d.ticket,
-        &d.config,
-        "",
-        d.system_prompt,
-        d.messages,
-        d.max_tokens,
-        d.provider_options,
-        ToolParams::default(),
-        start,
-        BUFFER,
-        Some(pre_dispatch_cancel.clone()),
+        StreamLaunch {
+            ticket: d.ticket,
+            config: &d.config,
+            fallback_model: "",
+            system: d.system_prompt,
+            messages: d.messages,
+            max_tokens: d.max_tokens,
+            provider_options: d.provider_options,
+            tool_params: ToolParams::default(),
+            start,
+            buffer: BUFFER,
+            pre_dispatch_cancel: Some(pre_dispatch_cancel.clone()),
+            chain_guard: None,
+        },
     );
 
     let owner = TurnStreamOwner {

@@ -1,7 +1,7 @@
 //! Response headers shared by `/v1/chat/completions`, `/v1/messages`, and `/v1/responses`.
 
 use axum::{http::HeaderValue, response::Response};
-use kernel::api_key::ApiKeyAuth;
+use kernel::api_key::{ApiKeyAuth, HEADER_RATELIMIT_LIMIT, HEADER_RATELIMIT_REMAINING, HEADER_REQUEST_ID};
 use uuid::Uuid;
 
 pub(crate) struct Stamp<'a> {
@@ -31,17 +31,18 @@ impl<'a> Stamp<'a> {
 
 pub(crate) fn apply(mut resp: Response, meta: Stamp<'_>) -> Response {
     let headers = resp.headers_mut();
-    insert(headers, "x-kurokeep-request-id", &meta.request_id.to_string());
+    insert(headers, HEADER_REQUEST_ID, &meta.request_id.to_string());
     if let Some(route) = meta.route_id {
         insert(headers, "x-kurokeep-route", route);
     }
     if let Some(target) = meta.target_model {
         insert(headers, "x-kurokeep-target", target);
+        insert(headers, "x-kurokeep-model", target);
     }
     if let Some(limit) = meta.rpm_limit {
-        insert(headers, "x-ratelimit-limit-requests", &limit.to_string());
+        insert(headers, HEADER_RATELIMIT_LIMIT, &limit.to_string());
         let remaining = meta.rpm_remaining.unwrap_or(0);
-        insert(headers, "x-ratelimit-remaining-requests", &remaining.to_string());
+        insert(headers, HEADER_RATELIMIT_REMAINING, &remaining.to_string());
     }
     resp
 }

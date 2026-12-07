@@ -28,6 +28,31 @@ async fn send(state: &State, tx: &mpsc::Sender<StreamMsg>, msg: StreamMsg) -> Re
     }
 }
 
+async fn emit_release_error(state: &State, tx: &mpsc::Sender<StreamMsg>, released: paid::ReleaseOutcome) {
+    if released.confirmed {
+        let _ = send(
+            state,
+            tx,
+            StreamMsg::Usage {
+                usage_json: Terminal::NoCharge.usage(),
+                input_tokens: None,
+                output_tokens: None,
+                breakdown: TokenBreakdown::default(),
+            },
+        )
+        .await;
+    }
+    let _ = send(
+        state,
+        tx,
+        StreamMsg::Error {
+            code: released.code.as_str(),
+            no_charge: released.confirmed,
+        },
+    )
+    .await;
+}
+
 /// The owner: dispatch, stream, then record the terminal state exactly once.
 pub(crate) async fn own_stream(
     state: State,
@@ -59,28 +84,7 @@ pub(crate) async fn own_stream(
                 .telemetry
                 .record_chat_drop(&t, &timer, released.outcome, released.confirmed);
             let _ = send(&state, &tx, StreamMsg::Start(start)).await;
-            if released.confirmed {
-                let _ = send(
-                    &state,
-                    &tx,
-                    StreamMsg::Usage {
-                        usage_json: Terminal::NoCharge.usage(),
-                        input_tokens: None,
-                        output_tokens: None,
-                        breakdown: TokenBreakdown::default(),
-                    },
-                )
-                .await;
-            }
-            let _ = send(
-                &state,
-                &tx,
-                StreamMsg::Error {
-                    code: released.code.as_str(),
-                    no_charge: released.confirmed,
-                },
-            )
-            .await;
+            emit_release_error(&state, &tx, released).await;
             return;
         }
     };
@@ -92,28 +96,7 @@ pub(crate) async fn own_stream(
         state
             .telemetry
             .record_chat_drop(&t, &timer, released.outcome, released.confirmed);
-        if released.confirmed {
-            let _ = send(
-                &state,
-                &tx,
-                StreamMsg::Usage {
-                    usage_json: Terminal::NoCharge.usage(),
-                    input_tokens: None,
-                    output_tokens: None,
-                    breakdown: TokenBreakdown::default(),
-                },
-            )
-            .await;
-        }
-        let _ = send(
-            &state,
-            &tx,
-            StreamMsg::Error {
-                code: released.code.as_str(),
-                no_charge: released.confirmed,
-            },
-        )
-        .await;
+        emit_release_error(&state, &tx, released).await;
         return;
     }
     let start_err = send(&state, &tx, StreamMsg::Start(start)).await.err();

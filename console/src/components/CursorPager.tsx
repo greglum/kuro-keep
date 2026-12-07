@@ -3,6 +3,8 @@
  * and the buttons that move one page back or forward along it.
  */
 import { useEffect, useState } from 'preact/hooks';
+import { recordsLoaderKey, request, type Page } from '../lib/api.ts';
+import { useLoad } from '../lib/hooks.ts';
 
 interface PagerOptions {
   /** Paging starts over on page one whenever this value changes (for example, the selected corpus). */
@@ -44,4 +46,13 @@ export function useCursorPager({ scope = '', back = 'Newer', forward = 'Older' }
     );
   };
   return { cursor, firstPage: cursors.length === 0, resetPaging, pager };
+}
+
+export function usePaged<T>(path: string, query: Record<string, string | number | undefined>, limit = 50) {
+  const { cursor, firstPage, resetPaging, pager: renderPager } = useCursorPager();
+  const fullQuery = { ...query, limit, cursor };
+  const key = recordsLoaderKey(path, fullQuery);
+  const [load, reload] = useLoad(key, (signal) => request<Page<T>>(path, { signal, query: fullQuery }));
+  const pager = (next: string | null | undefined) => renderPager(next, reload);
+  return { load, reload, firstPage, pager, resetPaging };
 }

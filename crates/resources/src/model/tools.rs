@@ -197,15 +197,17 @@ pub fn merge_tool_delta(calls: &mut Vec<ToolCall>, delta: &ToolCallDelta) -> boo
     let Some(slot) = tool_slot(calls, delta.index) else {
         return false;
     };
-    if let Some(id) = &delta.id
+    if slot.id.is_empty()
+        && let Some(id) = &delta.id
         && !id.is_empty()
     {
-        slot.id.push_str(id);
+        slot.id = id.clone();
     }
-    if let Some(name) = &delta.name
+    if slot.name.is_empty()
+        && let Some(name) = &delta.name
         && !name.is_empty()
     {
-        slot.name.push_str(name);
+        slot.name = name.clone();
     }
     slot.arguments.push_str(&delta.arguments_delta);
     if let Some(sig) = &delta.thought_signature
@@ -451,5 +453,34 @@ mod tests {
             r#"{"price":3.14159,"exp":1e2,"zero":-0.0}"#
         ));
         assert!(!has_lossy_json_number(r#"{"id":"18446744073709551617e0"}"#));
+    }
+
+    #[test]
+    fn merge_tool_delta_ignores_repeated_id_and_name_chunks() {
+        let mut calls = Vec::new();
+        assert!(merge_tool_delta(
+            &mut calls,
+            &ToolCallDelta {
+                index: 0,
+                id: Some("call_0".into()),
+                name: Some("lookup".into()),
+                arguments_delta: "{\"a\":".into(),
+                thought_signature: None,
+            }
+        ));
+        assert!(merge_tool_delta(
+            &mut calls,
+            &ToolCallDelta {
+                index: 0,
+                id: Some("call_0".into()),
+                name: Some("lookup".into()),
+                arguments_delta: "1}".into(),
+                thought_signature: None,
+            }
+        ));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_0");
+        assert_eq!(calls[0].name, "lookup");
+        assert_eq!(calls[0].arguments, "{\"a\":1}");
     }
 }
