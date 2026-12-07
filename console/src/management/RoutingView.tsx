@@ -10,7 +10,7 @@ import { Page, Section } from '../components/Page.tsx';
 import { InlineConfirm, SubmitButton, StatusBadge } from '../components/Controls.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
-import { buildRouteBody, type TargetDraft } from './routeBody.ts';
+import { buildRouteBody, formatEwmaMs, healthBadge, healthLabel, type TargetDraft } from './routeBody.ts';
 
 export function RoutingView({ nav }: { nav: JSX.Element }) {
   const [id, setId] = useState('');
@@ -77,7 +77,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
       intro={
         <p>
           Configure virtual model aliases for OpenAI-compatible clients. Failover aliases retry backups on upstream outage or
-          saturation; weighted aliases balance load across granted model resources.
+          saturation; weighted aliases balance load; lowest latency prefers the fastest healthy target.
         </p>
       }
     >
@@ -113,10 +113,31 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                     {
                       label: 'Targets',
                       wrap: true,
-                      cell: (r) =>
-                        r.targets
-                          .map((t) => (r.strategy === 'weighted' ? `${t.resource_id} (${t.weight})` : t.resource_id))
-                          .join(' → '),
+                      cell: (r) => (
+                        <>
+                          {r.targets.map((t, i) => {
+                            const ewma = formatEwmaMs(t.target_health?.ewma_ms);
+                            return (
+                              <span key={t.resource_id}>
+                                {i > 0 ? ' → ' : null}
+                                <code>{r.strategy === 'weighted' ? `${t.resource_id} (${t.weight})` : t.resource_id}</code>
+                                {t.target_health ? (
+                                  <>
+                                    {' '}
+                                    <span class={healthBadge(t.target_health.state)}>{healthLabel(t.target_health.state)}</span>
+                                    {ewma ? (
+                                      <>
+                                        {' '}
+                                        <span class="badge">{ewma}</span>
+                                      </>
+                                    ) : null}
+                                  </>
+                                ) : null}
+                              </span>
+                            );
+                          })}
+                        </>
+                      ),
                     },
                     {
                       label: 'Status',
@@ -218,6 +239,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
               <select value={strategy} onChange={(e) => setStrategy(e.currentTarget.value as RouteStrategy)}>
                 <option value="failover">failover (ordered retry)</option>
                 <option value="weighted">weighted (random primary + fallback)</option>
+                <option value="lowest_latency">Lowest latency</option>
               </select>
             </label>
           </div>

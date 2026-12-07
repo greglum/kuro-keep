@@ -168,6 +168,7 @@ fn every_non_openapi_mounted_route_is_accounted_for() {
         ("post", "/v1/chat/completions"),
         ("post", "/v1/embeddings"),
         ("post", "/v1/messages"),
+        ("post", "/v1/messages/count_tokens"),
         ("post", "/v1/responses"),
         ("get", "/v1/responses/{id}"),
         ("delete", "/v1/responses/{id}"),
@@ -205,4 +206,22 @@ fn every_non_openapi_mounted_route_is_accounted_for() {
             );
         }
     }
+}
+
+#[test]
+fn committed_operator_openapi_matches_live_document() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/openapi-operator.json");
+    let live = serde_json::to_value(super::operator()).expect("operator openapi");
+    if std::env::var("UPDATE_OPENAPI").ok().as_deref() == Some("1") {
+        let mut rendered = serde_json::to_string_pretty(&live).expect("pretty openapi");
+        rendered.push('\n');
+        std::fs::write(&path, rendered).expect("write docs/openapi-operator.json");
+    }
+    let committed_raw = std::fs::read_to_string(&path).expect("read docs/openapi-operator.json");
+    let committed: serde_json::Value =
+        serde_json::from_str(&committed_raw).expect("parse docs/openapi-operator.json");
+    assert_eq!(
+        committed, live,
+        "docs/openapi-operator.json is out of date; regenerate with UPDATE_OPENAPI=1 cargo test -p server committed_operator_openapi_matches_live_document"
+    );
 }

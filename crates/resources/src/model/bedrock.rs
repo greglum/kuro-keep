@@ -37,6 +37,16 @@ use converse_stream::StreamState;
 
 mod converse_stream;
 
+fn inference_config(req: &GenerateRequest, max_tokens: i32) -> InferenceConfiguration {
+    let mut config = InferenceConfiguration::builder().max_tokens(max_tokens);
+    config = config.set_temperature(req.sampling.temperature);
+    config = config.set_top_p(req.sampling.top_p);
+    if !req.sampling.stop.is_empty() {
+        config = config.set_stop_sequences(Some(req.sampling.stop.clone()));
+    }
+    config.build()
+}
+
 /// A Converse `cachePoint` (the default 5 minute cache), only for Anthropic models: other
 /// Bedrock models price or refuse cache points differently, and breakpoints only come from the
 /// Anthropic Messages gateway.
@@ -218,7 +228,7 @@ impl Bedrock {
             .converse_stream()
             .model_id(&req.model)
             .set_messages(Some(messages))
-            .inference_config(InferenceConfiguration::builder().max_tokens(max_tokens).build());
+            .inference_config(inference_config(req, max_tokens));
         // Split the system text only where a cache point follows; otherwise send it whole.
         match (&req.system, &point) {
             (Some(s), Some(p)) => {

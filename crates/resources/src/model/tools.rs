@@ -58,6 +58,7 @@ pub(crate) struct ToolParams {
     pub parallel_tool_calls: Option<bool>,
     pub response_format: Option<super::ResponseFormat>,
     pub cache: super::cache::CacheBreakpoints,
+    pub sampling: super::sampling::SamplingParams,
 }
 
 /// One incremental tool-call chunk streamed by a model provider.

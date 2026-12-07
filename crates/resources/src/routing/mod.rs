@@ -1,6 +1,7 @@
 //! Model routing aliases with priority failover and weighted distribution.
 
 pub mod admin;
+pub mod health;
 pub mod runtime;
 
 use std::collections::HashSet;
@@ -34,6 +35,7 @@ const MAX_TARGET_WEIGHT: i32 = 1_000;
 pub enum RouteStrategy {
     Failover,
     Weighted,
+    LowestLatency,
 }
 
 impl RouteStrategy {
@@ -41,6 +43,7 @@ impl RouteStrategy {
         match self {
             Self::Failover => "failover",
             Self::Weighted => "weighted",
+            Self::LowestLatency => "lowest_latency",
         }
     }
 
@@ -48,6 +51,7 @@ impl RouteStrategy {
         match raw {
             "failover" => Some(Self::Failover),
             "weighted" => Some(Self::Weighted),
+            "lowest_latency" => Some(Self::LowestLatency),
             _ => None,
         }
     }

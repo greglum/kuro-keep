@@ -29,6 +29,7 @@ mod prepublic_idempotency;
 mod preview_browser_isolation;
 mod principal_disable_recovery;
 mod revocation_recovery;
+mod route_health_and_sampling;
 mod routing_capabilities_and_authz;
 mod structured_outputs;
 mod tool_calling;

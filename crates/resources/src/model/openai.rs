@@ -147,6 +147,7 @@ fn chat_body(req: &GenerateRequest, max_completion_tokens: bool, structured: boo
             body["parallel_tool_calls"] = json!(parallel);
         }
     }
+    super::sampling::apply_flat(&mut body, &req.sampling, "temperature", "top_p", "stop");
     body
 }
 
@@ -248,6 +249,7 @@ mod tests {
             parallel_tool_calls: Some(false),
             trace: None,
             cache: Default::default(),
+            sampling: Default::default(),
         };
         let b = chat_body(&req, true, true);
         assert_eq!(b["parallel_tool_calls"], false);

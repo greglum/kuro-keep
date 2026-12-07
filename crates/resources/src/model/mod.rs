@@ -14,6 +14,7 @@ mod http;
 pub mod http_fixture;
 mod native;
 pub mod openai;
+pub mod sampling;
 mod sse;
 pub mod tools;
 
@@ -177,6 +178,8 @@ pub struct GenerateRequest {
     /// Anthropic prompt-cache breakpoints (`/v1/messages`); only Anthropic-native adapters send
     /// them, and the gateway leaves them empty for a resource without a cache-write rate.
     pub cache: cache::CacheBreakpoints,
+    /// Optional temperature, top_p, and stop sequences. Adapters omit unset fields.
+    pub sampling: sampling::SamplingParams,
 }
 
 /// A JSON Schema the answer must match. `strict` is OpenAI's strict mode, set only for schemas it

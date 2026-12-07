@@ -4,6 +4,7 @@
 //! and formats responses and SSE streams in Anthropic's Messages wire envelope.
 
 mod cache;
+mod count_tokens;
 mod parse;
 mod stream;
 mod text;
@@ -34,6 +35,8 @@ use crate::{
     openai_gateway::stream::{attach_routing_headers, collected_failure_error},
     state::State,
 };
+
+pub use count_tokens::count_tokens;
 
 pub(crate) fn anthropic_error_parts(err: ApiError) -> (StatusCode, &'static str, String) {
     let (status, err_type) = match err.code {
@@ -99,27 +102,33 @@ pub async fn messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let plain = |resp: Response| {
+        crate::gateway_meta::apply(
+            resp,
+            crate::gateway_meta::Stamp::from_key(ctx.id, &key, None, None),
+        )
+    };
     if !key.allows(Operation::ModelGenerate) {
-        return anthropic_error(ApiError::with_message(
+        return plain(anthropic_error(ApiError::with_message(
             Code::Forbidden,
             "This API key lacks the model.generate scope.",
-        ));
+        )));
     }
     let anthropic_version = match parse::validate_anthropic_version(&headers) {
         Ok(v) => v,
-        Err(e) => return anthropic_error(e),
+        Err(e) => return plain(anthropic_error(e)),
     };
     // Check app membership before parsing prompts so unauthorized principals cannot probe prompts.
     if let Err(e) = gateway_dispatch::check_app_access(&state, &key).await {
-        return anthropic_error(e);
+        return plain(anthropic_error(e));
     }
     let parsed = match parse::parse_and_prepare(&state, &key.app_id, &headers, &body).await {
         Ok(p) => p,
-        Err(e) => return anthropic_error(e),
+        Err(e) => return plain(anthropic_error(e)),
     };
     let raw_input_hash = match parse::request_hash(anthropic_version, &parsed) {
         Ok(h) => h,
-        Err(e) => return anthropic_error(e),
+        Err(e) => return plain(anthropic_error(e)),
     };
     let has_tool_history = parsed.has_tool_history();
     let mut dispatch = GatewayDispatchInput {
@@ -138,6 +147,7 @@ pub async fn messages(
         stream: parsed.stream,
         raw_input_hash,
         has_tool_history,
+        sampling: parsed.sampling,
     };
 
     match gateway_dispatch::execute(&state, &ctx, &key, &headers, &mut dispatch).await {
@@ -151,8 +161,10 @@ pub async fn messages(
             estimated_input_tokens,
         } => {
             let msg_id = format!("msg_{}", req_id.simple());
-            if dispatch.stream {
-                return stream_messages_response(StreamParams {
+            let route_hdr = route_id.clone();
+            let target_hdr = target_model.clone();
+            let resp = if dispatch.stream {
+                stream_messages_response(StreamParams {
                     rx,
                     pending,
                     id: msg_id,
@@ -161,32 +173,41 @@ pub async fn messages(
                     db: state.kernel.db.clone(),
                     metrics: state.metrics.clone(),
                     request_id: req_id,
-                    app_id: key.app_id,
+                    app_id: key.app_id.clone(),
                     principal_id: key.principal.id,
                     api_key_id: Some(key.id),
                     output_policies,
                     response_format: None,
                     route_id,
                     target_model,
-                });
-            }
-
-            collect_json_response(
-                &state,
-                &key,
-                &dispatch.model,
-                route_id.as_deref(),
-                &target_model,
-                req_id,
-                msg_id,
-                &output_policies,
-                &mut rx,
-                &mut pending,
+                })
+            } else {
+                collect_json_response(
+                    &state,
+                    &key,
+                    &dispatch.model,
+                    route_id.as_deref(),
+                    &target_model,
+                    req_id,
+                    msg_id,
+                    &output_policies,
+                    &mut rx,
+                    &mut pending,
+                )
+                .await
+            };
+            crate::gateway_meta::apply(
+                resp,
+                crate::gateway_meta::Stamp::from_key(
+                    ctx.id,
+                    &key,
+                    route_hdr.as_deref(),
+                    Some(target_hdr.as_str()),
+                ),
             )
-            .await
         }
-        DispatchResult::Duplicate(resp) => resp,
-        DispatchResult::Refused(err) => anthropic_error(err),
+        DispatchResult::Duplicate(resp) => plain(resp),
+        DispatchResult::Refused(err) => plain(anthropic_error(err)),
     }
 }
 

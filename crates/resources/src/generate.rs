@@ -195,6 +195,7 @@ fn spawn_model_stream_inner(
         parallel_tool_calls: tool_params.parallel_tool_calls,
         trace,
         cache: tool_params.cache,
+        sampling: tool_params.sampling,
     };
     let (tx, rx) = mpsc::channel::<StreamMsg>(buffer);
     state.tracker.spawn(owner::own_stream(

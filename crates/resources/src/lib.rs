@@ -29,6 +29,7 @@ mod decide;
 use kurokeep_egress as egress;
 mod embed;
 mod gateway_dispatch;
+mod gateway_meta;
 mod generate;
 mod guardrails;
 mod ingest;
@@ -356,6 +357,7 @@ fn router(state: state::State) -> Router<Kernel> {
         .route("/v1/chat/completions", post(openai_gateway::chat_completions))
         .route("/v1/embeddings", post(openai_gateway::embeddings))
         .route("/v1/messages", post(anthropic_gateway::messages))
+        .route("/v1/messages/count_tokens", post(anthropic_gateway::count_tokens))
         .route("/v1/responses", post(responses_gateway::create))
         .route(
             "/v1/responses/{id}",

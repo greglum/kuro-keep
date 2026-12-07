@@ -42,6 +42,12 @@ struct ChatCompletionBody {
     #[serde(default)]
     response_format: Option<OpenAiResponseFormat>,
     #[serde(default)]
+    temperature: Option<Value>,
+    #[serde(default)]
+    top_p: Option<Value>,
+    #[serde(default)]
+    stop: Option<Value>,
+    #[serde(default)]
     kurokeep: Option<KurokeepExt>,
     #[serde(
         default,
@@ -220,6 +226,7 @@ pub(super) struct ParsedChat {
     pub max_tokens: u32,
     pub stream: bool,
     pub include_usage: bool,
+    pub sampling: crate::model::sampling::SamplingParams,
 }
 
 impl ParsedChat {
@@ -350,6 +357,11 @@ pub(super) async fn parse_and_prepare(
     let (tools, tool_choice, tool_chars) =
         parse_tools_and_choice(raw.tools, raw.tool_choice, limits.model_max_input_chars)?;
     let (response_format, format_chars) = parse_response_format(raw.response_format)?;
+    let sampling = crate::model::sampling::SamplingParams {
+        temperature: crate::model::sampling::parse_temperature(raw.temperature)?,
+        top_p: crate::model::sampling::parse_top_p(raw.top_p)?,
+        stop: crate::model::sampling::parse_stop(raw.stop, "stop")?,
+    };
     if raw.parallel_tool_calls.is_some() && tools.is_empty() {
         return Err(
             ApiError::validation("parallel_tool_calls requires at least one tool.")
@@ -468,6 +480,7 @@ pub(super) async fn parse_and_prepare(
         max_tokens,
         stream: raw.stream,
         include_usage: raw.stream_options.is_some_and(|o| o.include_usage),
+        sampling,
     })
 }
 

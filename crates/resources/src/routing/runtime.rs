@@ -1,17 +1,22 @@
 //! Runtime resolution and weighted/failover ordering for model routing aliases.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use kernel::{ApiResult, authz::Operation};
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
+use super::health::TargetHealth;
 use super::{RouteStrategy, RouteTarget};
 
 #[derive(Debug, Clone)]
 pub struct CandidatePlan {
     pub route_id: Option<String>,
     pub primary_revision: Option<i32>,
+    pub strategy: Option<RouteStrategy>,
     pub targets: Vec<String>,
 }
 
@@ -102,6 +107,7 @@ pub(crate) async fn resolve_authorized_candidates(
         return Ok(CandidatePlan {
             route_id: None,
             primary_revision,
+            strategy: None,
             targets: primary_revision
                 .map(|_| requested.to_owned())
                 .into_iter()
@@ -120,8 +126,46 @@ pub(crate) async fn resolve_authorized_candidates(
     Ok(CandidatePlan {
         route_id: Some(requested.to_owned()),
         primary_revision: None,
+        strategy,
         targets,
     })
+}
+
+/// Put open circuits behind closed and half-open targets. `lowest_latency` also sorts the
+/// eligible prefix by ascending EWMA, with unmeasured targets first so a cold target is probed.
+/// Open targets stay in route order as the tail, including when every target is open.
+pub(crate) fn order_targets(
+    strategy: Option<RouteStrategy>,
+    targets: &[String],
+    health: &TargetHealth,
+    now: Instant,
+) -> Vec<String> {
+    let snaps = health.snapshot_for_ordering(targets, now);
+    let mut indexed: Vec<(usize, &str, super::health::OrderingSnapshot)> = targets
+        .iter()
+        .enumerate()
+        .zip(snaps)
+        .map(|((idx, id), snap)| (idx, id.as_str(), snap))
+        .collect();
+    indexed.sort_by(|a, b| {
+        a.2.defer_to_tail.cmp(&b.2.defer_to_tail).then_with(|| {
+            if a.2.defer_to_tail || strategy != Some(RouteStrategy::LowestLatency) {
+                a.0.cmp(&b.0)
+            } else {
+                cmp_ewma(a.2.ewma_ms, b.2.ewma_ms).then(a.0.cmp(&b.0))
+            }
+        })
+    });
+    indexed.into_iter().map(|(_, id, _)| id.to_owned()).collect()
+}
+
+fn cmp_ewma(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => x.total_cmp(&y),
+    }
 }
 
 fn order_weighted(targets: &[RouteTarget], roll: u64) -> Vec<String> {

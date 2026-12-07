@@ -595,11 +595,21 @@ export interface PromptRenderResult {
   default_max_tokens: number | null;
 }
 
-export type RouteStrategy = 'failover' | 'weighted';
+export type RouteStrategy = 'failover' | 'weighted' | 'lowest_latency';
+
+export interface TargetHealth {
+  state: 'closed' | 'open' | 'half_open';
+  consecutive_failures: number;
+  cooldown_remaining_secs: number;
+  ewma_ms: number | null;
+  total_successes: number;
+  total_failures: number;
+}
 
 export interface RouteTarget {
   resource_id: string;
   weight: number;
+  target_health?: TargetHealth;
 }
 
 export interface ModelRoute {

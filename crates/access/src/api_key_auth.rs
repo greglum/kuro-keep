@@ -48,9 +48,9 @@ impl ApiKeyAuthState {
         }
     }
 
-    fn take_rpm(&self, key_id: Uuid, rpm: i32, now: Instant) -> Result<(), u64> {
+    fn take_rpm(&self, key_id: Uuid, rpm: i32, now: Instant) -> Result<u32, u64> {
         let cap = rpm.max(1).unsigned_abs();
-        self.buckets.take(key_id, cap, cap, now)
+        self.buckets.take_returning_remaining(key_id, cap, cap, now)
     }
 
     fn allow_fail_audit(&self, key_id: Uuid, now: Instant) -> bool {
@@ -343,22 +343,43 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         );
     }
 
-    if let Some(rpm) = row.rpm_limit
-        && let Err(retry_after) = state.take_rpm(row.id, rpm, Instant::now())
-    {
-        let mut resp = gateway_err(
-            surface,
-            mcp_modern,
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            "rate_limit_exceeded",
-            "Rate limit exceeded for this API key.",
-        );
-        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
-            resp.headers_mut().insert(header::RETRY_AFTER, v);
+    let (rpm_limit, rpm_remaining) = if let Some(rpm) = row.rpm_limit {
+        match state.take_rpm(row.id, rpm, Instant::now()) {
+            Ok(remaining) => (Some(rpm), Some(remaining)),
+            Err(retry_after) => {
+                let mut resp = gateway_err(
+                    surface,
+                    mcp_modern,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "rate_limit_exceeded",
+                    "Rate limit exceeded for this API key.",
+                );
+                for (name, val) in [
+                    (header::RETRY_AFTER, retry_after.to_string()),
+                    (
+                        header::HeaderName::from_static("x-ratelimit-limit-requests"),
+                        rpm.to_string(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-ratelimit-remaining-requests"),
+                        "0".to_owned(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-kurokeep-request-id"),
+                        ctx.id.to_string(),
+                    ),
+                ] {
+                    if let Ok(v) = HeaderValue::from_str(&val) {
+                        resp.headers_mut().insert(name, v);
+                    }
+                }
+                return resp;
+            }
         }
-        return resp;
-    }
+    } else {
+        (None, None)
+    };
 
     if row.last_used_stale
         && let Err(e) = sqlx::query("UPDATE api_keys SET last_used_at = now() WHERE id = $1")
@@ -387,6 +408,8 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         scopes,
         tpm_limit: row.tpm_limit,
         monthly_budget_micros: row.monthly_budget_micros,
+        rpm_limit,
+        rpm_remaining,
     };
     req.extensions_mut().insert(Some(auth));
     next.run(req).await

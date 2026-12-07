@@ -80,12 +80,14 @@ fn takes_output_dimension(model: &str) -> bool {
 }
 
 fn chat_body(req: &GenerateRequest) -> Value {
-    json!({
+    let mut body = json!({
         "model": req.model,
         "messages": chat_messages(req),
         "max_tokens": req.max_tokens,
         "stream": true,
-    })
+    });
+    super::sampling::apply_flat(&mut body, &req.sampling, "temperature", "p", "stop_sequences");
+    body
 }
 
 /// `embeddings.float` in input order, each of `dims` floats, with `meta.billed_units.input_tokens`.

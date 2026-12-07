@@ -56,6 +56,7 @@ impl Fixture {
         if let Some(rf) = &req.response_format {
             body["response_format"] = json!(rf);
         }
+        super::sampling::apply_flat(&mut body, &req.sampling, "temperature", "top_p", "stop");
         let resp = self
             .send("generate", &req.request_hash, req.trace.as_ref(), &body)
             .await?;

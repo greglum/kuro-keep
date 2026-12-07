@@ -85,6 +85,7 @@ fn chat_input_tokens_and_unresolved_bound_count_parallel_results_and_named_choic
         parallel_tool_calls: None,
         trace: None,
         cache: Default::default(),
+        sampling: Default::default(),
     };
     let base_est = super::chat_input_tokens(None, &base_req.messages, &base_req.tools, None, None);
     let base_bound = super::request_input_bound(&base_req);
@@ -198,6 +199,7 @@ fn streamed_chat_json_matches_materialized_estimate_and_bound() {
         parallel_tool_calls: None,
         trace: None,
         cache: Default::default(),
+        sampling: Default::default(),
     };
     let mut formats = vec![
         (None, None),
