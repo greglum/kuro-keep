@@ -22,6 +22,7 @@ mod mcp_upstreams_bulk;
 mod model_retrieve_and_decide_guardrails;
 mod openai_gateway;
 mod openai_responses;
+mod operator_tokens;
 mod otel_telemetry;
 mod prepublic_hardening;
 mod prepublic_idempotency;

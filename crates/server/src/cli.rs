@@ -15,6 +15,7 @@ pub async fn run(kernel: &Kernel, command: &str, args: &[String]) -> Result<(), 
             let id = access::bootstrap_operator(kernel, issuer, subject).await?;
             println!("operator {id}");
         }
+        ("mint-operator-token", _) => mint_operator_token(kernel, args).await?,
         ("backup", [out]) => {
             let dir = releases::backup::backup(kernel, Path::new(out)).await?;
             println!("recovery set {}", dir.display());
@@ -60,6 +61,43 @@ pub fn verify_backup(args: &[String]) -> Result<(), String> {
     };
     let manifest = releases::backup::verify_backup(Path::new(dir))?;
     println!("recovery set verified: {manifest:?}");
+    Ok(())
+}
+
+/// `mint-operator-token <issuer> <subject> <name> [--scopes csv] [--ttl-hours N]`
+async fn mint_operator_token(kernel: &Kernel, args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "mint-operator-token <issuer> <subject> <name> [--scopes csv] [--ttl-hours N]";
+    let (scopes_flag, rest) = split_flag(args, "--scopes")?;
+    let (ttl_flag, rest) = split_flag(&rest, "--ttl-hours")?;
+    let [issuer, subject, name] = rest.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let scopes = match scopes_flag {
+        Some(csv) => {
+            let mut out = Vec::new();
+            for raw in csv.split(',') {
+                let s = raw.trim();
+                let parsed = kernel::context::OperatorScope::parse(s)
+                    .ok_or_else(|| format!("unknown operator scope '{s}'; {USAGE}"))?;
+                if !out.contains(&parsed) {
+                    out.push(parsed);
+                }
+            }
+            if out.is_empty() {
+                return Err(format!("--scopes must not be empty; {USAGE}"));
+            }
+            out
+        }
+        None => vec![kernel::context::OperatorScope::AdminRead],
+    };
+    let ttl_hours = match ttl_flag {
+        Some(raw) => raw
+            .parse::<i64>()
+            .map_err(|_| format!("--ttl-hours must be an integer; {USAGE}"))?,
+        None => 8,
+    };
+    let created = access::mint_operator_token(kernel, issuer, subject, name, &scopes, ttl_hours).await?;
+    println!("{}", serde_json::to_string(&created).map_err(|e| e.to_string())?);
     Ok(())
 }
 

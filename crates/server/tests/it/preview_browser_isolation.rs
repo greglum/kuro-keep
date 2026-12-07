@@ -116,6 +116,7 @@ async fn test_session(mut req: Request, next: Next) -> Response {
                 app_id: None,
                 host: String::new(),
                 csrf_token: String::new(),
+                auth: kernel::context::SessionAuth::Cookie,
             })
         });
     req.extensions_mut().insert(session);

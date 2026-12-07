@@ -415,6 +415,27 @@ mod tests {
     }
 
     #[test]
+    fn extract_gateway_token_rejects_operator_kko_prefix() {
+        let op_tok = "kko_abcdefgh.secret_token_1234567890";
+        assert!(parse_raw_token(op_tok).is_none());
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {op_tok}")).expect("hv"),
+        );
+        for surface in [
+            GatewaySurface::OpenAi,
+            GatewaySurface::Anthropic,
+            GatewaySurface::Mcp,
+        ] {
+            assert_eq!(
+                extract_gateway_token(&h, surface),
+                Err("Invalid or missing API key.")
+            );
+        }
+    }
+
+    #[test]
     fn extract_gateway_token_enforces_anthropic_x_api_key_and_conflict_rules() {
         let tok1 = "kkp_abcdefgh.secret_token_1234567890";
         let tok2 = "kkp_ijklmnop.other_secret_token_9876";

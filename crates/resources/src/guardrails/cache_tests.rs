@@ -10,7 +10,7 @@ use axum::extract::State as AxState;
 use kernel::{
     ApiResult, Body, Code, Kernel, PathArgs,
     config::{Config, OriginConfig, OriginKind},
-    context::{Operator, Principal, RequestCtx, Session, SessionKind},
+    context::{Operator, Principal, RequestCtx, Session, SessionAuth, SessionKind},
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -194,6 +194,7 @@ async fn admin_create_update_delete_advance_generation_on_commit() {
             app_id: None,
             host: "manage.test".into(),
             csrf_token: String::new(),
+            auth: SessionAuth::Cookie,
         })
     };
     let ids = |list: &[PolicySpec]| own(list, &t);

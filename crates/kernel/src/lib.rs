@@ -12,6 +12,7 @@ pub mod error;
 pub mod extract;
 pub mod id;
 pub mod openapi;
+pub mod operator_token;
 pub mod ratelimit;
 pub mod secret;
 pub mod telemetry_config;

@@ -16,11 +16,13 @@ import { GrantForm, type Options } from './GrantForm.tsx';
 import { GrantList } from './GrantList.tsx';
 import { GroupsView } from './GroupsView.tsx';
 import { ApiKeysView } from './ApiKeysView.tsx';
+import { OperatorTokensView } from './OperatorTokensView.tsx';
 
 const SECTIONS = [
   { id: 'grants', label: 'Grants' },
   { id: 'groups', label: 'Groups' },
   { id: 'keys', label: 'API keys' },
+  { id: 'operator-tokens', label: 'Operator tokens' },
   { id: 'people', label: 'People' },
 ];
 
@@ -30,9 +32,11 @@ export function AccessView({ route }: { route: string[] }) {
       ? 'people'
       : route[0] === 'keys'
         ? 'keys'
-        : route[0] === 'groups'
-          ? 'groups'
-          : 'grants';
+        : route[0] === 'operator-tokens'
+          ? 'operator-tokens'
+          : route[0] === 'groups'
+            ? 'groups'
+            : 'grants';
   const preset = route[0] === 'grant' ? route[1] : undefined;
   const [version, setVersion] = useState(0);
   const [options, reloadOptions] = useLoad('access-options', async (signal) => {
@@ -62,6 +66,8 @@ export function AccessView({ route }: { route: string[] }) {
       <SubNav label="Access sections" base="access" current={section} items={SECTIONS} />
       {section === 'people' ? (
         <People />
+      ) : section === 'operator-tokens' ? (
+        <OperatorTokensView />
       ) : (
         <Show load={options} label="Loading people, apps and resources" retry={reloadOptions} retryFocus="grant-form">
           {(opts) => (

@@ -10,6 +10,10 @@ export interface Me {
   is_operator: boolean;
   publisher_apps: string[];
   csrf_token: string;
+  auth_mode?: 'cookie' | 'operator_token';
+  token_prefix?: string;
+  scopes?: OperatorScope[];
+  expires_at?: string;
 }
 
 export interface App {
@@ -221,6 +225,24 @@ export interface ApiKey {
 }
 
 export interface CreatedApiKey extends ApiKey {
+  token: string;
+}
+
+export type OperatorScope = 'admin.read' | 'metrics.scrape' | 'releases.publish' | 'admin.ops';
+
+export interface OperatorToken {
+  id: string;
+  name: string;
+  token_prefix: string;
+  principal_id: string;
+  scopes: OperatorScope[];
+  expires_at: string;
+  revoked_at?: string | null;
+  last_used_at?: string | null;
+  created_at: string;
+}
+
+export interface CreatedOperatorToken extends OperatorToken {
   token: string;
 }
 

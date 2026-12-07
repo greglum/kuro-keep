@@ -186,6 +186,7 @@ async fn inject(mut req: Request, next: Next) -> Response {
             app_id: ctx.origin.app.clone(),
             host: ctx.origin.host.clone(),
             csrf_token: CSRF.into(),
+            auth: kernel::context::SessionAuth::Cookie,
         }),
         _ => None,
     };
