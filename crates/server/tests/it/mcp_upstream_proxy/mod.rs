@@ -222,6 +222,50 @@ async fn mcp_upstream_tool_runs_only_when_pinned_approved_and_granted_three_ways
     assert_eq!(sent.params, json!({ "name": "echo", "arguments": hi }));
     assert_eq!(sent.authorization, Some(format!("Bearer {SECRET_VALUE}")));
 
+    let label = format!("mcp:{id}");
+    let (status, page) = h
+        .admin(
+            Method::GET,
+            &format!("/api/v1/admin/requests?resource={label}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().expect("request items");
+    assert_eq!(items.len(), 1, "{page}");
+    let row = &items[0];
+    assert_eq!(row["resource_id"], label);
+    assert_eq!(row["operation"], "mcp.call");
+    assert_eq!(row["outcome"], "ok");
+    let request_id = row["id"].as_str().expect("request id");
+    let (status, _, body) = h
+        .admin_raw(
+            Method::POST,
+            "/api/v1/admin/requests/export",
+            Some(json!({ "resource": label })),
+        )
+        .await;
+    let csv = std::str::from_utf8(&body).expect("UTF-8 CSV");
+    assert_eq!(status, StatusCode::OK, "{csv}");
+    let lines: Vec<_> = csv.lines().collect();
+    assert_eq!(lines.len(), 2, "{csv}");
+    assert_eq!(lines[1].split(',').next(), Some(request_id), "{csv}");
+    assert!(lines[1].contains(&format!(",{label},,mcp.call,ok,")), "{csv}");
+
+    let (status, _) = h
+        .admin(Method::GET, "/api/v1/admin/requests?resource=mcp:BAD", None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, error) = h
+        .admin(
+            Method::POST,
+            "/api/v1/admin/requests/export",
+            Some(json!({ "resource": "mcp:BAD" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert_eq!(error["error"]["field"], "/resource");
+
     // Arguments must fit the pinned schema; nothing is sent otherwise.
     let before = rec.total();
     for bad in [
@@ -310,7 +354,6 @@ async fn mcp_upstream_tool_runs_only_when_pinned_approved_and_granted_three_ways
     .fetch_all(&h.db)
     .await
     .expect("sql");
-    let label = format!("mcp:{id}");
     assert_eq!(rows.first(), Some(&(label.clone(), "ok".to_owned())), "{rows:?}");
     assert!(
         rows.iter()

@@ -30,8 +30,8 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ## Ranked Backlog
 
-1. **Waves 1-26 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
-2. **Wave 27 (Active)**. Report `unavailable` across paid callers when a release cannot be confirmed.
+1. **Waves 1-27 (Completed)**. See [Wave History](#wave-history) for merged PRs, checks, and reviews.
+2. **Wave 28 (Active)**. Add upstream MCP request filters, audit targets, and outcome badges to Operations.
 
 ## Decision Log
 
@@ -74,10 +74,11 @@ Canonical record for autonomous continuous improvement waves in this repository.
 | 24 | `https://github.com/greglum/kurokeep/pull/125` (`ad41bbf0f93563fe4da4da4ee5c3bfefacbeb5a0`) | `gpt-6.2-sol` | Dropped the redundant `resource_requests_api_key_idx` in `migrations/2028_drop_redundant_request_api_key_index.sql`. Invariants, docs, ShellCheck, analytics Postgres tests, Upgrade DB from base migrations, Squawk CI, and `13/13` PR checks passed. Neon **Approve**. |
 | 25 | `https://github.com/greglum/kurokeep/pull/126` (`1045a8ba4ea7ad8f65fcdb1da8a343aa8e7550bc`) | `gpt-6.2-sol` | Consolidated `usage/breakdown` into one query with one snapshot. Statements fell from 5 to 1 and `resource_requests` scans from 4 to 1. Median latency fell 34.2% across all apps (7.503958 to 4.936042 ms) and 29.0% for `app-alpha` (4.066291 to 2.888958 ms), with exact JSON parity including the idle app. All local checks, Postgres checks, and `13/13` PR checks passed. Neon **Approve**. |
 | 26 | `https://github.com/greglum/kurokeep/pull/127` (`3ba689f47022e4bafa143a4f67c5f34344c27dd4`) | `gpt-6.2-sol` | Streamed accounting JSON into `TokenCounter` and `ByteCounter` in `crates/resources/src/accounting/pricing.rs`. On `accounting_chat_tokens`, median p50 fell 19.1% (875 to 708 ns) and median mean fell 17.2% (865.0 to 716.6 ns), across three runs per version. `5/5` pricing tests, Clippy, invariants, docs, Gitleaks, and `13/13` PR checks passed. Neon **Approve**. |
+| 27 | `https://github.com/greglum/kurokeep/pull/128` (`0ac5e0b1ebe43452fc0f84c6e3c6373b5bf74ec5`) | `gpt-6.2-sol` | Returned `unavailable` when callers could not confirm `paid::release`. Kept OpenAI and Anthropic gateway errors redacted and added `request_id` to native errors. `198/198` `resources --lib`, `5/5` `ledger_confirmation`, `7/7` `responses`, and `13/13` PR checks passed. Neon **Approve**. |
 
-### Wave 27 (Active)
+### Wave 28 (Active)
 
-- **Branch** `wave-27/normalize-unconfirmed-paid-release` (from `origin/main` `3ba689f47022e4bafa143a4f67c5f34344c27dd4`).
+- **Branch** `wave-28/ops-mcp-resource-filters-and-outcomes` (from `origin/main` `0ac5e0b1ebe43452fc0f84c6e3c6373b5bf74ec5`).
 - **Author model** `gpt-6.2-sol`.
-- **Change** Use `unavailable` in errors, telemetry, and request records across all `paid::release` callers when the ledger cannot confirm release. Include request IDs on native paid HTTP errors and require confirmation for no-charge usage and failover.
-- **Next** Run fresh discovery sweeps after Wave 27. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.
+- **Change** Filter the Requests table and CSV export by `mcp:<upstream-id>`. Support upstream and tool audit deep links. Add the missing request outcomes and use neutral badges for expected refusals and interruptions.
+- **Next** Run fresh discovery sweeps after Wave 28. `D1` and `check_priced_users` cache-write pricing parity remain deferred. Stop after 3 consecutive waves find no improvement worth a PR.

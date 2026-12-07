@@ -3,6 +3,9 @@
  * Ensures the live table view and audited CSV export always apply the exact same active filters.
  */
 
+import type { Resource } from '../lib/types.ts';
+import type { McpUpstream } from './mcpUpstreamBody.ts';
+
 export const EXPORT_WINDOWS = [7, 30, 90] as const;
 export type ExportDays = (typeof EXPORT_WINDOWS)[number];
 
@@ -15,8 +18,10 @@ export const REQUEST_OUTCOMES = [
   'allowance_exhausted',
   'app_context_mismatch',
   'conflict',
+  'content_filter',
   'csrf_failed',
   'decision_invalid',
+  'duplicate',
   'egress_budget_exhausted',
   'forbidden',
   'idempotency_conflict',
@@ -24,15 +29,49 @@ export const REQUEST_OUTCOMES = [
   'key_expired',
   'not_found',
   'overloaded',
+  'pre_dispatch_revoked',
   'storage_pressure',
+  'tool_error',
   'unauthenticated',
   'unavailable',
   'unknown_origin',
   'unsupported_capability',
+  'unsupported_content',
   'unsupported_option',
   'upstream_failed',
   'validation_failed',
 ] as const;
+
+const NEUTRAL_REQUEST_OUTCOMES = new Set([
+  'started',
+  'duplicate',
+  'client_disconnect',
+  'slow_client',
+  'pre_dispatch_revoked',
+  'content_filter',
+  'unsupported_content',
+  'forbidden',
+  'unauthenticated',
+  'validation_failed',
+  'not_found',
+  'allowance_exhausted',
+  'conflict',
+  'csrf_failed',
+  'unsupported_option',
+  'unsupported_capability',
+  'key_expired',
+  'idempotency_conflict',
+]);
+
+export function requestOutcomeTone(outcome: string): 'ok' | 'neutral' | 'bad' {
+  if (outcome === 'ok') return 'ok';
+  return NEUTRAL_REQUEST_OUTCOMES.has(outcome) ? 'neutral' : 'bad';
+}
+
+export function requestResourceOptions(resources: readonly Resource[], upstreams: readonly McpUpstream[]) {
+  const ids = new Set([...resources.map((r) => r.id), ...upstreams.map((u) => `mcp:${u.id}`)]);
+  return Array.from(ids, (id) => ({ value: id, label: id }));
+}
 
 export const AUDIT_TARGET_KINDS = [
   'api_key',
@@ -45,6 +84,8 @@ export const AUDIT_TARGET_KINDS = [
   'group',
   'guardrail_lock',
   'guardrail_policy',
+  'mcp_upstream',
+  'mcp_upstream_tool',
   'model_route',
   'origin',
   'paid_operation',
