@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     accounting::request_input_bound,
     ledger::{self, End, Terminal},
-    model::{GenerateRequest, Native, ProviderEvent, StreamMsg, TokenBreakdown},
+    model::{ConsumerAbort, GenerateRequest, Native, ProviderEvent, StreamAbort, StreamMsg, TokenBreakdown},
     paid::{self, Ticket},
     requests,
     state::State,
@@ -61,6 +61,7 @@ pub(crate) struct StreamOwnerArgs {
     pub pre_dispatch_cancel: Option<CancellationToken>,
     pub chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
     pub probe_guard: Option<crate::routing::health::HalfOpenProbeGuard>,
+    pub abort: StreamAbort,
 }
 
 /// The owner: dispatch, stream, then record the terminal state exactly once.
@@ -73,6 +74,7 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
         pre_dispatch_cancel,
         chain_guard,
         probe_guard,
+        abort,
     } = args;
     let db = &state.kernel.db;
     let id = t.request_id;
@@ -133,7 +135,7 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
         usage,
         end,
         target_fault,
-        client,
+        mut client,
         deltas,
         native,
         ttft_secs,
@@ -147,21 +149,38 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
         upstream_started.elapsed(),
     );
     drop(slot);
+    if end == End::Done && client.is_none() {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        match send(&state, &tx, StreamMsg::Drain(ack_tx)).await {
+            Ok(()) => {
+                tokio::select! {
+                    biased;
+                    _ = state.shutdown.cancelled() => client = Some(End::Shutdown),
+                    res = tokio::time::timeout(state.stall, ack_rx) => match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => client = Some(End::Disconnected),
+                        Err(_) => client = Some(End::SlowClient),
+                    }
+                }
+            }
+            Err(SendErr::Closed) => client = Some(End::Disconnected),
+            Err(SendErr::Stalled) => client = Some(End::SlowClient),
+        }
+    }
     let breakdown = native.token_breakdown();
-    let terminal = end.terminal(
-        usage,
-        deltas == 0,
-        client.unwrap_or(end),
-        bound,
-        t.model.pricing,
-        breakdown,
-    );
+    let effective_client = match abort.get() {
+        ConsumerAbort::ContentFilter => Some(End::ContentFilter),
+        ConsumerAbort::UpstreamFailed => Some(End::UpstreamAborted),
+        ConsumerAbort::None => client,
+    };
+    let reason = effective_client.unwrap_or(end);
+    let terminal = end.terminal(usage, deltas == 0, reason, bound, t.model.pricing, breakdown);
     let finish = ledger::finish_and_record(db, &state.metrics, id, terminal).await;
     let settlement_confirmed = finish.confirmed;
-    let outcome = if client.is_none() && !settlement_confirmed {
+    let outcome = if effective_client.is_none() && !settlement_confirmed {
         Code::Unavailable.as_str()
     } else {
-        client.unwrap_or(end).outcome()
+        reason.outcome()
     };
     requests::finish_native(db, &state.metrics, id, outcome, native.finish_reason.as_deref()).await;
     let commit = crate::telemetry::record::BillingCommit::FromLedger {
@@ -255,7 +274,11 @@ fn record_target_health(
             }
             health.record_failure(resource_id, now);
         }
-        crate::ledger::End::Disconnected | crate::ledger::End::SlowClient | crate::ledger::End::Shutdown => {
+        crate::ledger::End::Disconnected
+        | crate::ledger::End::SlowClient
+        | crate::ledger::End::ContentFilter
+        | crate::ledger::End::UpstreamAborted
+        | crate::ledger::End::Shutdown => {
             drop(probe_guard);
         }
     }
@@ -409,6 +432,10 @@ mod tests {
             (End::SlowClient, true, "half_open", false),
             (End::Shutdown, true, "half_open", false),
         ];
+        assert_eq!(End::ContentFilter.reason(), "content_filter");
+        assert_eq!(End::ContentFilter.outcome(), "content_filter");
+        assert_eq!(End::UpstreamAborted.reason(), "upstream_failed");
+        assert_eq!(End::UpstreamAborted.outcome(), "upstream_failed");
         for (end, target_fault, expected_state, consumes_half_open) in cases {
             let health = TargetHealth::new();
             health.trip_half_open_for_test("tgt");

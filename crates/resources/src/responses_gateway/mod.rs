@@ -185,6 +185,7 @@ pub async fn create(
             target_model,
             route_id,
             output_policies,
+            abort,
             ..
         } => {
             let input_items = materialized_input_items(
@@ -221,13 +222,13 @@ pub async fn create(
             };
             let resp = if dispatch.stream {
                 stream_response(StreamParams {
+                    state: state.clone(),
                     rx,
                     pending,
-                    db: state.kernel.db.clone(),
-                    metrics: state.metrics.clone(),
                     output_policies,
                     response_format: dispatch.response_format,
                     meta,
+                    abort,
                 })
             } else {
                 collect_json_response(
@@ -237,6 +238,7 @@ pub async fn create(
                     dispatch.response_format.as_ref(),
                     &mut rx,
                     &mut pending,
+                    &abort,
                 )
                 .await
             };
@@ -262,6 +264,7 @@ async fn collect_json_response(
     response_format: Option<&ResponseFormat>,
     rx: &mut mpsc::Receiver<StreamMsg>,
     pending: &mut VecDeque<StreamMsg>,
+    abort: &crate::model::StreamAbort,
 ) -> Response {
     let guard = OutputGuardRef {
         db: &state.kernel.db,
@@ -272,6 +275,7 @@ async fn collect_json_response(
         api_key_id: meta.api_key_id,
         policies: output_policies,
         response_format,
+        abort: Some(abort),
     };
     match collect_guarded_stream(rx, pending, guard).await {
         CollectedOutput::Ok {

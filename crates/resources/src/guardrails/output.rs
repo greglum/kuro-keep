@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     model::{
-        ResponseFormat, StreamMsg, TokenBreakdown, ToolCall, ToolCallDelta,
+        ConsumerAbort, ResponseFormat, StreamAbort, StreamMsg, TokenBreakdown, ToolCall, ToolCallDelta,
         tools::{MAX_TOOLS, invalidate_signature, merge_tool_delta},
     },
     process_metrics::ProcessMetrics,
@@ -32,6 +32,7 @@ pub(crate) struct OutputGuardCtx {
     pub api_key_id: Option<Uuid>,
     pub policies: Arc<[PolicySpec]>,
     pub response_format: Option<ResponseFormat>,
+    pub abort: Option<StreamAbort>,
 }
 
 /// Borrowed guardrail evaluation context for buffered JSON/MCP responses.
@@ -44,6 +45,19 @@ pub(crate) struct OutputGuardRef<'a> {
     pub api_key_id: Option<Uuid>,
     pub policies: &'a [PolicySpec],
     pub response_format: Option<&'a ResponseFormat>,
+    pub abort: Option<&'a StreamAbort>,
+}
+
+fn mark_abort(abort: Option<&StreamAbort>, reason: ConsumerAbort) {
+    if let Some(a) = abort {
+        a.set(reason);
+    }
+}
+
+fn abort_and_drain(rx: &mut mpsc::Receiver<StreamMsg>, abort: Option<&StreamAbort>, reason: ConsumerAbort) {
+    mark_abort(abort, reason);
+    rx.close();
+    while rx.try_recv().is_ok() {}
 }
 
 /// Transport-neutral event emitted by [`guard_stream`] after applying any output policies.
@@ -169,6 +183,7 @@ pub(crate) fn guard_stream(
                     if st.ctx.policies.is_empty() {
                         st.queue.push_back(GuardedEvent::Delta(text));
                     } else if st.buffered_bytes.saturating_add(text.len()) > MAX_EVAL_BYTES {
+                        mark_abort(st.ctx.abort.as_ref(), ConsumerAbort::ContentFilter);
                         st.queue.push_back(GuardedEvent::BufferLimitExceeded);
                         st.finished = true;
                         st.rx = None;
@@ -179,6 +194,7 @@ pub(crate) fn guard_stream(
                 }
                 StreamMsg::ToolCallDelta(delta) => {
                     if delta.index >= MAX_TOOLS {
+                        mark_abort(st.ctx.abort.as_ref(), ConsumerAbort::UpstreamFailed);
                         st.queue.push_back(GuardedEvent::StreamError("upstream_failed"));
                         st.finished = true;
                         st.rx = None;
@@ -189,6 +205,7 @@ pub(crate) fn guard_stream(
                         if st.buffered_bytes.saturating_add(bytes) > MAX_EVAL_BYTES
                             || !merge_tool_delta(&mut st.accumulated_tools, &delta)
                         {
+                            mark_abort(st.ctx.abort.as_ref(), ConsumerAbort::ContentFilter);
                             st.queue.push_back(GuardedEvent::BufferLimitExceeded);
                             st.finished = true;
                             st.rx = None;
@@ -241,6 +258,7 @@ pub(crate) fn guard_stream(
                             api_key_id: st.ctx.api_key_id,
                             policies: &st.ctx.policies,
                             response_format: st.ctx.response_format.as_ref(),
+                            abort: st.ctx.abort.as_ref(),
                         };
                         match evaluate_text_and_tools(guard, &st.accumulated, &st.accumulated_tools).await {
                             Ok(Ok((safe, safe_tools))) => {
@@ -280,6 +298,9 @@ pub(crate) fn guard_stream(
                     }
                     st.finished = true;
                 }
+                StreamMsg::Drain(ack) => {
+                    let _ = ack.send(());
+                }
                 StreamMsg::Error { code, .. } => {
                     if let Some(u) = st.held_usage.take() {
                         st.queue.push_back(u);
@@ -316,6 +337,7 @@ pub(crate) async fn collect_guarded_stream(
             StreamMsg::Start(_) => {}
             StreamMsg::Delta(text) => {
                 if !guard.policies.is_empty() && buffered_bytes.saturating_add(text.len()) > MAX_EVAL_BYTES {
+                    abort_and_drain(rx, guard.abort, ConsumerAbort::ContentFilter);
                     return CollectedOutput::BufferLimitExceeded;
                 }
                 buffered_bytes = buffered_bytes.saturating_add(text.len());
@@ -323,12 +345,14 @@ pub(crate) async fn collect_guarded_stream(
             }
             StreamMsg::ToolCallDelta(delta) => {
                 if delta.index >= MAX_TOOLS {
+                    abort_and_drain(rx, guard.abort, ConsumerAbort::UpstreamFailed);
                     return CollectedOutput::StreamError("upstream_failed");
                 }
                 let bytes = delta_byte_len(&delta);
                 if (!guard.policies.is_empty() && buffered_bytes.saturating_add(bytes) > MAX_EVAL_BYTES)
                     || !merge_tool_delta(&mut tool_calls, &delta)
                 {
+                    abort_and_drain(rx, guard.abort, ConsumerAbort::ContentFilter);
                     return CollectedOutput::BufferLimitExceeded;
                 }
                 buffered_bytes = buffered_bytes.saturating_add(bytes);
@@ -358,50 +382,14 @@ pub(crate) async fn collect_guarded_stream(
                     Err(e) => CollectedOutput::GuardrailError(e),
                 };
             }
+            StreamMsg::Drain(ack) => {
+                let _ = ack.send(());
+            }
             StreamMsg::Error { code, .. } => return CollectedOutput::StreamError(code),
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn collected_output_preserves_missing_usage() {
-        let db = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
-            .expect("lazy pool");
-        let guard = OutputGuardRef {
-            db: &db,
-            metrics: &ProcessMetrics::new(),
-            request_id: Uuid::nil(),
-            app_id: "app",
-            principal_id: Uuid::nil(),
-            api_key_id: None,
-            policies: &[],
-            response_format: None,
-        };
-        let (_, mut rx) = mpsc::channel(1);
-        let mut pending = VecDeque::from([
-            StreamMsg::Usage {
-                usage_json: Value::Null,
-                input_tokens: None,
-                output_tokens: None,
-                breakdown: TokenBreakdown::default(),
-            },
-            StreamMsg::Done {
-                finish_reason: Some("stop"),
-                native: None,
-            },
-        ]);
-        assert!(matches!(
-            collect_guarded_stream(&mut rx, &mut pending, guard).await,
-            CollectedOutput::Ok {
-                input_tokens: None,
-                output_tokens: None,
-                ..
-            }
-        ));
-    }
-}
+#[path = "output_tests.rs"]
+mod tests;

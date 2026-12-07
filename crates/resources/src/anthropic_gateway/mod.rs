@@ -159,6 +159,7 @@ pub async fn messages(
             route_id,
             output_policies,
             estimated_input_tokens,
+            abort,
         } => {
             let msg_id = format!("msg_{}", req_id.simple());
             let resp = if dispatch.stream {
@@ -176,6 +177,7 @@ pub async fn messages(
                     api_key_id: Some(key.id),
                     output_policies,
                     response_format: None,
+                    abort,
                 })
             } else {
                 collect_json_response(
@@ -187,6 +189,7 @@ pub async fn messages(
                     &output_policies,
                     &mut rx,
                     &mut pending,
+                    &abort,
                 )
                 .await
             };
@@ -215,6 +218,7 @@ async fn collect_json_response(
     output_policies: &[PolicySpec],
     rx: &mut mpsc::Receiver<StreamMsg>,
     pending: &mut VecDeque<StreamMsg>,
+    abort: &crate::model::StreamAbort,
 ) -> Response {
     let guard = OutputGuardRef {
         db: &state.kernel.db,
@@ -225,6 +229,7 @@ async fn collect_json_response(
         api_key_id: Some(key.id),
         policies: output_policies,
         response_format: None,
+        abort: Some(abort),
     };
     match collect_guarded_stream(rx, pending, guard).await {
         CollectedOutput::Ok {
