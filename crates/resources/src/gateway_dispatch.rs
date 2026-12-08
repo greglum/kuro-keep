@@ -251,9 +251,6 @@ async fn try_target(
     while let Some(msg) = rx.recv().await {
         match msg {
             StreamMsg::Start(_) => {}
-            StreamMsg::Drain(ack) => {
-                let _ = ack.send(());
-            }
             StreamMsg::Usage { .. } => pending.push_back(msg),
             // One per tool index says it all, so repeats never grow the queue.
             StreamMsg::InvalidSignature(i) => {
@@ -262,7 +259,10 @@ async fn try_target(
                     pending.push_back(msg);
                 }
             }
-            StreamMsg::Delta(_) | StreamMsg::ToolCallDelta(_) | StreamMsg::Done { .. } => {
+            StreamMsg::Delta(_)
+            | StreamMsg::ToolCallDelta(_)
+            | StreamMsg::Drain(_)
+            | StreamMsg::Done { .. } => {
                 pending.push_back(msg);
                 return TargetAttempt::Ready {
                     rx,

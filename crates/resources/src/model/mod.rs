@@ -94,15 +94,18 @@ impl ProviderError {
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>;
 
-/// Consumer-side abort cause shared with `generate::own_stream` when a downstream guardrail or
-/// gateway drops `rx` intentionally mid-stream so telemetry records why instead of
-/// `client_disconnect`.
+/// Consumer-side abort cause shared with `generate::own_stream` when a downstream guardrail,
+/// gateway, or tracked response owner drops or aborts `rx` so telemetry records the highest
+/// priority cause instead of `ok` or a lower-priority detach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum ConsumerAbort {
     None = 0,
-    ContentFilter = 1,
-    UpstreamFailed = 2,
+    ClientDisconnect = 1,
+    SlowClient = 2,
+    UpstreamFailed = 3,
+    GuardrailError = 4,
+    ContentFilter = 5,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,15 +117,16 @@ impl StreamAbort {
         if code == 0 {
             return;
         }
-        let _ = self
-            .0
-            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+        self.0.fetch_max(code, Ordering::AcqRel);
     }
 
     pub(crate) fn get(&self) -> ConsumerAbort {
         match self.0.load(Ordering::Acquire) {
-            1 => ConsumerAbort::ContentFilter,
-            2 => ConsumerAbort::UpstreamFailed,
+            1 => ConsumerAbort::ClientDisconnect,
+            2 => ConsumerAbort::SlowClient,
+            3 => ConsumerAbort::UpstreamFailed,
+            4 => ConsumerAbort::GuardrailError,
+            5 => ConsumerAbort::ContentFilter,
             _ => ConsumerAbort::None,
         }
     }
@@ -147,8 +151,8 @@ pub(crate) enum StreamMsg {
         native: Option<Value>,
     },
     /// FIFO drain barrier sent once the upstream provider finishes cleanly (`End::Done`), letting
-    /// downstream guardrail/consumer tasks finish processing buffered deltas and set `StreamAbort`
-    /// before `own_stream` commits the terminal request outcome.
+    /// downstream guardrail/consumer tasks evaluate buffered output, drain deltas, and set
+    /// `StreamAbort` before `own_stream` commits the terminal request outcome.
     Drain(tokio::sync::oneshot::Sender<()>),
     Error {
         code: &'static str,

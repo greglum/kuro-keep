@@ -1,6 +1,8 @@
 //! Stream owner task for `generate`: dispatch queueing, continuation chain revalidation,
 //! provider stream driving with client-disconnect draining, and confirmed ledger settlement.
 
+use std::time::Duration;
+
 use futures::StreamExt;
 use kernel::Code;
 use tokio::{sync::mpsc, time::sleep_until};
@@ -14,6 +16,8 @@ use crate::{
     requests,
     state::State,
 };
+
+const MIN_DRAIN_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum SendErr {
     Closed,
@@ -156,7 +160,7 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
                 tokio::select! {
                     biased;
                     _ = state.shutdown.cancelled() => client = Some(End::Shutdown),
-                    res = tokio::time::timeout(state.stall, ack_rx) => match res {
+                    res = tokio::time::timeout(state.stall.max(MIN_DRAIN_ACK_TIMEOUT), ack_rx) => match res {
                         Ok(Ok(())) => {}
                         Ok(Err(_)) => client = Some(End::Disconnected),
                         Err(_) => client = Some(End::SlowClient),
@@ -170,7 +174,10 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
     let breakdown = native.token_breakdown();
     let effective_client = match abort.get() {
         ConsumerAbort::ContentFilter => Some(End::ContentFilter),
+        ConsumerAbort::GuardrailError => Some(End::GuardrailError),
         ConsumerAbort::UpstreamFailed => Some(End::UpstreamAborted),
+        ConsumerAbort::SlowClient => Some(End::SlowClient),
+        ConsumerAbort::ClientDisconnect => Some(End::Disconnected),
         ConsumerAbort::None => client,
     };
     let reason = effective_client.unwrap_or(end);
@@ -277,6 +284,7 @@ fn record_target_health(
         crate::ledger::End::Disconnected
         | crate::ledger::End::SlowClient
         | crate::ledger::End::ContentFilter
+        | crate::ledger::End::GuardrailError
         | crate::ledger::End::UpstreamAborted
         | crate::ledger::End::Shutdown => {
             drop(probe_guard);
@@ -430,10 +438,13 @@ mod tests {
             (End::Deadline, true, "open", true),
             (End::Disconnected, true, "half_open", false),
             (End::SlowClient, true, "half_open", false),
+            (End::GuardrailError, true, "half_open", false),
             (End::Shutdown, true, "half_open", false),
         ];
         assert_eq!(End::ContentFilter.reason(), "content_filter");
         assert_eq!(End::ContentFilter.outcome(), "content_filter");
+        assert_eq!(End::GuardrailError.reason(), "guardrail_error");
+        assert_eq!(End::GuardrailError.outcome(), "unavailable");
         assert_eq!(End::UpstreamAborted.reason(), "upstream_failed");
         assert_eq!(End::UpstreamAborted.outcome(), "upstream_failed");
         for (end, target_fault, expected_state, consumes_half_open) in cases {

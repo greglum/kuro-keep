@@ -192,7 +192,61 @@ async fn responses_stream_disconnect_persists_stored_response_and_output_guardra
     .await
     .expect("paid state");
     assert_eq!(paid_state, "settled");
+
+    let outcome: String = sqlx::query_scalar(
+        "SELECT outcome FROM resource_requests WHERE app_id = $1 AND resource_id = $2 ORDER BY started_at DESC, id DESC LIMIT 1",
+    )
+    .bind(&h.app_id)
+    .bind(model_id)
+    .fetch_one(&h.db)
+    .await
+    .expect("request outcome");
+    assert_eq!(outcome, "client_disconnect");
     server.abort();
+}
+
+async fn wait_finalized_request(
+    h: &crate::gp_support::Harness,
+    model_id: &str,
+    before_count: i64,
+) -> (String, String, Option<i64>, Option<i64>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let total_now: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM resource_requests WHERE app_id = $1 AND resource_id = $2",
+            )
+            .bind(&h.app_id)
+            .bind(model_id)
+            .fetch_one(&h.db)
+            .await
+            .expect("count now");
+            if total_now > before_count {
+                let row: Option<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+                    "SELECT r.outcome, p.state, p.input_tokens, p.output_tokens
+                       FROM resource_requests r
+                       JOIN paid_operations p ON p.request_id = r.id
+                      WHERE r.app_id = $1 AND r.resource_id = $2
+                      ORDER BY r.started_at DESC, r.id DESC
+                      LIMIT 1",
+                )
+                .bind(&h.app_id)
+                .bind(model_id)
+                .fetch_optional(&h.db)
+                .await
+                .expect("query outcomes");
+                if let Some((out, st, in_tokens, out_tokens)) = row
+                    && out != "started"
+                    && st != "reserved"
+                    && st != "dispatched"
+                {
+                    break (out, st, in_tokens, out_tokens);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("owner did not finalize request/paid rows")
 }
 
 #[tokio::test]
@@ -293,49 +347,139 @@ async fn streaming_buffer_limit_exceeded_records_content_filter_and_settles_bill
             );
         }
 
-        let (outcome, paid_state, input_toks, output_toks): (String, String, Option<i64>, Option<i64>) =
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let total_now: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM resource_requests WHERE app_id = $1 AND resource_id = $2",
-                    )
-                    .bind(&h.app_id)
-                    .bind(model_id)
-                    .fetch_one(&h.db)
-                    .await
-                    .expect("count now");
-                    if total_now > before_count {
-                        let row: Option<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
-                            "SELECT r.outcome, p.state, p.input_tokens, p.output_tokens
-                               FROM resource_requests r
-                               JOIN paid_operations p ON p.request_id = r.id
-                              WHERE r.app_id = $1 AND r.resource_id = $2
-                              ORDER BY r.started_at DESC, r.id DESC
-                              LIMIT 1",
-                        )
-                        .bind(&h.app_id)
-                        .bind(model_id)
-                        .fetch_optional(&h.db)
-                        .await
-                        .expect("query outcomes");
-                        if let Some((out, st, in_tokens, out_tokens)) = row
-                            && out != "started"
-                            && st != "reserved"
-                            && st != "dispatched"
-                        {
-                            break (out, st, in_tokens, out_tokens);
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            })
-            .await
-            .expect("owner did not finalize request/paid rows");
+        let (outcome, paid_state, input_toks, output_toks) =
+            wait_finalized_request(&h, model_id, before_count).await;
 
         assert_eq!(outcome, "content_filter", "stream={is_stream}");
         assert_eq!(paid_state, "settled", "stream={is_stream}");
         assert_eq!(input_toks, Some(12), "stream={is_stream}");
         assert_eq!(output_toks, Some(75_000), "stream={is_stream}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn output_guardrail_block_records_content_filter_and_settles_billing() {
+    let h = setup().await;
+
+    ap(
+        &h,
+        "/api/v1/admin/guardrails",
+        json!({
+            "id": "resp-out-block",
+            "display_name": "Responses output SSN block",
+            "app_id": h.app_id,
+            "stage": "output",
+            "action": "block",
+            "priority": 10,
+            "rules": [{ "kind": "pii", "kinds": ["ssn"] }]
+        }),
+    )
+    .await;
+
+    let app = Router::new().route(
+        "/v1/generate",
+        post(|| async move {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/x-ndjson")],
+                concat!(
+                    "{\"type\":\"delta\",\"text\":\"Contact 123-45-6789\"}\n",
+                    "{\"type\":\"usage\",\"input_tokens\":6,\"output_tokens\":4}\n",
+                    "{\"type\":\"done\"}\n"
+                ),
+            )
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let model_id = "resp-out-block-model";
+    add_model(
+        &h,
+        model_id,
+        json!({ "provider": "http_fixture", "endpoint": format!("http://{addr}") }),
+    )
+    .await;
+
+    for (idx, is_stream) in [true, false].into_iter().enumerate() {
+        let before_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM resource_requests WHERE app_id = $1 AND resource_id = $2",
+        )
+        .bind(&h.app_id)
+        .bind(model_id)
+        .fetch_one(&h.db)
+        .await
+        .expect("count before");
+
+        let hits_before: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(match_count), 0) FROM guardrail_hits WHERE app_id = $1 AND policy_id = 'resp-out-block'",
+        )
+        .bind(&h.app_id)
+        .fetch_one(&h.db)
+        .await
+        .expect("hits before");
+
+        let (status, _, raw) = raw_req(
+            &h,
+            &h.app_host,
+            Method::POST,
+            "/v1/responses",
+            &h.token,
+            &[],
+            Some(json!({
+                "model": model_id,
+                "input": format!("emit ssn {idx}"),
+                "stream": is_stream,
+                "store": false,
+                "max_output_tokens": 64
+            })),
+        )
+        .await;
+
+        let body_str = String::from_utf8_lossy(&raw);
+        assert!(
+            !body_str.contains("123-45-6789"),
+            "blocked SSN leaked in body (stream={is_stream}): {body_str}"
+        );
+        if is_stream {
+            assert_eq!(status, StatusCode::OK, "{body_str}");
+            let events = parse_sse(&raw);
+            assert!(ev_has(&events, "response.failed"), "{events:?}");
+            let failed = events
+                .iter()
+                .find(|(ev, _)| ev == "response.failed")
+                .map(|(_, v)| v)
+                .expect("failed event");
+            assert_eq!(failed["response"]["error"]["code"], "content_filter");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body_str}");
+            assert_eq!(json_of(&raw)["error"]["code"], "content_filter");
+        }
+
+        let (outcome, paid_state, input_toks, output_toks) =
+            wait_finalized_request(&h, model_id, before_count).await;
+        assert_eq!(outcome, "content_filter", "stream={is_stream}");
+        assert_eq!(paid_state, "settled", "stream={is_stream}");
+        assert_eq!(input_toks, Some(6), "stream={is_stream}");
+        assert_eq!(output_toks, Some(4), "stream={is_stream}");
+
+        let hits_after: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(match_count), 0) FROM guardrail_hits WHERE app_id = $1 AND policy_id = 'resp-out-block'",
+        )
+        .bind(&h.app_id)
+        .fetch_one(&h.db)
+        .await
+        .expect("hits after");
+        assert_eq!(
+            hits_after - hits_before,
+            1,
+            "expected exactly 1 guardrail hit per request (no Drain+Done double evaluation) for stream={is_stream}"
+        );
     }
     server.abort();
 }

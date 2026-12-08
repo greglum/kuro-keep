@@ -220,3 +220,129 @@ async fn stream_abort_records_buffer_limit_and_tool_index_overflow_in_stream_and
     assert_eq!(abort_c_tool.get(), ConsumerAbort::UpstreamFailed);
     assert!(c_tool_ack_rx.await.is_err());
 }
+
+#[test]
+fn stream_abort_priority_upgrades_without_downgrade() {
+    let abort = StreamAbort::default();
+    assert_eq!(abort.get(), ConsumerAbort::None);
+    abort.set(ConsumerAbort::None);
+    assert_eq!(abort.get(), ConsumerAbort::None);
+
+    abort.set(ConsumerAbort::ClientDisconnect);
+    assert_eq!(abort.get(), ConsumerAbort::ClientDisconnect);
+
+    abort.set(ConsumerAbort::SlowClient);
+    assert_eq!(abort.get(), ConsumerAbort::SlowClient);
+    abort.set(ConsumerAbort::ClientDisconnect);
+    assert_eq!(abort.get(), ConsumerAbort::SlowClient);
+
+    abort.set(ConsumerAbort::UpstreamFailed);
+    assert_eq!(abort.get(), ConsumerAbort::UpstreamFailed);
+    abort.set(ConsumerAbort::SlowClient);
+    assert_eq!(abort.get(), ConsumerAbort::UpstreamFailed);
+
+    abort.set(ConsumerAbort::GuardrailError);
+    assert_eq!(abort.get(), ConsumerAbort::GuardrailError);
+    abort.set(ConsumerAbort::ClientDisconnect);
+    abort.set(ConsumerAbort::SlowClient);
+    abort.set(ConsumerAbort::UpstreamFailed);
+    assert_eq!(abort.get(), ConsumerAbort::GuardrailError);
+
+    abort.set(ConsumerAbort::ContentFilter);
+    assert_eq!(abort.get(), ConsumerAbort::ContentFilter);
+    abort.set(ConsumerAbort::ClientDisconnect);
+    abort.set(ConsumerAbort::SlowClient);
+    abort.set(ConsumerAbort::UpstreamFailed);
+    abort.set(ConsumerAbort::GuardrailError);
+    assert_eq!(abort.get(), ConsumerAbort::ContentFilter);
+}
+
+#[tokio::test]
+async fn drain_evaluates_output_policies_and_marks_guardrail_error_before_ack() {
+    use std::time::Duration;
+
+    use futures::StreamExt;
+
+    use crate::guardrails::engine::{GuardrailAction, GuardrailRule, GuardrailStage, PiiKind};
+
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .expect("lazy pool");
+    let metrics = Arc::new(ProcessMetrics::new());
+    let policies: Arc<[PolicySpec]> = Arc::from([PolicySpec::new(
+        "out-ssn".into(),
+        "SSN Block".into(),
+        GuardrailStage::Output,
+        GuardrailAction::Block,
+        true,
+        vec![GuardrailRule::Pii {
+            kinds: vec![PiiKind::Ssn],
+        }],
+        None,
+    )]);
+
+    // 1. guard_stream: Drain triggers DB hit write against unreachable pool -> marks GuardrailError before ack.
+    let abort_s = StreamAbort::default();
+    let (s_ack_tx, s_ack_rx) = tokio::sync::oneshot::channel();
+    let (tx_s, rx_s) = mpsc::channel(4);
+    tx_s.send(StreamMsg::Delta("Contact 123-45-6789".into()))
+        .await
+        .expect("send");
+    tx_s.send(StreamMsg::Drain(s_ack_tx)).await.expect("send");
+    tx_s.send(StreamMsg::Done {
+        finish_reason: Some("stop"),
+        native: None,
+    })
+    .await
+    .expect("send");
+    let mut stream = Box::pin(guard_stream(
+        rx_s,
+        VecDeque::new(),
+        OutputGuardCtx {
+            db: db.clone(),
+            metrics: metrics.clone(),
+            request_id: Uuid::nil(),
+            app_id: "app".into(),
+            principal_id: Uuid::nil(),
+            api_key_id: None,
+            policies: policies.clone(),
+            response_format: None,
+            abort: Some(abort_s.clone()),
+        },
+    ));
+    assert!(matches!(stream.next().await, Some(GuardedEvent::GuardrailError)));
+    assert!(s_ack_rx.await.is_ok());
+    assert_eq!(abort_s.get(), ConsumerAbort::GuardrailError);
+    assert!(stream.next().await.is_none());
+
+    // 2. collect_guarded_stream: Drain triggers DB error -> marks GuardrailError before ack and returns cached Err.
+    let abort_c = StreamAbort::default();
+    let (c_ack_tx, c_ack_rx) = tokio::sync::oneshot::channel();
+    let (_, mut rx_c) = mpsc::channel(1);
+    let mut pending_c = VecDeque::from([
+        StreamMsg::Delta("Contact 123-45-6789".into()),
+        StreamMsg::Drain(c_ack_tx),
+        StreamMsg::Done {
+            finish_reason: Some("stop"),
+            native: None,
+        },
+    ]);
+    let guard = OutputGuardRef {
+        db: &db,
+        metrics: &metrics,
+        request_id: Uuid::nil(),
+        app_id: "app",
+        principal_id: Uuid::nil(),
+        api_key_id: None,
+        policies: &policies,
+        response_format: None,
+        abort: Some(&abort_c),
+    };
+    assert!(matches!(
+        collect_guarded_stream(&mut rx_c, &mut pending_c, guard).await,
+        CollectedOutput::GuardrailError(_)
+    ));
+    assert!(c_ack_rx.await.is_ok());
+    assert_eq!(abort_c.get(), ConsumerAbort::GuardrailError);
+}
