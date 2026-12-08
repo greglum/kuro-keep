@@ -217,6 +217,7 @@ pub(crate) fn guard_stream(
                         st.finished = true;
                         st.rx = None;
                     } else {
+                        st.evaluated = None;
                         st.buffered_bytes = st.buffered_bytes.saturating_add(text.len());
                         st.accumulated.push_str(&text);
                     }
@@ -239,6 +240,7 @@ pub(crate) fn guard_stream(
                             st.finished = true;
                             st.rx = None;
                         } else {
+                            st.evaluated = None;
                             st.buffered_bytes = st.buffered_bytes.saturating_add(bytes);
                         }
                     }
@@ -373,6 +375,7 @@ pub(crate) async fn collect_guarded_stream(
                     abort_and_drain(rx, guard.abort, ConsumerAbort::ContentFilter);
                     return CollectedOutput::BufferLimitExceeded;
                 }
+                evaluated = None;
                 buffered_bytes = buffered_bytes.saturating_add(text.len());
                 content.push_str(&text);
             }
@@ -388,6 +391,7 @@ pub(crate) async fn collect_guarded_stream(
                     abort_and_drain(rx, guard.abort, ConsumerAbort::ContentFilter);
                     return CollectedOutput::BufferLimitExceeded;
                 }
+                evaluated = None;
                 buffered_bytes = buffered_bytes.saturating_add(bytes);
             }
             StreamMsg::InvalidSignature(index) => invalidate_signature(&mut tool_calls, index),

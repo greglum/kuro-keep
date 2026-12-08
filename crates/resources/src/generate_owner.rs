@@ -17,7 +17,9 @@ use crate::{
     state::State,
 };
 
-const MIN_DRAIN_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+// Exceed the 5s control-DB pool `acquire_timeout` so pool saturation during Drain evaluation
+// fails with `GuardrailError` (`unavailable`) instead of timing out as `SlowClient`.
+const MIN_DRAIN_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 enum SendErr {
     Closed,
@@ -172,6 +174,7 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
         }
     }
     let breakdown = native.token_breakdown();
+    // Consumer/owner abort reasons override `end`, matching `client` precedence on non-owner streams.
     let effective_client = match abort.get() {
         ConsumerAbort::ContentFilter => Some(End::ContentFilter),
         ConsumerAbort::GuardrailError => Some(End::GuardrailError),
