@@ -4,9 +4,9 @@ description: Safe Rust AI, data, and application gateway with integrated operato
 type: application
 version: 0.5.0
 appVersion: "0.5.0"
-home: https://github.com/greglum/kurokeep
+home: https://github.com/greglum/kuro-keep
 sources:
-  - https://github.com/greglum/kurokeep
+  - https://github.com/greglum/kuro-keep
 keywords:
   - ai-gateway
   - llm-gateway
