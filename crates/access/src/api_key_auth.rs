@@ -32,12 +32,15 @@ use uuid::Uuid;
 use crate::session::constant_time_eq;
 
 const MAX_KEY_BUCKETS: usize = 10_000;
+const API_KEY_AUTH_FAILURE_BURST: u32 = 30;
+const API_KEY_AUTH_FAILURE_REFILL: u32 = 30;
 
 /// Shared state for `/v1/*` and `/mcp` API key verification and per-key RPM limiting.
 #[derive(Clone)]
 pub struct ApiKeyAuthState {
     kernel: Kernel,
     buckets: Arc<TokenBuckets<Uuid>>,
+    auth_failures: Arc<crate::ratelimit::RateLimiter>,
     auth_fail_audit: Arc<TokenBuckets<Uuid>>,
 }
 
@@ -46,6 +49,11 @@ impl ApiKeyAuthState {
         Self {
             kernel,
             buckets: Arc::new(TokenBuckets::new(MAX_KEY_BUCKETS, Duration::from_secs(60))),
+            auth_failures: Arc::new(crate::ratelimit::RateLimiter::new(
+                API_KEY_AUTH_FAILURE_BURST,
+                API_KEY_AUTH_FAILURE_REFILL,
+                Duration::from_secs(60),
+            )),
             auth_fail_audit: Arc::new(TokenBuckets::new(MAX_KEY_BUCKETS, Duration::from_secs(60))),
         }
     }
@@ -105,6 +113,17 @@ struct KeyRow {
 
 fn parse_raw_token(token: &str) -> Option<(&str, &str)> {
     parse_prefixed_token(token, "kkp_")
+}
+
+fn parse_api_key_scopes(raw_scopes: &[String]) -> Option<Vec<Operation>> {
+    if raw_scopes.is_empty() {
+        return None;
+    }
+    let mut scopes = Vec::with_capacity(raw_scopes.len());
+    for raw in raw_scopes {
+        scopes.push(Operation::parse(raw)?);
+    }
+    Some(scopes)
 }
 
 fn collect_consistent_header_token<'a>(
@@ -205,9 +224,32 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     if surface == GatewaySurface::Mcp && !mcp_origin_allowed(req.headers(), &ctx.origin.public_url) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if let Some(retry_after) = state.auth_failures.retry_after(&ctx) {
+        let mut resp = gateway_err(
+            surface,
+            mcp_modern,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            "Too many failed API key attempts. Try again shortly.",
+        );
+        for (name, val) in [
+            (header::RETRY_AFTER, retry_after.to_string()),
+            (
+                header::HeaderName::from_static(HEADER_REQUEST_ID),
+                ctx.id.to_string(),
+            ),
+        ] {
+            if let Ok(v) = HeaderValue::from_str(&val) {
+                resp.headers_mut().insert(name, v);
+            }
+        }
+        return resp;
+    }
     let (token, prefix) = match extract_gateway_token(req.headers(), surface) {
         Ok(pair) => pair,
         Err(msg) => {
+            state.auth_failures.record_failure(&ctx);
             return gateway_err(
                 surface,
                 mcp_modern,
@@ -249,6 +291,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     };
 
     let Some(row) = row else {
+        state.auth_failures.record_failure(&ctx);
         return gateway_err(
             surface,
             mcp_modern,
@@ -261,6 +304,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
 
     let candidate_hash = sha256_hex(token);
     if !constant_time_eq(candidate_hash.as_bytes(), row.secret_hash.as_bytes()) {
+        state.auth_failures.record_failure(&ctx);
         state
             .record_auth_failure(&row, prefix, ctx.id, "bad_secret")
             .await;
@@ -275,6 +319,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     }
 
     if row.revoked_at.is_some() {
+        state.auth_failures.record_failure(&ctx);
         state.record_auth_failure(&row, prefix, ctx.id, "revoked").await;
         return gateway_err(
             surface,
@@ -287,6 +332,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     }
 
     if row.expires_at.is_some_and(|exp| exp <= OffsetDateTime::now_utc()) {
+        state.auth_failures.record_failure(&ctx);
         state.record_auth_failure(&row, prefix, ctx.id, "expired").await;
         return gateway_err(
             surface,
@@ -299,6 +345,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     }
 
     if row.principal_disabled {
+        state.auth_failures.record_failure(&ctx);
         state
             .record_auth_failure(&row, prefix, ctx.id, "principal_disabled")
             .await;
@@ -313,6 +360,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     }
 
     if !row.app_enabled {
+        state.auth_failures.record_failure(&ctx);
         state
             .record_auth_failure(&row, prefix, ctx.id, "app_disabled")
             .await;
@@ -327,6 +375,7 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     }
 
     if ctx.origin.kind == OriginKind::App && ctx.app_id() != Some(row.app_id.as_str()) {
+        state.auth_failures.record_failure(&ctx);
         state
             .record_auth_failure(&row, prefix, ctx.id, "origin_mismatch")
             .await;
@@ -339,6 +388,21 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
             "This API key cannot be used on this application origin.",
         );
     }
+
+    let Some(scopes) = parse_api_key_scopes(&row.scopes) else {
+        state.auth_failures.record_failure(&ctx);
+        state
+            .record_auth_failure(&row, prefix, ctx.id, "invalid_scope")
+            .await;
+        return gateway_err(
+            surface,
+            mcp_modern,
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid_api_key",
+            "Invalid API key scope.",
+        );
+    };
 
     let (rpm_limit, rpm_remaining) = if let Some(rpm) = row.rpm_limit {
         match state.take_rpm(row.id, rpm, Instant::now()) {
@@ -387,11 +451,6 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
         tracing::warn!(error = %e, "api_key last_used_at update failed");
     }
 
-    let scopes = row
-        .scopes
-        .iter()
-        .filter_map(|s| Operation::parse(s))
-        .collect::<Vec<_>>();
     let auth = ApiKeyAuth {
         id: row.id,
         principal: Principal {
@@ -499,6 +558,19 @@ mod tests {
         assert_eq!(
             kernel::api_key::classify_path("/v1/messages/count_tokens"),
             Some(GatewaySurface::Anthropic)
+        );
+    }
+
+    #[test]
+    fn parse_api_key_scopes_rejects_empty_and_unknown_entries() {
+        assert_eq!(parse_api_key_scopes(&[]), None);
+        assert_eq!(
+            parse_api_key_scopes(&["model.generate".into(), "bogus.scope".into()]),
+            None
+        );
+        assert_eq!(
+            parse_api_key_scopes(&["model.generate".into(), "mcp.call".into()]),
+            Some(vec![Operation::ModelGenerate, Operation::McpCall])
         );
     }
 }

@@ -67,6 +67,12 @@ impl RateLimiter {
         self.is_limited_at(Self::client_ip_key(ctx), Instant::now())
     }
 
+    /// Seconds until one failure token refills when this client's failure bucket is exhausted,
+    /// or `None` when the client has no bucket or still has capacity. Never debits clean traffic.
+    pub(crate) fn retry_after(&self, ctx: &RequestCtx) -> Option<u64> {
+        self.retry_after_at(Self::client_ip_key(ctx), Instant::now())
+    }
+
     /// Debit one failure token for this client after an authentication failure.
     pub(crate) fn record_failure(&self, ctx: &RequestCtx) {
         self.record_failure_at(Self::client_ip_key(ctx), Instant::now());
@@ -74,6 +80,10 @@ impl RateLimiter {
 
     fn is_limited_at(&self, ip: IpAddr, now: Instant) -> bool {
         self.buckets.whole_remaining(&ip, now) == Some(0)
+    }
+
+    fn retry_after_at(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+        self.buckets.retry_after_secs(&ip, now)
     }
 
     fn record_failure_at(&self, ip: IpAddr, now: Instant) {
@@ -144,17 +154,23 @@ mod tests {
         let t0 = Instant::now();
 
         assert!(!limiter.is_limited_at(ip, t0));
+        assert_eq!(limiter.retry_after_at(ip, t0), None);
         assert!(!limiter.buckets.contains_key(&ip));
 
         for _ in 0..2 {
             limiter.record_failure_at(ip, t0);
             assert!(!limiter.is_limited_at(ip, t0));
+            assert_eq!(limiter.retry_after_at(ip, t0), None);
         }
         limiter.record_failure_at(ip, t0);
         assert!(limiter.is_limited_at(ip, t0));
+        assert_eq!(limiter.retry_after_at(ip, t0), Some(20));
         assert!(limiter.is_limited_at(sibling_v6, t0));
+        assert_eq!(limiter.retry_after_at(sibling_v6, t0), Some(20));
+        assert_eq!(limiter.retry_after_at(ip, t0 + Duration::from_secs(10)), Some(10));
 
         // 20 seconds earns one whole token (3 tokens per 60s).
         assert!(!limiter.is_limited_at(ip, t0 + Duration::from_secs(20)));
+        assert_eq!(limiter.retry_after_at(ip, t0 + Duration::from_secs(20)), None);
     }
 }

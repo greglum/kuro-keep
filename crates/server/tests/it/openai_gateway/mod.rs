@@ -1,6 +1,7 @@
 //! Full-stack integration tests for virtual API keys (`/api/v1/admin/api-keys*`)
 //! and OpenAI-compatible gateway routes (`/v1/models`, `/v1/chat/completions`, `/v1/embeddings`).
 
+mod auth_hardening;
 mod harness;
 
 use axum::http::{HeaderMap, Method, StatusCode, header};
