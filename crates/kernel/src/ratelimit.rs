@@ -183,6 +183,26 @@ impl<K: Eq + Hash + Copy> TokenBuckets<K> {
         u32::try_from(whole).ok()
     }
 
+    /// Seconds until one whole token is available when `key`'s bucket is currently empty.
+    /// Returns `None` when the key has no bucket or already has at least one whole token.
+    pub fn retry_after_secs(&self, key: &K, now: Instant) -> Option<u64> {
+        let map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let bucket = map.get(key)?;
+        let credits = bucket.refilled(now);
+        if credits >= self.period_ns {
+            return None;
+        }
+        if bucket.refill_tokens == 0 {
+            return Some(1);
+        }
+        let wait_ns = self
+            .period_ns
+            .saturating_sub(credits)
+            .div_ceil(u128::from(bucket.refill_tokens));
+        let seconds = wait_ns.div_ceil(1_000_000_000);
+        Some(u64::try_from(seconds).unwrap_or(u64::MAX).max(1))
+    }
+
     /// Return `amount` tokens to an existing bucket (clamped to its capacity) when a provisional
     /// debit is rolled back before dispatch.
     pub fn refund(&self, key: K, amount: u64, now: Instant) {
@@ -208,14 +228,19 @@ mod tests {
     fn failed_debits_retain_fractional_refills() {
         let buckets = TokenBuckets::new(1, Duration::from_secs(60));
         let start = Instant::now();
+        assert_eq!(buckets.retry_after_secs(&999, start), None);
+        assert!(!buckets.contains_key(&999));
         assert_eq!(buckets.take(1, 1, 7, start), Ok(()));
         let at = |ms| {
             start
                 .checked_add(Duration::from_millis(ms))
                 .expect("test instant")
         };
+        assert_eq!(buckets.retry_after_secs(&1, at(1_000)), Some(8));
         assert_eq!(buckets.take(1, 1, 7, at(1_000)), Err(8));
+        assert_eq!(buckets.retry_after_secs(&1, at(8_571)), Some(1));
         assert_eq!(buckets.take(1, 1, 7, at(8_571)), Err(1));
+        assert_eq!(buckets.retry_after_secs(&1, at(8_572)), None);
         assert_eq!(buckets.take(1, 1, 7, at(8_572)), Ok(()));
     }
 
