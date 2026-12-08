@@ -13,6 +13,8 @@
 #   KUROKEEP_COSIGN_KEY            optional static public key for `cosign verify --key` (site.env: KUROKEEP_COSIGN_KEY or COSIGN_KEY)
 #   KUROKEEP_COSIGN_IDENTITY_REGEXP / COSIGN_IDENTITY_REGEXP (site.env fallback supported)
 #   KUROKEEP_COSIGN_OIDC_ISSUER / COSIGN_OIDC_ISSUER (site.env fallback supported)
+#   Unset identity or issuer falls back to the release workflow certificate:
+#   greglum/kurokeep and greglum/kuro-keep, issuer token.actions.githubusercontent.com.
 #   KUROKEEP_DRY_RUN               "1" to resolve & verify without invoking apply-release (site.env: KUROKEEP_DRY_RUN or DRY_RUN)
 #   KUROKEEP_ROOT                  host state root (default /srv/middleware)
 #   KUROKEEP_PLATFORM              target os/arch (default host arch)
@@ -26,6 +28,13 @@ APPLY=${KUROKEEP_APPLY_RELEASE:-${MW_APPLY_RELEASE:-$HERE/apply-release.sh}}
 
 die() { echo "pull-update: $*" >&2; exit 1; }
 log() { echo "pull-update: $*"; }
+
+# Keyless signatures from .github/workflows/release.yml embed the repository
+# name. Certificates issued before the rename use greglum/kurokeep; later ones
+# use greglum/kuro-keep. The rest of the subject stays pinned to this owner,
+# this workflow file, and a version tag.
+DEFAULT_COSIGN_IDENTITY_REGEXP='^https://github\.com/greglum/kuro-?keep/\.github/workflows/release\.yml@refs/tags/v'
+DEFAULT_COSIGN_OIDC_ISSUER='https://token.actions.githubusercontent.com'
 
 while IFS= read -r name; do
   [[ -z $name ]] || die "retired environment variable $name is no longer supported; rename to KUROKEEP_*"
@@ -138,8 +147,10 @@ if [[ $verify_cosign == 1 ]]; then
   else
     id_re=${KUROKEEP_COSIGN_IDENTITY_REGEXP:-${COSIGN_IDENTITY_REGEXP:-$(setting KUROKEEP_COSIGN_IDENTITY_REGEXP)}}
     [[ -n $id_re ]] || id_re=$(setting COSIGN_IDENTITY_REGEXP)
+    [[ -n $id_re ]] || id_re=$DEFAULT_COSIGN_IDENTITY_REGEXP
     issuer=${KUROKEEP_COSIGN_OIDC_ISSUER:-${COSIGN_OIDC_ISSUER:-$(setting KUROKEEP_COSIGN_OIDC_ISSUER)}}
     [[ -n $issuer ]] || issuer=$(setting COSIGN_OIDC_ISSUER)
+    [[ -n $issuer ]] || issuer=$DEFAULT_COSIGN_OIDC_ISSUER
     [[ -n $id_re && -n $issuer ]] || die "KUROKEEP_VERIFY_COSIGN=1 requires KUROKEEP_COSIGN_KEY or identity+issuer"
     cosign verify \
       --certificate-identity-regexp "$id_re" \

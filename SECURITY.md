@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report suspected security vulnerabilities privately through [GitHub Private Vulnerability Reporting](https://github.com/greglum/kurokeep/security/advisories/new) or by email to `greg@greglum.com`.
+Report suspected security vulnerabilities privately through [GitHub Private Vulnerability Reporting](https://github.com/greglum/kuro-keep/security/advisories/new) or by email to `greg@greglum.com`.
 
 Do not open a public GitHub issue or pull request for an undisclosed vulnerability. Include steps to reproduce, affected routes or modules, and any suggested mitigation. We aim to acknowledge reports within 3 business days and coordinate a fix before public disclosure.
 

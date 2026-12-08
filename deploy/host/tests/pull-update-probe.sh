@@ -297,8 +297,30 @@ check "exits 0 with existing config.json" test "$RC" -eq 0
 check "preserves existing config.json" cmp -s "$docker_config/config.json" <(printf '{}\n')
 finish "case 18: non-ECR Docker config"
 
+echo "case 19: unset identity uses a default that accepts both repository names"
+case_ok=1; setup_root 19
+run_case 19 KUROKEEP_VERIFY_COSIGN=1
+id_re=$(awk 'f {sub(/^cosign-arg:/, ""); print; exit} $0 == "cosign-arg:--certificate-identity-regexp" {f=1}' "$CALLS")
+issuer=$(awk 'f {sub(/^cosign-arg:/, ""); print; exit} $0 == "cosign-arg:--certificate-oidc-issuer" {f=1}' "$CALLS")
+old_id='https://github.com/greglum/kurokeep/.github/workflows/release.yml@refs/tags/v0.5.0'
+new_id='https://github.com/greglum/kuro-keep/.github/workflows/release.yml@refs/tags/v0.5.0'
+ci_id='https://github.com/greglum/kuro-keep/.github/workflows/ci.yml@refs/tags/v0.5.0'
+other_id='https://github.com/other/kurokeep/.github/workflows/release.yml@refs/tags/v0.5.0'
+extra_id='https://github.com/greglum/kurokeep-extra/.github/workflows/release.yml@refs/tags/v0.5.0'
+branch_id='https://github.com/greglum/kuro-keep/.github/workflows/release.yml@refs/heads/main'
+check "exits 0" test "$RC" -eq 0
+check "uses GitHub Actions issuer" test "$issuer" = "https://token.actions.githubusercontent.com"
+check "default matches pre-rename release identity" bash -c '[[ $1 =~ $2 ]]' _ "$old_id" "$id_re"
+check "default matches post-rename release identity" bash -c '[[ $1 =~ $2 ]]' _ "$new_id" "$id_re"
+check "default rejects ci.yml identity" bash -c '! [[ $1 =~ $2 ]]' _ "$ci_id" "$id_re"
+check "default rejects another owner" bash -c '! [[ $1 =~ $2 ]]' _ "$other_id" "$id_re"
+check "default rejects a longer repository name" bash -c '! [[ $1 =~ $2 ]]' _ "$extra_id" "$id_re"
+check "default rejects a branch ref" bash -c '! [[ $1 =~ $2 ]]' _ "$branch_id" "$id_re"
+check "promotes after default cosign succeeds" grep -qx "apply-release promote $REPO@$NEW_DIGEST $VERIFY_HOST" "$CALLS"
+finish "case 19: default identity accepts both repository names"
+
 if [[ $failures -eq 0 ]]; then
-  echo "pull-update probe: all 18 cases PASS"
+  echo "pull-update probe: all 19 cases PASS"
 else
   echo "pull-update probe: $failures case(s) FAIL"
   exit 1

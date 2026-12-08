@@ -19,7 +19,10 @@ polling work with systemd `ProtectHome=true`.
 1. **Digest resolution**: When `docker buildx` is available, `pull-update.sh` inspects `KUROKEEP_IMAGE_REF` (or `IMAGE_REF` in `site.env`) via `docker buildx imagetools inspect` and records the top-level OCI index/manifest `sha256` digest so `docker pull` selects the `MW_PLATFORM` variant cleanly without downloading layers on a no-op; without `buildx`, it pulls `--platform "$MW_PLATFORM"` and records the repo digest from `docker image inspect`. It skips no-ops if already on `state/current` and refuses if `.env.failed` exists from an interrupted schema migration.
 2. **Optional Cosign verification**: Set `KUROKEEP_VERIFY_COSIGN=1` (with `KUROKEEP_COSIGN_KEY` or
    `COSIGN_OIDC_ISSUER` / `COSIGN_IDENTITY_REGEXP`) to require cryptographic signature verification
-   before promotion.
+   before promotion. When the identity regexp is unset, the default matches release-workflow
+   certificates for both `greglum/kurokeep` and `greglum/kuro-keep`. A custom
+   `KUROKEEP_COSIGN_IDENTITY_REGEXP` that names only one of those repositories must accept both
+   (for example `kuro-?keep`) until every running digest was signed after the rename.
 3. **Atomic swap and rollback**: `pull-update.sh` calls `deploy/host/apply-release.sh promote
    <repo@sha256:...> <verify-host>`, reusing `state/promote.lock`, `check-config`, pre-schema
    backup, `/readyz` health check, and automatic rollback guarantees below. Run
