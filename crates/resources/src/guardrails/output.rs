@@ -36,6 +36,7 @@ pub(crate) struct OutputGuardCtx {
 }
 
 /// Borrowed guardrail evaluation context for buffered JSON/MCP responses.
+#[derive(Clone, Copy)]
 pub(crate) struct OutputGuardRef<'a> {
     pub db: &'a PgPool,
     pub metrics: &'a ProcessMetrics,
@@ -107,6 +108,32 @@ fn delta_byte_len(d: &ToolCallDelta) -> usize {
         .saturating_add(d.thought_signature.as_ref().map_or(0, String::len))
 }
 
+type EvalResult = Result<Result<(String, Vec<ToolCall>), String>, ApiError>;
+
+fn guard_ref(ctx: &OutputGuardCtx) -> OutputGuardRef<'_> {
+    OutputGuardRef {
+        db: &ctx.db,
+        metrics: &ctx.metrics,
+        request_id: ctx.request_id,
+        app_id: &ctx.app_id,
+        principal_id: ctx.principal_id,
+        api_key_id: ctx.api_key_id,
+        policies: &ctx.policies,
+        response_format: ctx.response_format.as_ref(),
+        abort: ctx.abort.as_ref(),
+    }
+}
+
+async fn evaluate_and_mark(guard: OutputGuardRef<'_>, text: &str, tool_calls: &[ToolCall]) -> EvalResult {
+    let res = evaluate_text_and_tools(guard, text, tool_calls).await;
+    match &res {
+        Ok(Err(_)) => mark_abort(guard.abort, ConsumerAbort::ContentFilter),
+        Err(_) => mark_abort(guard.abort, ConsumerAbort::GuardrailError),
+        Ok(Ok(_)) => {}
+    }
+    res
+}
+
 async fn evaluate_text_and_tools(
     guard: OutputGuardRef<'_>,
     text: &str,
@@ -151,6 +178,7 @@ pub(crate) fn guard_stream(
         accumulated: String,
         accumulated_tools: Vec<ToolCall>,
         buffered_bytes: usize,
+        evaluated: Option<EvalResult>,
         ctx: OutputGuardCtx,
         finished: bool,
     }
@@ -162,6 +190,7 @@ pub(crate) fn guard_stream(
         accumulated: String::new(),
         accumulated_tools: Vec::new(),
         buffered_bytes: 0,
+        evaluated: None,
         ctx,
         finished: false,
     };
@@ -188,6 +217,7 @@ pub(crate) fn guard_stream(
                         st.finished = true;
                         st.rx = None;
                     } else {
+                        st.evaluated = None;
                         st.buffered_bytes = st.buffered_bytes.saturating_add(text.len());
                         st.accumulated.push_str(&text);
                     }
@@ -210,6 +240,7 @@ pub(crate) fn guard_stream(
                             st.finished = true;
                             st.rx = None;
                         } else {
+                            st.evaluated = None;
                             st.buffered_bytes = st.buffered_bytes.saturating_add(bytes);
                         }
                     }
@@ -249,18 +280,14 @@ pub(crate) fn guard_stream(
                             native,
                         });
                     } else {
-                        let guard = OutputGuardRef {
-                            db: &st.ctx.db,
-                            metrics: &st.ctx.metrics,
-                            request_id: st.ctx.request_id,
-                            app_id: &st.ctx.app_id,
-                            principal_id: st.ctx.principal_id,
-                            api_key_id: st.ctx.api_key_id,
-                            policies: &st.ctx.policies,
-                            response_format: st.ctx.response_format.as_ref(),
-                            abort: st.ctx.abort.as_ref(),
+                        let res = match st.evaluated.take() {
+                            Some(res) => res,
+                            None => {
+                                evaluate_and_mark(guard_ref(&st.ctx), &st.accumulated, &st.accumulated_tools)
+                                    .await
+                            }
                         };
-                        match evaluate_text_and_tools(guard, &st.accumulated, &st.accumulated_tools).await {
+                        match res {
                             Ok(Ok((safe, safe_tools))) => {
                                 if !safe.is_empty() {
                                     st.queue.push_back(GuardedEvent::Delta(safe));
@@ -299,9 +326,16 @@ pub(crate) fn guard_stream(
                     st.finished = true;
                 }
                 StreamMsg::Drain(ack) => {
+                    if !st.ctx.policies.is_empty() && st.evaluated.is_none() {
+                        st.evaluated = Some(
+                            evaluate_and_mark(guard_ref(&st.ctx), &st.accumulated, &st.accumulated_tools)
+                                .await,
+                        );
+                    }
                     let _ = ack.send(());
                 }
                 StreamMsg::Error { code, .. } => {
+                    st.evaluated = None;
                     if let Some(u) = st.held_usage.take() {
                         st.queue.push_back(u);
                     }
@@ -325,6 +359,7 @@ pub(crate) async fn collect_guarded_stream(
     let mut input_tokens = None;
     let mut output_tokens = None;
     let mut breakdown = TokenBreakdown::default();
+    let mut evaluated: Option<EvalResult> = None;
     loop {
         let next_msg = match pending.pop_front() {
             Some(m) => Some(m),
@@ -340,6 +375,7 @@ pub(crate) async fn collect_guarded_stream(
                     abort_and_drain(rx, guard.abort, ConsumerAbort::ContentFilter);
                     return CollectedOutput::BufferLimitExceeded;
                 }
+                evaluated = None;
                 buffered_bytes = buffered_bytes.saturating_add(text.len());
                 content.push_str(&text);
             }
@@ -355,6 +391,7 @@ pub(crate) async fn collect_guarded_stream(
                     abort_and_drain(rx, guard.abort, ConsumerAbort::ContentFilter);
                     return CollectedOutput::BufferLimitExceeded;
                 }
+                evaluated = None;
                 buffered_bytes = buffered_bytes.saturating_add(bytes);
             }
             StreamMsg::InvalidSignature(index) => invalidate_signature(&mut tool_calls, index),
@@ -369,7 +406,11 @@ pub(crate) async fn collect_guarded_stream(
                 breakdown = b;
             }
             StreamMsg::Done { finish_reason, .. } => {
-                return match evaluate_text_and_tools(guard, &content, &tool_calls).await {
+                let res = match evaluated.take() {
+                    Some(res) => res,
+                    None => evaluate_and_mark(guard, &content, &tool_calls).await,
+                };
+                return match res {
                     Ok(Ok((safe, safe_tools))) => CollectedOutput::Ok {
                         content: safe,
                         tool_calls: safe_tools,
@@ -383,6 +424,9 @@ pub(crate) async fn collect_guarded_stream(
                 };
             }
             StreamMsg::Drain(ack) => {
+                if !guard.policies.is_empty() && evaluated.is_none() {
+                    evaluated = Some(evaluate_and_mark(guard, &content, &tool_calls).await);
+                }
                 let _ = ack.send(());
             }
             StreamMsg::Error { code, .. } => return CollectedOutput::StreamError(code),

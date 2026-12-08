@@ -59,7 +59,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
             api_key_id: p.meta.api_key_id,
             policies: p.output_policies,
             response_format: p.response_format,
-            abort: Some(p.abort),
+            abort: Some(p.abort.clone()),
         },
     ));
 
@@ -105,6 +105,7 @@ pub(super) fn stream_response(p: StreamParams) -> Response {
         sse_tx,
         p.state.shutdown.clone(),
         p.state.stall,
+        p.abort,
     ));
     let stream = futures::stream::unfold(sse_rx, |mut rx| async move {
         rx.recv().await.map(|ev| (Ok::<_, Infallible>(ev), rx))

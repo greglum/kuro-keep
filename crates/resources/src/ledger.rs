@@ -420,6 +420,7 @@ pub(crate) enum End {
     Disconnected,
     SlowClient,
     ContentFilter,
+    GuardrailError,
     UpstreamAborted,
     Deadline,
     Shutdown,
@@ -460,6 +461,7 @@ impl End {
             Self::Disconnected => "client_disconnect",
             Self::SlowClient => "slow_client",
             Self::ContentFilter => "content_filter",
+            Self::GuardrailError => "guardrail_error",
             Self::UpstreamAborted => "upstream_failed",
             Self::Deadline => "deadline",
             Self::Shutdown => "shutdown",
@@ -473,7 +475,7 @@ impl End {
             Self::Failed { .. } | Self::EndedEarly | Self::Deadline | Self::UpstreamAborted => {
                 Code::UpstreamFailed.as_str()
             }
-            Self::Shutdown => Code::Unavailable.as_str(),
+            Self::Shutdown | Self::GuardrailError => Code::Unavailable.as_str(),
             Self::Disconnected | Self::SlowClient | Self::ContentFilter => self.reason(),
         }
     }
