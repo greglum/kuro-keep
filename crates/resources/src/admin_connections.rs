@@ -22,6 +22,37 @@ use crate::{
     state::State,
 };
 
+/// Compare effective connection settings, treating trailing-slash differences on `base_url` as equal
+/// because provider HTTP adapters strip trailing slashes.
+fn settings_changed(prev: &Settings, next: &Settings) -> bool {
+    let Settings {
+        protocol: p_proto,
+        preset: p_preset,
+        base_url: p_url,
+        region: p_region,
+        api_version: p_ver,
+        auth: p_auth,
+        allow_private_network: p_priv,
+    } = prev;
+    let Settings {
+        protocol: n_proto,
+        preset: n_preset,
+        base_url: n_url,
+        region: n_region,
+        api_version: n_ver,
+        auth: n_auth,
+        allow_private_network: n_priv,
+    } = next;
+    p_proto != n_proto
+        || p_preset != n_preset
+        || p_url.as_deref().map(|u| u.trim_end_matches('/'))
+            != n_url.as_deref().map(|u| u.trim_end_matches('/'))
+        || p_region != n_region
+        || p_ver != n_ver
+        || p_auth != n_auth
+        || p_priv != n_priv
+}
+
 /// A connection credential must be in the connection scope (`connection::secrets`). The
 /// error names the rule, never the reference.
 async fn check_secret(state: &State, auth: &Auth) -> Result<(), ApiError> {
@@ -199,7 +230,8 @@ pub async fn patch(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::new(Code::NotFound))?;
-        let mut s = current.settings();
+        let prev_settings = current.settings();
+        let mut s = prev_settings.clone();
         s.base_url = b.base_url.clone().unwrap_or(s.base_url);
         s.region = b.region.clone().unwrap_or(s.region);
         s.api_version = b.api_version.clone().unwrap_or(s.api_version);
@@ -210,11 +242,13 @@ pub async fn patch(
         // (`connection::resolve`) refuses an unsafe row whatever the patch did.
         let settings = b.region.is_some() || b.api_version.is_some();
         let reach = b.base_url.is_some() || b.auth.is_some() || b.allow_private_network.is_some();
+        let enabled_changed = b.enabled.is_some_and(|e| e != current.enabled);
         if settings || reach {
             s.normalize()?;
             s.check_deployment(state.kernel.config.dev_fixture_providers)?;
             check_secret(&state, &s.auth).await?;
         }
+        let functional = settings_changed(&prev_settings, &s) || enabled_changed;
         // Going public (the flag, or an endpoint that is or resolves to a public address) or
         // adding a credential makes every model on the connection a possible paid call. Only
         // edits to those fields are checked, so a non-exempt connection can still be renamed
@@ -254,7 +288,11 @@ pub async fn patch(
         .await?;
         tx.commit().await?;
         for resource in &users {
-            state.retire(resource);
+            if functional {
+                state.retire_and_reset_health(resource);
+            } else {
+                state.retire(resource);
+            }
         }
         Ok(row.redacted(&state.kernel.config.connection_secrets_dir).await)
     }

@@ -242,16 +242,21 @@ pub async fn patch(
             kernel::id::check_display_name(n)?;
         }
         let mut tx = db.begin().await?;
-        let row: Option<(bool, String)> = sqlx::query_as(
+        let prev_enabled: Option<bool> =
+            sqlx::query_scalar("SELECT enabled FROM resources WHERE id = $1 FOR UPDATE")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let prev_enabled = prev_enabled.ok_or_else(|| ApiError::new(Code::NotFound))?;
+        let (enabled, name): (bool, String) = sqlx::query_as(
             "UPDATE resources SET enabled = COALESCE($2, enabled), display_name = COALESCE($3, display_name),
                     updated_at = now() WHERE id = $1 RETURNING enabled, display_name",
         )
         .bind(&id)
         .bind(b.enabled)
         .bind(&b.display_name)
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-        let (enabled, name) = row.ok_or_else(|| ApiError::new(Code::NotFound))?;
         let ev = Event::success(
             actor,
             ctx.id,
@@ -261,12 +266,19 @@ pub async fn patch(
         );
         audit::record(&mut *tx, ev).await?;
         tx.commit().await?;
-        Ok(json!({ "id": id, "enabled": enabled, "display_name": name }))
+        Ok((
+            json!({ "id": id, "enabled": enabled, "display_name": name }),
+            enabled != prev_enabled,
+        ))
     }
     .await;
     match result {
-        Ok(v) => {
-            state.retire(&id);
+        Ok((v, enabled_changed)) => {
+            if enabled_changed {
+                state.retire_and_reset_health(&id);
+            } else {
+                state.retire(&id);
+            }
             Ok(Json(v))
         }
         Err(e) => Err(refused(db, actor, "resource.update", ("resource", &id), &ctx, e).await),
@@ -303,13 +315,25 @@ pub async fn revise(
         }
         let cfg = ResourceConfig::parse(&kind, b.config.clone())?;
         check_connection(&state, &mut tx, &cfg).await?;
+        let prev_config: Option<Value> = sqlx::query_scalar(
+            "SELECT config FROM resource_revisions WHERE resource_id = $1 AND revision = $2",
+        )
+        .bind(&id)
+        .bind(current)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let next_config = cfg.to_value();
+        let prev_normalized = prev_config
+            .and_then(|v| ResourceConfig::parse(&kind, v).ok())
+            .map(|c| c.to_value());
+        let config_changed = prev_normalized.as_ref() != Some(&next_config);
         let next = current + 1;
         sqlx::query(
             "INSERT INTO resource_revisions (resource_id, revision, config, capabilities, created_by) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(&id)
         .bind(next)
-        .bind(cfg.to_value())
+        .bind(&next_config)
         .bind(cfg.capabilities())
         .bind(actor)
         .execute(&mut *tx)
@@ -322,12 +346,19 @@ pub async fn revise(
         let ev = Event::success(actor, ctx.id, "resource.revise", ("resource", &id), json!({ "revision": next }));
         audit::record(&mut *tx, ev).await?;
         tx.commit().await?;
-        Ok(json!({ "id": id, "current_revision": next, "capabilities": cfg.capabilities(), "config": redact(&state.kernel, &cfg.to_value()).await }))
+        Ok((
+            json!({ "id": id, "current_revision": next, "capabilities": cfg.capabilities(), "config": redact(&state.kernel, &next_config).await }),
+            config_changed,
+        ))
     }
     .await;
     match result {
-        Ok(v) => {
-            state.retire(&id);
+        Ok((v, config_changed)) => {
+            if config_changed {
+                state.retire_and_reset_health(&id);
+            } else {
+                state.retire(&id);
+            }
             Ok((StatusCode::CREATED, Json(v)))
         }
         Err(e) => Err(refused(db, actor, "resource.revise", ("resource", &id), &ctx, e).await),

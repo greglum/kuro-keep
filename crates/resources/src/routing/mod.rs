@@ -3,6 +3,8 @@
 pub mod admin;
 pub mod health;
 #[cfg(test)]
+mod health_recovery_tests;
+#[cfg(test)]
 mod health_tests;
 pub mod runtime;
 

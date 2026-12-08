@@ -14,6 +14,7 @@ use crate::{
     model::{ConsumerAbort, GenerateRequest, Native, ProviderEvent, StreamAbort, StreamMsg, TokenBreakdown},
     paid::{self, Ticket},
     requests,
+    routing::health::{HalfOpenProbeGuard, HealthEpoch, TargetHealth},
     state::State,
 };
 
@@ -66,7 +67,7 @@ pub(crate) struct StreamOwnerArgs {
     pub tx: mpsc::Sender<StreamMsg>,
     pub pre_dispatch_cancel: Option<CancellationToken>,
     pub chain_guard: Option<crate::responses_gateway::store::ResponseChainGuard>,
-    pub probe_guard: Option<crate::routing::health::HalfOpenProbeGuard>,
+    pub probe_guard: Option<HalfOpenProbeGuard>,
     pub abort: StreamAbort,
 }
 
@@ -149,6 +150,7 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
     record_target_health(
         &state.target_health,
         &t.resource_id,
+        &t.health_epoch,
         end,
         target_fault,
         probe_guard,
@@ -258,38 +260,41 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
 }
 
 fn record_target_health(
-    health: &crate::routing::health::TargetHealth,
+    health: &TargetHealth,
     resource_id: &str,
-    end: crate::ledger::End,
+    health_epoch: &HealthEpoch,
+    end: End,
     target_fault: bool,
-    mut probe_guard: Option<crate::routing::health::HalfOpenProbeGuard>,
+    mut probe_guard: Option<HalfOpenProbeGuard>,
     elapsed: std::time::Duration,
 ) {
     let now = std::time::Instant::now();
     match end {
-        crate::ledger::End::Done => {
-            if let Some(guard) = probe_guard.as_mut() {
+        End::Done => {
+            if health.record_success_for_epoch(resource_id, health_epoch, elapsed.as_secs_f64() * 1000.0, now)
+                && let Some(guard) = probe_guard.as_mut()
+            {
                 guard.disarm();
             }
-            health.record_success(resource_id, elapsed.as_secs_f64() * 1000.0, now);
         }
-        crate::ledger::End::Failed { .. } if !target_fault => {
+        End::Failed { .. } if !target_fault => {
             // Caller-caused 4xx validation rejections leave circuit health untouched and release
             // any held half-open probe slot without burning the 30-second probe window.
             drop(probe_guard);
         }
-        crate::ledger::End::Failed { .. } | crate::ledger::End::EndedEarly | crate::ledger::End::Deadline => {
-            if let Some(guard) = probe_guard.as_mut() {
+        End::Failed { .. } | End::EndedEarly | End::Deadline => {
+            if health.record_failure_for_epoch(resource_id, health_epoch, now)
+                && let Some(guard) = probe_guard.as_mut()
+            {
                 guard.disarm();
             }
-            health.record_failure(resource_id, now);
         }
-        crate::ledger::End::Disconnected
-        | crate::ledger::End::SlowClient
-        | crate::ledger::End::ContentFilter
-        | crate::ledger::End::GuardrailError
-        | crate::ledger::End::UpstreamAborted
-        | crate::ledger::End::Shutdown => {
+        End::Disconnected
+        | End::SlowClient
+        | End::ContentFilter
+        | End::GuardrailError
+        | End::UpstreamAborted
+        | End::Shutdown => {
             drop(probe_guard);
         }
     }
@@ -459,9 +464,11 @@ mod tests {
                 ProbeClaim::Claimed(g) => g,
                 other => panic!("expected Claimed for {end:?}, got {other:?}"),
             };
+            let epoch = health.begin_attempt("tgt");
             record_target_health(
                 &health,
                 "tgt",
+                &epoch,
                 end,
                 target_fault,
                 Some(guard),
@@ -482,5 +489,42 @@ mod tests {
                 );
             }
         }
+
+        // Rejected epoch writes release the probe slot and never touch post-reset health or EWMA.
+        let ms = Duration::from_millis(5);
+        for end in [End::Done, End::Failed { no_charge: false }] {
+            let h = TargetHealth::new();
+            h.trip_half_open_for_test("tgt");
+            let ProbeClaim::Claimed(g) = h.try_claim_probe("tgt", std::time::Instant::now()) else {
+                panic!("expected Claimed for {end:?}");
+            };
+            let wrong = h.begin_attempt("other");
+            record_target_health(&h, "tgt", &wrong, end, true, Some(g), ms);
+            let after = std::time::Instant::now();
+            assert_eq!(h.state_name("tgt", after), "half_open");
+            assert!(matches!(h.try_claim_probe("tgt", after), ProbeClaim::Claimed(_)));
+        }
+
+        let health = TargetHealth::new();
+        health.record_success("tgt", 40.0, std::time::Instant::now());
+        let old = health.begin_attempt("tgt");
+        health.reset("tgt");
+        for _ in 0..3 {
+            record_target_health(
+                &health,
+                "tgt",
+                &old,
+                End::Failed { no_charge: false },
+                true,
+                None,
+                ms,
+            );
+        }
+        record_target_health(&health, "tgt", &old, End::Done, false, None, ms);
+        let now = std::time::Instant::now();
+        assert_eq!(health.state_name("tgt", now), "closed");
+        assert!(health.ewma_ms("tgt").is_none());
+        let snap = health.snapshot(now);
+        assert_eq!((snap.len(), snap[0].consecutive_failures), (1, 0));
     }
 }

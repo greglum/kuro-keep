@@ -371,6 +371,12 @@ impl Shared {
         drop(retired);
     }
 
+    /// Retire cached clients for `resource` and clear any tripped circuit or latency history.
+    pub fn retire_and_reset_health(&self, resource: &str) {
+        self.retire(resource);
+        self.target_health.reset(resource);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.clients.lock().unwrap_or_else(|p| p.into_inner())
     }
