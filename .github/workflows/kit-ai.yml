@@ -1,0 +1,38 @@
+# Installed by greglum/workflow-kit. Edit the `with:` values to tune; rerun the
+# installer with --force to refresh. Set one secret per repository:
+#   GEMINI_API_KEY  a free-tier Google AI Studio key (project with no billing)
+# The job skips with a notice instead of failing while the secret is missing.
+name: AI assistant
+
+on:
+  # Mentions need comment triggers. Gemini acts only for OWNER, MEMBER and
+  # COLLABORATOR comments, so strangers cannot spend the key's quota.
+  issue_comment: # zizmor: ignore[dangerous-triggers]
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  issues:
+    types: [opened]
+  pull_request:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  gemini:
+    # Caller-level filter: unrelated comments (bots, CodeQL) skip as one entry.
+    if: >-
+      github.event_name == 'pull_request' || github.event_name == 'issues' ||
+      startsWith(github.event.comment.body || github.event.review.body || '', '@gemini-cli')
+    uses: greglum/workflow-kit/.github/workflows/gemini.yml@ad41e9819fcf323c9e24191cad975c3b445a2a80 # v1.2.7
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    with:
+      auto_review: false # true reviews every new same-repo PR
+      auto_triage: false # true labels every new issue
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

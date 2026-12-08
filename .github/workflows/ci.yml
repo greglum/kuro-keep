@@ -61,7 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: ${{ needs.invariants.outputs.pgvector }}
+        # Digest-pinned: the invariants job extracts only an @sha256 reference from deploy/compose.yaml.
+        image: ${{ needs.invariants.outputs.pgvector }} # zizmor: ignore[unpinned-images]
         env:
           POSTGRES_PASSWORD: migration-test
         ports:

@@ -1,0 +1,8 @@
+# Verified historical unit-test fixture in patterns.rs (later rewritten with concat!)
+a5b94f5e6a5cb84da80efdad5d78879f6e0b292e:crates/resources/src/guardrails/patterns.rs:aws-access-token:238
+d6e75310435d360602089ed0e11d6908fa1265ea:crates/resources/src/guardrails/patterns.rs:aws-access-token:238
+2933630fd8c507121e1720f59adec7dfdc6244a2:crates/resources/src/guardrails/patterns.rs:aws-access-token:238
+
+# Verified historical doc placeholder examples (already exempted in ci.yml incoming-range scan)
+0176782137f4d7faa8f4bebfddac7e28ec7fd8ae:docs/MCP-AND-GATEWAY.md:curl-auth-header:14
+0176782137f4d7faa8f4bebfddac7e28ec7fd8ae:docs/MCP-AND-GATEWAY.md:curl-auth-header:71
