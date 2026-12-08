@@ -342,10 +342,12 @@ jobs:
           HELM_EXPERIMENTAL_OCI: "1"
           OWNER: ${{ needs.validate.outputs.owner_lc }}
           VER: ${{ needs.validate.outputs.chart_version }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           helm package deploy/helm/kurokeep --version "$VER" --app-version "$VER"
-          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          printf '%s' "$REGISTRY_TOKEN" | helm registry login ghcr.io -u "$REGISTRY_USER" --password-stdin
           helm push "kurokeep-${VER}.tgz" "oci://ghcr.io/${OWNER}/charts"
 
       - name: Publish verified GHCR tags

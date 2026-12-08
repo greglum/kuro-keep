@@ -1,0 +1,7 @@
+# Installed by greglum/workflow-kit. Every action and reusable workflow,
+# including this kit's, must be pinned to a commit SHA. Dependabot bumps pins.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin
