@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod console;
+mod intake_lock;
 mod preview;
 
 use axum::http::StatusCode;

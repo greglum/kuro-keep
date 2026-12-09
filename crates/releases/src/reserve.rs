@@ -52,7 +52,7 @@ pub(crate) struct DiskReservations {
 
 impl Default for DiskReservations {
     fn default() -> Self {
-        Self::new(db::free_disk_bytes, 0)
+        Self::new(db::free_disk_bytes)
     }
 }
 
@@ -78,12 +78,10 @@ fn body_slot_free(total: u32, mine: u32) -> bool {
 }
 
 impl DiskReservations {
-    /// `slack` bytes are held from the start and never released: the CLI, which cannot see the
-    /// server's reservations, holds one body's worth.
-    pub fn new(free_disk: fn(&Path) -> io::Result<u64>, slack: u64) -> Self {
+    pub fn new(free_disk: fn(&Path) -> io::Result<u64>) -> Self {
         Self {
             held: Mutex::new(Held {
-                bytes: slack,
+                bytes: 0,
                 bodies: HashMap::new(),
             }),
             free_disk,
@@ -179,7 +177,7 @@ mod tests {
     /// would fit alone, slots cap per principal and in all, and dropping releases both.
     #[test]
     fn reservations_hold_room_and_slots_until_dropped() {
-        let pool = Arc::new(DiskReservations::new(six_gib, 0));
+        let pool = Arc::new(DiskReservations::new(six_gib));
         let dir = Path::new("/unused");
         let body = |who| pool.reserve(dir, 2 * GIB, 3 * GIB, Claim::Body(who)).unwrap();
         let (a, b) = (Some(Uuid::now_v7()), Some(Uuid::now_v7()));
@@ -197,22 +195,5 @@ mod tests {
         assert!(pool.reserve(dir, 0, 1, Claim::Extraction).unwrap().is_ok());
         drop((held, more));
         assert!(small(a).is_ok());
-    }
-
-    #[test]
-    fn slack_is_held_from_the_start() {
-        let pool = Arc::new(DiskReservations::new(six_gib, GIB));
-        let dir = Path::new("/unused");
-        assert_eq!(
-            pool.reserve(dir, 2 * GIB, 4 * GIB, Claim::Extraction)
-                .unwrap()
-                .err(),
-            Some(Refused::NoRoom)
-        );
-        assert!(
-            pool.reserve(dir, 2 * GIB, 3 * GIB, Claim::Extraction)
-                .unwrap()
-                .is_ok()
-        );
     }
 }

@@ -58,6 +58,57 @@ pub(crate) async fn stage_locked(
     Ok(result)
 }
 
+/// Intake lock file under `artifacts_dir`: HTTP uploads hold a shared flock while a body
+/// arrives and until its archive file is removed; CLI `release-stage` holds an exclusive flock
+/// across space reservation and extraction so both processes never promise the same free bytes.
+pub(crate) const INTAKE_LOCK_FILE: &str = ".intake.lock";
+
+fn try_flock(
+    handle: std::fs::File,
+    op: rustix::fs::FlockOperation,
+) -> std::io::Result<Option<std::fs::File>> {
+    use rustix::io::Errno;
+    match rustix::fs::flock(&handle, op) {
+        Ok(()) => Ok(Some(handle)),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Non-blocking cross-process lock on `artifacts_dir/.intake.lock`: shared when `exclusive` is
+/// `false` (HTTP upload intake) or exclusive when `true` (CLI `release-stage`). The inode is
+/// distinct from `staging_dir` even when both paths point to the same directory and is never
+/// unlinked, so callers on separate processes contend on one inode cleanly.
+pub(crate) fn lock_intake(artifacts_dir: &FsPath, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
+    use rustix::fs::FlockOperation;
+    use std::{fs::OpenOptions, io::ErrorKind};
+
+    let path = artifacts_dir.join(INTAKE_LOCK_FILE);
+    let handle = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            std::fs::create_dir_all(artifacts_dir)?;
+            match OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)
+            {
+                Ok(f) => f,
+                Err(ce) if ce.kind() == ErrorKind::PermissionDenied => std::fs::File::open(&path)?,
+                Err(ce) => return Err(ce),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    let op = if exclusive {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
+    };
+    try_flock(handle, op)
+}
+
 /// One release upload at a time per deployment: an exclusive, non-blocking `flock` on the staging
 /// directory, kept while the returned handle lives. It covers the server and the
 /// `release-stage` CLI alike (each opens the directory itself) and ends if the process dies.
@@ -65,18 +116,14 @@ pub(crate) async fn stage_locked(
 /// refuse instead.
 /// With `wait`, it blocks until the lock is free (run that off the async runtime).
 pub(crate) fn lock_staging(dir: &FsPath, wait: bool) -> std::io::Result<Option<std::fs::File>> {
-    use rustix::{fs::FlockOperation, io::Errno};
+    use rustix::fs::FlockOperation;
     let handle = std::fs::File::open(dir)?;
     let op = if wait {
         FlockOperation::LockExclusive
     } else {
         FlockOperation::NonBlockingLockExclusive
     };
-    match rustix::fs::flock(&handle, op) {
-        Ok(()) => Ok(Some(handle)),
-        Err(Errno::WOULDBLOCK) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    try_flock(handle, op)
 }
 
 /// Mark a staged upload as validated and record its success audit in one transaction.
@@ -238,5 +285,51 @@ async fn stage(
             }
             Err(e.into())
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intake_lock_allows_concurrent_shared_and_excludes_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = lock_intake(dir.path(), false)
+            .unwrap()
+            .expect("first shared lock");
+        let s2 = lock_intake(dir.path(), false)
+            .unwrap()
+            .expect("second shared lock");
+        assert!(
+            lock_intake(dir.path(), true).unwrap().is_none(),
+            "exclusive lock must be refused while shared locks are held"
+        );
+        drop(s1);
+        assert!(
+            lock_intake(dir.path(), true).unwrap().is_none(),
+            "exclusive lock must stay refused until last shared lock drops"
+        );
+        // Taking an exclusive staging lock on the same directory does not conflict with the
+        // shared intake lock because `.intake.lock` has its own inode.
+        let staging = lock_staging(dir.path(), false)
+            .unwrap()
+            .expect("staging lock on same directory succeeds while shared intake is held");
+        drop((staging, s2));
+
+        let ex = lock_intake(dir.path(), true)
+            .unwrap()
+            .expect("exclusive lock succeeds");
+        assert!(
+            lock_intake(dir.path(), false).unwrap().is_none(),
+            "shared lock must be refused while exclusive lock is held"
+        );
+        assert!(
+            lock_intake(dir.path(), true).unwrap().is_none(),
+            "second exclusive lock must be refused while exclusive lock is held"
+        );
+        drop(ex);
+        assert!(lock_intake(dir.path(), false).unwrap().is_some());
     }
 }

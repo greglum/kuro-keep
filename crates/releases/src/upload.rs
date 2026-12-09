@@ -104,11 +104,13 @@ const MAX_REASON_CHARS: usize = 512;
 /// The archive being staged. An uploaded one lives in the staging directory and is removed on
 /// async completion via `ArchiveFile::remove`. `Drop` keeps a synchronous fallback for mid-body
 /// disconnects, cancellation, or panics so cancelled uploads leave staging clean immediately. While
-/// its body is still arriving it also holds a disk reservation for the compressed limit.
+/// its body is still arriving it holds a disk reservation for the compressed limit, and for the
+/// whole intake lifecycle it holds `_intake_lock` (dropped last, after the staging file is deleted).
 struct ArchiveFile {
     path: PathBuf,
     owned: bool,
     receiving: Option<Reservation>,
+    _intake_lock: Option<std::fs::File>,
 }
 
 impl ArchiveFile {
@@ -131,13 +133,30 @@ impl Drop for ArchiveFile {
     }
 }
 
+async fn acquire_intake_lock(
+    k: &Kernel,
+    actor: Actor,
+    app: &str,
+    exclusive: bool,
+) -> ApiResult<std::fs::File> {
+    let Some(lock) = stage::lock_intake(&k.config.artifacts_dir, exclusive).map_err(ApiError::internal)?
+    else {
+        refused(k, actor, app, "upload_in_progress").await;
+        return Err(ApiError::with_message(
+            Code::Overloaded,
+            "Another release upload is in progress. Try again when it finishes.",
+        ));
+    };
+    Ok(lock)
+}
+
 /// Stage and validate one archive for `app`, recording the release row and the audit event.
 /// The caller has already authorized `actor`.
 ///
-/// The body is received without the staging lock, since receiving can take minutes and the
-/// compressed limit bounds what it writes; `reservations` keeps concurrent bodies and the
-/// extraction from promising the same free disk twice. Extraction, placement and cleanup then
-/// run under the lock in their own task, which finishes even if the client goes away.
+/// HTTP bodies hold a shared cross-process intake lock from reservation through archive removal
+/// while `reservations` keeps concurrent server bodies and extraction from promising the same
+/// free disk twice; CLI `release-stage` holds an exclusive intake lock so HTTP intake and CLI
+/// staging never overlap across processes.
 pub(crate) async fn stage_release(
     k: &Kernel,
     reservations: &Arc<DiskReservations>,
@@ -157,11 +176,15 @@ pub(crate) async fn stage_release(
     let upload_id = Uuid::now_v7();
     let (archive, received) = match source {
         Source::Body(body) => {
+            let intake_lock = acquire_intake_lock(k, actor, app, false).await?;
             let claim = Claim::Body(actor.principal());
             let receiving =
                 match reservations.reserve(dir, l.min_free_disk_bytes, l.upload_compressed_bytes, claim)? {
                     Ok(r) => r,
-                    Err(why) => return Err(refuse_reservation(k, actor, app, why).await),
+                    Err(why) => {
+                        drop(intake_lock);
+                        return Err(refuse_reservation(k, actor, app, why).await);
+                    }
                 };
             let path = k.config.staging_dir.join(format!("{upload_id}.archive"));
             // Created synchronously, before the guard that removes it exists: an async create
@@ -172,6 +195,7 @@ pub(crate) async fn stage_release(
                 path,
                 owned: created.is_ok(),
                 receiving: Some(receiving),
+                _intake_lock: Some(intake_lock),
             };
             let idle = Duration::from_secs(l.request_timeout_secs);
             let total = upload_deadline(l.upload_compressed_bytes, l.request_timeout_secs);
@@ -188,10 +212,16 @@ pub(crate) async fn stage_release(
         }
         Source::File(path) => {
             let checked = check_file(&path, l.upload_compressed_bytes).await;
+            let intake_lock = if checked.is_ok() {
+                Some(acquire_intake_lock(k, actor, app, true).await?)
+            } else {
+                None
+            };
             let archive = ArchiveFile {
                 path,
                 owned: false,
                 receiving: None,
+                _intake_lock: intake_lock,
             };
             (archive, checked)
         }
