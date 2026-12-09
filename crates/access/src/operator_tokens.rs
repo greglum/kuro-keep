@@ -110,6 +110,17 @@ pub struct RevokeSelfResponse {
     pub token_prefix: String,
 }
 
+/// Pre-database validation shared between the HTTP routes and `kurokeep mint-operator-token`.
+pub fn validate_operator_token_params(
+    raw_name: &str,
+    scopes: &[OperatorScope],
+    ttl_hours: i64,
+) -> Result<(), String> {
+    validate_params(raw_name, Some(scopes), Some(ttl_hours))
+        .map(|_| ())
+        .map_err(|e| e.message.unwrap_or_else(|| e.code.as_str().to_owned()))
+}
+
 fn validate_params(
     raw_name: &str,
     raw_scopes: Option<&[OperatorScope]>,

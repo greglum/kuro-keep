@@ -40,6 +40,7 @@ use kernel::{
 
 pub use app_origin::is_platform;
 use egress::Egress;
+pub use manifest::valid_release_id;
 #[doc(hidden)]
 pub use stage::mark_validated;
 

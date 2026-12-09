@@ -26,10 +26,10 @@ use axum::{
 };
 use kernel::Kernel;
 
-pub use admin_apps::ensure_app;
+pub use admin_apps::{ensure_app, validate_app_fields};
 pub use api_key_auth::{ApiKeyAuthState, api_key_layer};
 pub use operator_bearer::{ROUTE_RULES, RouteRule, route_allowed};
-pub use operator_tokens::mint_operator_token;
+pub use operator_tokens::{mint_operator_token, validate_operator_token_params};
 pub use principals::bootstrap_operator;
 pub use session::{SessionState, session_layer};
 

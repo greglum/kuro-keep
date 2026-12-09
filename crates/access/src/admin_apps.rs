@@ -26,7 +26,7 @@ fn valid_cursor(c: &str) -> bool {
     c.len() <= 64 && c.bytes().all(|b| (0x21..0x7f).contains(&b))
 }
 
-fn check_app_fields(
+pub fn validate_app_fields(
     id: &str,
     display_name: &str,
     asset_visibility: &str,
@@ -119,7 +119,7 @@ pub(crate) async fn create(
 
 /// Validate and insert one app, audited as `app.create`. The caller has authorized `actor`.
 async fn create_app(k: &Kernel, actor: Actor, app: &NewApp) -> ApiResult<()> {
-    let checked = check_app_fields(
+    let checked = validate_app_fields(
         &app.id,
         &app.display_name,
         &app.asset_visibility,
@@ -269,7 +269,7 @@ pub async fn ensure_app(
     asset_visibility: &str,
     header_policy: Option<Map<String, Value>>,
 ) -> ApiResult<&'static str> {
-    if let Err(m) = check_app_fields(id, display_name, asset_visibility, header_policy.as_ref()) {
+    if let Err(m) = validate_app_fields(id, display_name, asset_visibility, header_policy.as_ref()) {
         let audit_target = if is_valid_id(id) { id } else { "invalid" };
         let detail = json!({ "reason": "validation_failed" });
         audit::refused_by(&k.db, Actor::Cli, "app.ensure", ("app", audit_target), detail).await;
