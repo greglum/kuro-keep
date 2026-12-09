@@ -131,11 +131,9 @@ pub async fn stage_file(
     archive: &std::path::Path,
 ) -> ApiResult<serde_json::Value> {
     let source = upload::Source::File(archive.to_path_buf());
-    // The CLI is its own process and cannot see the server's reservations, nor the server its
-    // extraction. It keeps room for one server body arriving meanwhile: free disk must cover
-    // `min_free_disk_bytes + upload_compressed_bytes + upload_unpacked_bytes`.
-    let slack = kernel.config.limits.upload_compressed_bytes;
-    let reservations = Arc::new(reserve::DiskReservations::new(db::free_disk_bytes, slack));
+    // `upload::stage_release` takes the exclusive cross-process intake lock so HTTP intake and CLI
+    // staging never overlap across processes.
+    let reservations = Arc::new(reserve::DiskReservations::default());
     upload::stage_release(kernel, &reservations, Actor::Cli, app, source).await
 }
 
@@ -166,6 +164,9 @@ async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
     let mut entries = tokio::fs::read_dir(dir).await.map_err(|e| e.to_string())?;
     while let Some(e) = entries.next_entry().await.map_err(|e| e.to_string())? {
+        if e.file_name() == stage::INTAKE_LOCK_FILE {
+            continue;
+        }
         let p = e.path();
         let removed = if e.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
             tokio::fs::remove_dir_all(&p).await

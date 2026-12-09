@@ -175,7 +175,9 @@ retention runs as part of host maintenance.
 S3 upload, then `deploy/host/stage-frontend.sh` through SSM, which holds `state/promote.lock` and
 runs `kurokeep release-stage` (the script headers have the steps and their checks). With
 `--activate` it activates by compare-and-set and checks `x-mw-release` through Caddy and public
-DNS (skipped for a protected app, which redirects to sign-in). Release ids are immutable, and
+DNS (skipped for a protected app, which redirects to sign-in). While `kurokeep release-stage`
+runs, console release uploads return `503 overloaded`, and while any console upload is receiving or
+staging, `release-stage` retries until it finishes (`crates/releases/src/stage.rs`). Release ids are immutable, and
 archives in S3 expire after 30 days. To go back, activate the previous release (the script prints
 it) from the console or with `kurokeep release-activate`.
 
