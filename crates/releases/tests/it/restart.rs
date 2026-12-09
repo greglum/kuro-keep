@@ -248,28 +248,29 @@ async fn cancelled_startup_recovery_rolls_back_claim_and_leaves_new_upload_untou
     let cancelled_flag = cancelled.clone();
     let kernel = e.kernel.clone();
     let recovery = tokio::spawn(async move {
-        releases::init_with_cancel(kernel, notify.notified(), cancelled_flag, None).await
+        releases::init_with_cancel(kernel, notify.notified(), cancelled_flag, None, None).await
     });
 
     let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity \
+    let (recovery_pid, recovery_backend_start): (i32, time::OffsetDateTime) = loop {
+        let waiting: Option<(i32, time::OffsetDateTime)> = sqlx::query_as(
+            "SELECT pid, backend_start FROM pg_stat_activity \
              WHERE datname = current_database() AND pid <> pg_backend_pid() \
-             AND wait_event_type = 'Lock' AND query LIKE '%UPDATE releases SET reason%'",
+             AND wait_event_type = 'Lock' AND query LIKE '%UPDATE releases SET reason%' \
+             LIMIT 1",
         )
-        .fetch_one(db)
+        .fetch_optional(db)
         .await
         .unwrap();
-        if waiting >= 1 {
-            break;
+        if let Some(identity) = waiting {
+            break identity;
         }
         assert!(
             tokio::time::Instant::now() < lock_deadline,
             "recovery never blocked on claim lock"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    };
 
     cancelled.store(true, std::sync::atomic::Ordering::Release);
     cancel.notify_one();
@@ -279,16 +280,21 @@ async fn cancelled_startup_recovery_rolls_back_claim_and_leaves_new_upload_untou
         .expect("recovery task joined");
     assert!(res.is_err(), "cancelled recovery must return Err");
 
-    let remaining: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_stat_activity \
-         WHERE datname = current_database() AND pid <> pg_backend_pid() \
-         AND query LIKE '%UPDATE releases SET reason%'",
+    let still_alive: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND pid = $1
+                AND backend_start = $2
+         )",
     )
+    .bind(recovery_pid)
+    .bind(recovery_backend_start)
     .fetch_one(db)
     .await
     .unwrap();
-    assert_eq!(
-        remaining, 0,
+    assert!(
+        !still_alive,
         "recovery backend must be terminated before staging lock drops and blocker commits"
     );
 
@@ -369,13 +375,40 @@ async fn timed_out_startup_recovery_finishes_within_grace_and_terminates_backend
     };
 
     let started = Instant::now();
-    let res = releases::init_with_cancel(
-        kernel,
-        std::future::pending(),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        None,
-    )
-    .await;
+    let recovery = tokio::spawn(async move {
+        releases::init_with_cancel(
+            kernel,
+            std::future::pending(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+            None,
+        )
+        .await
+    });
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (recovery_pid, recovery_backend_start): (i32, time::OffsetDateTime) = loop {
+        let waiting: Option<(i32, time::OffsetDateTime)> = sqlx::query_as(
+            "SELECT pid, backend_start FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND wait_event_type = 'Lock' AND query LIKE '%UPDATE releases SET reason%' \
+             LIMIT 1",
+        )
+        .fetch_optional(db)
+        .await
+        .unwrap();
+        if let Some(identity) = waiting {
+            break identity;
+        }
+        assert!(
+            tokio::time::Instant::now() < lock_deadline,
+            "recovery never blocked on claim lock before grace timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let res = tokio::time::timeout(Duration::from_millis(2500), recovery)
+        .await
+        .expect("timed-out recovery returns within 2500ms")
+        .expect("recovery task joined");
     assert!(res.is_err(), "timed-out recovery must fail");
     assert!(
         started.elapsed() < Duration::from_millis(2500),
@@ -383,16 +416,21 @@ async fn timed_out_startup_recovery_finishes_within_grace_and_terminates_backend
         started.elapsed()
     );
 
-    let remaining: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_stat_activity \
-         WHERE datname = current_database() AND pid <> pg_backend_pid() \
-         AND query LIKE '%UPDATE releases SET reason%'",
+    let still_alive: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND pid = $1
+                AND backend_start = $2
+         )",
     )
+    .bind(recovery_pid)
+    .bind(recovery_backend_start)
     .fetch_one(db)
     .await
     .unwrap();
-    assert_eq!(
-        remaining, 0,
+    assert!(
+        !still_alive,
         "timed-out recovery backend must be terminated before returning"
     );
 

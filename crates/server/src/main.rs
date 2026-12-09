@@ -147,7 +147,7 @@ async fn run_with_options(
                 println!("migrations applied");
                 Ok(())
             }
-            cli::DbCommand::Serve => serve(kernel, shutdown).await,
+            cli::DbCommand::Serve => serve(kernel, shutdown, startup_deadline).await,
             cli::DbCommand::Operator(op) => cli::run(&kernel, op).await,
         }
     };
@@ -168,7 +168,7 @@ fn fail(e: impl std::fmt::Display) -> ! {
 /// everything.
 pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle, resources::Handle), String> {
     let shutdown = shutdown::Shutdown::never();
-    match build_app(kernel, &shutdown).await? {
+    match build_app(kernel, &shutdown, None).await? {
         Some(parts) => Ok(parts),
         None => Err("app initialization cancelled".into()),
     }
@@ -177,6 +177,7 @@ pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle, resources:
 async fn build_app(
     kernel: Kernel,
     shutdown: &shutdown::Shutdown,
+    startup_deadline: Option<tokio::time::Instant>,
 ) -> Result<Option<(Router, releases::Handle, resources::Handle)>, String> {
     if shutdown.is_triggered() {
         return Ok(None);
@@ -184,16 +185,27 @@ async fn build_app(
     let limits = &kernel.config.limits;
     let grace = Duration::from_secs(limits.shutdown_grace_secs);
     let serve_fence = shutdown.serve_fence();
+    let access_fut = async {
+        match startup_deadline {
+            Some(d) => match tokio::time::timeout_at(d, access::init(kernel.clone())).await {
+                Ok(res) => res,
+                Err(_) => Err("startup budget elapsed during access initialization".into()),
+            },
+            None => access::init(kernel.clone()).await,
+        }
+    };
     let access_routes = tokio::select! {
         biased;
         () = shutdown.wait() => return Ok(None),
-        res = access::init(kernel.clone()) => res?,
+        res = access_fut => res?,
     };
     if shutdown.is_triggered() {
         return Ok(None);
     }
     let (resource_routes, resources_handle) =
-        match resources::init_with_cancel(kernel.clone(), shutdown.wait(), serve_fence).await {
+        match resources::init_with_cancel(kernel.clone(), shutdown.wait(), serve_fence, startup_deadline)
+            .await
+        {
             Ok(pair) => pair,
             Err(_) if shutdown.is_triggered() => return Ok(None),
             Err(e) => return Err(e),
@@ -207,6 +219,7 @@ async fn build_app(
         shutdown.wait(),
         shutdown.triggered_flag(),
         serve_fence,
+        startup_deadline,
     )
     .await
     {
@@ -266,25 +279,39 @@ pub(crate) fn wrap_origin_layers(
         .with_state(kernel))
 }
 
-async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), String> {
+async fn serve(
+    kernel: Kernel,
+    shutdown: shutdown::Shutdown,
+    startup_deadline: Option<tokio::time::Instant>,
+) -> Result<(), String> {
     let addr = kernel.config.listen;
     let grace = Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
     let serve_fence = shutdown.serve_fence();
-    let Some((router, releases, resources)) = build_app(kernel.clone(), &shutdown).await? else {
+    let Some((router, releases, resources)) = build_app(kernel.clone(), &shutdown, startup_deadline).await?
+    else {
         return Ok(());
     };
     if shutdown.is_triggered() {
         resources.abort_startup(grace).await;
         return Ok(());
     }
-    shutdown.mark_serving();
-    let listener = match tokio::net::TcpListener::bind(addr).await {
+    let bind_res = match startup_deadline {
+        Some(d) => match tokio::time::timeout_at(d, tokio::net::TcpListener::bind(addr)).await {
+            Ok(res) => res.map_err(|e| e.to_string()),
+            Err(_) => Err("startup budget elapsed before binding listen socket".into()),
+        },
+        None => tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| e.to_string()),
+    };
+    let listener = match bind_res {
         Ok(listener) => listener,
         Err(e) => {
             resources.abort_startup(grace).await;
-            return Err(e.to_string());
+            return Err(e);
         }
     };
+    shutdown.mark_serving();
     tokio::spawn(retention(kernel.clone()));
     // `tap_io` only supplies the `SocketAddr` connect info, which axum implements for
     // `TcpListener` and `TapIo` listeners.

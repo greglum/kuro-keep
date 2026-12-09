@@ -85,17 +85,20 @@ pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
         std::future::pending(),
         Arc::new(AtomicBool::new(false)),
         None,
+        None,
     )
     .await
 }
 
 /// Variant of [`init`] whose interrupted-upload staging-lock wait aborts cleanly when `cancel`
-/// resolves or `cancelled` latches on server shutdown, and whose egress flushes fence on `fence`.
+/// resolves or `cancelled` latches on server shutdown, bounds startup to `startup_deadline`, and
+/// fences egress flushes on `fence`.
 pub async fn init_with_cancel(
     kernel: Kernel,
     cancel: impl std::future::Future<Output = ()>,
     cancelled: Arc<AtomicBool>,
     fence: Option<kernel::serve_fence::ServeFence>,
+    startup_deadline: Option<tokio::time::Instant>,
 ) -> Result<(Routes, Handle), String> {
     let c = &kernel.config;
     tokio::pin!(cancel);
@@ -104,9 +107,10 @@ pub async fn init_with_cancel(
         std::time::Duration::from_secs(c.limits.shutdown_grace_secs),
         &cancelled,
         cancel.as_mut(),
+        startup_deadline,
     )
     .await?;
-    recovery::clear_interrupted_uploads(&kernel, &cancelled, cancel.as_mut()).await?;
+    recovery::clear_interrupted_uploads(&kernel, &cancelled, cancel.as_mut(), startup_deadline).await?;
     let egress = Arc::new(Egress::new_fenced(
         kernel.db.clone(),
         c.limits.public_egress_budget_bytes,

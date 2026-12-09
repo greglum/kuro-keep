@@ -17,6 +17,9 @@ use sqlx::Acquire;
 
 use crate::{db, stage};
 
+#[path = "recovery_reaper.rs"]
+mod reaper;
+
 const INTERRUPTED_REASON: &str = "upload interrupted by a restart";
 
 async fn check_cancel_or_deadline(
@@ -38,13 +41,27 @@ async fn check_cancel_or_deadline(
     Ok(())
 }
 
+fn bounded_deadline(
+    grace: Duration,
+    cap: Option<tokio::time::Instant>,
+) -> Result<tokio::time::Instant, String> {
+    let grace_deadline = tokio::time::Instant::now()
+        .checked_add(grace)
+        .ok_or_else(|| "shutdown_grace_secs exceeds supported deadline range".to_owned())?;
+    Ok(match cap {
+        Some(d) => d.min(grace_deadline),
+        None => grace_deadline,
+    })
+}
+
 pub(crate) async fn ensure_dirs(
     dirs: &[&Path],
     grace: Duration,
     cancelled: &Arc<AtomicBool>,
     mut cancel: impl Future<Output = ()> + Unpin,
+    startup_deadline: Option<tokio::time::Instant>,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + grace;
+    let deadline = bounded_deadline(grace, startup_deadline)?;
     for dir in dirs {
         check_cancel_or_deadline(deadline, cancelled, &mut cancel).await?;
         run_recovery_step(deadline, &mut cancel, tokio::fs::create_dir_all(dir))
@@ -56,25 +73,60 @@ pub(crate) async fn ensure_dirs(
 
 async fn acquire_staging_lock(
     dir: &Path,
+    deadline: Option<tokio::time::Instant>,
+    cancelled: &AtomicBool,
     mut cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<Arc<std::fs::File>, String> {
+    let cancelled_err = || "shutdown signal received while waiting for release staging lock".to_owned();
+    let expired_err = || "startup budget elapsed while waiting for release staging lock".to_owned();
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(cancelled_err());
+        }
+        if let Some(d) = deadline
+            && tokio::time::Instant::now() >= d
+        {
+            return Err(expired_err());
+        }
         let path = dir.to_path_buf();
-        let res = tokio::select! {
-            biased;
-            () = &mut cancel => return Err("shutdown signal received while waiting for release staging lock".into()),
-            r = tokio::task::spawn_blocking(move || stage::lock_staging(&path, false)) => r,
+        let blocking = tokio::task::spawn_blocking(move || stage::lock_staging(&path, false));
+        let res = if let Some(d) = deadline {
+            tokio::select! {
+                biased;
+                () = &mut cancel => return Err(cancelled_err()),
+                () = tokio::time::sleep_until(d) => return Err(expired_err()),
+                r = blocking => r,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = &mut cancel => return Err(cancelled_err()),
+                r = blocking => r,
+            }
         };
+        if cancelled.load(Ordering::Acquire) {
+            return Err(cancelled_err());
+        }
         match res
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?
         {
             Some(lock) => return Ok(Arc::new(lock)),
             None => {
+                let tick = tokio::time::Instant::now() + Duration::from_millis(50);
+                let next_tick = deadline.map_or(tick, |d| tick.min(d));
                 tokio::select! {
                     biased;
-                    () = &mut cancel => return Err("shutdown signal received while waiting for release staging lock".into()),
-                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    () = &mut cancel => return Err(cancelled_err()),
+                    () = tokio::time::sleep_until(next_tick) => {}
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(cancelled_err());
+                }
+                if let Some(d) = deadline
+                    && tokio::time::Instant::now() >= d
+                {
+                    return Err(expired_err());
                 }
             }
         }
@@ -173,69 +225,6 @@ async fn remove_under_lock(
     .await
 }
 
-async fn backend_still_present(db: &sqlx::PgPool, pid: i32) -> Option<bool> {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid = $1)",
-    )
-    .bind(pid)
-    .fetch_one(db)
-    .await
-    .ok()
-}
-
-async fn terminate_recovery_backend(
-    db: &sqlx::PgPool,
-    pid: i32,
-    lock: &Arc<std::fs::File>,
-    cleanup_deadline: tokio::time::Instant,
-) {
-    let rem = cleanup_deadline.saturating_duration_since(tokio::time::Instant::now());
-    if !rem.is_zero() {
-        let term_ms = (rem * 3 / 4).as_millis().clamp(1, 1500) as i64;
-        let _ = tokio::time::timeout_at(
-            cleanup_deadline,
-            sqlx::query("SELECT pg_terminate_backend($1, $2)")
-                .bind(pid)
-                .bind(term_ms)
-                .execute(db),
-        )
-        .await;
-        if matches!(
-            tokio::time::timeout_at(cleanup_deadline, backend_still_present(db, pid)).await,
-            Ok(Some(false))
-        ) {
-            return;
-        }
-    }
-    tracing::warn!(
-        pid,
-        "could not confirm recovery backend termination within recovery budget; keeping staging lock reaper until exit"
-    );
-    // Keep the staging lock held in the reaper until PostgreSQL confirms the backend exited
-    // (or the runtime exits cleanly on process shutdown).
-    let db = db.clone();
-    let hold = Arc::clone(lock);
-    drop(tokio::spawn(async move {
-        let _hold = hold;
-        loop {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                sqlx::query("SELECT pg_terminate_backend($1, 1000::bigint)")
-                    .bind(pid)
-                    .execute(&db),
-            )
-            .await;
-            if matches!(
-                tokio::time::timeout(Duration::from_millis(500), backend_still_present(&db, pid)).await,
-                Ok(Some(false))
-            ) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }));
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_recovery_tx<'q>(
     db: &sqlx::PgPool,
@@ -253,19 +242,27 @@ async fn run_recovery_tx<'q>(
         .await?
         .map_err(|e| format!("cannot {action}: {e}"))?;
     conn.close_on_drop();
-    let mut backend_pid: Option<i32> = None;
+    let mut backend_identity: Option<(i32, time::OffsetDateTime)> = None;
     let res = async {
         let mut tx = run_recovery_step(work_deadline, &mut cancel, conn.begin())
             .await?
             .map_err(|e| format!("cannot {action}: {e}"))?;
-        let pid: i32 = run_recovery_step(
+        let (pid, backend_start): (i32, Option<time::OffsetDateTime>) = run_recovery_step(
             work_deadline,
             &mut cancel,
-            sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx),
+            sqlx::query_as(
+                "SELECT pg_catalog.pg_backend_pid(),
+                        (SELECT a.backend_start
+                           FROM pg_catalog.pg_stat_activity a
+                          WHERE a.pid = pg_catalog.pg_backend_pid())",
+            )
+            .fetch_one(&mut *tx),
         )
         .await?
         .map_err(|e| format!("cannot {action}: {e}"))?;
-        backend_pid = Some(pid);
+        if let Some(started_at) = backend_start {
+            backend_identity = Some((pid, started_at));
+        }
         let query_ms = work_deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .as_millis()
@@ -307,8 +304,8 @@ async fn run_recovery_tx<'q>(
         if !close_budget.is_zero() {
             let _ = tokio::time::timeout(close_budget, conn.close()).await;
         }
-        if let Some(pid) = backend_pid {
-            terminate_recovery_backend(db, pid, lock, cleanup_deadline).await;
+        if let Some((pid, backend_start)) = backend_identity {
+            reaper::terminate_recovery_backend(db, pid, backend_start, lock, cleanup_deadline).await;
         }
         return res;
     }
@@ -388,14 +385,16 @@ pub(crate) async fn clear_interrupted_uploads(
     kernel: &Kernel,
     cancelled: &Arc<AtomicBool>,
     mut cancel: impl Future<Output = ()> + Unpin,
+    startup_deadline: Option<tokio::time::Instant>,
 ) -> Result<(), String> {
     let dir = &kernel.config.staging_dir;
     let grace = Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
-    let initial_deadline = tokio::time::Instant::now() + grace;
+    let initial_deadline = bounded_deadline(grace, startup_deadline)?;
     check_cancel_or_deadline(initial_deadline, cancelled, &mut cancel).await?;
-    let lock = acquire_staging_lock(dir, &mut cancel).await?;
-    let recovery_deadline = tokio::time::Instant::now() + grace;
-    let cleanup_reserve = (grace / 4).min(Duration::from_secs(3));
+    let lock = acquire_staging_lock(dir, startup_deadline, cancelled, &mut cancel).await?;
+    let recovery_deadline = bounded_deadline(grace, startup_deadline)?;
+    let remaining = recovery_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let cleanup_reserve = (remaining / 4).min(Duration::from_secs(3));
     let work_deadline = recovery_deadline
         .checked_sub(cleanup_reserve)
         .unwrap_or(recovery_deadline);

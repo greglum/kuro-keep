@@ -221,7 +221,7 @@ fn bounded_runtime_shutdown_returns_despite_stalled_blocking_task() {
         async move {
             drop(tokio::task::spawn_blocking(move || {
                 let _ = started_tx.send(());
-                let _ = release_rx.recv();
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
             }));
             let _ = started_rx.await;
         },
@@ -250,7 +250,7 @@ async fn serve_skips_paid_operations_reconciliation_on_lock_loss() {
     kernel.config = Arc::new(cfg);
 
     let shutdown = shutdown::Shutdown::manual();
-    let task = tokio::spawn(super::serve(kernel, shutdown.clone()));
+    let task = tokio::spawn(super::serve(kernel, shutdown.clone(), None));
 
     let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -324,7 +324,7 @@ async fn lock_loss_during_graceful_shutdown_aborts_grace_sleep_and_skips_reconci
     kernel.config = Arc::new(cfg);
 
     let shutdown = shutdown::Shutdown::manual();
-    let mut task = tokio::spawn(super::serve(kernel, shutdown.clone()));
+    let mut task = tokio::spawn(super::serve(kernel, shutdown.clone(), None));
 
     let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut client = loop {
@@ -447,7 +447,7 @@ async fn fenced_shutdown_reconciliation_only_runs_while_advisory_lock_is_held() 
     base_kernel.config = Arc::new(cfg.clone());
     let shutdown1 = shutdown::Shutdown::manual();
     shutdown1.set_serve_fence(fence);
-    let task1 = tokio::spawn(super::serve(base_kernel.clone(), shutdown1.clone()));
+    let task1 = tokio::spawn(super::serve(base_kernel.clone(), shutdown1.clone(), None));
     wait_listening(cfg.listen).await;
     let op_held = seed_reserved_op(&db).await;
     shutdown1.trigger_signal();
@@ -474,7 +474,7 @@ async fn fenced_shutdown_reconciliation_only_runs_while_advisory_lock_is_held() 
     base_kernel.config = Arc::new(cfg);
     let shutdown2 = shutdown::Shutdown::manual();
     shutdown2.set_serve_fence(fence);
-    let task2 = tokio::spawn(super::serve(base_kernel, shutdown2.clone()));
+    let task2 = tokio::spawn(super::serve(base_kernel, shutdown2.clone(), None));
     wait_listening(addr2).await;
     let op_lost = seed_reserved_op(&db).await;
     let unlocked: bool = sqlx::query_scalar("SELECT pg_catalog.pg_advisory_unlock($1, $2)")

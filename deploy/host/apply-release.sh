@@ -250,12 +250,23 @@ restore() {
   if [[ -n $schema_changed ]]; then
     log "FAILED: $1; the schema changed ($cur_schema -> $new_schema), so $current cannot start on it"
     # PostgreSQL stays up (until a reboot): the restore starts with psql against it.
-    "${COMPOSE[@]}" stop middleware caddy || log "could not stop middleware and caddy"
+    local stop_state="stopped"
+    if ! "${COMPOSE[@]}" stop middleware caddy; then
+      log "could not stop middleware and caddy cleanly; forcing container removal"
+      if ! "${COMPOSE[@]}" rm -sf middleware caddy; then
+        stop_state="stop failed"
+        log "could not stop or remove middleware and caddy; containers may still be running"
+      fi
+    fi
     mv -f "$ROOT/.env" "$ROOT/.env.failed" || log "could not rename .env; a reboot would start $image"
-    log "middleware and caddy stopped; .env moved to .env.failed; files left on the new release (*.prev keep the old ones)"
+    if [[ $stop_state == stopped ]]; then
+      log "middleware and caddy stopped; .env moved to .env.failed; files left on the new release (*.prev keep the old ones)"
+    else
+      log "middleware and caddy stop failed; .env moved to .env.failed; verify containers are down before restoring"
+    fi
     log "recovery set: ${recovery_set:-see the backup line above}"
     log "restore per RECOVERY.md, \"Database and artifact restore\""
-    printf '%s %s FAILED %s %s (stopped; schema changed)\n' "$(date -u +%FT%TZ)" "$mode" "$image" "$1" >> "$STATE/history"
+    printf '%s %s FAILED %s %s (%s; schema changed)\n' "$(date -u +%FT%TZ)" "$mode" "$image" "$1" "$stop_state" >> "$STATE/history"
     exit 1
   fi
   log "FAILED: $1; restoring the previous release and its files"

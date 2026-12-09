@@ -180,18 +180,29 @@ async fn run_fenced_update(
 /// `started` is closed as `process_restart` too: a hard stop (or a runtime torn down before an
 /// `OpenRow` close ran) leaves it behind.
 pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
-    init_with_cancel(kernel, std::future::pending(), None).await
+    init_with_cancel(kernel, std::future::pending(), None, None).await
 }
 
-/// Variant of [`init`] whose startup recovery queries respect `shutdown_grace_secs`, abort
-/// promptly when `cancel` resolves on server shutdown, and fence writes on `fence`.
+/// Variant of [`init`] whose startup recovery queries respect `shutdown_grace_secs` and any
+/// outer `startup_deadline`, abort promptly when `cancel` resolves on server shutdown, and fence
+/// writes on `fence`.
 pub async fn init_with_cancel(
     kernel: Kernel,
     cancel: impl std::future::Future<Output = ()>,
     fence: Option<kernel::serve_fence::ServeFence>,
+    startup_deadline: Option<tokio::time::Instant>,
 ) -> Result<(Router<Kernel>, Handle), String> {
     let grace = std::time::Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
-    let deadline = tokio::time::Instant::now() + grace;
+    let grace_deadline = tokio::time::Instant::now()
+        .checked_add(grace)
+        .ok_or_else(|| "shutdown_grace_secs exceeds supported deadline range".to_owned())?;
+    let deadline = match startup_deadline {
+        Some(d) => d.min(grace_deadline),
+        None => grace_deadline,
+    };
+    if tokio::time::Instant::now() >= deadline {
+        return Err("resource startup recovery timed out".into());
+    }
     let left = || {
         deadline
             .saturating_duration_since(tokio::time::Instant::now())

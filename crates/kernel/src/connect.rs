@@ -106,6 +106,37 @@ async fn retry_connect_until<T, E, Fut>(
     single_shot: bool,
     initial_backoff: Duration,
     max_backoff: Duration,
+    cancel: impl Future<Output = ()> + Unpin,
+    is_permanent: impl Fn(&E) -> bool,
+    describe_error: impl Fn(&E) -> String,
+    attempt: impl FnMut(Duration) -> Fut,
+) -> Result<T, String>
+where
+    Fut: Future<Output = Result<T, E>>,
+{
+    retry_connect_with_clock(
+        deadline,
+        single_shot,
+        initial_backoff,
+        max_backoff,
+        tokio::time::Instant::now,
+        tokio::time::sleep,
+        cancel,
+        is_permanent,
+        describe_error,
+        attempt,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn retry_connect_with_clock<T, E, Fut, SleepFut>(
+    deadline: tokio::time::Instant,
+    single_shot: bool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    now: impl Fn() -> tokio::time::Instant,
+    mut sleep: impl FnMut(Duration) -> SleepFut,
     mut cancel: impl Future<Output = ()> + Unpin,
     is_permanent: impl Fn(&E) -> bool,
     describe_error: impl Fn(&E) -> String,
@@ -113,18 +144,25 @@ async fn retry_connect_until<T, E, Fut>(
 ) -> Result<T, String>
 where
     Fut: Future<Output = Result<T, E>>,
+    SleepFut: Future<Output = ()>,
 {
     let mut backoff = initial_backoff;
     let mut attempts: u32 = 0;
+    let mut last_reason: Option<String> = None;
     loop {
-        attempts = attempts.saturating_add(1);
-        let now = tokio::time::Instant::now();
         let attempt_timeout = if single_shot {
             CONNECT_ATTEMPT_TIMEOUT
         } else {
-            let remaining = deadline.saturating_duration_since(now);
-            CONNECT_ATTEMPT_TIMEOUT.min(remaining.max(Duration::from_millis(1)))
+            let remaining = deadline.saturating_duration_since(now());
+            if remaining.is_zero() {
+                let reason = last_reason
+                    .as_deref()
+                    .unwrap_or("startup connect deadline elapsed");
+                return Err(format!("cannot connect to the control database: {reason}"));
+            }
+            CONNECT_ATTEMPT_TIMEOUT.min(remaining)
         };
+        attempts = attempts.saturating_add(1);
         let res = tokio::select! {
             biased;
             () = &mut cancel => return Err("cancelled while connecting to the control database".into()),
@@ -134,7 +172,8 @@ where
             Ok(val) => return Ok(val),
             Err(e) => {
                 let reason = describe_error(&e);
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                last_reason = Some(reason.clone());
+                let remaining = deadline.saturating_duration_since(now());
                 if single_shot || is_permanent(&e) || remaining <= backoff {
                     return Err(format!("cannot connect to the control database: {reason}"));
                 }
@@ -148,10 +187,10 @@ where
                     tokio::select! {
                         biased;
                         () = &mut cancel => return Err("cancelled while connecting to the control database".into()),
-                        () = tokio::time::sleep(backoff) => {}
+                        () = sleep(backoff) => {}
                     }
                 }
-                if tokio::time::Instant::now() >= deadline {
+                if now() >= deadline {
                     return Err(format!("cannot connect to the control database: {reason}"));
                 }
                 backoff = backoff.saturating_mul(2).min(max_backoff);
@@ -272,7 +311,10 @@ mod tests {
 
     #[tokio::test]
     async fn retry_connect_respects_deadline_and_zero_window() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        };
         use std::time::Duration;
         let zero_calls = AtomicUsize::new(0);
         let zero_err: Result<(), String> = super::retry_connect(
@@ -296,21 +338,31 @@ mod tests {
         );
         assert_eq!(zero_calls.load(Ordering::SeqCst), 1);
 
-        let window = Duration::from_millis(60);
-        let deadline = tokio::time::Instant::now() + window;
+        let base = tokio::time::Instant::now();
+        let elapsed_ms = Arc::new(AtomicU64::new(0));
+        let now_elapsed = Arc::clone(&elapsed_ms);
+        let now = move || base + Duration::from_millis(now_elapsed.load(Ordering::SeqCst));
+        let sleep_elapsed = Arc::clone(&elapsed_ms);
+        let sleep = move |d: Duration| {
+            sleep_elapsed.fetch_add(d.as_millis() as u64, Ordering::SeqCst);
+            std::future::ready(())
+        };
+        let deadline = base + Duration::from_millis(60);
         let window_calls = AtomicUsize::new(0);
-        let window_err: Result<(), String> = super::retry_connect(
-            window,
+        let window_err: Result<(), String> = super::retry_connect_with_clock(
+            deadline,
+            false,
             Duration::from_millis(10),
             Duration::from_millis(10),
+            now.clone(),
+            sleep,
             std::future::pending(),
             |_: &&str| false,
             |e| (*e).to_owned(),
-            |_| {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "attempt started at or after deadline"
-                );
+            |timeout| {
+                let current = now();
+                assert!(current < deadline, "attempt started at or after deadline");
+                assert!(timeout <= deadline.saturating_duration_since(current));
                 window_calls.fetch_add(1, Ordering::SeqCst);
                 async move { Err("still starting up") }
             },
@@ -321,7 +373,29 @@ mod tests {
                 .expect_err("window expiry fails")
                 .contains("still starting up")
         );
-        assert!(window_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(window_calls.load(Ordering::SeqCst), 6);
+
+        let expired_calls = AtomicUsize::new(0);
+        let expired_err: Result<(), String> = super::retry_connect_until(
+            base,
+            false,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            std::future::pending(),
+            |_: &&str| false,
+            |e| (*e).to_owned(),
+            |_| {
+                expired_calls.fetch_add(1, Ordering::SeqCst);
+                async move { Err("should not run") }
+            },
+        )
+        .await;
+        assert!(
+            expired_err
+                .expect_err("expired deadline fails")
+                .contains("startup connect deadline elapsed")
+        );
+        assert_eq!(expired_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

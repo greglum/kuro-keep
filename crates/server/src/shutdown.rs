@@ -30,7 +30,12 @@ impl Shutdown {
         let triggered = Arc::new(AtomicBool::new(false));
         let signal_tx = Arc::clone(&tx);
         let signal_flag = Arc::clone(&triggered);
+        #[cfg(unix)]
+        let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::spawn(async move {
+            #[cfg(unix)]
+            wait_os_signal(term).await;
+            #[cfg(not(unix))]
             wait_os_signal().await;
             signal_flag.store(true, Ordering::Release);
             let _ = signal_tx.send(true);
@@ -172,19 +177,24 @@ impl Shutdown {
     }
 }
 
-async fn wait_os_signal() {
+#[cfg(unix)]
+async fn wait_os_signal(mut term: Option<tokio::signal::unix::Signal>) {
     let ctrl_c = async {
         tokio::signal::ctrl_c().await.ok();
     };
-    #[cfg(unix)]
-    let term = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+    let term_recv = async {
+        if let Some(s) = &mut term {
             s.recv().await;
+        } else {
+            std::future::pending::<()>().await;
         }
     };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+    tokio::select! { _ = ctrl_c => {}, _ = term_recv => {} }
+}
+
+#[cfg(not(unix))]
+async fn wait_os_signal() {
+    tokio::signal::ctrl_c().await.ok();
 }
 
 #[cfg(test)]

@@ -235,6 +235,13 @@ async fn in_flight_fenced_egress_flush_commits_before_handoff_barrier_releases()
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
+    let unlocked_a: bool = sqlx::query_scalar("SELECT pg_catalog.pg_advisory_unlock($1, $2)")
+        .bind(fence_a.namespace)
+        .bind(fence_a.owner_lock_id)
+        .fetch_one(&mut conn_a)
+        .await
+        .expect("unlock owner A advisory lock");
+    assert!(unlocked_a);
     conn_a.close().await.expect("close owner A lock session");
 
     let mut conn_b = PgConnection::connect_with(e.kernel.db.connect_options().as_ref())
@@ -293,7 +300,6 @@ async fn in_flight_fenced_egress_flush_commits_before_handoff_barrier_releases()
         .expect("barrier finishes after old flush commits")
         .expect("barrier joined");
     barrier_res.expect("barrier succeeded");
-    conn_b.close().await.expect("close owner B lock session");
 
     assert_eq!(persisted_bytes(&e, &app).await, Some((BLOB_BYTES + 4096) as i64));
 
@@ -315,4 +321,106 @@ async fn in_flight_fenced_egress_flush_commits_before_handoff_barrier_releases()
         Some((BLOB_BYTES + 4096) as i64),
         "stale owner A fence must skip flush once owner B holds K1"
     );
+    conn_b.close().await.expect("close owner B lock session");
+}
+
+#[tokio::test]
+async fn handoff_barrier_stays_blocked_after_upsert_until_fenced_tx_commits() {
+    use std::time::Duration;
+
+    use sqlx::{Connection, PgConnection};
+    use time::OffsetDateTime;
+
+    let (e, app, _host) = setup(200 * 1024).await;
+    let month = OffsetDateTime::now_utc().date();
+    let month = month.replace_day(1).unwrap_or(month);
+
+    let mut conn_a = PgConnection::connect_with(e.kernel.db.connect_options().as_ref())
+        .await
+        .expect("connect conn_a");
+    let fence_a = kernel::serve_fence::acquire_owner_lock_with_keys(&mut conn_a, 0x5445_5354, 5, 6)
+        .await
+        .expect("acquire owner A lock")
+        .expect("owner A lock held");
+
+    let mut tx =
+        kernel::serve_fence::begin_fenced_tx(&e.kernel.db, Some(fence_a), Some(Duration::from_secs(10)))
+            .await
+            .expect("begin fenced tx")
+            .expect("owner A holds lock");
+    sqlx::query(
+        "INSERT INTO public_egress (app_id, month, bytes) VALUES ($1, $2, $3)
+         ON CONFLICT (app_id, month) DO UPDATE
+            SET bytes = GREATEST(public_egress.bytes, EXCLUDED.bytes)",
+    )
+    .bind(&app)
+    .bind(month)
+    .bind(8192_i64)
+    .execute(&mut *tx)
+    .await
+    .expect("execute upsert before commit");
+
+    let unlocked_a: bool = sqlx::query_scalar("SELECT pg_catalog.pg_advisory_unlock($1, $2)")
+        .bind(fence_a.namespace)
+        .bind(fence_a.owner_lock_id)
+        .fetch_one(&mut conn_a)
+        .await
+        .expect("unlock owner A advisory lock");
+    assert!(unlocked_a);
+    conn_a.close().await.expect("close owner A lock session");
+
+    let mut conn_b = PgConnection::connect_with(e.kernel.db.connect_options().as_ref())
+        .await
+        .expect("connect conn_b");
+    let fence_b = kernel::serve_fence::acquire_owner_lock_with_keys(&mut conn_b, 0x5445_5354, 5, 6)
+        .await
+        .expect("acquire owner B lock")
+        .expect("owner B lock held");
+    let barrier = tokio::spawn(async move {
+        let res = kernel::serve_fence::wait_for_previous_owner_writes(
+            &mut conn_b,
+            fence_b,
+            Duration::from_secs(10),
+        )
+        .await;
+        (res, conn_b)
+    });
+
+    let barrier_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND pid = $1
+                    AND wait_event_type = 'Lock'
+                    AND query LIKE '%pg_advisory_xact_lock%'
+             )",
+        )
+        .bind(fence_b.pid)
+        .fetch_one(&e.kernel.db)
+        .await
+        .expect("poll barrier wait after completed upsert");
+        if waiting {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < barrier_deadline,
+            "handoff barrier never blocked while uncommitted fenced tx held ShareLock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !barrier.is_finished(),
+        "handoff barrier must remain blocked after upsert completes until tx commits"
+    );
+
+    tx.commit().await.expect("commit fenced tx");
+    let (barrier_res, conn_b) = tokio::time::timeout(Duration::from_secs(5), barrier)
+        .await
+        .expect("barrier completes after fenced tx commits")
+        .expect("barrier joined");
+    barrier_res.expect("barrier succeeded");
+    assert_eq!(persisted_bytes(&e, &app).await, Some(8192));
+    conn_b.close().await.expect("close owner B lock session");
 }

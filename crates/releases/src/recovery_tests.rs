@@ -19,7 +19,7 @@ async fn ensure_dirs_honors_pretriggered_cancel() {
     cancel.notify_one();
 
     let cancelled = Arc::new(AtomicBool::new(false));
-    let err = super::ensure_dirs(&[&child], Duration::from_secs(5), &cancelled, waiter)
+    let err = super::ensure_dirs(&[&child], Duration::from_secs(5), &cancelled, waiter, None)
         .await
         .expect_err("pretriggered cancel stops directory setup");
     assert!(err.contains("shutdown"), "{err}");
@@ -37,6 +37,7 @@ async fn acquire_staging_lock_cancels_while_held_and_succeeds_when_released() {
     let holder = super::stage::lock_staging(&dir, false)
         .expect("initial lock call")
         .expect("holder acquires non-blocking lock");
+    let cancelled = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(tokio::sync::Notify::new());
     let notify = cancel.clone();
     let waiter = cancel.notified();
@@ -47,17 +48,35 @@ async fn acquire_staging_lock_cancels_while_held_and_succeeds_when_released() {
         tokio::time::sleep(Duration::from_secs(5)).await;
     });
     let started = Instant::now();
-    let err = super::acquire_staging_lock(&dir, waiter)
+    let err = super::acquire_staging_lock(&dir, None, &cancelled, waiter)
         .await
         .expect_err("held lock should cancel cleanly");
     assert!(err.contains("shutdown"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(1));
     trigger.abort();
 
+    let latch = Arc::new(AtomicBool::new(false));
+    let latch_flip = Arc::clone(&latch);
+    let flipper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        latch_flip.store(true, Ordering::Release);
+    });
+    let err = super::acquire_staging_lock(&dir, None, &latch, std::future::pending())
+        .await
+        .expect_err("held lock should observe shutdown latch without future wakeup");
+    assert!(err.contains("shutdown"), "{err}");
+    flipper.abort();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+    let err = super::acquire_staging_lock(&dir, Some(deadline), &cancelled, std::future::pending())
+        .await
+        .expect_err("held lock should stop at startup deadline");
+    assert!(err.contains("startup budget"), "{err}");
+
     drop(holder);
     let acquired = tokio::time::timeout(
         Duration::from_secs(1),
-        super::acquire_staging_lock(&dir, std::future::pending()),
+        super::acquire_staging_lock(&dir, None, &cancelled, std::future::pending()),
     )
     .await
     .expect("acquire completes within timeout")

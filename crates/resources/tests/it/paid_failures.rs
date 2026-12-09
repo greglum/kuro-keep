@@ -329,6 +329,10 @@ async fn abort_startup_skips_db_and_shutdown_bounds_unresolved_mark() {
     let e = ready().await;
     let (_router, handle) = resources::init(e.kernel.clone()).await.expect("init");
     let mut lock_tx = e.kernel.db.begin().await.expect("lock tx");
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("blocker pid");
     sqlx::query("LOCK TABLE paid_operations IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *lock_tx)
         .await
@@ -339,23 +343,62 @@ async fn abort_startup_skips_db_and_shutdown_bounds_unresolved_mark() {
     assert!(abort_start.elapsed() < Duration::from_secs(1));
 
     let shutdown_start = std::time::Instant::now();
-    handle.shutdown(Duration::from_millis(150)).await;
+    let shutdown_handle = handle.clone();
+    let mut shutdown_task = tokio::spawn(async move {
+        shutdown_handle.shutdown(Duration::from_millis(150)).await;
+    });
+
+    let block_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND $1 = ANY(pg_blocking_pids(pid))
+                    AND query LIKE '%paid_operations%'
+             )",
+        )
+        .bind(blocker_pid)
+        .fetch_one(&e.kernel.db)
+        .await
+        .expect("poll blocked shutdown reconciliation");
+        if blocked {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < block_deadline,
+            "shutdown reconciliation never blocked on paid_operations table lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), &mut shutdown_task)
+        .await
+        .expect("bounded shutdown completes")
+        .expect("shutdown task joined");
     assert!(shutdown_start.elapsed() < Duration::from_secs(1));
 
-    lock_tx.rollback().await.expect("unlock");
+    // Keep lock_tx held while confirming PostgreSQL stopped the reconciliation query.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let active: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE datname = current_database() AND pid <> pg_backend_pid() \
-             AND state <> 'idle' AND query LIKE '%paid_operations%'",
+             AND $1 = ANY(pg_blocking_pids(pid)) \
+             AND query LIKE '%paid_operations%'",
         )
+        .bind(blocker_pid)
         .fetch_one(&e.kernel.db)
         .await
         .expect("poll active queries");
-        if active == 0 || tokio::time::Instant::now() >= deadline {
+        if active == 0 {
             break;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "shutdown reconciliation query remained blocked after shutdown returned"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    lock_tx.rollback().await.expect("unlock");
 }
