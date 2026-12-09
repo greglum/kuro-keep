@@ -253,7 +253,10 @@ pub async fn api_key_layer(State(state): State<ApiKeyAuthState>, mut req: Reques
     let (token, prefix) = match extract_gateway_token(req.headers(), surface) {
         Ok(pair) => pair,
         Err(msg) => {
-            state.auth_failures.record_failure(&ctx);
+            let headers = req.headers();
+            if headers.contains_key(header::AUTHORIZATION) || headers.contains_key("x-api-key") {
+                state.auth_failures.record_failure(&ctx);
+            }
             return gateway_err(
                 surface,
                 mcp_modern,

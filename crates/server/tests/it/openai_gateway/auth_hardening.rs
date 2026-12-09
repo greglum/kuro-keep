@@ -10,18 +10,20 @@ use sqlx::types::Uuid;
 
 use super::{harness::Harness, harness::setup, parse_json};
 
-async fn call_models_from(h: &Harness, peer: IpAddr, token: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let auth = format!("Bearer {token}");
-    let mut req = h.build_req(
-        Method::GET,
-        &h.app_a_host,
-        "/v1/models",
-        &[("authorization", auth.as_str())],
-        None,
-    );
+async fn call_models_with_headers(
+    h: &Harness,
+    peer: IpAddr,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut req = h.build_req(Method::GET, &h.app_a_host, "/v1/models", headers, None);
     req.extensions_mut()
         .insert(ConnectInfo(SocketAddr::new(peer, 40000)));
     h.send(req).await
+}
+
+async fn call_models_from(h: &Harness, peer: IpAddr, token: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let auth = format!("Bearer {token}");
+    call_models_with_headers(h, peer, &[("authorization", auth.as_str())]).await
 }
 
 async fn has_last_used(h: &Harness, key_id: Uuid) -> bool {
@@ -182,4 +184,25 @@ async fn api_key_auth_limits_failures_per_ip_and_fails_closed_on_invalid_scopes(
         "rejected invalid_scope calls must not consume the 1 RPM slot"
     );
     assert!(has_last_used(&h, scope_uuid).await);
+
+    // 6. Missing credential headers return 401 without debiting the per-IP failure bucket,
+    //    while present malformed credentials still reach 429 after 30 failures.
+    let peer_missing = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 40));
+    for i in 0..40 {
+        let (st, _, body) = call_models_with_headers(&h, peer_missing, &[]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "missing creds iter {i}");
+        assert_eq!(parse_json(&body)["error"]["code"], "invalid_api_key");
+    }
+    let (st, _, _) = call_models_from(&h, peer_missing, &valid_tok).await;
+    assert_eq!(st, StatusCode::OK, "valid key succeeds after missing-cred flood");
+
+    let peer_malformed = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 41));
+    for i in 0..30 {
+        let (st, _, body) = call_models_with_headers(&h, peer_malformed, &[("x-api-key", "bogus")]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "malformed iter {i}");
+        assert_eq!(parse_json(&body)["error"]["code"], "invalid_api_key");
+    }
+    let (st, _, body) = call_models_with_headers(&h, peer_malformed, &[("x-api-key", "bogus")]).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(parse_json(&body)["error"]["code"], "rate_limit_exceeded");
 }
