@@ -42,7 +42,7 @@ async fn drop_tables(url: &str) {
 /// A kernel on `db` for `run`; the config is never read before the migrations end. Each call
 /// writes its own directory, so test runs from other worktrees cannot rewrite the file
 /// while this one loads it.
-fn kernel_on(db: &PgPool) -> kernel::Kernel {
+pub(crate) fn kernel_on(db: &PgPool) -> kernel::Kernel {
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("mw-server-migration-bound-{}-{n}", std::process::id()));
@@ -430,18 +430,11 @@ async fn fenced_shutdown_reconciliation_only_runs_while_advisory_lock_is_held() 
     let db = PgPool::connect(&url).await.unwrap();
     kernel::MIGRATOR.run(&db).await.unwrap();
 
-    let mut lock_conn = db.acquire().await.unwrap();
-    let pid: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
-        .fetch_one(&mut *lock_conn)
+    let mut lock_conn = PgConnection::connect(&url).await.unwrap();
+    let fence = kernel::serve_fence::acquire_owner_lock(&mut lock_conn)
         .await
+        .unwrap()
         .unwrap();
-    let acquired: bool = sqlx::query_scalar("SELECT pg_catalog.pg_try_advisory_lock($1, $2)")
-        .bind(super::instance_lock::LOCK_NAMESPACE)
-        .bind(super::instance_lock::LOCK_ID)
-        .fetch_one(&mut *lock_conn)
-        .await
-        .unwrap();
-    assert!(acquired);
 
     let mut base_kernel = kernel_on(&db);
     let mut cfg = (*base_kernel.config).clone();
@@ -453,7 +446,7 @@ async fn fenced_shutdown_reconciliation_only_runs_while_advisory_lock_is_held() 
     drop(probe1);
     base_kernel.config = Arc::new(cfg.clone());
     let shutdown1 = shutdown::Shutdown::manual();
-    shutdown1.set_lock_pid(pid);
+    shutdown1.set_serve_fence(fence);
     let task1 = tokio::spawn(super::serve(base_kernel.clone(), shutdown1.clone()));
     wait_listening(cfg.listen).await;
     let op_held = seed_reserved_op(&db).await;
@@ -480,14 +473,14 @@ async fn fenced_shutdown_reconciliation_only_runs_while_advisory_lock_is_held() 
     drop(probe2);
     base_kernel.config = Arc::new(cfg);
     let shutdown2 = shutdown::Shutdown::manual();
-    shutdown2.set_lock_pid(pid);
+    shutdown2.set_serve_fence(fence);
     let task2 = tokio::spawn(super::serve(base_kernel, shutdown2.clone()));
     wait_listening(addr2).await;
     let op_lost = seed_reserved_op(&db).await;
     let unlocked: bool = sqlx::query_scalar("SELECT pg_catalog.pg_advisory_unlock($1, $2)")
-        .bind(super::instance_lock::LOCK_NAMESPACE)
-        .bind(super::instance_lock::LOCK_ID)
-        .fetch_one(&mut *lock_conn)
+        .bind(fence.namespace)
+        .bind(fence.owner_lock_id)
+        .fetch_one(&mut lock_conn)
         .await
         .unwrap();
     assert!(unlocked);
@@ -509,6 +502,6 @@ async fn fenced_shutdown_reconciliation_only_runs_while_advisory_lock_is_held() 
         state_lost, "reserved",
         "fenced shutdown must not touch open paid operations once advisory lock is gone"
     );
-    drop(lock_conn);
+    lock_conn.close().await.unwrap();
     db.close().await;
 }

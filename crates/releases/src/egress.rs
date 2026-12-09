@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use time::{Date, OffsetDateTime};
 
 pub const FLUSH_EVERY: Duration = Duration::from_secs(15);
+const FLUSH_TX_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct CounterState {
@@ -81,7 +82,7 @@ impl Drop for EgressLease {
 pub struct Egress {
     db: PgPool,
     budget: u64,
-    lock_owner: Option<(i32, i32, i32)>,
+    fence: Option<kernel::serve_fence::ServeFence>,
     counters: RwLock<HashMap<(String, Date), Arc<Counter>>>,
 }
 
@@ -91,13 +92,13 @@ fn current_month() -> Date {
 }
 
 impl Egress {
-    /// Construct an egress tracker whose flushes fence PostgreSQL writes on `lock_owner` still
-    /// holding its advisory lock.
-    pub fn new_fenced(db: PgPool, budget: u64, lock_owner: Option<(i32, i32, i32)>) -> Self {
+    /// Construct an egress tracker whose flushes fence PostgreSQL writes on `fence` still holding
+    /// its advisory lock through commit.
+    pub fn new_fenced(db: PgPool, budget: u64, fence: Option<kernel::serve_fence::ServeFence>) -> Self {
         Self {
             db,
             budget,
-            lock_owner,
+            fence,
             counters: RwLock::default(),
         }
     }
@@ -228,15 +229,13 @@ impl Egress {
     /// Persist every changed counter (`served` bytes only) and drop finished months once written
     /// and drained of in-flight streams. Lock order is strictly `self.counters -> counter.state`.
     pub async fn flush(&self) {
-        self.flush_fenced(self.lock_owner).await;
+        self.flush_fenced(self.fence).await;
     }
 
-    /// Persist changed counters while `lock_owner` still holds its PostgreSQL advisory lock.
-    pub async fn flush_fenced(&self, lock_owner: Option<(i32, i32, i32)>) {
-        let (lock_pid, lock_ns, lock_id) = match lock_owner.or(self.lock_owner) {
-            Some((p, n, i)) => (Some(p), Some(n), Some(i)),
-            None => (None, None, None),
-        };
+    /// Persist changed counters while `fence` still holds its PostgreSQL advisory lock through
+    /// commit.
+    pub async fn flush_fenced(&self, fence: Option<kernel::serve_fence::ServeFence>) {
+        let effective_fence = fence.or(self.fence);
         let month = current_month();
         let snapshot: Vec<((String, Date), Arc<Counter>)> = match self.counters.read() {
             Ok(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -248,35 +247,45 @@ impl Egress {
                 Err(_) => continue,
             };
             if served != flushed {
+                let mut tx = match kernel::serve_fence::begin_fenced_tx(
+                    &self.db,
+                    effective_fence,
+                    Some(FLUSH_TX_TIMEOUT),
+                )
+                .await
+                {
+                    Ok(Some(tx)) => tx,
+                    Ok(None) => {
+                        tracing::warn!("skipping egress flush after serve lock loss");
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "egress flush failed");
+                        continue;
+                    }
+                };
                 let written = sqlx::query(
-                    "INSERT INTO public_egress (app_id, month, bytes)
-                     SELECT $1, $2, $3
-                      WHERE $4::int4 IS NULL OR EXISTS (
-                          SELECT 1 FROM pg_catalog.pg_locks
-                           WHERE locktype = 'advisory' AND pid = $4
-                             AND classid = $5::int4::oid AND objid = $6::int4::oid
-                             AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted)
+                    "INSERT INTO public_egress (app_id, month, bytes) VALUES ($1, $2, $3)
                      ON CONFLICT (app_id, month) DO UPDATE
                         SET bytes = GREATEST(public_egress.bytes, EXCLUDED.bytes)",
                 )
                 .bind(&app)
                 .bind(m)
                 .bind(i64::try_from(served).unwrap_or(i64::MAX))
-                .bind(lock_pid)
-                .bind(lock_ns)
-                .bind(lock_id)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await;
                 match written {
-                    Ok(res) if res.rows_affected() == 0 => {
-                        tracing::warn!("skipping egress flush after serve lock loss");
-                        return;
-                    }
-                    Ok(_) => {
-                        if let Ok(mut st) = c.state.lock() {
-                            st.flushed = st.flushed.max(served);
+                    Ok(_) => match tx.commit().await {
+                        Ok(()) => {
+                            if let Ok(mut st) = c.state.lock() {
+                                st.flushed = st.flushed.max(served);
+                            }
                         }
-                    }
+                        Err(e) => {
+                            tracing::error!(error = %e, "egress flush commit failed");
+                            continue;
+                        }
+                    },
                     Err(e) => {
                         tracing::error!(error = %e, "egress flush failed");
                         continue;

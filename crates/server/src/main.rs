@@ -183,9 +183,7 @@ async fn build_app(
     }
     let limits = &kernel.config.limits;
     let grace = Duration::from_secs(limits.shutdown_grace_secs);
-    let lock_owner = shutdown
-        .lock_pid()
-        .map(|pid| (pid, instance_lock::LOCK_NAMESPACE, instance_lock::LOCK_ID));
+    let serve_fence = shutdown.serve_fence();
     let access_routes = tokio::select! {
         biased;
         () = shutdown.wait() => return Ok(None),
@@ -195,7 +193,7 @@ async fn build_app(
         return Ok(None);
     }
     let (resource_routes, resources_handle) =
-        match resources::init_with_cancel(kernel.clone(), shutdown.wait(), lock_owner).await {
+        match resources::init_with_cancel(kernel.clone(), shutdown.wait(), serve_fence).await {
             Ok(pair) => pair,
             Err(_) if shutdown.is_triggered() => return Ok(None),
             Err(e) => return Err(e),
@@ -208,7 +206,7 @@ async fn build_app(
         kernel.clone(),
         shutdown.wait(),
         shutdown.triggered_flag(),
-        lock_owner,
+        serve_fence,
     )
     .await
     {
@@ -271,9 +269,7 @@ pub(crate) fn wrap_origin_layers(
 async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), String> {
     let addr = kernel.config.listen;
     let grace = Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
-    let lock_owner = shutdown
-        .lock_pid()
-        .map(|pid| (pid, instance_lock::LOCK_NAMESPACE, instance_lock::LOCK_ID));
+    let serve_fence = shutdown.serve_fence();
     let Some((router, releases, resources)) = build_app(kernel.clone(), &shutdown).await? else {
         return Ok(());
     };
@@ -328,7 +324,7 @@ async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), Strin
             resources.abort_startup(grace).await;
             return Ok(());
         }
-        res = tokio::time::timeout(grace, releases.flush_fenced(lock_owner)) => {
+        res = tokio::time::timeout(grace, releases.flush_fenced(serve_fence)) => {
             if res.is_err() {
                 tracing::warn!(
                     "egress flush did not finish within the shutdown grace; counts since the last flush are lost"
@@ -346,7 +342,7 @@ async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), Strin
             resources.abort_startup(grace).await;
             return Ok(());
         }
-        () = resources.shutdown_fenced(grace, lock_owner) => {}
+        () = resources.shutdown_fenced(grace, serve_fence) => {}
     }
     Ok(())
 }

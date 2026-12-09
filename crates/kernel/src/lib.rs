@@ -15,6 +15,7 @@ pub mod openapi;
 pub mod operator_token;
 pub mod ratelimit;
 pub mod secret;
+pub mod serve_fence;
 pub mod telemetry_config;
 #[cfg(feature = "test-support")]
 pub mod test_db;

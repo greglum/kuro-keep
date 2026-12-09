@@ -332,32 +332,26 @@ pub async fn reconcile<'e>(
 }
 
 /// Every open operation becomes `unresolved` with `reason`: startup recovery
-/// (`process_restart`) and the end of shutdown (`shutdown`), fenced on `lock_owner` when set.
+/// (`process_restart`) and the end of shutdown (`shutdown`), fenced on `fence` when set.
 pub async fn mark_open_unresolved(
     db: &PgPool,
     reason: &str,
-    lock_owner: Option<(i32, i32, i32)>,
-) -> Result<u64, sqlx::Error> {
-    let (pid, ns, id) = match lock_owner {
-        Some((p, n, i)) => (Some(p), Some(n), Some(i)),
-        None => (None, None, None),
+    fence: Option<kernel::serve_fence::ServeFence>,
+    tx_timeout: Option<std::time::Duration>,
+) -> Result<Option<u64>, sqlx::Error> {
+    let Some(mut tx) = kernel::serve_fence::begin_fenced_tx(db, fence, tx_timeout).await? else {
+        return Ok(None);
     };
-    Ok(sqlx::query(
+    let rows = sqlx::query(
         "UPDATE paid_operations SET state = 'unresolved', unresolved_reason = $1, finished_at = now()
-          WHERE state IN ('reserved', 'dispatched')
-            AND ($2::int4 IS NULL OR EXISTS (
-                SELECT 1 FROM pg_catalog.pg_locks
-                 WHERE locktype = 'advisory' AND pid = $2
-                   AND classid = $3::int4::oid AND objid = $4::int4::oid
-                   AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted))",
+          WHERE state IN ('reserved', 'dispatched')",
     )
     .bind(reason)
-    .bind(pid)
-    .bind(ns)
-    .bind(id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?
-    .rows_affected())
+    .rows_affected();
+    tx.commit().await?;
+    Ok(Some(rows))
 }
 
 /// Release `reserved` holds older than `older_than_secs` with no charge, at most `batch` per

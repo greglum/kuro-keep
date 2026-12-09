@@ -83,8 +83,8 @@ impl Handle {
     }
 
     /// Variant of [`Self::shutdown`] that fences the final `paid_operations` reconciliation on
-    /// `lock_owner` still holding its PostgreSQL advisory lock when provided.
-    pub async fn shutdown_fenced(&self, grace: Duration, lock_owner: Option<(i32, i32, i32)>) {
+    /// `fence` still holding its PostgreSQL advisory lock through commit.
+    pub async fn shutdown_fenced(&self, grace: Duration, fence: Option<kernel::serve_fence::ServeFence>) {
         self.state.tracker.close();
         let started = Instant::now();
         if tokio::time::timeout(grace, self.state.tracker.wait())
@@ -98,14 +98,20 @@ impl Handle {
             waited_ms = started.elapsed().as_millis() as u64,
             "resource owners drained"
         );
+        let tx_budget = grace.min(Duration::from_secs(5));
         match tokio::time::timeout(
-            grace.min(Duration::from_secs(5)),
-            ledger::mark_open_unresolved(&self.state.kernel.db, "shutdown", lock_owner),
+            tx_budget,
+            ledger::mark_open_unresolved(&self.state.kernel.db, "shutdown", fence, Some(tx_budget)),
         )
         .await
         {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => tracing::warn!(count = n, "open paid operations marked unresolved at shutdown"),
+            Ok(Ok(None)) => {
+                tracing::warn!("skipping paid-operation shutdown reconciliation after serve lock loss")
+            }
+            Ok(Ok(Some(0))) => {}
+            Ok(Ok(Some(n))) => {
+                tracing::warn!(count = n, "open paid operations marked unresolved at shutdown")
+            }
             Ok(Err(e)) => {
                 tracing::error!(kind = %state::db_kind(&e), "could not mark open operations at shutdown")
             }
@@ -154,6 +160,20 @@ where
     }
 }
 
+async fn run_fenced_update(
+    db: &sqlx::PgPool,
+    fence: Option<kernel::serve_fence::ServeFence>,
+    tx_timeout: Duration,
+    sql: &'static str,
+) -> Result<bool, sqlx::Error> {
+    let Some(mut tx) = kernel::serve_fence::begin_fenced_tx(db, fence, Some(tx_timeout)).await? else {
+        return Ok(false);
+    };
+    sqlx::query(sql).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Startup recovery, then the router and shutdown handle. Every paid operation still `reserved` or
 /// `dispatched` belongs to a process that no longer exists, so it becomes `unresolved`
 /// (`process_restart`) before anything is served. Nothing is redispatched. A request row still
@@ -164,26 +184,28 @@ pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
 }
 
 /// Variant of [`init`] whose startup recovery queries respect `shutdown_grace_secs`, abort
-/// promptly when `cancel` resolves on server shutdown, and fence writes on `lock_owner`.
+/// promptly when `cancel` resolves on server shutdown, and fence writes on `fence`.
 pub async fn init_with_cancel(
     kernel: Kernel,
     cancel: impl std::future::Future<Output = ()>,
-    lock_owner: Option<(i32, i32, i32)>,
+    fence: Option<kernel::serve_fence::ServeFence>,
 ) -> Result<(Router<Kernel>, Handle), String> {
     let grace = std::time::Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
     let deadline = tokio::time::Instant::now() + grace;
-    let (lock_pid, lock_ns, lock_id) = match lock_owner {
-        Some((p, n, i)) => (Some(p), Some(n), Some(i)),
-        None => (None, None, None),
+    let left = || {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(1))
     };
     tokio::pin!(cancel);
     let recovered = run_recovery_step(
         deadline,
         cancel.as_mut(),
-        ledger::mark_open_unresolved(&kernel.db, "process_restart", lock_owner),
+        ledger::mark_open_unresolved(&kernel.db, "process_restart", fence, Some(left())),
     )
     .await?
-    .map_err(|e| format!("paid-operation recovery failed: {}", state::db_kind(&e)))?;
+    .map_err(|e| format!("paid-operation recovery failed: {}", state::db_kind(&e)))?
+    .ok_or_else(|| "serve lock lost during paid-operation recovery".to_owned())?;
     if recovered > 0 {
         tracing::warn!(
             count = recovered,
@@ -192,48 +214,44 @@ pub async fn init_with_cancel(
     }
     // Like the paid-operation step above, this assumes one middleware per control database
     // (Compose runs one service; Kubernetes runs one replica with the Recreate strategy).
-    if let Err(e) = run_recovery_step(
+    match run_recovery_step(
         deadline,
         cancel.as_mut(),
-        sqlx::query(
+        run_fenced_update(
+            &kernel.db,
+            fence,
+            left(),
             "UPDATE resource_requests SET outcome = 'process_restart', finished_at = now(),
                     duration_ms = (extract(epoch FROM now() - started_at) * 1000)::bigint
-              WHERE outcome = 'started'
-                AND ($1::int4 IS NULL OR EXISTS (
-                    SELECT 1 FROM pg_catalog.pg_locks
-                     WHERE locktype = 'advisory' AND pid = $1
-                       AND classid = $2::int4::oid AND objid = $3::int4::oid
-                       AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted))",
-        )
-        .bind(lock_pid)
-        .bind(lock_ns)
-        .bind(lock_id)
-        .execute(&kernel.db),
+              WHERE outcome = 'started'",
+        ),
     )
     .await?
     {
-        tracing::warn!(kind = %state::db_kind(&e), "could not close request rows left open by a restart");
+        Ok(true) => {}
+        Ok(false) => return Err("serve lock lost during resource request recovery".into()),
+        Err(e) => {
+            tracing::warn!(kind = %state::db_kind(&e), "could not close request rows left open by a restart");
+        }
     }
-    if let Err(e) = run_recovery_step(
+    match run_recovery_step(
         deadline,
         cancel.as_mut(),
-        sqlx::query(
+        run_fenced_update(
+            &kernel.db,
+            fence,
+            left(),
             "UPDATE threads SET active_turn_id = NULL, active_turn_expires_at = NULL
-              WHERE active_turn_id IS NOT NULL
-                AND ($1::int4 IS NULL OR EXISTS (
-                    SELECT 1 FROM pg_catalog.pg_locks
-                     WHERE locktype = 'advisory' AND pid = $1
-                       AND classid = $2::int4::oid AND objid = $3::int4::oid
-                       AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted))",
-        )
-        .bind(lock_pid)
-        .bind(lock_ns)
-        .bind(lock_id)
-        .execute(&kernel.db),
+              WHERE active_turn_id IS NOT NULL",
+        ),
     )
     .await?
     {
-        tracing::warn!(kind = %state::db_kind(&e), "could not release thread turn leases left open by a restart");
+        Ok(true) => {}
+        Ok(false) => return Err("serve lock lost during thread lease recovery".into()),
+        Err(e) => {
+            tracing::warn!(kind = %state::db_kind(&e), "could not release thread turn leases left open by a restart");
+        }
     }
     let telemetry = run_recovery_step(
         deadline,

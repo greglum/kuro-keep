@@ -1,8 +1,8 @@
 use std::{
     future::Future,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -16,7 +16,7 @@ pub(crate) struct Shutdown {
     triggered: Arc<AtomicBool>,
     lock_lost: Arc<AtomicBool>,
     serving: Arc<AtomicBool>,
-    lock_pid: Arc<AtomicI32>,
+    serve_fence: Arc<OnceLock<kernel::serve_fence::ServeFence>>,
     lock_lost_tx: Option<Arc<watch::Sender<bool>>>,
     lock_lost_rx: watch::Receiver<bool>,
 }
@@ -42,7 +42,7 @@ impl Shutdown {
             triggered,
             lock_lost: Arc::new(AtomicBool::new(false)),
             serving: Arc::new(AtomicBool::new(false)),
-            lock_pid: Arc::new(AtomicI32::new(0)),
+            serve_fence: Arc::new(OnceLock::new()),
             lock_lost_tx: Some(Arc::new(lock_lost_tx)),
             lock_lost_rx,
         }
@@ -58,7 +58,7 @@ impl Shutdown {
             triggered,
             lock_lost: Arc::new(AtomicBool::new(false)),
             serving: Arc::new(AtomicBool::new(false)),
-            lock_pid: Arc::new(AtomicI32::new(0)),
+            serve_fence: Arc::new(OnceLock::new()),
             lock_lost_tx: None,
             lock_lost_rx,
         }
@@ -74,7 +74,7 @@ impl Shutdown {
             triggered: Arc::new(AtomicBool::new(false)),
             lock_lost: Arc::new(AtomicBool::new(false)),
             serving: Arc::new(AtomicBool::new(false)),
-            lock_pid: Arc::new(AtomicI32::new(0)),
+            serve_fence: Arc::new(OnceLock::new()),
             lock_lost_tx: Some(Arc::new(lock_lost_tx)),
             lock_lost_rx,
         }
@@ -90,7 +90,7 @@ impl Shutdown {
             triggered: Arc::new(AtomicBool::new(false)),
             lock_lost: Arc::new(AtomicBool::new(false)),
             serving: Arc::new(AtomicBool::new(false)),
-            lock_pid: Arc::new(AtomicI32::new(0)),
+            serve_fence: Arc::new(OnceLock::new()),
             lock_lost_tx: None,
             lock_lost_rx,
         }
@@ -131,13 +131,12 @@ impl Shutdown {
         self.serving.load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_lock_pid(&self, pid: i32) {
-        self.lock_pid.store(pid, Ordering::Release);
+    pub(crate) fn set_serve_fence(&self, fence: kernel::serve_fence::ServeFence) {
+        let _ = self.serve_fence.set(fence);
     }
 
-    pub(crate) fn lock_pid(&self) -> Option<i32> {
-        let pid = self.lock_pid.load(Ordering::Acquire);
-        (pid > 0).then_some(pid)
+    pub(crate) fn serve_fence(&self) -> Option<kernel::serve_fence::ServeFence> {
+        self.serve_fence.get().copied()
     }
 
     pub(crate) fn triggered_flag(&self) -> Arc<AtomicBool> {

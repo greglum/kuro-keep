@@ -63,8 +63,8 @@ impl Handle {
         self.egress.flush().await;
     }
 
-    pub async fn flush_fenced(&self, lock_owner: Option<(i32, i32, i32)>) {
-        self.egress.flush_fenced(lock_owner).await;
+    pub async fn flush_fenced(&self, fence: Option<kernel::serve_fence::ServeFence>) {
+        self.egress.flush_fenced(fence).await;
     }
 }
 
@@ -90,13 +90,12 @@ pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
 }
 
 /// Variant of [`init`] whose interrupted-upload staging-lock wait aborts cleanly when `cancel`
-/// resolves or `cancelled` latches on server shutdown, and whose egress flushes fence on
-/// `lock_owner`.
+/// resolves or `cancelled` latches on server shutdown, and whose egress flushes fence on `fence`.
 pub async fn init_with_cancel(
     kernel: Kernel,
     cancel: impl std::future::Future<Output = ()>,
     cancelled: Arc<AtomicBool>,
-    lock_owner: Option<(i32, i32, i32)>,
+    fence: Option<kernel::serve_fence::ServeFence>,
 ) -> Result<(Routes, Handle), String> {
     let c = &kernel.config;
     tokio::pin!(cancel);
@@ -111,7 +110,7 @@ pub async fn init_with_cancel(
     let egress = Arc::new(Egress::new_fenced(
         kernel.db.clone(),
         c.limits.public_egress_budget_bytes,
-        lock_owner,
+        fence,
     ));
     egress.spawn_flusher();
     let request_limit = DefaultBodyLimit::max(c.limits.request_body_bytes as usize);
