@@ -145,10 +145,12 @@ Then:
    over revocations made since `restore`, drops from the held list any resource the live database
    has turned off since, changes the database name in `secrets/control_db_url` to `mw_restore`,
    points `artifacts_dir` and `staging_dir` in `config/middleware.toml` at the copy, keeps the old
-   files as `*.pre-restore`, runs `systemctl restart middleware`, and records when it stopped the
-   old server in `state/restore-<stamp>.promoted`. If any step fails before the restart, it puts
-   both files back and starts the old server again. It then schedules step 8 with `systemd-run`
-   for when the wait in step 4 ends (`systemctl list-timers 'mw-reenable-*'`). Startup applies any newer
+   files as `*.pre-restore`, records when it stopped the old server in
+   `state/restore-<stamp>.promoted`, and runs `systemctl restart middleware`. If any step fails
+   before both files switch, it puts both files back and starts the old server again. After the
+   switch, it still schedules step 8 with `systemd-run` for when the wait in step 4 ends
+   (`systemctl list-timers 'mw-reenable-*'`), even if `systemctl restart middleware` fails and
+   exits non-zero, so held resources are not stranded. Startup applies any newer
    migrations, closes uploads that were mid-flight, and marks every paid operation that was
    `reserved` or `dispatched` as `unresolved`. The restart also clears the in-memory guardrail
    policy cache. The copy keeps the policy generation from its backup, or the startup

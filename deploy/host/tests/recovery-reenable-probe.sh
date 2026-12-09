@@ -26,6 +26,7 @@ EOF
 cat > "$STUBS/systemctl" <<'EOF'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >> "$PROBE_CALLS"
+exit "${PROBE_SYSTEMCTL_RC:-0}"
 EOF
 cat > "$STUBS/systemd-run" <<'EOF'
 #!/usr/bin/env bash
@@ -62,7 +63,8 @@ run_case() {
   : > "$CALLS"
   set +e
   OUT=$(env PATH="$STUBS:$PATH" KUROKEEP_ROOT="$ROOT" KUROKEEP_COMPOSE="$STUBS/compose" KUROKEEP_LOCK_HELD=1 \
-    PROBE_CALLS="$CALLS" PROBE_STAMP="$STAMP" bash "$SCRIPT" "$@" 2>&1)
+    PROBE_CALLS="$CALLS" PROBE_STAMP="$STAMP" PROBE_SYSTEMCTL_RC="${PROBE_SYSTEMCTL_RC:-0}" \
+    bash "$SCRIPT" "$@" 2>&1)
   RC=$?
   set -e
 }
@@ -133,6 +135,20 @@ setup preserve-query "$TWO_DAYS" 'mw_control?sslmode=require'
 run_case promote "$STAMP" --grants-as-of-snapshot
 check "promote preserves sslmode when changing the database path" \
   '[[ $RC -eq 0 && $(cat "$ROOT/secrets/control_db_url") == "postgres://mw_control@postgres/mw_restore?sslmode=require" ]]'
+
+# If systemctl restart fails after the switch, .promoted and the timer still exist and reenable works later.
+setup restart-fail "$TWO_DAYS" 'mw_control?sslmode=require'
+PROBE_SYSTEMCTL_RC=1 run_case promote "$STAMP" --grants-as-of-snapshot
+check "promote exits non-zero when systemctl restart fails but still records promoted and timer" \
+  '[[ $RC -ne 0 && $OUT == *"systemctl restart middleware failed"* &&
+       $(cat "$ROOT/secrets/control_db_url") == "postgres://mw_control@postgres/mw_restore?sslmode=require" &&
+       -f $ROOT/state/restore-$STAMP.promoted ]] &&
+     grep -q "^systemd-run .*--on-active=172920s" "$CALLS"'
+hours_ago 49 > "$ROOT/state/restore-$STAMP.promoted"
+run_case reenable "$STAMP"
+check "reenable succeeds later after a failed restart" \
+  '[[ $RC -eq 0 && -f $ROOT/state/restore-$STAMP.held.done ]] &&
+     grep -q "UPDATE resources SET enabled = true WHERE id IN (.paid-model.)" "$CALLS"'
 
 if ((failures > 0)); then
   echo "recovery-reenable-probe: $failures case(s) failed" >&2

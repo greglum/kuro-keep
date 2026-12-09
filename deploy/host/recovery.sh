@@ -291,19 +291,26 @@ with open(url, "w") as f:
     f.write(new_url)
 PY
   trap - EXIT
-  systemctl restart middleware
-  # When the old server stopped taking requests: reenable waits a full window after this.
+  # Record when the old server stopped taking requests as soon as both files switch, so a restart
+  # failure cannot strand held resources without a .promoted marker or scheduled reenable.
   printf '%s\n' "$stopped" >"$promoted"
+  restart_failed=0
+  systemctl restart middleware || restart_failed=1
   # Schedule reenable for when that wait ends (plus a minute), so held resources never stay off by
   # oversight. A transient timer does not survive a reboot: then run reenable by hand.
-  # The server is already running on the copy, so a config that cannot be read does not stop
-  # promote: no timer is scheduled, and reenable by hand refuses until the config parses.
+  # Both files already point at the copy, so a config that cannot be read does not skip
+  # scheduling checks: no timer is scheduled, and reenable by hand refuses until the config parses.
   if hold_secs=$(idempotency_wait) && delay=$(( hold_secs + 60 )) && command -v systemd-run >/dev/null \
     && systemd-run --quiet --unit "mw-reenable-$stamp" --on-active="${delay}s" \
       /bin/bash "$HERE/recovery.sh" reenable "$stamp"; then
     log "reenable is scheduled in ${delay}s (systemctl list-timers mw-reenable-$stamp)"
   else
     log "could not schedule reenable: run recovery.sh reenable $stamp after the window"
+  fi
+  if ((restart_failed != 0)); then
+    echo "recovery: systemctl restart middleware failed after switching to $RESTORE_DB and data/restore ($url.pre-restore and $conf.pre-restore hold the old files)" >&2
+    log "state/restore-$stamp.promoted is recorded so recovery.sh reenable $stamp can run after the wait"
+    exit 1
   fi
   log "the server now runs on $RESTORE_DB and data/restore ($url.pre-restore and $conf.pre-restore hold the old files)"
   log "next: reconcile unresolved operations in the console (docs/RECOVERY.md step 7)"

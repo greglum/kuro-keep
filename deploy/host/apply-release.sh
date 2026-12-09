@@ -270,6 +270,10 @@ restore() {
     "${COMPOSE[@]}" down || log "could not stop the failed first deployment"
     rm -f "$ROOT/current"
   fi
+  if [[ $mode == promote && $auto_update == 1 && $image != "$current" ]]; then
+    grep -qxF "$image" "$STATE/rejected" 2>/dev/null || printf '%s\n' "$image" >> "$STATE/rejected"
+    log "recorded $image in $STATE/rejected so automatic updates will not retry it"
+  fi
   printf '%s %s FAILED %s %s\n' "$(date -u +%FT%TZ)" "$mode" "$image" "$1" >> "$STATE/history"
   exit 1
 }
