@@ -50,7 +50,7 @@ pub async fn unresolved(e: &Env, res: &str, cases: &[(&str, &str)], total: &dyn 
 /// A connection whose port refuses connections: generate (and embed, when `embed`) fail with
 /// `upstream_failed` and release without charge.
 pub async fn refused_releases(e: &Env, mut connection: Value, model: Value, embed: bool) {
-    let port = closed_port().await;
+    let port = closed_port();
     connection["base_url"] = Value::String(format!("http://127.0.0.1:{port}{}", base_path(&connection)));
     let res = e.connected_model(connection, model).await;
     let (_, events, id) = e.generate(&res, "hello").await;

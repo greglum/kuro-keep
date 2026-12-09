@@ -6,7 +6,6 @@ use axum::{
 };
 use serde_json::json;
 use sqlx::types::Uuid;
-use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use crate::anthropic_support::{
@@ -366,9 +365,7 @@ async fn anthropic_messages_end_to_end() {
         format!("dead-primary-{tag}"),
         format!("anth-failover-{tag}"),
     );
-    let dead_l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let dead_addr = dead_l.local_addr().expect("addr");
-    drop(dead_l);
+    let dead_addr = crate::fixtures::serve::closed_addr().expect("closed addr");
     admin_post(&h, "/api/v1/admin/connections", json!({
         "id": dead_conn, "display_name": "Dead", "protocol": "openai_compatible", "preset": "ollama",
         "base_url": format!("http://{dead_addr}/v1"), "auth": { "kind": "none" }, "allow_private_network": true

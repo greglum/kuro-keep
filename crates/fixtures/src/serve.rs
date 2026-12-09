@@ -96,3 +96,30 @@ pub fn addr(args: &[String], flag: &str, default: &str) -> Result<SocketAddr, St
 pub async fn forever() -> Result<(), String> {
     std::future::pending().await
 }
+
+/// Verified-refused loopback address outside Linux (32768..=60999) and macOS (49152..=65535)
+/// ephemeral port ranges so concurrent `127.0.0.1:0` listeners cannot reuse it.
+pub fn closed_addr() -> Result<SocketAddr, String> {
+    use std::{
+        io::ErrorKind,
+        net::{Ipv4Addr, TcpStream},
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    const RESERVED_PORTS: &[u16] = &[1, 4, 6, 7, 9, 13, 17, 19, 37, 42, 70, 79, 101, 105, 117, 121];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    let start = NEXT.fetch_add(1, Ordering::Relaxed) % RESERVED_PORTS.len();
+    let (tail, head) = RESERVED_PORTS.split_at(start);
+    let ports = head.iter().chain(tail.iter()).copied().chain(29_000..=31_999);
+    for port in ports {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        if matches!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(100)),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused
+        ) {
+            return Ok(addr);
+        }
+    }
+    Err("no closed loopback port found".to_owned())
+}

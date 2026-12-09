@@ -380,9 +380,7 @@ async fn untrusted_parent_flag_is_blocked_at_zero_sample_ratio_and_partial_succe
 
 #[tokio::test]
 async fn unreachable_otlp_collector_never_blocks_requests_and_increments_drop_counter() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
-    let dead_addr = closed.local_addr().expect("dead addr");
-    drop(closed);
+    let dead_addr = crate::fixtures::serve::closed_addr().expect("closed addr");
 
     let h = otel_support::setup(json!({
         "endpoint": format!("http://{dead_addr}"),

@@ -293,9 +293,7 @@ async fn stored_signatures_follow_the_resource_that_produced_them() {
     set_store(&h, true).await;
     let seen = setup_gemini(&h, OWNER).await;
     let other = setup_vllm_so(&h, OTHER).await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let dead = closed.local_addr().expect("addr");
-    drop(closed);
+    let dead = crate::fixtures::serve::closed_addr().expect("closed addr");
     let dead_id = format!("dead-{}", &Uuid::new_v4().simple().to_string()[..8]);
     add_model(
         &h,

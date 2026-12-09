@@ -141,9 +141,7 @@ pub async fn setup() -> Harness {
     let (good_addr, rec) = model_fixture::spawn("127.0.0.1:0".parse().expect("addr"))
         .await
         .expect("spawn model fixture");
-    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
-    let dead_addr = closed_listener.local_addr().expect("dead addr");
-    drop(closed_listener);
+    let dead_addr = crate::fixtures::serve::closed_addr().expect("closed addr");
 
     let (op_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
     for (id, is_op) in [(op_id, true), (user_id, false)] {
