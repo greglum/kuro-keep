@@ -80,6 +80,29 @@ fn spawn_jwks_server(response_delay: Duration, max_accepts: usize) -> (Discovery
     (discovery, hits)
 }
 
+fn spawn_closing_jwks_server() -> (Discovery, std::sync::mpsc::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind closing jwks listener");
+    let addr = listener.local_addr().expect("closing listener addr");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            // Drop without sending HTTP bytes so the client observes a transport error.
+            drop(stream);
+            let _ = tx.send(());
+        }
+    });
+    let discovery = Discovery {
+        issuer: "https://issuer.test".into(),
+        authorization_endpoint: "https://issuer.test/auth".into(),
+        token_endpoint: "https://issuer.test/token".into(),
+        jwks_uri: format!("http://{addr}/jwks"),
+        end_session_endpoint: None,
+    };
+    (discovery, rx)
+}
+
 #[test]
 fn extract_groups_filters_dedups_and_fails_closed_when_enabled() {
     let mut extra = Map::new();
@@ -245,17 +268,7 @@ async fn jwks_upstream_failures_propagate_and_do_not_lock_out_callers() {
 
 #[tokio::test]
 async fn jwks_network_error_propagates_without_30s_lockout() {
-    let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let dead_addr = closed_listener.local_addr().expect("dead addr");
-    drop(closed_listener);
-
-    let d_dead = Discovery {
-        issuer: "https://issuer.test".into(),
-        authorization_endpoint: "https://issuer.test/auth".into(),
-        token_endpoint: "https://issuer.test/token".into(),
-        jwks_uri: format!("http://{dead_addr}/jwks"),
-        end_session_endpoint: None,
-    };
+    let (d_dead, dead_hit) = spawn_closing_jwks_server();
     let (d_live, hits) = spawn_jwks_server(Duration::ZERO, 1);
     let mut oidc = oidc_with_claim(None);
     oidc.allow_http_endpoints = true;
@@ -266,6 +279,9 @@ async fn jwks_network_error_propagates_without_30s_lockout() {
         .await
         .expect_err("network error must fail");
     assert_eq!(err.code, Code::UpstreamFailed);
+    dead_hit
+        .recv_timeout(Duration::from_secs(2))
+        .expect("closing jwks server must observe the failed request");
 
     oidc.key_for_at(&d_live, Some("k1"), t0 + Duration::from_secs(1))
         .await
