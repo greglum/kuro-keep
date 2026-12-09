@@ -10,7 +10,7 @@ mod origin_paths;
 mod telemetry;
 mod write_stall;
 
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{Router, middleware, serve::ListenerExt};
 use kernel::{Config, Kernel, context::resolve_origin};
@@ -38,49 +38,47 @@ fn usage() -> ! {
 async fn main() {
     telemetry::init_tracing();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (config_flag, args) = cli::split_flag(&args, "--config").unwrap_or_else(|e| fail(e));
-    let config_path = config_flag
-        .map(PathBuf::from)
-        .or_else(|| kernel::env::env_path_chain(&["KUROKEEP_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"]));
-    let Some(command) = args.first().cloned() else {
+    let Some(invocation) = cli::parse_invocation(&args).unwrap_or_else(|e| fail(e)) else {
         usage()
     };
-    if command == "pack" {
-        return cli::pack(&args[1..]).unwrap_or_else(|e| fail(e));
-    }
-    if command == "verify-backup" {
-        return cli::verify_backup(&args[1..]).unwrap_or_else(|e| fail(e));
-    }
+    let (config_flag, parsed) = match invocation {
+        cli::Command::Pack(rest) => return cli::pack(&rest).unwrap_or_else(|e| fail(e)),
+        cli::Command::VerifyBackup(rest) => return cli::verify_backup(&rest).unwrap_or_else(|e| fail(e)),
+        cli::Command::WithConfig { config_flag, command } => (config_flag, command),
+    };
     if std::env::var_os("KUROGATE_ENV").is_some() {
         fail("KUROGATE_ENV has been removed; use KUROKEEP_ENV.")
     }
+    let config_path = config_flag
+        .or_else(|| kernel::env::env_path_chain(&["KUROKEEP_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"]));
     let config = Config::load(&config_path.unwrap_or_else(|| usage())).unwrap_or_else(|e| fail(e));
     telemetry::validate_runtime_env(&config).unwrap_or_else(|e| fail(e));
-    if command == "check-config" {
-        println!("config ok");
-        return;
+    match parsed {
+        cli::ConfigCommand::CheckConfig => println!("config ok"),
+        cli::ConfigCommand::Db(db_cmd) => {
+            let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
+            run(kernel, &kernel::MIGRATOR, db_cmd)
+                .await
+                .unwrap_or_else(|e| fail(e));
+        }
     }
-    let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
-    run(kernel, &kernel::MIGRATOR, &command, &args[1..])
-        .await
-        .unwrap_or_else(|e| fail(e));
 }
 
 /// Run `migrator` under `command`'s bound, then `command`, so the bound and the command come
-/// from the same argument.
-async fn run(kernel: Kernel, migrator: &Migrator, command: &str, args: &[String]) -> Result<(), String> {
-    let serve_db = (command == "serve").then(|| kernel.db.clone());
+/// from the same parsed command value.
+async fn run(kernel: Kernel, migrator: &Migrator, command: cli::DbCommand) -> Result<(), String> {
+    let serve_db = matches!(command, cli::DbCommand::Serve).then(|| kernel.db.clone());
     let execute = async {
-        migrate(&kernel.db, migrator, migration_bound(command))
+        migrate(&kernel.db, migrator, migration_bound(&command))
             .await
             .map_err(|e| format!("migration failed: {e}"))?;
         match command {
-            "migrate" => {
+            cli::DbCommand::Migrate => {
                 println!("migrations applied");
                 Ok(())
             }
-            "serve" => serve(kernel).await,
-            _ => cli::run(&kernel, command, args).await,
+            cli::DbCommand::Serve => serve(kernel).await,
+            cli::DbCommand::Operator(op) => cli::run(&kernel, op).await,
         }
     };
     match serve_db {
@@ -223,8 +221,8 @@ const SERVE_MIGRATION_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Only `serve` bounds its migrations: it runs inside a deploy's health window. `migrate`, the
 /// operator's path for a long backfill, and the other commands run them unbounded.
-fn migration_bound(command: &str) -> Option<Duration> {
-    (command == "serve").then_some(SERVE_MIGRATION_TIMEOUT)
+fn migration_bound(command: &cli::DbCommand) -> Option<Duration> {
+    matches!(command, cli::DbCommand::Serve).then_some(SERVE_MIGRATION_TIMEOUT)
 }
 
 /// The session limits `migrate` sets: `bound` per statement (0 turns the statement timeout
@@ -286,7 +284,7 @@ mod tests {
         migrate::{Migration, MigrationType, Migrator},
     };
 
-    use super::{migrate, migration_bound, migration_limits, run};
+    use super::{cli, migrate, migration_bound, migration_limits, run};
 
     /// A migrator of one migration per statement, recorded in its own table so the real
     /// migrations' history is untouched. Locking is off: a wait on the shared advisory lock would
@@ -380,9 +378,12 @@ mod tests {
             ],
         );
         // Unbounded, the check passes and `serve` starts: the timeout then fails the test.
-        let served = tokio::time::timeout(Duration::from_secs(10), run(kernel_on(&db), &serve, "serve", &[]))
-            .await
-            .expect("serve ran its migrations unbounded");
+        let served = tokio::time::timeout(
+            Duration::from_secs(10),
+            run(kernel_on(&db), &serve, cli::DbCommand::Serve),
+        )
+        .await
+        .expect("serve ran its migrations unbounded");
         assert!(
             served.as_ref().is_err_and(|e| e.contains("bounded as serve")),
             "{served:?}"
@@ -394,7 +395,10 @@ mod tests {
                THEN RAISE EXCEPTION 'migrate ran its migrations bounded'; END IF; END $$",
             ],
         );
-        assert_eq!(run(kernel_on(&db), &unbounded, "migrate", &[]).await, Ok(()));
+        assert_eq!(
+            run(kernel_on(&db), &unbounded, cli::DbCommand::Migrate).await,
+            Ok(())
+        );
         // The timed-out connection may still be in the pool mid-statement.
         db.close().await;
         drop_tables(&url).await;
@@ -404,17 +408,26 @@ mod tests {
     /// operator's `migrate` and the other commands must not be cut at 75 s.
     #[test]
     fn only_serve_bounds_its_migrations() {
-        assert_eq!(migration_bound("serve"), Some(Duration::from_secs(75)));
+        assert_eq!(
+            migration_bound(&cli::DbCommand::Serve),
+            Some(Duration::from_secs(75))
+        );
         for command in [
-            "migrate",
-            "bootstrap-operator",
-            "backup",
-            "load-corpus",
-            "release-stage",
+            cli::DbCommand::Migrate,
+            cli::DbCommand::Operator(cli::OperatorCommand::BootstrapOperator {
+                issuer: "i".into(),
+                subject: "s".into(),
+            }),
+            cli::DbCommand::Operator(cli::OperatorCommand::Backup { out: "out".into() }),
+            cli::DbCommand::Operator(cli::OperatorCommand::ReleaseStage {
+                app: "app".into(),
+                archive: "archive.tar.gz".into(),
+            }),
+            cli::DbCommand::Operator(cli::OperatorCommand::ReleaseStatus { app: "app".into() }),
         ] {
-            assert_eq!(migration_bound(command), None, "{command}");
+            assert_eq!(migration_bound(&command), None, "{command:?}");
         }
-        let bounded = migration_limits(migration_bound("serve"));
+        let bounded = migration_limits(migration_bound(&cli::DbCommand::Serve));
         assert!(bounded.contains("statement_timeout = 75000;"), "{bounded}");
         let unbounded = migration_limits(None);
         assert!(unbounded.contains("statement_timeout = 0;"), "{unbounded}");
