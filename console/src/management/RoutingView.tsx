@@ -2,7 +2,7 @@
  * Resources -> Routing: model routing aliases supporting ordered failover and weighted distribution.
  */
 import type { JSX } from 'preact';
-import { useState } from 'preact/hooks';
+import { useRef, useState } from 'preact/hooks';
 import { request } from '../lib/api.ts';
 import { useAction, useLoad, useLoadAll } from '../lib/hooks.ts';
 import type { App, ModelRoute, Resource, RouteStrategy } from '../lib/types.ts';
@@ -12,12 +12,18 @@ import { DataTable } from '../components/Table.tsx';
 import { ActionStatus, Empty, Show, useFieldFeedback } from '../components/State.tsx';
 import { buildRouteBody, formatEwmaMs, healthBadge, healthLabel, type TargetDraft } from './routeBody.ts';
 
+interface TargetRow extends TargetDraft {
+  key: number;
+}
+
 export function RoutingView({ nav }: { nav: JSX.Element }) {
   const [id, setId] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [appId, setAppId] = useState('');
   const [strategy, setStrategy] = useState<RouteStrategy>('failover');
-  const [targets, setTargets] = useState<TargetDraft[]>([{ resource_id: '', weight: '100' }]);
+  const nextTargetKeyRef = useRef(1);
+  const newTargetRow = (): TargetRow => ({ key: nextTargetKeyRef.current++, resource_id: '', weight: '100' });
+  const [targets, setTargets] = useState<TargetRow[]>(() => [{ key: 0, resource_id: '', weight: '100' }]);
   const [enabled, setEnabled] = useState(true);
 
   const [routesLoad, reload] = useLoad('model-routes', (signal) =>
@@ -45,7 +51,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
         setDisplayName('');
         setAppId('');
         setStrategy('failover');
-        setTargets([{ resource_id: '', weight: '100' }]);
+        setTargets([newTargetRow()]);
         setEnabled(true);
         return r;
       }),
@@ -66,8 +72,23 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
     reload,
   );
 
+  function clearCreateError() {
+    if (createState.status !== 'pending') resetCreate();
+  }
+
   function updateTarget(idx: number, patch: Partial<TargetDraft>) {
+    clearCreateError();
     setTargets((prev) => prev.map((t, i) => (i === idx ? { ...t, ...patch } : t)));
+  }
+
+  function removeTarget(idx: number) {
+    clearCreateError();
+    setTargets((prev) => prev.filter((_, i) => i !== idx));
+  }
+
+  function addTarget() {
+    clearCreateError();
+    setTargets((prev) => [...prev, newTargetRow()]);
   }
 
   const fields = useFieldFeedback(createState);
@@ -191,9 +212,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
             e.preventDefault();
             if (built.ok) void createRoute(built.body);
           }}
-          onChange={() => {
-            if (createState.status !== 'pending') resetCreate();
-          }}
+          onChange={clearCreateError}
         >
           <div class="form-grid">
             <label class="field">
@@ -247,7 +266,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
           <fieldset {...fields.props('targets')} class="field">
             <legend>Ordered target models</legend>
             {targets.map((target, idx) => (
-              <div class="form-grid" key={idx}>
+              <div class="form-grid" key={target.key}>
                 <label class="field">
                   <span>Target #{idx + 1}</span>
                   <select
@@ -266,7 +285,9 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                   {fields.error(`/targets/${idx}/resource_id`)}
                 </label>
                 <label class="field">
-                  <span>Weight</span>
+                  <span>
+                    Weight<span class="visually-hidden"> for target #{idx + 1}</span>
+                  </span>
                   <input
                     {...fields.props(`/targets/${idx}/weight`)}
                     type="number"
@@ -282,9 +303,9 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                     <button
                       type="button"
                       class="button button-small button-quiet"
-                      onClick={() => setTargets((prev) => prev.filter((_, i) => i !== idx))}
+                      onClick={() => removeTarget(idx)}
                     >
-                      Remove target
+                      Remove target<span class="visually-hidden"> #{idx + 1}</span>
                     </button>
                   </div>
                 )}
@@ -295,7 +316,7 @@ export function RoutingView({ nav }: { nav: JSX.Element }) {
                 <button
                   type="button"
                   class="button button-small"
-                  onClick={() => setTargets((prev) => [...prev, { resource_id: '', weight: '100' }])}
+                  onClick={addTarget}
                 >
                   Add target model
                 </button>
