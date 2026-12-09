@@ -232,7 +232,30 @@ async fn own(
     let start_ns = crate::telemetry::Telemetry::now_unix_nano();
     let started = std::time::Instant::now();
     let req_max_tokens = d.max_tokens(state.kernel.config.limits.model_max_output_tokens);
-    let _slot = match paid::dispatch(&state, &t, gone.cancelled()).await {
+    let req = GenerateRequest {
+        model: d.model.clone(),
+        system: Some(d.system_prompt()),
+        messages: contract::user_message(&body.input, body.context.as_deref()),
+        max_tokens: req_max_tokens,
+        request_hash: t.request_hash.clone(),
+        response_format: Some(ResponseFormat::JsonSchema(d.response_schema())),
+        provider_options: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        parallel_tool_calls: None,
+        trace: state.telemetry.outbound_trace(&span_trace),
+        cache: Default::default(),
+        sampling: Default::default(),
+    };
+    let bound = (request_input_bound(&req), i64::from(req.max_tokens));
+    let _slot = match paid::dispatch(
+        &state,
+        &t,
+        Some(ledger::Floor::from_bound(bound, t.model.pricing)),
+        gone.cancelled(),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(released) => {
             state.telemetry.record_ticket_outcome(
@@ -253,22 +276,6 @@ async fn own(
             return Err(ApiError::new(released.code).request(id));
         }
     };
-    let req = GenerateRequest {
-        model: d.model.clone(),
-        system: Some(d.system_prompt()),
-        messages: contract::user_message(&body.input, body.context.as_deref()),
-        max_tokens: req_max_tokens,
-        request_hash: t.request_hash.clone(),
-        response_format: Some(ResponseFormat::JsonSchema(d.response_schema())),
-        provider_options: None,
-        tools: Vec::new(),
-        tool_choice: None,
-        parallel_tool_calls: None,
-        trace: state.telemetry.outbound_trace(&span_trace),
-        cache: Default::default(),
-        sampling: Default::default(),
-    };
-    let bound = (request_input_bound(&req), i64::from(req.max_tokens));
     let (usage, end, text, native) = drive(&state, &t, req).await;
     let native_finish = native.finish_reason.as_deref();
     let nothing_streamed = text.as_ref().is_some_and(String::is_empty);

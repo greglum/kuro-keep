@@ -375,14 +375,21 @@ async fn own_ingest(
         .clone()
         .ok_or_else(|| ApiError::new(Code::UnsupportedCapability))?;
 
-    let _slot = match paid::dispatch_or_err(state, &ticket, gone.cancelled()).await {
+    let bound = (text_bound(chunks.iter().map(String::as_str)), 0);
+    let _slot = match paid::dispatch_or_err(
+        state,
+        &ticket,
+        Some(crate::ledger::Floor::from_bound(bound, ticket.model.pricing)),
+        gone.cancelled(),
+    )
+    .await
+    {
         Ok(s) => s,
         Err((code, outcome)) => {
             return Err(release_dispatch_failed(db, &state.metrics, request_id, code, outcome).await?);
         }
     };
 
-    let bound = (text_bound(chunks.iter().map(String::as_str)), 0);
     let req = EmbedRequest {
         model: spec.model.clone(),
         inputs: chunks.clone(),
