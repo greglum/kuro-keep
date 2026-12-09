@@ -104,6 +104,18 @@ pub(crate) struct NewApiKey {
     expires_in_days: Option<i32>,
 }
 
+pub(crate) fn is_allowed_api_key_scope(op: Operation) -> bool {
+    matches!(
+        op,
+        Operation::ModelGenerate
+            | Operation::ModelEmbed
+            | Operation::SqlQuery
+            | Operation::SearchQuery
+            | Operation::VectorSearch
+            | Operation::McpCall
+    )
+}
+
 fn validate_create(body: &NewApiKey) -> ApiResult<(String, Vec<String>, Option<OffsetDateTime>)> {
     let name = body.name.trim();
     if name.is_empty() || name.chars().count() > MAX_KEY_NAME_CHARS || name.chars().any(char::is_control) {
@@ -150,15 +162,7 @@ fn validate_create(body: &NewApiKey) -> ApiResult<(String, Vec<String>, Option<O
     }
     let mut scopes = Vec::new();
     for op in ops {
-        if !matches!(
-            op,
-            Operation::ModelGenerate
-                | Operation::ModelEmbed
-                | Operation::SqlQuery
-                | Operation::SearchQuery
-                | Operation::VectorSearch
-                | Operation::McpCall
-        ) {
+        if !is_allowed_api_key_scope(op) {
             return Err(ApiError::validation(
                 "API keys support model.generate, model.embed, sql.query, search.query, vector.search, or mcp.call scopes",
             )

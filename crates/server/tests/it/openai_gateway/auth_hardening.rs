@@ -148,6 +148,28 @@ async fn api_key_auth_limits_failures_per_ip_and_fails_closed_on_invalid_scopes(
     assert_eq!(parse_json(&body)["error"]["code"], "invalid_api_key");
     assert!(!has_last_used(&h, scope_uuid).await);
 
+    sqlx::query("UPDATE api_keys SET scopes = ARRAY['model.generate', 'model.decide']::text[] WHERE id = $1")
+        .bind(scope_uuid)
+        .execute(&h.db)
+        .await
+        .expect("set disallowed api-key scope");
+    let (st, _, body) = call_models_from(&h, peer_scope, &scope_tok).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(parse_json(&body)["error"]["code"], "invalid_api_key");
+    assert!(!has_last_used(&h, scope_uuid).await);
+    let invalid_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events
+          WHERE action = 'api_key.auth'
+            AND outcome = 'refused'
+            AND target_id = $1
+            AND detail->>'reason' = 'invalid_scope'",
+    )
+    .bind(scope_prefix)
+    .fetch_one(&h.db)
+    .await
+    .expect("count invalid_scope audits after disallowed scope");
+    assert_eq!(invalid_audits, 3);
+
     sqlx::query("UPDATE api_keys SET scopes = ARRAY['model.generate']::text[] WHERE id = $1")
         .bind(scope_uuid)
         .execute(&h.db)
