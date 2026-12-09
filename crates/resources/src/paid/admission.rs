@@ -120,6 +120,7 @@ async fn reserve_with(
                     app_id: ask.app.to_owned(),
                     resource_id: spec.resource.to_owned(),
                     revision,
+                    health_epoch: route.health_epoch,
                     model: model.clone(),
                     provider: route.provider,
                     request_hash: hash,

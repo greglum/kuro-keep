@@ -93,6 +93,7 @@ pub struct Ticket {
     pub app_id: String,
     pub resource_id: String,
     pub revision: i32,
+    pub health_epoch: crate::routing::health::HealthEpoch,
     pub model: ModelConfig,
     pub provider: Arc<Provider>,
     pub request_hash: String,
@@ -152,6 +153,7 @@ pub struct Spec<'a> {
 /// miss) never run while a control connection is held.
 pub struct Route {
     routed: Routed,
+    health_epoch: crate::routing::health::HealthEpoch,
     provider: Arc<Provider>,
 }
 
@@ -193,6 +195,7 @@ pub async fn route(
     spec: &Spec<'_>,
     check: impl FnOnce(&ModelConfig, Shape) -> ApiResult<()>,
 ) -> ApiResult<Route> {
+    let health_epoch = state.target_health.begin_attempt(spec.resource);
     let (revision, cfg) = authorized(&mut *state.kernel.db.acquire().await?, ask, spec).await?;
     let ResourceConfig::Model(model) = &cfg else {
         return Err(ApiError::new(Code::UnsupportedCapability));
@@ -207,6 +210,7 @@ pub async fn route(
         .await?;
     Ok(Route {
         routed: Routed { revision, connection },
+        health_epoch,
         provider,
     })
 }
