@@ -309,6 +309,7 @@ PY
   fi
   if ((restart_failed != 0)); then
     echo "recovery: systemctl restart middleware failed after switching to $RESTORE_DB and data/restore ($url.pre-restore and $conf.pre-restore hold the old files)" >&2
+    log "fix startup and run systemctl restart middleware, or put $url.pre-restore and $conf.pre-restore back (a second recovery.sh promote is refused once control_db_url names $RESTORE_DB)"
     log "state/restore-$stamp.promoted is recorded so recovery.sh reenable $stamp can run after the wait"
     exit 1
   fi
