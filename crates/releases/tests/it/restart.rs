@@ -274,6 +274,19 @@ async fn cancelled_startup_recovery_rolls_back_claim_and_leaves_new_upload_untou
         .expect("recovery task joined");
     assert!(res.is_err(), "cancelled recovery must return Err");
 
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = current_database() AND pid <> pg_backend_pid() \
+         AND query LIKE '%UPDATE releases SET reason%'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "recovery backend must be terminated before staging lock drops and blocker commits"
+    );
+
     let uploaded = e
         .upload(&app, release(&app, "v2", &[("index.html", b"<html></html>")]))
         .await;
@@ -290,26 +303,6 @@ async fn cancelled_startup_recovery_rolls_back_claim_and_leaves_new_upload_untou
     .unwrap();
 
     blocker.commit().await.unwrap();
-
-    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let remaining: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity \
-             WHERE datname = current_database() AND pid <> pg_backend_pid() \
-             AND state <> 'idle' AND query LIKE '%UPDATE releases SET reason%'",
-        )
-        .fetch_one(db)
-        .await
-        .unwrap();
-        if remaining == 0 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < drain_deadline,
-            "aborted claim query lingered past 5s"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 
     let old_row: (String, Option<String>) =
         sqlx::query_as("SELECT state, reason FROM releases WHERE upload_id = $1")
