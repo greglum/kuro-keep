@@ -171,37 +171,26 @@ fn push_finish(st: &mut StreamFold, reason: &'static str, with_usage: bool) {
     st.finished = true;
 }
 
-pub(super) fn stream_chat_response(p: StreamParams) -> Response {
-    let inner = Box::pin(guard_stream(
-        p.rx,
-        p.pending,
-        OutputGuardCtx {
-            db: p.db,
-            metrics: p.metrics,
-            request_id: p.request_id,
-            app_id: p.app_id,
-            principal_id: p.principal_id,
-            api_key_id: p.api_key_id,
-            policies: p.output_policies,
-            response_format: p.response_format,
-            abort: Some(p.abort),
-        },
-    ));
-    let init = StreamFold {
-        inner,
-        queue: VecDeque::new(),
-        id: p.id,
-        model: p.model,
-        created: p.created,
-        include_usage: p.include_usage,
-        role_sent: false,
-        saw_tool_calls: false,
-        finished: false,
-        input_tokens: None,
-        output_tokens: None,
-        breakdown: TokenBreakdown::default(),
-    };
-    let stream = futures::stream::unfold(init, |mut st| async move {
+fn push_error(st: &mut StreamFold, message: &str, error_type: &str, code: &str) {
+    st.queue.push_back(
+        Event::default().data(
+            json!({
+                "error": {
+                    "message": message,
+                    "type": error_type,
+                    "param": null,
+                    "code": code,
+                }
+            })
+            .to_string(),
+        ),
+    );
+    st.queue.push_back(Event::default().data("[DONE]"));
+    st.finished = true;
+}
+
+fn build_stream(init: StreamFold) -> impl Stream<Item = Result<Event, Infallible>> + Send {
+    futures::stream::unfold(init, |mut st| async move {
         loop {
             if let Some(ev) = st.queue.pop_front() {
                 return Some((Ok::<_, Infallible>(ev), st));
@@ -209,7 +198,16 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
             if st.finished {
                 return None;
             }
-            match st.inner.next().await? {
+            let Some(ev) = st.inner.next().await else {
+                push_error(
+                    &mut st,
+                    "Generation ended unexpectedly.",
+                    "upstream_error",
+                    "upstream_failed",
+                );
+                continue;
+            };
+            match ev {
                 GuardedEvent::Start(_) => {}
                 GuardedEvent::Delta(text) => {
                     push_role(&mut st);
@@ -273,41 +271,173 @@ pub(super) fn stream_chat_response(p: StreamParams) -> Response {
                     push_finish(&mut st, "content_filter", false);
                 }
                 GuardedEvent::GuardrailError => {
-                    st.queue.push_back(
-                        Event::default().data(
-                            json!({
-                                "error": {
-                                    "message": "Output guardrail check failed.",
-                                    "type": "server_error",
-                                    "param": null,
-                                    "code": "guardrail_error",
-                                }
-                            })
-                            .to_string(),
-                        ),
+                    push_error(
+                        &mut st,
+                        "Output guardrail check failed.",
+                        "server_error",
+                        "guardrail_error",
                     );
-                    st.queue.push_back(Event::default().data("[DONE]"));
-                    st.finished = true;
                 }
                 GuardedEvent::StreamError(code) => {
-                    st.queue.push_back(
-                        Event::default().data(
-                            json!({
-                                "error": {
-                                    "message": "Generation failed.",
-                                    "type": "upstream_error",
-                                    "param": null,
-                                    "code": code,
-                                }
-                            })
-                            .to_string(),
-                        ),
-                    );
-                    st.queue.push_back(Event::default().data("[DONE]"));
-                    st.finished = true;
+                    push_error(&mut st, "Generation failed.", "upstream_error", code);
                 }
             }
         }
-    });
-    crate::sse::response(stream)
+    })
+}
+
+pub(super) fn stream_chat_response(p: StreamParams) -> Response {
+    let inner = Box::pin(guard_stream(
+        p.rx,
+        p.pending,
+        OutputGuardCtx {
+            db: p.db,
+            metrics: p.metrics,
+            request_id: p.request_id,
+            app_id: p.app_id,
+            principal_id: p.principal_id,
+            api_key_id: p.api_key_id,
+            policies: p.output_policies,
+            response_format: p.response_format,
+            abort: Some(p.abort),
+        },
+    ));
+    let init = StreamFold {
+        inner,
+        queue: VecDeque::new(),
+        id: p.id,
+        model: p.model,
+        created: p.created,
+        include_usage: p.include_usage,
+        role_sent: false,
+        saw_tool_calls: false,
+        finished: false,
+        input_tokens: None,
+        output_tokens: None,
+        breakdown: TokenBreakdown::default(),
+    };
+    crate::sse::response(build_stream(init))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    async fn collect_payloads(events: Vec<GuardedEvent>) -> Vec<String> {
+        let fold = StreamFold {
+            inner: Box::pin(futures::stream::iter(events)),
+            queue: VecDeque::new(),
+            id: "chatcmpl-test".to_owned(),
+            model: "m1".to_owned(),
+            created: 1_700_000_000,
+            include_usage: false,
+            role_sent: false,
+            saw_tool_calls: false,
+            finished: false,
+            input_tokens: None,
+            output_tokens: None,
+            breakdown: TokenBreakdown::default(),
+        };
+        let resp = crate::sse::response(build_stream(fold));
+        let raw = to_bytes(resp.into_body(), 64 * 1024).await.expect("sse bytes");
+        let text = String::from_utf8(raw.to_vec()).expect("utf8 sse");
+        text.lines()
+            .filter_map(|line| {
+                line.strip_prefix("data:")
+                    .map(|rest| rest.strip_prefix(' ').unwrap_or(rest).to_owned())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn immediate_eof_emits_error_and_done_without_role_chunk() {
+        let payloads = collect_payloads(Vec::new()).await;
+        assert_eq!(payloads.len(), 2, "{payloads:?}");
+        let err: serde_json::Value = serde_json::from_str(&payloads[0]).expect("error json");
+        assert_eq!(
+            err,
+            json!({
+                "error": {
+                    "message": "Generation ended unexpectedly.",
+                    "type": "upstream_error",
+                    "param": null,
+                    "code": "upstream_failed",
+                }
+            })
+        );
+        assert_eq!(payloads[1], "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn partial_delta_then_eof_emits_role_delta_error_and_done() {
+        let payloads = collect_payloads(vec![GuardedEvent::Delta("hello".to_owned())]).await;
+        assert_eq!(payloads.len(), 4, "{payloads:?}");
+        let role: serde_json::Value = serde_json::from_str(&payloads[0]).expect("role chunk");
+        assert_eq!(role["choices"][0]["delta"]["role"], "assistant");
+        let delta: serde_json::Value = serde_json::from_str(&payloads[1]).expect("delta chunk");
+        assert_eq!(delta["choices"][0]["delta"]["content"], "hello");
+        let err: serde_json::Value = serde_json::from_str(&payloads[2]).expect("error json");
+        assert_eq!(err["error"]["type"], "upstream_error");
+        assert_eq!(err["error"]["code"], "upstream_failed");
+        assert_eq!(err["error"]["message"], "Generation ended unexpectedly.");
+        assert!(err["error"]["param"].is_null());
+        assert_eq!(payloads[3], "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn normal_completion_emits_finish_chunk_and_done_without_error() {
+        let payloads = collect_payloads(vec![
+            GuardedEvent::Delta("ok".to_owned()),
+            GuardedEvent::Done {
+                finish_reason: Some("stop"),
+                native: None,
+            },
+        ])
+        .await;
+        assert_eq!(payloads.len(), 4, "{payloads:?}");
+        let role: serde_json::Value = serde_json::from_str(&payloads[0]).expect("role chunk");
+        assert_eq!(role["choices"][0]["delta"]["role"], "assistant");
+        let delta: serde_json::Value = serde_json::from_str(&payloads[1]).expect("delta chunk");
+        assert_eq!(delta["choices"][0]["delta"]["content"], "ok");
+        let finish: serde_json::Value = serde_json::from_str(&payloads[2]).expect("finish chunk");
+        assert_eq!(finish["choices"][0]["finish_reason"], "stop");
+        assert!(finish.get("error").is_none());
+        assert_eq!(payloads[3], "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn guardrail_error_and_stream_error_emit_exact_error_and_done() {
+        let guardrail = collect_payloads(vec![GuardedEvent::GuardrailError]).await;
+        assert_eq!(guardrail.len(), 2, "{guardrail:?}");
+        let g_err: serde_json::Value = serde_json::from_str(&guardrail[0]).expect("guardrail json");
+        assert_eq!(
+            g_err,
+            json!({
+                "error": {
+                    "message": "Output guardrail check failed.",
+                    "type": "server_error",
+                    "param": null,
+                    "code": "guardrail_error",
+                }
+            })
+        );
+        assert_eq!(guardrail[1], "[DONE]");
+
+        let stream_err = collect_payloads(vec![GuardedEvent::StreamError("overloaded")]).await;
+        assert_eq!(stream_err.len(), 2, "{stream_err:?}");
+        let s_err: serde_json::Value = serde_json::from_str(&stream_err[0]).expect("stream error json");
+        assert_eq!(
+            s_err,
+            json!({
+                "error": {
+                    "message": "Generation failed.",
+                    "type": "upstream_error",
+                    "param": null,
+                    "code": "overloaded",
+                }
+            })
+        );
+        assert_eq!(stream_err[1], "[DONE]");
+    }
 }

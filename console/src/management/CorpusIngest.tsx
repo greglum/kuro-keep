@@ -226,8 +226,10 @@ function IngestForm({
   const [corpusId, setCorpusId] = useState(defaultCorpus);
   const [content, setContent] = useState('');
   const [fileNote, setFileNote] = useState('');
+  const [fileError, setFileError] = useState(false);
   const [problem, setProblem] = useState('');
   const pendingKeyRef = useRef<PendingIngestKey | null>(null);
+  const fileLoadSeqRef = useRef(0);
 
   const [state, run] = useAction(
     async ({ body, key }: { body: Record<string, unknown>; key: string }) => {
@@ -251,14 +253,28 @@ function IngestForm({
 
   const fields = useFieldFeedback(state);
   const onFile = async (e: Event) => {
-    const file = (e.currentTarget as HTMLInputElement).files?.[0];
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
     if (!file) return;
+    const seq = ++fileLoadSeqRef.current;
     if (file.size > 512 * 1024) {
+      input.value = '';
+      setFileError(true);
       setFileNote('File is larger than 512 KiB. Paste a shorter excerpt or split it.');
       return;
     }
-    setContent(await file.text());
-    setFileNote(`Loaded ${file.name}.`);
+    try {
+      const text = await file.text();
+      if (seq !== fileLoadSeqRef.current) return;
+      setContent(text);
+      setFileError(false);
+      setFileNote(`Loaded ${file.name}.`);
+    } catch {
+      if (seq !== fileLoadSeqRef.current) return;
+      input.value = '';
+      setFileError(true);
+      setFileNote('Could not read the selected file.');
+    }
   };
 
   const submit = (form: HTMLFormElement) => {
@@ -402,7 +418,14 @@ function IngestForm({
           <label class="field">
             <span>Load from text or Markdown file (optional)</span>
             <input type="file" accept=".md,.txt,text/plain,text/markdown" onChange={(e) => void onFile(e)} />
-            {fileNote && <small>{fileNote}</small>}
+            <small
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              class={fileNote ? (fileError ? 'field-error' : undefined) : 'visually-hidden'}
+            >
+              {fileNote}
+            </small>
           </label>
 
           <label class="field">
