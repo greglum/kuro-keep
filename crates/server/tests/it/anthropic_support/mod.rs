@@ -18,6 +18,7 @@ use tower::ServiceExt;
 use crate::gp_support::{Harness, json_of};
 
 mod prompt_cache;
+mod stream_format;
 
 pub fn unix_secs() -> u64 {
     SystemTime::now()

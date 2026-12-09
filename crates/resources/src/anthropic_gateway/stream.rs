@@ -15,7 +15,7 @@ use crate::{
         engine::PolicySpec,
         output::{GuardedEvent, OutputGuardCtx, guard_stream},
     },
-    model::{ResponseFormat, StreamAbort, StreamMsg, TokenBreakdown, tools::MAX_TOOLS},
+    model::{ConsumerAbort, ResponseFormat, StreamAbort, StreamMsg, TokenBreakdown, tools::MAX_TOOLS},
     openai_gateway::stream::error_from_stream_code,
     process_metrics::ProcessMetrics,
     sse::event as sse_event,
@@ -101,7 +101,8 @@ pub(super) struct StreamParams {
 }
 
 struct StreamFold {
-    inner: Pin<Box<dyn Stream<Item = GuardedEvent> + Send>>,
+    inner: Option<Pin<Box<dyn Stream<Item = GuardedEvent> + Send>>>,
+    abort: StreamAbort,
     queue: VecDeque<Event>,
     id: String,
     model: String,
@@ -261,6 +262,7 @@ impl StreamFold {
         self.ensure_started();
         self.saw_tool_calls = true;
         if d.index >= MAX_TOOLS {
+            self.abort.set(ConsumerAbort::UpstreamFailed);
             self.push_error("invalid_request_error", "Tool call index exceeded maximum.");
             return;
         }
@@ -285,6 +287,7 @@ impl StreamFold {
             slot.name = name;
         }
         if slot.closed {
+            self.abort.set(ConsumerAbort::UpstreamFailed);
             self.push_error("api_error", "Tool call resumed after its content block closed.");
             return;
         }
@@ -355,6 +358,7 @@ impl StreamFold {
         self.close_active_block();
         self.queue.push_back(sse_error_event(err_type, message));
         self.finished = true;
+        self.inner = None;
     }
 }
 
@@ -371,11 +375,12 @@ pub(super) fn stream_messages_response(p: StreamParams) -> Response {
             api_key_id: p.api_key_id,
             policies: p.output_policies,
             response_format: p.response_format,
-            abort: Some(p.abort),
+            abort: Some(p.abort.clone()),
         },
     ));
     let init = StreamFold {
-        inner,
+        inner: Some(inner),
+        abort: p.abort,
         queue: VecDeque::new(),
         id: p.id,
         model: p.model,
@@ -398,7 +403,8 @@ pub(super) fn stream_messages_response(p: StreamParams) -> Response {
             if st.finished {
                 return None;
             }
-            let Some(ev) = st.inner.next().await else {
+            let inner = st.inner.as_mut()?;
+            let Some(ev) = inner.next().await else {
                 st.push_error("api_error", "Upstream stream ended unexpectedly.");
                 continue;
             };
@@ -441,106 +447,5 @@ pub(super) fn stream_messages_response(p: StreamParams) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::ToolCallDelta;
-
-    #[test]
-    fn usage_input_tokens_exclude_clamped_cache_counts() {
-        // (total input, cache write, cache read) -> wire usage. OpenAI-compatible and Gemini report
-        // reads only; Anthropic and Bedrock report both; Cohere and the fixture report neither.
-        for (total, cache_write, cache_read, want) in [
-            (
-                800,
-                Some(200),
-                Some(500),
-                json!({"cache_creation_input_tokens":200,"cache_read_input_tokens":500,"input_tokens":100,"output_tokens":5}),
-            ),
-            (
-                200,
-                None,
-                Some(120),
-                json!({"cache_read_input_tokens":120,"input_tokens":80,"output_tokens":5}),
-            ),
-            (42, None, None, json!({"input_tokens":42,"output_tokens":5})),
-            (
-                100,
-                None,
-                Some(500),
-                json!({"cache_read_input_tokens":100,"input_tokens":0,"output_tokens":5}),
-            ),
-            (
-                100,
-                Some(70),
-                Some(50),
-                json!({"cache_creation_input_tokens":70,"cache_read_input_tokens":30,"input_tokens":0,"output_tokens":5}),
-            ),
-            (
-                -1,
-                None,
-                Some(-1),
-                json!({"cache_read_input_tokens":0,"input_tokens":0,"output_tokens":5}),
-            ),
-        ] {
-            let breakdown = TokenBreakdown {
-                cache_read,
-                cache_write,
-                reasoning: None,
-            };
-            assert_eq!(anthropic_usage_json(total, 5, breakdown), want);
-        }
-    }
-
-    #[test]
-    fn interleaved_tool_deltas_and_repeated_ids_keep_distinct_blocks() {
-        let mut st = StreamFold {
-            inner: Box::pin(futures::stream::empty()),
-            queue: VecDeque::new(),
-            id: "msg_test".into(),
-            model: "m1".into(),
-            initial_input_tokens: 42,
-            started: false,
-            active_block: None,
-            tool_blocks: Vec::new(),
-            next_block_index: 0,
-            saw_tool_calls: false,
-            finished: false,
-            input_tokens: 42,
-            output_tokens: 5,
-            breakdown: TokenBreakdown::default(),
-        };
-        st.push_tool_delta(ToolCallDelta {
-            index: 0,
-            id: Some("call_0".into()),
-            name: Some("first".into()),
-            arguments_delta: "{\"a\":".into(),
-            thought_signature: None,
-        });
-        st.push_tool_delta(ToolCallDelta {
-            index: 1,
-            id: Some("call_1".into()),
-            name: Some("second".into()),
-            arguments_delta: "{\"b\":2}".into(),
-            thought_signature: None,
-        });
-        st.push_tool_delta(ToolCallDelta {
-            index: 0,
-            id: Some("call_0".into()),
-            name: Some("first".into()),
-            arguments_delta: "1}".into(),
-            thought_signature: None,
-        });
-        st.push_done(Some("tool_calls"));
-
-        let events: Vec<String> = st
-            .queue
-            .into_iter()
-            .filter_map(|ev| format!("{ev:?}").into())
-            .collect();
-        let joined = events.join("\n");
-        assert!(joined.contains("\\\"input_tokens\\\":42"));
-        assert_eq!(joined.matches("\\\"type\\\":\\\"tool_use\\\"").count(), 2);
-        assert!(joined.contains("\\\"id\\\":\\\"call_0\\\""));
-        assert!(joined.contains("\\\"id\\\":\\\"call_1\\\""));
-    }
-}
+#[path = "stream_tests.rs"]
+mod tests;
