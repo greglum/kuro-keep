@@ -232,10 +232,9 @@ if not all(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", i) for i in ids):
 print("UPDATE resources SET enabled = true WHERE id IN (%s);" % ", ".join("'%s'" % i for i in ids) if ids else "")
 PY
   ) || exit 1
-  live=$(live_db) || die "cannot read the live database name from secrets/control_db_url"
-  [[ -z $stmt ]] || ctl -d "$live" -c "$stmt"
+  [[ -z $stmt ]] || ctl -d "$RESTORE_DB" -c "$stmt"
   mv -- "$held" "$held.done"
-  log "re-enabled $(grep -c . "$held.done" || true) held resource(s) in $live"
+  log "re-enabled $(grep -c . "$held.done" || true) held resource(s) in $RESTORE_DB"
   exit 0
 fi
 
@@ -256,7 +255,7 @@ if [[ $mode == promote ]]; then
   # start it again unchanged.
   "${compose[@]}" stop middleware
   # Until both files finish switching, any failure removes .promoted and starts the old server again.
-  trap 'rm -f -- "$promoted"; echo "recovery: promote failed; starting the server again on the old files" >&2; "${compose[@]}" start middleware' EXIT
+  trap 'rm -f -- "$promoted" || echo "recovery: could not remove $promoted" >&2; echo "recovery: promote failed; starting the server again on the old files" >&2; "${compose[@]}" start middleware' EXIT
   stopped=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   ( sync_revocations ) || exit 1
   # A held resource the live database has turned off since restore must stay off: drop it.
@@ -309,7 +308,7 @@ PY
   fi
   if ((restart_failed != 0)); then
     echo "recovery: systemctl restart middleware failed after switching to $RESTORE_DB and data/restore ($url.pre-restore and $conf.pre-restore hold the old files)" >&2
-    log "fix startup and run systemctl restart middleware, or put $url.pre-restore and $conf.pre-restore back (a second recovery.sh promote is refused once control_db_url names $RESTORE_DB)"
+    log "fix startup and run systemctl restart middleware, or stop mw-reenable-$stamp.timer and put $url.pre-restore and $conf.pre-restore back (a second recovery.sh promote is refused once control_db_url names $RESTORE_DB)"
     log "state/restore-$stamp.promoted is recorded so recovery.sh reenable $stamp can run after the wait"
     exit 1
   fi
