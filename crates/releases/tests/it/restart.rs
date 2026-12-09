@@ -328,3 +328,69 @@ async fn cancelled_startup_recovery_rolls_back_claim_and_leaves_new_upload_untou
             .unwrap();
     assert_eq!(v2_row, ("validated".to_owned(), None));
 }
+
+#[tokio::test]
+async fn timed_out_startup_recovery_finishes_within_grace_and_terminates_backend() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let app = unique("rt");
+    let e = env(&[(&app, "public")]).await;
+    let db = &e.kernel.db;
+    let u_old = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO releases (upload_id, app_id, release_id, state) VALUES ($1, $2, 'v1', 'staged')",
+    )
+    .bind(u_old)
+    .bind(&app)
+    .execute(db)
+    .await
+    .unwrap();
+
+    let mut blocker = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM releases WHERE upload_id = $1 FOR UPDATE")
+        .bind(u_old)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+
+    let mut cfg = (*e.kernel.config).clone();
+    cfg.limits.shutdown_grace_secs = 2;
+    let kernel = kernel::Kernel {
+        config: Arc::new(cfg),
+        db: db.clone(),
+    };
+
+    let started = Instant::now();
+    let res = releases::init_with_cancel(kernel, std::future::pending()).await;
+    assert!(res.is_err(), "timed-out recovery must fail");
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "recovery overran 2s grace budget: {:?}",
+        started.elapsed()
+    );
+
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = current_database() AND pid <> pg_backend_pid() \
+         AND query LIKE '%UPDATE releases SET reason%'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "timed-out recovery backend must be terminated before returning"
+    );
+
+    blocker.commit().await.unwrap();
+    let old_row: (String, Option<String>) =
+        sqlx::query_as("SELECT state, reason FROM releases WHERE upload_id = $1")
+            .bind(u_old)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(old_row, ("staged".to_owned(), None));
+}

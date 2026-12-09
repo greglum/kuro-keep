@@ -1,10 +1,11 @@
-use std::future::Future;
+use std::{future::Future, sync::Arc};
 
 use tokio::sync::watch;
 
 /// Latched process-wide shutdown signal active from process start through graceful drain.
 #[derive(Clone)]
 pub(crate) struct Shutdown {
+    tx: Option<Arc<watch::Sender<bool>>>,
     rx: watch::Receiver<bool>,
 }
 
@@ -12,23 +13,40 @@ impl Shutdown {
     /// Install process-wide Ctrl+C / SIGTERM listeners once and latch `true` on first delivery.
     pub(crate) fn install() -> Self {
         let (tx, rx) = watch::channel(false);
+        let tx = Arc::new(tx);
+        let signal_tx = Arc::clone(&tx);
         tokio::spawn(async move {
             wait_os_signal().await;
-            let _ = tx.send(true);
+            let _ = signal_tx.send(true);
             std::future::pending::<()>().await;
         });
-        Self { rx }
+        Self { tx: Some(tx), rx }
     }
 
     #[cfg(test)]
     pub(crate) fn from_receiver(rx: watch::Receiver<bool>) -> Self {
-        Self { rx }
+        Self { tx: None, rx }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn manual() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            tx: Some(Arc::new(tx)),
+            rx,
+        }
     }
 
     /// Non-triggering handle for unit tests and non-`serve` commands.
     pub(crate) fn never() -> Self {
         let (_tx, rx) = watch::channel(false);
-        Self { rx }
+        Self { tx: None, rx }
+    }
+
+    pub(crate) fn trigger(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(true);
+        }
     }
 
     pub(crate) fn is_triggered(&self) -> bool {

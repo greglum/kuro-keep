@@ -5,7 +5,10 @@
 use std::{
     future::Future,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,6 +19,21 @@ use crate::{db, stage};
 
 const INTERRUPTED_REASON: &str = "upload interrupted by a restart";
 
+async fn check_cancel_or_deadline(
+    deadline: tokio::time::Instant,
+    mut cancel: impl Future<Output = ()> + Unpin,
+) -> Result<(), String> {
+    tokio::select! {
+        biased;
+        () = &mut cancel => return Err("shutdown signal received during release recovery".into()),
+        () = std::future::ready(()) => {}
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err("release startup recovery timed out".into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn ensure_dirs(
     dirs: &[&Path],
     grace: Duration,
@@ -23,6 +41,7 @@ pub(crate) async fn ensure_dirs(
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + grace;
     for dir in dirs {
+        check_cancel_or_deadline(deadline, &mut cancel).await?;
         run_recovery_step(deadline, &mut cancel, tokio::fs::create_dir_all(dir))
             .await?
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -78,23 +97,35 @@ where
 async fn run_blocking_under_lock<T, F>(
     lock: &Arc<std::fs::File>,
     deadline: tokio::time::Instant,
-    cancel: impl Future<Output = ()> + Unpin,
+    mut cancel: impl Future<Output = ()> + Unpin,
     work: F,
 ) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
+    check_cancel_or_deadline(deadline, &mut cancel).await?;
     // Hold the staging lock inside the blocking closure until removal finishes or the process
     // exits, so a cancelled delete can never drop the flock while still modifying files.
     let hold = Arc::clone(lock);
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_check = Arc::clone(&aborted);
     let handle = tokio::task::spawn_blocking(move || {
         let _hold = hold;
-        work()
+        if aborted_check.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(work())
     });
-    run_recovery_step(deadline, cancel, handle)
-        .await?
-        .map_err(|e| format!("filesystem removal task failed: {e}"))
+    match run_recovery_step(deadline, &mut cancel, handle).await {
+        Ok(Ok(Some(val))) => Ok(val),
+        Ok(Ok(None)) => Err("shutdown signal received during release recovery".into()),
+        Ok(Err(e)) => Err(format!("filesystem removal task failed: {e}")),
+        Err(e) => {
+            aborted.store(true, Ordering::Release);
+            Err(e)
+        }
+    }
 }
 
 async fn remove_under_lock(
@@ -124,20 +155,34 @@ async fn backend_still_present(db: &sqlx::PgPool, pid: i32) -> Option<bool> {
     .ok()
 }
 
-async fn terminate_recovery_backend(db: &sqlx::PgPool, pid: i32, lock: &Arc<std::fs::File>) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        sqlx::query("SELECT pg_terminate_backend($1, 1500::bigint)")
-            .bind(pid)
-            .execute(db),
-    )
-    .await;
-    if matches!(
-        tokio::time::timeout(Duration::from_millis(500), backend_still_present(db, pid)).await,
-        Ok(Some(false))
-    ) {
-        return;
+async fn terminate_recovery_backend(
+    db: &sqlx::PgPool,
+    pid: i32,
+    lock: &Arc<std::fs::File>,
+    cleanup_deadline: tokio::time::Instant,
+) {
+    let rem = cleanup_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if !rem.is_zero() {
+        let term_ms = (rem * 3 / 4).as_millis().clamp(1, 1500) as i64;
+        let _ = tokio::time::timeout_at(
+            cleanup_deadline,
+            sqlx::query("SELECT pg_terminate_backend($1, $2)")
+                .bind(pid)
+                .bind(term_ms)
+                .execute(db),
+        )
+        .await;
+        if matches!(
+            tokio::time::timeout_at(cleanup_deadline, backend_still_present(db, pid)).await,
+            Ok(Some(false))
+        ) {
+            return;
+        }
     }
+    tracing::warn!(
+        pid,
+        "could not confirm recovery backend termination within recovery budget; keeping staging lock reaper until exit"
+    );
     // Keep the staging lock held in the reaper until PostgreSQL confirms the backend exited
     // (or the runtime exits cleanly on process shutdown).
     let db = db.clone();
@@ -163,49 +208,58 @@ async fn terminate_recovery_backend(db: &sqlx::PgPool, pid: i32, lock: &Arc<std:
     }));
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_recovery_tx<'q>(
     db: &sqlx::PgPool,
     lock: &Arc<std::fs::File>,
-    deadline: tokio::time::Instant,
+    work_deadline: tokio::time::Instant,
+    recovery_deadline: tokio::time::Instant,
+    cleanup_reserve: Duration,
     mut cancel: impl Future<Output = ()> + Unpin,
     action: &str,
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
 ) -> Result<(), String> {
-    let mut conn = run_recovery_step(deadline, &mut cancel, db.acquire())
+    check_cancel_or_deadline(work_deadline, &mut cancel).await?;
+    let mut conn = run_recovery_step(work_deadline, &mut cancel, db.acquire())
         .await?
         .map_err(|e| format!("cannot {action}: {e}"))?;
     conn.close_on_drop();
     let mut backend_pid: Option<i32> = None;
     let res = async {
-        let mut tx = run_recovery_step(deadline, &mut cancel, conn.begin())
+        let mut tx = run_recovery_step(work_deadline, &mut cancel, conn.begin())
             .await?
             .map_err(|e| format!("cannot {action}: {e}"))?;
         let pid: i32 = run_recovery_step(
-            deadline,
+            work_deadline,
             &mut cancel,
             sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx),
         )
         .await?
         .map_err(|e| format!("cannot {action}: {e}"))?;
         backend_pid = Some(pid);
+        let query_ms = work_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis()
+            .clamp(1, i32::MAX as u128);
+        let limits = format!(
+            "SET LOCAL lock_timeout = '{query_ms}ms'; \
+             SET LOCAL statement_timeout = '{query_ms}ms'; \
+             SET LOCAL idle_in_transaction_session_timeout = '5s'; \
+             SET LOCAL client_connection_check_interval = '1s'"
+        );
         run_recovery_step(
-            deadline,
+            work_deadline,
             &mut cancel,
-            sqlx::query("SET LOCAL client_connection_check_interval = '1s'").execute(&mut *tx),
+            sqlx::raw_sql(sqlx::AssertSqlSafe(limits)).execute(&mut *tx),
         )
         .await?
         .map_err(|e| format!("cannot {action}: {e}"))?;
-        run_recovery_step(deadline, &mut cancel, query.execute(&mut *tx))
+        run_recovery_step(work_deadline, &mut cancel, query.execute(&mut *tx))
             .await?
             .map_err(|e| format!("cannot {action}: {e}"))?;
-        tokio::select! {
-            biased;
-            () = &mut cancel => return Err("shutdown signal received during release recovery".into()),
-            () = std::future::ready(()) => {}
-        }
-        let commit_budget = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(Duration::from_secs(5));
+        check_cancel_or_deadline(work_deadline, &mut cancel).await?;
+        let remaining = recovery_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let commit_budget = remaining / 2;
         if commit_budget.is_zero() {
             return Err("release startup recovery timed out".into());
         }
@@ -217,9 +271,15 @@ async fn run_recovery_tx<'q>(
     }
     .await;
     if res.is_err() {
-        let _ = tokio::time::timeout(Duration::from_millis(200), conn.close()).await;
+        let cleanup_deadline = recovery_deadline.min(tokio::time::Instant::now() + cleanup_reserve);
+        let close_budget = cleanup_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(200));
+        if !close_budget.is_zero() {
+            let _ = tokio::time::timeout(close_budget, conn.close()).await;
+        }
         if let Some(pid) = backend_pid {
-            terminate_recovery_backend(db, pid, lock).await;
+            terminate_recovery_backend(db, pid, lock, cleanup_deadline).await;
         }
         return res;
     }
@@ -230,17 +290,22 @@ async fn run_recovery_tx<'q>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn claim_interrupted_uploads(
     db: &sqlx::PgPool,
     lock: &Arc<std::fs::File>,
     stale_ids: &[uuid::Uuid],
-    deadline: tokio::time::Instant,
+    work_deadline: tokio::time::Instant,
+    recovery_deadline: tokio::time::Instant,
+    cleanup_reserve: Duration,
     cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<(), String> {
     run_recovery_tx(
         db,
         lock,
-        deadline,
+        work_deadline,
+        recovery_deadline,
+        cleanup_reserve,
         cancel,
         "claim interrupted uploads",
         sqlx::query(
@@ -253,17 +318,22 @@ async fn claim_interrupted_uploads(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn close_interrupted_upload(
     db: &sqlx::PgPool,
     lock: &Arc<std::fs::File>,
     upload_id: uuid::Uuid,
-    deadline: tokio::time::Instant,
+    work_deadline: tokio::time::Instant,
+    recovery_deadline: tokio::time::Instant,
+    cleanup_reserve: Duration,
     cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<(), String> {
     run_recovery_tx(
         db,
         lock,
-        deadline,
+        work_deadline,
+        recovery_deadline,
+        cleanup_reserve,
         cancel,
         "close interrupted upload",
         sqlx::query(
@@ -287,12 +357,16 @@ pub(crate) async fn clear_interrupted_uploads(
 ) -> Result<(), String> {
     let dir = &kernel.config.staging_dir;
     let lock = acquire_staging_lock(dir, &mut cancel).await?;
-    let recovery_deadline =
-        tokio::time::Instant::now() + Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
-    let mut entries = run_recovery_step(recovery_deadline, &mut cancel, tokio::fs::read_dir(dir))
+    let grace = Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
+    let recovery_deadline = tokio::time::Instant::now() + grace;
+    let cleanup_reserve = (grace / 4).min(Duration::from_secs(3));
+    let work_deadline = recovery_deadline
+        .checked_sub(cleanup_reserve)
+        .unwrap_or(recovery_deadline);
+    let mut entries = run_recovery_step(work_deadline, &mut cancel, tokio::fs::read_dir(dir))
         .await?
         .map_err(|e| e.to_string())?;
-    while let Some(e) = run_recovery_step(recovery_deadline, &mut cancel, entries.next_entry())
+    while let Some(e) = run_recovery_step(work_deadline, &mut cancel, entries.next_entry())
         .await?
         .map_err(|e| e.to_string())?
     {
@@ -300,11 +374,11 @@ pub(crate) async fn clear_interrupted_uploads(
             continue;
         }
         let p = e.path();
-        let is_dir = run_recovery_step(recovery_deadline, &mut cancel, e.file_type())
+        let is_dir = run_recovery_step(work_deadline, &mut cancel, e.file_type())
             .await?
             .map(|t| t.is_dir())
             .unwrap_or(false);
-        remove_under_lock(&lock, p.clone(), is_dir, recovery_deadline, &mut cancel)
+        remove_under_lock(&lock, p.clone(), is_dir, work_deadline, &mut cancel)
             .await?
             .map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
     }
@@ -315,7 +389,7 @@ pub(crate) async fn clear_interrupted_uploads(
     // `rejected`. A crash or I/O error mid-cleanup leaves the row claimed for the next startup
     // to retry.
     let stale_ids: Vec<uuid::Uuid> = run_recovery_step(
-        recovery_deadline,
+        work_deadline,
         &mut cancel,
         sqlx::query_scalar(
             "SELECT upload_id FROM releases WHERE state = 'staged' AND reason IS NULL ORDER BY upload_id",
@@ -325,10 +399,19 @@ pub(crate) async fn clear_interrupted_uploads(
     .await?
     .map_err(|e| format!("cannot list interrupted uploads to claim: {e}"))?;
     if !stale_ids.is_empty() {
-        claim_interrupted_uploads(&kernel.db, &lock, &stale_ids, recovery_deadline, &mut cancel).await?;
+        claim_interrupted_uploads(
+            &kernel.db,
+            &lock,
+            &stale_ids,
+            work_deadline,
+            recovery_deadline,
+            cleanup_reserve,
+            &mut cancel,
+        )
+        .await?;
     }
     let claimed: Vec<(uuid::Uuid, String, Option<String>)> = run_recovery_step(
-        recovery_deadline,
+        work_deadline,
         &mut cancel,
         sqlx::query_as(
             "SELECT upload_id, app_id, release_id FROM releases \
@@ -342,7 +425,7 @@ pub(crate) async fn clear_interrupted_uploads(
     for (upload_id, app, release) in claimed {
         if let Some(release) = release {
             let target = db::release_dir(kernel, &app, &release);
-            match remove_under_lock(&lock, target.clone(), true, recovery_deadline, &mut cancel).await? {
+            match remove_under_lock(&lock, target.clone(), true, work_deadline, &mut cancel).await? {
                 Ok(()) => tracing::warn!(
                     app,
                     release,
@@ -352,146 +435,20 @@ pub(crate) async fn clear_interrupted_uploads(
                 Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
             }
         }
-        close_interrupted_upload(&kernel.db, &lock, upload_id, recovery_deadline, &mut cancel).await?;
+        close_interrupted_upload(
+            &kernel.db,
+            &lock,
+            upload_id,
+            work_deadline,
+            recovery_deadline,
+            cleanup_reserve,
+            &mut cancel,
+        )
+        .await?;
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        sync::Arc,
-        time::{Duration, Instant},
-    };
-
-    #[tokio::test]
-    async fn ensure_dirs_honors_pretriggered_cancel() {
-        let root = std::env::temp_dir().join(format!(
-            "mw-releases-ensure-dirs-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let child = root.join("nested");
-        let cancel = tokio::sync::Notify::new();
-        let waiter = cancel.notified();
-        tokio::pin!(waiter);
-        cancel.notify_one();
-
-        let err = super::ensure_dirs(&[&child], Duration::from_secs(5), waiter)
-            .await
-            .expect_err("pretriggered cancel stops directory setup");
-        assert!(err.contains("shutdown"), "{err}");
-        assert!(!child.exists());
-    }
-
-    #[tokio::test]
-    async fn acquire_staging_lock_cancels_while_held_and_succeeds_when_released() {
-        let dir = std::env::temp_dir().join(format!(
-            "mw-releases-staging-lock-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("create staging dir");
-
-        let holder = super::stage::lock_staging(&dir, false)
-            .expect("initial lock call")
-            .expect("holder acquires non-blocking lock");
-        let cancel = Arc::new(tokio::sync::Notify::new());
-        let notify = cancel.clone();
-        let waiter = cancel.notified();
-        tokio::pin!(waiter);
-        let trigger = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            notify.notify_one();
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        });
-        let started = Instant::now();
-        let err = super::acquire_staging_lock(&dir, waiter)
-            .await
-            .expect_err("held lock should cancel cleanly");
-        assert!(err.contains("shutdown"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(1));
-        trigger.abort();
-
-        drop(holder);
-        let acquired = tokio::time::timeout(
-            Duration::from_secs(1),
-            super::acquire_staging_lock(&dir, std::future::pending()),
-        )
-        .await
-        .expect("acquire completes within timeout")
-        .expect("lock succeeds once holder drops");
-        drop(acquired);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn run_blocking_under_lock_keeps_staging_lock_until_task_finishes() {
-        let dir = std::env::temp_dir().join(format!(
-            "mw-releases-blocking-lock-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("create staging dir");
-        let lock = Arc::new(
-            super::stage::lock_staging(&dir, false)
-                .expect("lock staging")
-                .expect("acquire staging lock"),
-        );
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let cancel = Arc::new(tokio::sync::Notify::new());
-        let notify = cancel.clone();
-        let trigger = tokio::spawn(async move {
-            let _ = started_rx.await;
-            notify.notify_one();
-        });
-        let waiter = cancel.notified();
-        tokio::pin!(waiter);
-        let err = super::run_blocking_under_lock(
-            &lock,
-            tokio::time::Instant::now() + Duration::from_secs(10),
-            waiter,
-            move || {
-                let _ = started_tx.send(());
-                let _ = release_rx.recv();
-            },
-        )
-        .await
-        .expect_err("cancel returns promptly");
-        assert!(err.contains("shutdown"), "{err}");
-        let _ = trigger.await;
-        drop(lock);
-
-        assert!(
-            super::stage::lock_staging(&dir, false)
-                .expect("contend check while task active")
-                .is_none(),
-            "staging lock must stay held while in-flight blocking task runs"
-        );
-
-        let _ = release_tx.send(());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        loop {
-            if let Some(reacquired) = super::stage::lock_staging(&dir, false).expect("post-task lock check") {
-                drop(reacquired);
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "staging lock never released after blocking task exited"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn run_recovery_step_expires_on_deadline() {
-        let err = super::run_recovery_step(
-            tokio::time::Instant::now() + Duration::from_millis(20),
-            std::future::pending(),
-            std::future::pending::<Result<(), &str>>(),
-        )
-        .await
-        .expect_err("deadline stops stalled recovery step");
-        assert!(err.contains("timed out"), "{err}");
-    }
-}
+#[path = "recovery_tests.rs"]
+mod tests;

@@ -152,7 +152,7 @@ async fn run_with_options(
         }
     };
     match serve_db {
-        Some(db) => instance_lock::run_with_startup(&db, startup_deadline, lock_cancel.wait(), execute).await,
+        Some(db) => instance_lock::run_with_startup(&db, startup_deadline, Some(&lock_cancel), execute).await,
         None => execute.await,
     }
 }

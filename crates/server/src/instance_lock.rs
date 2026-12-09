@@ -9,22 +9,29 @@ const LOCK_ID: i32 = 0x4b45_4550; // KEEP
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCK_LOSS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 async fn run(db: &PgPool, service: impl Future<Output = Result<(), String>>) -> Result<(), String> {
-    run_with_startup(db, None, std::future::pending(), service).await
+    run_with_startup(db, None, None, service).await
 }
 
 /// Keep the advisory lock on a standalone session for the entire serving lifecycle. If
-/// ownership cannot be confirmed, return immediately so the process exits without running
-/// shutdown reconciliation for a database another process may now own. Bounds lock setup to
-/// `startup_deadline` and returns cleanly if `cancel` resolves before the lock is acquired.
+/// ownership cannot be confirmed, trigger shutdown and await bounded service cleanup so any
+/// in-flight recovery finishes rollback and lock release before the process exits. Bounds lock
+/// setup to `startup_deadline` and returns cleanly if `shutdown` resolves before acquiring it.
 pub(crate) async fn run_with_startup(
     db: &PgPool,
     startup_deadline: Option<tokio::time::Instant>,
-    cancel: impl Future<Output = ()>,
+    shutdown: Option<&crate::shutdown::Shutdown>,
     service: impl Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
+    let cancel = async {
+        match shutdown {
+            Some(s) => s.wait().await,
+            None => std::future::pending().await,
+        }
+    };
     let budget = |cap: Duration| -> Result<Duration, String> {
         match startup_deadline {
             None => Ok(cap),
@@ -71,10 +78,17 @@ pub(crate) async fn run_with_startup(
         return Err("another kurokeep serve holds the lock for this control database".into());
     }
 
+    tokio::pin!(service);
     tokio::select! {
         biased;
-        error = watch(&mut conn) => Err(error),
-        result = service => result,
+        error = watch(&mut conn) => {
+            if let Some(s) = shutdown {
+                s.trigger();
+                let _ = tokio::time::timeout(LOCK_LOSS_CLEANUP_TIMEOUT, &mut service).await;
+            }
+            Err(error)
+        }
+        result = &mut service => result,
     }
 }
 
@@ -171,7 +185,7 @@ mod tests {
             .checked_sub(Duration::from_secs(1))
             .unwrap();
         let started = std::time::Instant::now();
-        let err = run_with_startup(&lazy, Some(expired), pending(), async {
+        let err = run_with_startup(&lazy, Some(expired), None, async {
             panic!("service should not run when deadline expired");
         })
         .await
@@ -181,11 +195,74 @@ mod tests {
 
         let future_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let started = std::time::Instant::now();
-        let cancelled = run_with_startup(&lazy, Some(future_deadline), std::future::ready(()), async {
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        let pre_cancelled = crate::shutdown::Shutdown::from_receiver(rx);
+        let cancelled = run_with_startup(&lazy, Some(future_deadline), Some(&pre_cancelled), async {
             panic!("service should not run when cancelled");
         })
         .await;
+        drop(tx);
         assert_eq!(cancelled, Ok(()));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn lock_loss_triggers_shutdown_so_service_cleans_up_before_exit() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let base = std::env::var("MW_TEST_DATABASE_BASE")
+            .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/".into());
+        let url = format!("{base}mw_server_instance_lock_loss");
+        kernel::test_db::create_database(&url, false).await;
+        let db = PgPool::connect(&url).await.unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let cleaned_flag = Arc::clone(&cleaned_up);
+        let shutdown = crate::shutdown::Shutdown::manual();
+        let owner_shutdown = shutdown.clone();
+        let service_shutdown = owner_shutdown.clone();
+        let owner_db = db.clone();
+        let owner = tokio::spawn(async move {
+            run_with_startup(&owner_db, None, Some(&owner_shutdown), async move {
+                started_tx.send(()).unwrap();
+                service_shutdown.wait().await;
+                cleaned_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let stopped = sqlx::query_scalar::<_, bool>(
+            "SELECT pg_catalog.pg_terminate_backend(pid, 5000)
+             FROM pg_catalog.pg_locks
+             WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+               AND locktype = 'advisory' AND classid = $1::int::oid AND objid = $2::int::oid
+               AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted",
+        )
+        .bind(LOCK_NAMESPACE)
+        .bind(LOCK_ID)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(stopped);
+
+        let err = tokio::time::timeout(Duration::from_secs(5), owner)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("serve lock"), "{err}");
+        assert!(
+            cleaned_up.load(Ordering::SeqCst),
+            "service should observe shutdown and complete bounded cleanup before returning"
+        );
     }
 }
