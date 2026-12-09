@@ -150,6 +150,13 @@ check "reenable succeeds later after a failed restart" \
   '[[ $RC -eq 0 && -f $ROOT/state/restore-$STAMP.held.done ]] &&
      grep -q "UPDATE resources SET enabled = true WHERE id IN (.paid-model.)" "$CALLS"'
 
+# If the pre-cutover file switch fails, the trap removes .promoted and restarts the old server.
+setup switch-fail $'artifacts_dir = "/var/lib/middleware/artifacts"\n' 'mw_control?sslmode=require'
+run_case promote "$STAMP" --grants-as-of-snapshot
+check "failed switch removes .promoted and restarts old middleware on original database" \
+  '[[ $RC -ne 0 && $(cat "$ROOT/secrets/control_db_url") == "postgres://mw_control@postgres/mw_control?sslmode=require" &&
+       ! -e $ROOT/state/restore-$STAMP.promoted ]] && grep -q "^compose start middleware$" "$CALLS"'
+
 if ((failures > 0)); then
   echo "recovery-reenable-probe: $failures case(s) failed" >&2
   exit 1

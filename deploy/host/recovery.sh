@@ -255,8 +255,8 @@ if [[ $mode == promote ]]; then
   # Stop the server so no revocation lands between the sync and the switch; if the sync fails,
   # start it again unchanged.
   "${compose[@]}" stop middleware
-  # Until the restart below, any failure starts the old server again on the old files.
-  trap 'echo "recovery: promote failed; starting the server again on the old files" >&2; "${compose[@]}" start middleware' EXIT
+  # Until both files finish switching, any failure removes .promoted and starts the old server again.
+  trap 'rm -f -- "$promoted"; echo "recovery: promote failed; starting the server again on the old files" >&2; "${compose[@]}" start middleware' EXIT
   stopped=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   ( sync_revocations ) || exit 1
   # A held resource the live database has turned off since restore must stay off: drop it.
@@ -266,6 +266,9 @@ if [[ $mode == promote ]]; then
     grep -vFx -f <(printf '%s\n' "$off") "$held" >"$held.next" || true
     mv -- "$held.next" "$held"
   fi
+  # Write .promoted under the rollback trap before switching files: a failed write restarts the
+  # old server cleanly, while any post-cutover failure preserves .promoted for reenable.
+  printf '%s\n' "$stopped" >"$promoted"
   url=$ROOT/secrets/control_db_url conf=$ROOT/config/middleware.toml
   cp -p -- "$url" "$url.pre-restore"
   cp -p -- "$conf" "$conf.pre-restore"
@@ -291,9 +294,6 @@ with open(url, "w") as f:
     f.write(new_url)
 PY
   trap - EXIT
-  # Record when the old server stopped taking requests as soon as both files switch, so a restart
-  # failure cannot strand held resources without a .promoted marker or scheduled reenable.
-  printf '%s\n' "$stopped" >"$promoted"
   restart_failed=0
   systemctl restart middleware || restart_failed=1
   # Schedule reenable for when that wait ends (plus a minute), so held resources never stay off by
