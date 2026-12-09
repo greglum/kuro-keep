@@ -290,16 +290,17 @@ async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), Strin
     // within `grace`, so a slow control database cannot hold shutdown), then paid owners drain
     // and open operations are marked unresolved, never silently released.
     tokio::select! {
+        biased;
+        () = shutdown.wait_lock_loss() => {
+            resources.abort_startup(grace).await;
+            return Ok(());
+        }
         result = server => result.map_err(|e| e.to_string())?,
         _ = async {
             shutdown.wait().await;
-            if !shutdown.is_lock_lost() {
-                tokio::time::sleep(grace).await;
-            }
+            tokio::time::sleep(grace).await;
         } => {
-            if !shutdown.is_lock_lost() {
-                tracing::warn!("shutdown grace elapsed with requests still open");
-            }
+            tracing::warn!("shutdown grace elapsed with requests still open");
         }
     }
     if shutdown.is_lock_lost() {
@@ -308,12 +309,32 @@ async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), Strin
         resources.abort_startup(grace).await;
         return Ok(());
     }
-    if tokio::time::timeout(grace, releases.flush()).await.is_err() {
-        tracing::warn!(
-            "egress flush did not finish within the shutdown grace; counts since the last flush are lost"
-        );
+    tokio::select! {
+        biased;
+        () = shutdown.wait_lock_loss() => {
+            resources.abort_startup(grace).await;
+            return Ok(());
+        }
+        res = tokio::time::timeout(grace, releases.flush()) => {
+            if res.is_err() {
+                tracing::warn!(
+                    "egress flush did not finish within the shutdown grace; counts since the last flush are lost"
+                );
+            }
+        }
     }
-    resources.shutdown(grace).await;
+    if shutdown.is_lock_lost() {
+        resources.abort_startup(grace).await;
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        () = shutdown.wait_lock_loss() => {
+            resources.abort_startup(grace).await;
+            return Ok(());
+        }
+        () = resources.shutdown(grace) => {}
+    }
     Ok(())
 }
 

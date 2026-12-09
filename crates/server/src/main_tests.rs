@@ -301,3 +301,90 @@ async fn serve_skips_paid_operations_reconciliation_on_lock_loss() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn lock_loss_during_graceful_shutdown_aborts_grace_sleep_and_skips_reconciliation() {
+    use tokio::io::AsyncWriteExt;
+
+    let base = std::env::var("MW_TEST_DATABASE_BASE")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/".into());
+    let url = format!("{base}mw_server_lock_loss_during_shutdown");
+    kernel::test_db::create_database(&url, false).await;
+    let db = PgPool::connect(&url).await.unwrap();
+    kernel::MIGRATOR.run(&db).await.unwrap();
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let mut kernel = kernel_on(&db);
+    let mut cfg = (*kernel.config).clone();
+    cfg.listen = addr;
+    cfg.limits.shutdown_grace_secs = 10;
+    kernel.config = Arc::new(cfg);
+
+    let shutdown = shutdown::Shutdown::manual();
+    let mut task = tokio::spawn(super::serve(kernel, shutdown.clone()));
+
+    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut client = loop {
+        if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
+            break stream;
+        }
+        assert!(
+            tokio::time::Instant::now() < connect_deadline,
+            "server never started listening"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    client
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: console.localhost\r\n")
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+
+    let op_id: String = sqlx::query_scalar(
+        "WITH req AS (
+            INSERT INTO resource_requests
+                (id, app_id, principal_id, resource_id, operation, outcome)
+            VALUES (gen_random_uuid(), 'app', gen_random_uuid(), 'res', 'model.generate', 'started')
+            RETURNING id, principal_id
+        ), op AS (
+            INSERT INTO paid_operations
+                (request_id, app_id, principal_id, resource_id, resource_revision, operation, period, state, est_tokens)
+            SELECT id, 'app', principal_id, 'res', 1, 'model.generate', CURRENT_DATE, 'reserved', 10
+            FROM req
+            RETURNING request_id::text
+        )
+        SELECT request_id FROM op",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+
+    shutdown.trigger_signal();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !task.is_finished(),
+        "server should stay inside graceful shutdown sleep while request connection is open"
+    );
+
+    shutdown.trigger_lock_loss();
+    let res = tokio::time::timeout(Duration::from_secs(2), &mut task)
+        .await
+        .expect("lock loss aborts grace sleep within 2s")
+        .expect("serve task joined");
+    assert_eq!(res, Ok(()));
+
+    let state: String = sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1::uuid")
+        .bind(&op_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        state, "reserved",
+        "lock loss during graceful shutdown must not mark another owner's paid operations unresolved"
+    );
+    drop(client);
+    db.close().await;
+}

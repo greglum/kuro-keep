@@ -15,12 +15,15 @@ pub(crate) struct Shutdown {
     rx: watch::Receiver<bool>,
     triggered: Arc<AtomicBool>,
     lock_lost: Arc<AtomicBool>,
+    lock_lost_tx: Option<Arc<watch::Sender<bool>>>,
+    lock_lost_rx: watch::Receiver<bool>,
 }
 
 impl Shutdown {
     /// Install process-wide Ctrl+C / SIGTERM listeners once and latch `true` on first delivery.
     pub(crate) fn install() -> Self {
         let (tx, rx) = watch::channel(false);
+        let (lock_lost_tx, lock_lost_rx) = watch::channel(false);
         let tx = Arc::new(tx);
         let triggered = Arc::new(AtomicBool::new(false));
         let signal_tx = Arc::clone(&tx);
@@ -36,45 +39,67 @@ impl Shutdown {
             rx,
             triggered,
             lock_lost: Arc::new(AtomicBool::new(false)),
+            lock_lost_tx: Some(Arc::new(lock_lost_tx)),
+            lock_lost_rx,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn from_receiver(rx: watch::Receiver<bool>) -> Self {
         let triggered = Arc::new(AtomicBool::new(*rx.borrow()));
+        let (_lock_lost_tx, lock_lost_rx) = watch::channel(false);
         Self {
             tx: None,
             rx,
             triggered,
             lock_lost: Arc::new(AtomicBool::new(false)),
+            lock_lost_tx: None,
+            lock_lost_rx,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn manual() -> Self {
         let (tx, rx) = watch::channel(false);
+        let (lock_lost_tx, lock_lost_rx) = watch::channel(false);
         Self {
             tx: Some(Arc::new(tx)),
             rx,
             triggered: Arc::new(AtomicBool::new(false)),
             lock_lost: Arc::new(AtomicBool::new(false)),
+            lock_lost_tx: Some(Arc::new(lock_lost_tx)),
+            lock_lost_rx,
         }
     }
 
     /// Non-triggering handle for unit tests and non-`serve` commands.
     pub(crate) fn never() -> Self {
         let (_tx, rx) = watch::channel(false);
+        let (_lock_lost_tx, lock_lost_rx) = watch::channel(false);
         Self {
             tx: None,
             rx,
             triggered: Arc::new(AtomicBool::new(false)),
             lock_lost: Arc::new(AtomicBool::new(false)),
+            lock_lost_tx: None,
+            lock_lost_rx,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_signal(&self) {
+        self.triggered.store(true, Ordering::Release);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(true);
         }
     }
 
     pub(crate) fn trigger_lock_loss(&self) {
         self.lock_lost.store(true, Ordering::Release);
         self.triggered.store(true, Ordering::Release);
+        if let Some(tx) = &self.lock_lost_tx {
+            let _ = tx.send(true);
+        }
         if let Some(tx) = &self.tx {
             let _ = tx.send(true);
         }
@@ -98,6 +123,19 @@ impl Shutdown {
             return;
         }
         if rx.wait_for(|&triggered| triggered).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    pub(crate) async fn wait_lock_loss(&self) {
+        if self.is_lock_lost() {
+            return;
+        }
+        let mut rx = self.lock_lost_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        if rx.wait_for(|&lost| lost).await.is_err() {
             std::future::pending::<()>().await;
         }
     }
