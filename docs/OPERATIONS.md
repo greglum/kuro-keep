@@ -67,7 +67,7 @@ bucket; no secrets), generated `.env` (adds `MIDDLEWARE_IMAGE`), `config/middlew
 proxy, init and backup files extracted from that image), `current ->` the active one, `data/`
 (artifacts, staging, `incoming/` for archives being published, local recovery sets), `pgdata/`, `caddy/`, and `state/` (`current`,
 `previous`, `rejected`, `history`, `promote.lock`, `egress-quota`). `middleware.service` starts
-the stack at boot; Compose restarts a failing container at most five times.
+the stack at boot; Compose restarts services unless stopped (`restart: unless-stopped`), while `serve` retries transient database connection errors for up to 60 seconds at startup and promotions still roll back if the stack does not become healthy within the `--wait` timeout.
 
 At shutdown its `compose stop` runs under systemd's default 90 s stop timeout, while the
 middleware may take up to its 80 s stop grace and PostgreSQL up to 60 s after it. If systemd

@@ -29,6 +29,8 @@ commands:
   release-stage <app> <archive.tar.gz> | release-status <app>
   release-activate <app> <release> --expected-version N";
 
+const SERVE_CONNECT_WINDOW: Duration = Duration::from_secs(60);
+
 fn usage() -> ! {
     eprintln!("{USAGE}");
     std::process::exit(2)
@@ -56,7 +58,13 @@ async fn main() {
     match parsed {
         cli::ConfigCommand::CheckConfig => println!("config ok"),
         cli::ConfigCommand::Db(db_cmd) => {
-            let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
+            let kernel = match db_cmd {
+                cli::DbCommand::Serve => {
+                    Kernel::connect_with_retry(config, SERVE_CONNECT_WINDOW, shutdown_signal()).await
+                }
+                _ => Kernel::connect(config).await,
+            }
+            .unwrap_or_else(|e| fail(e));
             run(kernel, &kernel::MIGRATOR, db_cmd)
                 .await
                 .unwrap_or_else(|e| fail(e));

@@ -4,7 +4,7 @@
 #
 #   docker compose --project-directory /srv/middleware -f compose.yaml up -d --wait
 #
-# Restart policy is bounded (on-failure:5); a systemd unit on the host starts the stack at boot.
+# Services restart unless stopped so transient database restarts do not exhaust a lifetime limit; a systemd unit on the host starts the stack at boot.
 
 name: middleware
 
@@ -18,7 +18,7 @@ x-hardening: &hardening
   read_only: true
   security_opt:
     - no-new-privileges:true
-  restart: on-failure:5
+  restart: unless-stopped
   logging: *logging
 
 services:

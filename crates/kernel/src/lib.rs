@@ -20,7 +20,7 @@ pub mod telemetry_config;
 pub mod test_db;
 pub mod trace_context;
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
 
 use sqlx::{
     PgPool,
@@ -87,10 +87,92 @@ pub async fn reconcile_legacy_checksums(
 /// The backup's snapshot transaction is idle, not one long statement, and the host's `pg_dump`
 /// uses its own connection, so neither is bounded by this.
 const CONTROL_STATEMENT_TIMEOUT: &str = "120s";
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_RETRY_INITIAL: Duration = Duration::from_millis(250);
+const CONNECT_RETRY_MAX: Duration = Duration::from_secs(2);
+
+fn is_permanent_sqlstate(code: Option<&str>) -> bool {
+    matches!(code, Some("28000" | "28P01" | "28P02"))
+}
+
+fn is_permanent_connect_error(e: &sqlx::Error) -> bool {
+    match e {
+        sqlx::Error::Configuration(_) => true,
+        sqlx::Error::Database(db_err) => is_permanent_sqlstate(db_err.code().as_deref()),
+        _ => false,
+    }
+}
+
+async fn retry_connect<T, E, Fut>(
+    window: Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    cancel: impl Future<Output = ()>,
+    is_permanent: impl Fn(&E) -> bool,
+    mut attempt: impl FnMut(Duration) -> Fut,
+) -> Result<T, String>
+where
+    E: std::fmt::Display,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let deadline = tokio::time::Instant::now() + window;
+    let mut backoff = initial_backoff;
+    let mut attempts: u32 = 0;
+    tokio::pin!(cancel);
+    loop {
+        attempts = attempts.saturating_add(1);
+        let now = tokio::time::Instant::now();
+        let attempt_timeout = if window.is_zero() {
+            CONNECT_ATTEMPT_TIMEOUT
+        } else {
+            let remaining = deadline.saturating_duration_since(now);
+            CONNECT_ATTEMPT_TIMEOUT.min(remaining.max(Duration::from_millis(1)))
+        };
+        let res = tokio::select! {
+            biased;
+            () = &mut cancel => return Err("cancelled while connecting to the control database".into()),
+            res = attempt(attempt_timeout) => res,
+        };
+        match res {
+            Ok(val) => return Ok(val),
+            Err(e) => {
+                let now = tokio::time::Instant::now();
+                if window.is_zero() || is_permanent(&e) || now >= deadline {
+                    return Err(format!("cannot connect to the control database: {e}"));
+                }
+                let wait = backoff.min(deadline.saturating_duration_since(now));
+                tracing::warn!(
+                    attempt = attempts,
+                    retry_in = ?wait,
+                    error = %e,
+                    "control database unavailable at startup; retrying"
+                );
+                if !wait.is_zero() {
+                    tokio::select! {
+                        biased;
+                        () = &mut cancel => return Err("cancelled while connecting to the control database".into()),
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+        }
+    }
+}
 
 impl Kernel {
     /// Startup errors are plain strings: printed once, then the process exits.
     pub async fn connect(config: Config) -> Result<Self, String> {
+        Self::connect_with_retry(config, Duration::ZERO, std::future::pending()).await
+    }
+
+    /// Connect to the control database, retrying transient errors up to `window` unless `cancel`
+    /// resolves. Missing secrets, invalid URLs, and SQL auth failures fail without retrying.
+    pub async fn connect_with_retry(
+        config: Config,
+        window: Duration,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Self, String> {
         let url = config
             .database_url
             .resolve_blocking_pool()
@@ -101,12 +183,24 @@ impl Kernel {
             .parse::<PgConnectOptions>()
             .map_err(|e| format!("invalid control database URL: {e}"))?
             .options([("statement_timeout", CONTROL_STATEMENT_TIMEOUT)]);
-        let db = PgPoolOptions::new()
-            .max_connections(16)
-            .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect_with(options)
-            .await
-            .map_err(|e| format!("cannot connect to the control database: {e}"))?;
+        let db = retry_connect(
+            window,
+            CONNECT_RETRY_INITIAL,
+            CONNECT_RETRY_MAX,
+            cancel,
+            is_permanent_connect_error,
+            move |attempt_timeout| {
+                let options = options.clone();
+                async move {
+                    PgPoolOptions::new()
+                        .max_connections(16)
+                        .acquire_timeout(attempt_timeout)
+                        .connect_with(options)
+                        .await
+                }
+            },
+        )
+        .await?;
         Ok(Self {
             config: Arc::new(config),
             db,
@@ -166,5 +260,132 @@ mod tests {
                 .value,
             Some(Some("m1".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn retry_connect_succeeds_after_transient_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let res = super::retry_connect(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(4),
+            std::future::pending(),
+            |_: &&str| false,
+            |_| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Err("dns lookup failed")
+                    } else {
+                        Ok(42_u32)
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(res.expect("retries recover"), 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_connect_stops_immediately_on_permanent_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let res: Result<(), String> = super::retry_connect(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+            std::future::pending(),
+            |permanent: &bool| *permanent,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { Err(true) }
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_connect_respects_deadline_and_zero_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let zero_calls = AtomicUsize::new(0);
+        let zero_err: Result<(), String> = super::retry_connect(
+            Duration::ZERO,
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            std::future::pending(),
+            |_: &&str| false,
+            |timeout| {
+                assert_eq!(timeout, super::CONNECT_ATTEMPT_TIMEOUT);
+                zero_calls.fetch_add(1, Ordering::SeqCst);
+                async move { Err("connection refused") }
+            },
+        )
+        .await;
+        assert!(
+            zero_err
+                .expect_err("zero window fails")
+                .contains("connection refused")
+        );
+        assert_eq!(zero_calls.load(Ordering::SeqCst), 1);
+
+        let window_err: Result<(), String> = super::retry_connect(
+            Duration::from_millis(30),
+            Duration::from_millis(15),
+            Duration::from_millis(20),
+            std::future::pending(),
+            |_: &&str| false,
+            |_| async move { Err("still starting up") },
+        )
+        .await;
+        assert!(
+            window_err
+                .expect_err("window expiry fails")
+                .contains("still starting up")
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_connect_stops_promptly_when_cancelled() {
+        use std::time::{Duration, Instant};
+        let cancel = tokio::sync::Notify::new();
+        let start = Instant::now();
+        let waiter = cancel.notified();
+        let notify = &cancel;
+        let err: Result<(), String> = super::retry_connect(
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            waiter,
+            |_: &&str| false,
+            |_| {
+                notify.notify_one();
+                async move { Err("transient failure") }
+            },
+        )
+        .await;
+        assert!(err.expect_err("cancel stops retry").contains("cancelled"));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn is_permanent_connect_error_classifies_auth_and_startup_codes() {
+        assert!(super::is_permanent_connect_error(&sqlx::Error::Configuration(
+            "bad url".into()
+        )));
+        assert!(!super::is_permanent_connect_error(&sqlx::Error::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused",)
+        )));
+        assert!(!super::is_permanent_connect_error(&sqlx::Error::PoolTimedOut));
+        assert!(super::is_permanent_sqlstate(Some("28000")));
+        assert!(super::is_permanent_sqlstate(Some("28P01")));
+        assert!(super::is_permanent_sqlstate(Some("28P02")));
+        assert!(!super::is_permanent_sqlstate(Some("57P03")));
+        assert!(!super::is_permanent_sqlstate(Some("57P01")));
+        assert!(!super::is_permanent_sqlstate(None));
     }
 }
