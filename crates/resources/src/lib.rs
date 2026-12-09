@@ -120,7 +120,7 @@ impl Handle {
         self.state.shutdown.cancel();
         self.state
             .telemetry
-            .shutdown(grace.min(Duration::from_secs(5)))
+            .shutdown(grace.min(Duration::from_secs(1)))
             .await;
     }
 

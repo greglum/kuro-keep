@@ -9,7 +9,7 @@ const LOCK_ID: i32 = 0x4b45_4550; // KEEP
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const LOCK_LOSS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCK_LOSS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[cfg(test)]
 async fn run(db: &PgPool, service: impl Future<Output = Result<(), String>>) -> Result<(), String> {
@@ -230,6 +230,7 @@ mod tests {
             run_with_startup(&owner_db, None, Some(&owner_shutdown), async move {
                 started_tx.send(()).unwrap();
                 service_shutdown.wait().await;
+                tokio::time::sleep(Duration::from_millis(2200)).await;
                 cleaned_flag.store(true, Ordering::SeqCst);
                 Ok(())
             })
@@ -254,7 +255,7 @@ mod tests {
         .unwrap();
         assert!(stopped);
 
-        let err = tokio::time::timeout(Duration::from_secs(5), owner)
+        let err = tokio::time::timeout(Duration::from_secs(10), owner)
             .await
             .unwrap()
             .unwrap()

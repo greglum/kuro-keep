@@ -94,6 +94,26 @@ where
     }
 }
 
+enum BlockingOutcome<T> {
+    Done(T),
+    Cancelled,
+    TimedOut,
+}
+
+fn run_if_before_deadline<T>(
+    aborted: &AtomicBool,
+    deadline: std::time::Instant,
+    work: impl FnOnce() -> T,
+) -> BlockingOutcome<T> {
+    if aborted.load(Ordering::Acquire) {
+        return BlockingOutcome::Cancelled;
+    }
+    if std::time::Instant::now() >= deadline {
+        return BlockingOutcome::TimedOut;
+    }
+    BlockingOutcome::Done(work())
+}
+
 async fn run_blocking_under_lock<T, F>(
     lock: &Arc<std::fs::File>,
     deadline: tokio::time::Instant,
@@ -110,16 +130,15 @@ where
     let hold = Arc::clone(lock);
     let aborted = Arc::new(AtomicBool::new(false));
     let aborted_check = Arc::clone(&aborted);
+    let deadline_std = deadline.into_std();
     let handle = tokio::task::spawn_blocking(move || {
         let _hold = hold;
-        if aborted_check.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(work())
+        run_if_before_deadline(&aborted_check, deadline_std, work)
     });
     match run_recovery_step(deadline, &mut cancel, handle).await {
-        Ok(Ok(Some(val))) => Ok(val),
-        Ok(Ok(None)) => Err("shutdown signal received during release recovery".into()),
+        Ok(Ok(BlockingOutcome::Done(val))) => Ok(val),
+        Ok(Ok(BlockingOutcome::Cancelled)) => Err("shutdown signal received during release recovery".into()),
+        Ok(Ok(BlockingOutcome::TimedOut)) => Err("release startup recovery timed out".into()),
         Ok(Err(e)) => Err(format!("filesystem removal task failed: {e}")),
         Err(e) => {
             aborted.store(true, Ordering::Release);
@@ -259,7 +278,7 @@ async fn run_recovery_tx<'q>(
             .map_err(|e| format!("cannot {action}: {e}"))?;
         check_cancel_or_deadline(work_deadline, &mut cancel).await?;
         let remaining = recovery_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let commit_budget = remaining / 2;
+        let commit_budget = (remaining / 2).min(cleanup_reserve / 2);
         if commit_budget.is_zero() {
             return Err("release startup recovery timed out".into());
         }

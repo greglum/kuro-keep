@@ -186,3 +186,72 @@ async fn run_recovery_step_expires_on_deadline() {
     .expect_err("deadline stops stalled recovery step");
     assert!(err.contains("timed out"), "{err}");
 }
+
+#[test]
+fn queued_blocking_work_skips_execution_after_deadline_even_before_abort_flag() {
+    let aborted = AtomicBool::new(false);
+    let expired = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .expect("expired std instant");
+    let mut direct_ran = false;
+    let out = super::run_if_before_deadline(&aborted, expired, || {
+        direct_ran = true;
+    });
+    assert!(matches!(out, super::BlockingOutcome::TimedOut));
+    assert!(
+        !direct_ran,
+        "worker deadline guard must skip work before abort flag flips"
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "mw-releases-queued-timeout-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create staging dir");
+    let lock = Arc::new(
+        super::stage::lock_staging(&dir, false)
+            .expect("lock staging")
+            .expect("acquire staging lock"),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("single blocking thread runtime");
+    let ran_queued = Arc::new(AtomicBool::new(false));
+    let ran_flag = Arc::clone(&ran_queued);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+    rt.block_on(async {
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let _ = started_rx.await;
+
+        let err = super::run_blocking_under_lock(
+            &lock,
+            tokio::time::Instant::now() + Duration::from_millis(50),
+            std::future::pending(),
+            move || {
+                ran_flag.store(true, Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect_err("queued work must time out while pool is busy");
+        assert!(err.contains("timed out"), "{err}");
+
+        let _ = release_tx.send(());
+        let _ = busy.await;
+        let _ = tokio::task::spawn_blocking(|| {}).await;
+    });
+    assert!(
+        !ran_queued.load(Ordering::SeqCst),
+        "queued task started after deadline must not execute work"
+    );
+
+    drop(lock);
+    let _ = std::fs::remove_dir_all(&dir);
+}
