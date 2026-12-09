@@ -9,6 +9,7 @@ mod responses_support;
 mod admin_diagnostics;
 mod admin_operator_wiring;
 mod analytics_and_export;
+mod analytics_idempotent_retry;
 mod anthropic_messages;
 mod circuit_breaker_probes;
 mod circuit_breaker_recovery;
