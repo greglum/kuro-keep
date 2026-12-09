@@ -33,7 +33,7 @@ use crate::{
     config::ResourceConfig,
     guardrails::{
         output::{OutputGuardCtx, guard_stream},
-        prepared::{check_duplicate_admitted, prepare_or_recheck_parts},
+        prepared::{GuardInput, check_duplicate_admitted, prepare_or_recheck_parts},
     },
     model::{GenerateRequest, Message, Role, StreamMsg, tools::ToolParams},
     paid::{self, Spec, Ticket},
@@ -281,11 +281,13 @@ async fn admit(state: &State, ask: &Ask<'_>, headers: &HeaderMap, body: &Bytes) 
         &state.guardrail_cache,
         ask,
         Some((&key, &expected_hash)),
-        &mut parsed.system,
-        &mut [],
-        &mut parsed.messages,
-        &mut [],
-        None,
+        GuardInput {
+            system: &mut parsed.system,
+            system_segments: &mut [],
+            messages: &mut parsed.messages,
+            tools: &mut [],
+            response_format: None,
+        },
     )
     .await?
     {

@@ -29,6 +29,35 @@ use crate::{
     state::State,
 };
 
+/// Common caller identity shared by pre-reservation and output guardrail evaluations.
+#[derive(Clone, Copy)]
+pub(crate) struct GuardCaller<'a> {
+    pub request_id: Uuid,
+    pub app_id: &'a str,
+    pub principal_id: Uuid,
+    pub api_key_id: Option<Uuid>,
+}
+
+impl<'a> GuardCaller<'a> {
+    pub(crate) fn from_ask(ask: &'a Ask<'_>) -> Self {
+        Self {
+            request_id: ask.ctx.id,
+            app_id: ask.app,
+            principal_id: ask.principal,
+            api_key_id: ask.api_key_id,
+        }
+    }
+}
+
+/// Mutable request parts inspected together under one shared guardrail byte budget.
+pub(crate) struct GuardInput<'a> {
+    pub system: &'a mut Option<String>,
+    pub system_segments: &'a mut [String],
+    pub messages: &'a mut [Message],
+    pub tools: &'a mut [ToolDefinition],
+    pub response_format: Option<&'a mut ResponseFormat>,
+}
+
 /// Deferred non-blocking guardrail hits recorded only once an idempotent caller wins reservation.
 pub(crate) struct PendingInputHits {
     policies: Arc<[PolicySpec]>,
@@ -41,10 +70,7 @@ impl PendingInputHits {
         self,
         db: &PgPool,
         metrics: &ProcessMetrics,
-        request_id: Uuid,
-        app_id: &str,
-        principal_id: Uuid,
-        api_key_id: Option<Uuid>,
+        caller: GuardCaller<'_>,
     ) -> ApiResult<()> {
         if self.hits.is_empty() {
             return Ok(());
@@ -53,10 +79,10 @@ impl PendingInputHits {
             db,
             metrics,
             HitContext {
-                request_id,
-                app_id,
-                principal_id,
-                api_key_id,
+                request_id: caller.request_id,
+                app_id: caller.app_id,
+                principal_id: caller.principal_id,
+                api_key_id: caller.api_key_id,
                 stage: EvalStage::Input,
             },
             &self.policies,
@@ -121,19 +147,15 @@ pub(crate) async fn check_duplicate_admitted(
 }
 
 /// Check lockouts before using cached policies. Locks outlive policy edits.
-#[allow(clippy::too_many_arguments)]
 async fn prepare_locked(
     db: &PgPool,
     metrics: &ProcessMetrics,
     cache: &PolicyCache,
-    request_id: Uuid,
-    app_id: &str,
-    principal_id: Uuid,
-    api_key_id: Option<Uuid>,
+    caller: GuardCaller<'_>,
     recheck: Option<(&Ask<'_>, &IdemKey, &str)>,
     eval: impl FnOnce(&[PolicySpec]) -> (Vec<RuleHit>, Option<String>),
 ) -> ApiResult<Result<PendingInputHits, Response>> {
-    let generation = match check_lock_and_generation(db, principal_id, app_id).await {
+    let generation = match check_lock_and_generation(db, caller.principal_id, caller.app_id).await {
         Ok(generation) => generation,
         Err(e) if e.code == Code::Forbidden && e.field.as_deref() == Some("guardrail_lock") => {
             if let Some((ask, key, expected_hash)) = recheck
@@ -145,7 +167,7 @@ async fn prepare_locked(
         }
         Err(e) => return Err(e),
     };
-    let AppPolicies { input, output } = cache.for_app_at(db, app_id, generation).await?;
+    let AppPolicies { input, output } = cache.for_app_at(db, caller.app_id, generation).await?;
     let (hits, blocked_msg) = if input.is_empty() {
         (Vec::new(), None)
     } else {
@@ -157,9 +179,7 @@ async fn prepare_locked(
         hits,
     };
     if let Some(reason) = blocked_msg {
-        pending
-            .record(db, metrics, request_id, app_id, principal_id, api_key_id)
-            .await?;
+        pending.record(db, metrics, caller).await?;
         return Err(ApiError::validation(reason).field("guardrail"));
     }
     Ok(Ok(pending))
@@ -177,46 +197,32 @@ pub(crate) async fn prepare_or_recheck_texts_cached(
         db,
         metrics,
         cache,
-        ask.ctx.id,
-        ask.app,
-        ask.principal,
-        ask.api_key_id,
+        GuardCaller::from_ask(ask),
         idem.map(|(k, h)| (ask, k, h)),
         |policies| evaluate_texts_in_memory(policies, texts, MAX_EVAL_BYTES),
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_input(
     state: &State,
-    request_id: Uuid,
-    app_id: &str,
-    principal_id: Uuid,
-    api_key_id: Option<Uuid>,
-    system: &mut Option<String>,
-    system_segments: &mut [String],
-    messages: &mut [Message],
-    tools: &mut [ToolDefinition],
-    response_format: Option<&mut ResponseFormat>,
+    caller: GuardCaller<'_>,
+    input: GuardInput<'_>,
 ) -> ApiResult<PendingInputHits> {
     match prepare_locked(
         &state.kernel.db,
         &state.metrics,
         &state.guardrail_cache,
-        request_id,
-        app_id,
-        principal_id,
-        api_key_id,
+        caller,
         None,
         |policies| {
             evaluate_input_parts(
                 policies,
-                system,
-                system_segments,
-                messages,
-                tools,
-                response_format,
+                input.system,
+                input.system_segments,
+                input.messages,
+                input.tools,
+                input.response_format,
                 MAX_EVAL_BYTES,
             )
         },
@@ -231,36 +237,28 @@ pub(crate) async fn prepare_input(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_or_recheck_parts(
     db: &PgPool,
     metrics: &ProcessMetrics,
     cache: &PolicyCache,
     ask: &Ask<'_>,
     idem: Option<(&IdemKey, &str)>,
-    system: &mut Option<String>,
-    system_segments: &mut [String],
-    messages: &mut [Message],
-    tools: &mut [ToolDefinition],
-    response_format: Option<&mut ResponseFormat>,
+    input: GuardInput<'_>,
 ) -> ApiResult<Result<PendingInputHits, Response>> {
     prepare_locked(
         db,
         metrics,
         cache,
-        ask.ctx.id,
-        ask.app,
-        ask.principal,
-        ask.api_key_id,
+        GuardCaller::from_ask(ask),
         idem.map(|(k, h)| (ask, k, h)),
         |policies| {
             evaluate_input_parts(
                 policies,
-                system,
-                system_segments,
-                messages,
-                tools,
-                response_format,
+                input.system,
+                input.system_segments,
+                input.messages,
+                input.tools,
+                input.response_format,
                 MAX_EVAL_BYTES,
             )
         },

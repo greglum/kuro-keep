@@ -44,7 +44,7 @@ use super::{
     upstream_tools::{self, Pinned},
 };
 use crate::{
-    guardrails::prepared::prepare_input,
+    guardrails::prepared::{GuardCaller, GuardInput, prepare_input},
     mcp::MODERN_VERSION,
     mcp_discovery::{
         Failure,
@@ -108,17 +108,22 @@ pub(crate) async fn call(
     });
     let mut messages = [message];
     let (request, app, principal) = (ctx.id, key.app_id.as_str(), key.principal.id);
+    let caller = GuardCaller {
+        request_id: request,
+        app_id: app,
+        principal_id: principal,
+        api_key_id: Some(key.id),
+    };
     let pending = match prepare_input(
         state,
-        request,
-        app,
-        principal,
-        Some(key.id),
-        &mut None,
-        &mut [],
-        &mut messages,
-        &mut [],
-        None,
+        caller,
+        GuardInput {
+            system: &mut None,
+            system_segments: &mut [],
+            messages: &mut messages,
+            tools: &mut [],
+            response_format: None,
+        },
     )
     .await
     {
@@ -127,10 +132,7 @@ pub(crate) async fn call(
     };
     let output_policies = Arc::clone(&pending.output_policies);
     // The hits count toward a lock even when the redacted arguments are refused below.
-    if let Err(e) = pending
-        .record(db, &state.metrics, request, app, principal, Some(key.id))
-        .await
-    {
+    if let Err(e) = pending.record(db, &state.metrics, caller).await {
         return api_err_to_tool_or_rpc(refuse(e).await);
     }
     let sent = args.to_string();

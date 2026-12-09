@@ -17,7 +17,7 @@ use crate::{
     generate,
     guardrails::{
         engine::PolicySpec,
-        prepared::{PendingInputHits, check_duplicate_admitted, prepare_or_recheck_parts},
+        prepared::{GuardInput, PendingInputHits, check_duplicate_admitted, prepare_or_recheck_parts},
     },
     model::{
         Message, ResponseFormat, StreamMsg, ToolChoice, ToolDefinition,
@@ -467,11 +467,13 @@ pub(crate) async fn execute(
         &state.guardrail_cache,
         &ask,
         idem_key.as_ref().zip(expected_hash.as_deref()),
-        &mut input.system,
-        &mut input.system_segments,
-        &mut input.messages,
-        &mut input.tools,
-        input.response_format.as_mut(),
+        GuardInput {
+            system: &mut input.system,
+            system_segments: &mut input.system_segments,
+            messages: &mut input.messages,
+            tools: &mut input.tools,
+            response_format: input.response_format.as_mut(),
+        },
     )
     .await
     {

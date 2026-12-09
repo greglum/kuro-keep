@@ -14,7 +14,10 @@ pub use crate::{
     sql::statement::check as check_sql,
 };
 
-use crate::{guardrails::runtime::evaluate_output_parts_with_policies, process_metrics::ProcessMetrics};
+use crate::{
+    guardrails::{prepared::GuardCaller, runtime::evaluate_output_parts_with_policies},
+    process_metrics::ProcessMetrics,
+};
 
 pub struct CleanToolJson {
     pool: PgPool,
@@ -37,10 +40,12 @@ impl CleanToolJson {
         evaluate_output_parts_with_policies(
             &self.pool,
             &self.metrics,
-            Uuid::nil(),
-            "bench",
-            Uuid::nil(),
-            None,
+            GuardCaller {
+                request_id: Uuid::nil(),
+                app_id: "bench",
+                principal_id: Uuid::nil(),
+                api_key_id: None,
+            },
             policies,
             "",
             calls,

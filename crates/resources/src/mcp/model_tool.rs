@@ -12,7 +12,7 @@ use crate::{
     capabilities, generate,
     guardrails::{
         output::{CollectedOutput, OutputGuardRef, collect_guarded_stream},
-        prepared::prepare_input,
+        prepared::{GuardCaller, GuardInput, prepare_input},
     },
     model::{Message, Role},
     paid::{self, Spec},
@@ -85,15 +85,14 @@ pub(crate) async fn call_model_tool(
     })?;
     let pending_hits = match prepare_input(
         state,
-        ctx.id,
-        &key.app_id,
-        key.principal.id,
-        Some(key.id),
-        &mut system,
-        &mut [],
-        &mut messages,
-        &mut [],
-        None,
+        GuardCaller::from_ask(&ask),
+        GuardInput {
+            system: &mut system,
+            system_segments: &mut [],
+            messages: &mut messages,
+            tools: &mut [],
+            response_format: None,
+        },
     )
     .await
     {

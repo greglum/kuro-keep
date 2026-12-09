@@ -44,7 +44,7 @@ use uuid::Uuid;
 
 use crate::{
     accounting::{chat_tokens, request_input_bound},
-    guardrails::{engine::PolicySpec, runtime::evaluate_output_parts_with_policies},
+    guardrails::{engine::PolicySpec, prepared::GuardCaller, runtime::evaluate_output_parts_with_policies},
     ledger::{self, End, Terminal},
     model::{GenerateRequest, Native, ProviderEvent, ResponseFormat, ResponseSchema},
     paid::{self, Spec, Ticket},
@@ -304,10 +304,12 @@ async fn own(
                 match evaluate_output_parts_with_policies(
                     db,
                     &state.metrics,
-                    id,
-                    &t.app_id,
-                    principal_id,
-                    None,
+                    GuardCaller {
+                        request_id: id,
+                        app_id: &t.app_id,
+                        principal_id,
+                        api_key_id: None,
+                    },
                     &output_policies,
                     &envelope_json,
                     &[],

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::{
     engine::{MAX_EVAL_BYTES, PolicySpec},
+    prepared::GuardCaller,
     runtime::evaluate_output_parts_with_policies,
 };
 use crate::{
@@ -151,10 +152,12 @@ async fn evaluate_text_and_tools(
     evaluate_output_parts_with_policies(
         guard.db,
         guard.metrics,
-        guard.request_id,
-        guard.app_id,
-        guard.principal_id,
-        guard.api_key_id,
+        GuardCaller {
+            request_id: guard.request_id,
+            app_id: guard.app_id,
+            principal_id: guard.principal_id,
+            api_key_id: guard.api_key_id,
+        },
         guard.policies,
         text,
         &compacted,
