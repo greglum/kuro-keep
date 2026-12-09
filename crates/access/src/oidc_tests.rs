@@ -80,14 +80,17 @@ fn spawn_jwks_server(response_delay: Duration, max_accepts: usize) -> (Discovery
     (discovery, hits)
 }
 
-fn spawn_closing_jwks_server() -> (Discovery, std::thread::JoinHandle<()>) {
+fn spawn_closing_jwks_server() -> (Discovery, std::sync::mpsc::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind closing jwks listener");
     let addr = listener.local_addr().expect("closing listener addr");
-    let handle = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf);
             // Drop without sending HTTP bytes so the client observes a transport error.
+            drop(stream);
+            let _ = tx.send(());
         }
     });
     let discovery = Discovery {
@@ -97,7 +100,7 @@ fn spawn_closing_jwks_server() -> (Discovery, std::thread::JoinHandle<()>) {
         jwks_uri: format!("http://{addr}/jwks"),
         end_session_endpoint: None,
     };
-    (discovery, handle)
+    (discovery, rx)
 }
 
 #[test]
@@ -265,7 +268,7 @@ async fn jwks_upstream_failures_propagate_and_do_not_lock_out_callers() {
 
 #[tokio::test]
 async fn jwks_network_error_propagates_without_30s_lockout() {
-    let (d_dead, dead_server) = spawn_closing_jwks_server();
+    let (d_dead, dead_hit) = spawn_closing_jwks_server();
     let (d_live, hits) = spawn_jwks_server(Duration::ZERO, 1);
     let mut oidc = oidc_with_claim(None);
     oidc.allow_http_endpoints = true;
@@ -276,7 +279,9 @@ async fn jwks_network_error_propagates_without_30s_lockout() {
         .await
         .expect_err("network error must fail");
     assert_eq!(err.code, Code::UpstreamFailed);
-    dead_server.join().expect("closing jwks server thread");
+    dead_hit
+        .recv_timeout(Duration::from_secs(2))
+        .expect("closing jwks server must observe the failed request");
 
     oidc.key_for_at(&d_live, Some("k1"), t0 + Duration::from_secs(1))
         .await
