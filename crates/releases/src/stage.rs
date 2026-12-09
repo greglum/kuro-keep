@@ -14,7 +14,6 @@ use uuid::Uuid;
 use crate::{
     archive::{self, Extracted},
     db,
-    hash::digest_file,
     receive::staging_failed,
     reserve::{Claim, DiskReservations},
     upload::{ACTION, Failure, refuse_reservation, refused},
@@ -30,7 +29,7 @@ pub(crate) async fn stage_locked(
     actor: Actor,
     app: &str,
     upload_id: Uuid,
-    archive: &FsPath,
+    archive: std::fs::File,
 ) -> ApiResult<Result<Staged, Failure>> {
     let Some(_lock) = lock_staging(&k.config.staging_dir, false).map_err(ApiError::internal)? else {
         refused(k, actor, app, "upload_in_progress").await;
@@ -153,31 +152,30 @@ async fn stage(
     k: &Kernel,
     app: &str,
     upload_id: Uuid,
-    archive_path: &FsPath,
+    archive: std::fs::File,
     staging: &FsPath,
     actor: Actor,
 ) -> Result<Staged, Failure> {
     let limits = &k.config.limits;
     tokio::fs::create_dir(staging).await.map_err(staging_failed)?;
-    let (src, dst, app_owned) = (archive_path.to_path_buf(), staging.to_path_buf(), app.to_owned());
+    let (dst, app_owned) = (staging.to_path_buf(), app.to_owned());
     let lim = archive::Limits {
         max_files: limits.upload_max_files,
         max_unpacked: limits.upload_unpacked_bytes,
         max_path_len: kernel::config::UPLOAD_MAX_PATH_LEN,
+        max_compressed: limits.upload_compressed_bytes,
     };
-    let (digest, extracted, named) = tokio::task::spawn_blocking(move || {
-        let digest = digest_file(&src).map(|f| f.sha256);
-        let extracted = archive::extract(&src, &dst, &app_owned, &lim);
+    let (extracted, named) = tokio::task::spawn_blocking(move || {
+        let extracted = archive::extract(archive, &dst, &app_owned, &lim);
         let named = extracted
             .is_err()
             .then(|| archive::named_release(&dst, &app_owned))
             .flatten();
-        (digest, extracted, named)
+        (extracted, named)
     })
     .await
     .map_err(ApiError::internal)?;
-    let digest = digest.map_err(ApiError::internal)?;
-    let extracted = extracted.map_err(|e| e.into_failure(named, &digest))?;
+    let (extracted, digest) = extracted.map_err(|e| e.into_failure(named))?;
     let release = extracted.manifest.release.clone();
     let manifest = serde_json::to_value(&extracted.manifest).map_err(ApiError::internal)?;
     // The bound manifest (up to 8 MiB) grows the connection's send buffer, which a pooled

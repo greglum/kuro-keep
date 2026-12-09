@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     Shared, db,
-    receive::{check_file, receive, staging_failed, upload_deadline},
+    receive::{open_file, receive, staging_failed, upload_deadline},
     reserve::{Claim, DiskReservations, Refused, Reservation},
     stage,
 };
@@ -189,8 +189,13 @@ pub(crate) async fn stage_release(
             let path = k.config.staging_dir.join(format!("{upload_id}.archive"));
             // Created synchronously, before the guard that removes it exists: an async create
             // cancelled by a client disconnect could finish after the guard's drop and leave an
-            // empty file behind.
-            let created = std::fs::File::create(&path);
+            // empty file behind. Opened read+write so extraction reads the same file descriptor
+            // after rewinding.
+            let created = std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path);
             let mut archive = ArchiveFile {
                 path,
                 owned: created.is_ok(),
@@ -211,8 +216,8 @@ pub(crate) async fn stage_release(
             (archive, received)
         }
         Source::File(path) => {
-            let checked = check_file(&path, l.upload_compressed_bytes).await;
-            let intake_lock = if checked.is_ok() {
+            let opened = open_file(&path, l.upload_compressed_bytes).await;
+            let intake_lock = if opened.is_ok() {
                 Some(acquire_intake_lock(k, actor, app, true).await?)
             } else {
                 None
@@ -223,7 +228,7 @@ pub(crate) async fn stage_release(
                 receiving: None,
                 _intake_lock: intake_lock,
             };
-            (archive, checked)
+            (archive, opened)
         }
     };
     let (k, app, reservations) = (k.clone(), app.to_owned(), reservations.clone());
@@ -259,10 +264,10 @@ async fn finish(
     app: &str,
     upload_id: Uuid,
     archive: ArchiveFile,
-    received: Result<(), Failure>,
+    received: Result<std::fs::File, Failure>,
 ) -> ApiResult<Value> {
     let result = match received {
-        Ok(()) => stage::stage_locked(k, reservations, actor, app, upload_id, &archive.path).await,
+        Ok(file) => stage::stage_locked(k, reservations, actor, app, upload_id, file).await,
         Err(f) => Ok(Err(f)),
     };
     archive.remove().await;

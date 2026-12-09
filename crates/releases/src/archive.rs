@@ -13,6 +13,7 @@ use std::{
 };
 
 use kernel::Code;
+use sha2::{Digest, Sha256};
 
 use crate::{
     hash::hash_copy,
@@ -27,6 +28,87 @@ const HEADER_ALLOWANCE: u64 = 1536;
 /// End-of-archive blocks and record padding.
 const TRAILER_ALLOWANCE: u64 = 64 * 1024;
 const OVER_BUDGET: &str = "archive headers or data exceed the size limit";
+const OVER_COMPRESSED: &str = "archive exceeds the compressed size limit";
+
+/// Streams compressed archive bytes through a single `Sha256` hasher while enforcing `max_bytes`.
+struct HashingBounded<R> {
+    inner: R,
+    hasher: Sha256,
+    bytes: u64,
+    max_bytes: u64,
+    exceeded: bool,
+    io_error: Option<io::Error>,
+}
+
+impl<R: Read> HashingBounded<R> {
+    fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes: 0,
+            max_bytes,
+            exceeded: false,
+            io_error: None,
+        }
+    }
+
+    fn drain_to_eof(&mut self) {
+        if self.exceeded || self.io_error.is_some() {
+            return;
+        }
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match self.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn take_io_error(&mut self) -> Option<io::Error> {
+        self.io_error.take()
+    }
+
+    fn finalize_hex(self) -> String {
+        hex::encode(self.hasher.finalize())
+    }
+}
+
+impl<R: Read> Read for HashingBounded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.exceeded {
+            return Err(io::Error::other(OVER_COMPRESSED));
+        }
+        if self.io_error.is_some() {
+            return Err(io::Error::other("archive read failed"));
+        }
+        let allow = self
+            .max_bytes
+            .saturating_sub(self.bytes)
+            .saturating_add(1)
+            .min(buf.len() as u64) as usize;
+        match self.inner.read(&mut buf[..allow]) {
+            Ok(0) => Ok(0),
+            Ok(n) => {
+                if self.bytes.saturating_add(n as u64) > self.max_bytes {
+                    self.exceeded = true;
+                    return Err(io::Error::other(OVER_COMPRESSED));
+                }
+                self.hasher.update(&buf[..n]);
+                self.bytes += n as u64;
+                Ok(n)
+            }
+            Err(e) => {
+                let copy = io::Error::new(e.kind(), e.to_string());
+                self.io_error = Some(copy);
+                Err(e)
+            }
+        }
+    }
+}
 
 /// Counts decompressed tar bytes and fails once they pass a budget that grows only when a
 /// regular file's data is accepted. The `tar` crate reads GNU long names and PAX records whole
@@ -54,6 +136,7 @@ pub struct Limits {
     pub max_files: usize,
     pub max_unpacked: u64,
     pub max_path_len: usize,
+    pub max_compressed: u64,
 }
 
 pub struct Extracted {
@@ -65,25 +148,27 @@ pub struct Extracted {
 /// A safe, user-facing rejection reason.
 pub type Reject = String;
 
-/// Why extraction stopped: the archive's fault (`422`, recorded as a rejected upload), or a
-/// write into the staging directory that failed, which is the server's.
+/// Why extraction stopped: the archive's fault (`422`, recorded as a rejected upload), a
+/// write into the staging directory that failed, or a read I/O failure on the source file.
 pub enum ExtractError {
-    Rejected(Reject),
+    Rejected { reason: Reject, digest: Option<String> },
     Write(io::Error),
+    Read(io::Error),
 }
 
 impl ExtractError {
-    /// The upload outcome: a rejection naming `release` and `digest`, or `storage_pressure` /
-    /// `internal` for a failed write, the same as a failed staging-file write.
-    pub(crate) fn into_failure(self, release: Option<String>, digest: &str) -> Failure {
+    /// The upload outcome: a rejection naming `release` and optional `digest`, `storage_pressure` /
+    /// `internal` for a failed staging write, or `internal` for an archive read error.
+    pub(crate) fn into_failure(self, release: Option<String>) -> Failure {
         match self {
-            Self::Rejected(reason) => Failure::Rejected {
+            Self::Rejected { reason, digest } => Failure::Rejected {
                 code: Code::ValidationFailed,
                 reason,
                 release,
-                digest: Some(digest.to_owned()),
+                digest,
             },
             Self::Write(e) => staging_failed(e),
+            Self::Read(e) => Failure::Internal(kernel::ApiError::internal(e)),
         }
     }
 }
@@ -133,19 +218,71 @@ pub fn normalize(raw: &[u8], max_len: usize) -> Result<Option<String>, Reject> {
     Ok(Some(joined))
 }
 
-fn sniff_gzip(path: &Path) -> io::Result<bool> {
+/// Hash and extract `file` in a single pass into the empty directory `dest`, enforcing
+/// `limits.max_compressed` and draining to EOF so the SHA-256 covers the full archive inode.
+pub fn extract(
+    file: File,
+    dest: &Path,
+    app: &str,
+    limits: &Limits,
+) -> Result<(Extracted, String), ExtractError> {
+    let mut hashing = HashingBounded::new(file, limits.max_compressed);
     let mut magic = [0u8; 2];
-    let n = File::open(path)?.read(&mut magic)?;
-    Ok(n == 2 && magic == [0x1f, 0x8b])
-}
-
-/// Extract `archive` into the empty directory `dest`, then compare it with its manifest.
-pub fn extract(archive: &Path, dest: &Path, app: &str, limits: &Limits) -> Result<Extracted, ExtractError> {
+    let mut n_magic = 0usize;
+    while n_magic < magic.len() {
+        match hashing.read(&mut magic[n_magic..]) {
+            Ok(0) => break,
+            Ok(n) => n_magic += n,
+            Err(_) => break,
+        }
+    }
+    if hashing.exceeded {
+        return Err(ExtractError::Rejected {
+            reason: OVER_COMPRESSED.into(),
+            digest: None,
+        });
+    }
+    if let Some(e) = hashing.take_io_error() {
+        return Err(ExtractError::Read(e));
+    }
+    if n_magic == 0 {
+        return Err(ExtractError::Rejected {
+            reason: "the upload is empty".into(),
+            digest: None,
+        });
+    }
+    let is_gzip = n_magic == 2 && magic == [0x1f, 0x8b];
     let mut write_error = None;
-    unpack(archive, dest, app, limits, &mut write_error).map_err(|reason| match write_error {
-        Some(e) => ExtractError::Write(e),
-        None => ExtractError::Rejected(reason),
-    })
+    let extract_result = {
+        let chained = io::Cursor::new(magic).take(n_magic as u64).chain(&mut hashing);
+        let inner: Box<dyn Read> = if is_gzip {
+            Box::new(flate2::read::GzDecoder::new(BufReader::new(chained)))
+        } else {
+            Box::new(BufReader::new(chained))
+        };
+        unpack_reader(inner, dest, app, limits, &mut write_error)
+    };
+    if let Some(e) = write_error {
+        return Err(ExtractError::Write(e));
+    }
+    hashing.drain_to_eof();
+    if hashing.exceeded {
+        return Err(ExtractError::Rejected {
+            reason: OVER_COMPRESSED.into(),
+            digest: None,
+        });
+    }
+    if let Some(e) = hashing.take_io_error() {
+        return Err(ExtractError::Read(e));
+    }
+    let digest = hashing.finalize_hex();
+    match extract_result {
+        Ok(extracted) => Ok((extracted, digest)),
+        Err(reason) => Err(ExtractError::Rejected {
+            reason,
+            digest: Some(digest),
+        }),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -246,8 +383,8 @@ impl SeenPaths {
 
 /// `extract`, with a failed write into `dest` stored in `write_error` (its returned reason is
 /// then a placeholder never shown).
-fn unpack(
-    archive: &Path,
+fn unpack_reader(
+    inner: Box<dyn Read + '_>,
     dest: &Path,
     app: &str,
     limits: &Limits,
@@ -258,17 +395,15 @@ fn unpack(
         "staging write failed".into()
     };
     let io_reject = |e: io::Error| -> Reject {
-        if e.to_string().contains(OVER_BUDGET) {
+        let msg = e.to_string();
+        if msg.contains(OVER_COMPRESSED) {
+            return OVER_COMPRESSED.into();
+        }
+        if msg.contains(OVER_BUDGET) {
             return OVER_BUDGET.into();
         }
         tracing::warn!(error = %e, "archive read failed");
         "archive could not be read as tar or tar.gz".into()
-    };
-    let file = File::open(archive).map_err(io_reject)?;
-    let inner: Box<dyn Read> = if sniff_gzip(archive).map_err(io_reject)? {
-        Box::new(flate2::read::GzDecoder::new(BufReader::new(file)))
-    } else {
-        Box::new(BufReader::new(file))
     };
     let max_entries = limits.max_files as u64;
     let allowed = Rc::new(Cell::new(max_entries * HEADER_ALLOWANCE + TRAILER_ALLOWANCE));

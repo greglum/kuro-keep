@@ -1,11 +1,11 @@
 //! Archive intake for release staging: stream an upload body to its staging file, or check a
 //! file already on the host, against the compressed size limit and the upload deadlines.
 
-use std::{path::Path as FsPath, time::Duration};
+use std::{io::SeekFrom, path::Path as FsPath, time::Duration};
 
 use futures::StreamExt;
 use kernel::{ApiError, Code};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::upload::{Failure, reject};
 
@@ -19,21 +19,36 @@ pub(crate) fn upload_deadline(limit: u64, request_timeout_secs: u64) -> Duration
     Duration::from_secs((limit / MIN_UPLOAD_RATE).max(request_timeout_secs))
 }
 
-/// The same size rules `receive` applies to a streamed body, for a file already on disk.
-pub(crate) async fn check_file(path: &FsPath, limit: u64) -> Result<(), Failure> {
-    let meta = tokio::fs::metadata(path)
-        .await
+/// Open an on-disk release archive once and apply the same regular-file and compressed-size rules
+/// enforced by `receive`, keeping the open handle so hashing and extraction inspect one inode.
+pub(crate) async fn open_file(path: &FsPath, limit: u64) -> Result<std::fs::File, Failure> {
+    use rustix::fs::{Mode, OFlags};
+
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let fd = rustix::fs::open(
+            &owned,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
         .map_err(|_| reject("the archive file could not be read", None))?;
-    if !meta.is_file() {
-        return Err(reject("the archive is not a regular file", None));
-    }
-    if meta.len() > limit {
-        return Err(reject("archive exceeds the compressed size limit", None));
-    }
-    if meta.len() == 0 {
-        return Err(reject("the upload is empty", None));
-    }
-    Ok(())
+        let file = std::fs::File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|_| reject("the archive file could not be read", None))?;
+        if !meta.is_file() {
+            return Err(reject("the archive is not a regular file", None));
+        }
+        if meta.len() > limit {
+            return Err(reject("archive exceeds the compressed size limit", None));
+        }
+        if meta.len() == 0 {
+            return Err(reject("the upload is empty", None));
+        }
+        Ok(file)
+    })
+    .await
+    .map_err(ApiError::internal)?
 }
 
 /// A staging file the server could not create or write is the server's fault, not the archive's:
@@ -58,7 +73,7 @@ pub(crate) async fn receive(
     limit: u64,
     idle: Duration,
     max_duration: Duration,
-) -> Result<(), Failure> {
+) -> Result<std::fs::File, Failure> {
     let deadline = tokio::time::Instant::now() + max_duration;
     let mut stream = body.into_data_stream();
     let mut total = 0u64;
@@ -86,7 +101,8 @@ pub(crate) async fn receive(
     if total == 0 {
         return Err(reject("the upload is empty", None));
     }
-    Ok(())
+    file.seek(SeekFrom::Start(0)).await.map_err(staging_failed)?;
+    Ok(file.into_std().await)
 }
 
 #[cfg(test)]

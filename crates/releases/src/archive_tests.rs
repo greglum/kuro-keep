@@ -1,9 +1,11 @@
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
+use std::{collections::BTreeMap, io::Write, os::unix::fs::PermissionsExt};
 
 use sha2::{Digest, Sha256};
 
 use super::{ExtractError, Limits, extract, normalize};
 use crate::manifest::{FileEntry, Manifest};
+
+const PAST_READAHEAD: usize = 24 * 1024;
 
 #[derive(Clone, Copy)]
 enum Entry<'a> {
@@ -16,6 +18,7 @@ fn limits() -> Limits {
         max_files: 20,
         max_unpacked: 64 * 1024,
         max_path_len: 255,
+        max_compressed: 64 * 1024,
     }
 }
 
@@ -83,14 +86,16 @@ fn assert_rejected(entries: &[Entry<'_>], needle: &str) {
     all.push(Entry::File("manifest.json", &manifest));
     all.extend_from_slice(entries);
     write_tar(&archive, &all);
-    match extract(&archive, &dest, "app", &limits()) {
-        Err(ExtractError::Rejected(reason)) => {
+    let file = std::fs::File::open(&archive).expect("open test tar");
+    match extract(file, &dest, "app", &limits()) {
+        Err(ExtractError::Rejected { reason, .. }) => {
             assert!(
                 reason.contains(needle),
                 "expected rejection containing {needle:?}, got {reason:?}"
             );
         }
         Err(ExtractError::Write(e)) => panic!("expected rejection, got write error: {e}"),
+        Err(ExtractError::Read(e)) => panic!("expected rejection, got read error: {e}"),
         Ok(_) => panic!("expected rejection, got Ok"),
     }
 }
@@ -104,7 +109,8 @@ fn a_failed_destination_write_is_not_an_archive_rejection() {
     let dest = dir.path().join("dest");
     std::fs::create_dir(&dest).expect("create dest");
     std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o555)).expect("chmod read-only");
-    let got = extract(&archive, &dest, "app", &limits());
+    let file = std::fs::File::open(&archive).expect("open test tar");
+    let got = extract(file, &dest, "app", &limits());
     std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).expect("restore writable mode");
     assert!(matches!(got, Err(ExtractError::Write(_))));
 }
@@ -205,10 +211,12 @@ fn allows_repeated_identical_case_directories() {
             Entry::Dir("assets"),
         ],
     );
-    let extracted = match extract(&archive, &dest, "app", &limits()) {
+    let file = std::fs::File::open(&archive).expect("open test tar");
+    let (extracted, _) = match extract(file, &dest, "app", &limits()) {
         Ok(ok) => ok,
-        Err(ExtractError::Rejected(reason)) => panic!("unexpected rejection: {reason}"),
+        Err(ExtractError::Rejected { reason, .. }) => panic!("unexpected rejection: {reason}"),
         Err(ExtractError::Write(e)) => panic!("unexpected write error: {e}"),
+        Err(ExtractError::Read(e)) => panic!("unexpected read error: {e}"),
     };
     assert_eq!(extracted.files.len(), 2);
 }
@@ -247,10 +255,178 @@ fn allows_unicode_distinct_dotless_i_and_ascii_i() {
             Entry::File("i.txt", b"ascii"),
         ],
     );
-    let extracted = match extract(&archive, &dest, "app", &limits()) {
+    let file = std::fs::File::open(&archive).expect("open test tar");
+    let (extracted, _) = match extract(file, &dest, "app", &limits()) {
         Ok(ok) => ok,
-        Err(ExtractError::Rejected(reason)) => panic!("unexpected rejection: {reason}"),
+        Err(ExtractError::Rejected { reason, .. }) => panic!("unexpected rejection: {reason}"),
         Err(ExtractError::Write(e)) => panic!("unexpected write error: {e}"),
+        Err(ExtractError::Read(e)) => panic!("unexpected read error: {e}"),
     };
     assert_eq!(extracted.files.len(), 2);
+}
+
+#[test]
+fn extract_hashes_full_tar_and_gzip_including_trailing_bytes() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let manifest_r1 = manifest_bytes(&[("index.html", b"hello")]);
+
+    let tar_path = dir.path().join("r1.tar");
+    write_tar(
+        &tar_path,
+        &[
+            Entry::File("manifest.json", &manifest_r1),
+            Entry::File("index.html", b"hello"),
+        ],
+    );
+    let mut tar_bytes = std::fs::read(&tar_path).expect("read tar");
+    tar_bytes.extend_from_slice(&[0xAB; PAST_READAHEAD]);
+    std::fs::write(&tar_path, &tar_bytes).expect("rewrite tar with trailing padding");
+    let want_tar_digest = hex::encode(Sha256::digest(&tar_bytes));
+
+    let opened_tar = std::fs::File::open(&tar_path).expect("open r1 tar");
+    // Overwrite the path after opening so we prove extract+hash stay pinned to the opened inode.
+    let manifest_r2 = serde_json::to_vec(&Manifest {
+        schema: 1,
+        app: "app".into(),
+        release: "r2".into(),
+        base: "/_r/r2/".into(),
+        entry: "index.html".into(),
+        files: BTreeMap::from([(
+            "index.html".into(),
+            FileEntry {
+                sha256: hex::encode(Sha256::digest(b"replacement")),
+                size: 11,
+            },
+        )]),
+        routing: Default::default(),
+        stable_paths: Vec::new(),
+        cache: Vec::new(),
+        cross_origin_resource: Vec::new(),
+    })
+    .expect("serialize r2 manifest");
+    let swap_path = dir.path().join("r2.tar");
+    write_tar(
+        &swap_path,
+        &[
+            Entry::File("manifest.json", &manifest_r2),
+            Entry::File("index.html", b"replacement"),
+        ],
+    );
+    std::fs::rename(&swap_path, &tar_path).expect("atomic rename replacement");
+
+    let dest_tar = dir.path().join("dest_tar");
+    std::fs::create_dir(&dest_tar).expect("create dest_tar");
+    let (extracted, digest) = match extract(opened_tar, &dest_tar, "app", &limits()) {
+        Ok(ok) => ok,
+        Err(ExtractError::Rejected { reason, .. }) => panic!("unexpected rejection: {reason}"),
+        Err(ExtractError::Write(e)) => panic!("unexpected write error: {e}"),
+        Err(ExtractError::Read(e)) => panic!("unexpected read error: {e}"),
+    };
+    assert_eq!(extracted.manifest.release, "r1");
+    assert_eq!(digest, want_tar_digest);
+
+    let gz_path = dir.path().join("r1.tar.gz");
+    let mut gz_encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz_encoder
+        .write_all(&tar_bytes[..tar_bytes.len() - PAST_READAHEAD])
+        .expect("compress tar");
+    let mut gz_bytes = gz_encoder.finish().expect("finish gzip");
+    gz_bytes.extend_from_slice(&[0xCD; PAST_READAHEAD]);
+    std::fs::write(&gz_path, &gz_bytes).expect("write gzip");
+    let want_gz_digest = hex::encode(Sha256::digest(&gz_bytes));
+
+    let dest_gz = dir.path().join("dest_gz");
+    std::fs::create_dir(&dest_gz).expect("create dest_gz");
+    let opened_gz = std::fs::File::open(&gz_path).expect("open gzip");
+    let (extracted_gz, digest_gz) = match extract(opened_gz, &dest_gz, "app", &limits()) {
+        Ok(ok) => ok,
+        Err(ExtractError::Rejected { reason, .. }) => panic!("unexpected rejection: {reason}"),
+        Err(ExtractError::Write(e)) => panic!("unexpected write error: {e}"),
+        Err(ExtractError::Read(e)) => panic!("unexpected read error: {e}"),
+    };
+    assert_eq!(extracted_gz.manifest.release, "r1");
+    assert_eq!(digest_gz, want_gz_digest);
+}
+
+#[test]
+fn extract_rejects_archive_exceeding_compressed_limit_including_trailing_growth() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let manifest = manifest_bytes(&[("index.html", b"hi")]);
+    let tar_path = dir.path().join("grow.tar");
+    write_tar(
+        &tar_path,
+        &[
+            Entry::File("manifest.json", &manifest),
+            Entry::File("index.html", b"hi"),
+        ],
+    );
+    let base_len = std::fs::metadata(&tar_path).expect("tar meta").len();
+    let mut raw = std::fs::read(&tar_path).expect("read base tar");
+    raw.extend_from_slice(&vec![0xEF; PAST_READAHEAD]);
+    std::fs::write(&tar_path, &raw).expect("write padded tar");
+
+    let mut lim = limits();
+    lim.max_compressed = base_len + 16 * 1024;
+    let dest = dir.path().join("dest");
+    std::fs::create_dir(&dest).expect("create dest");
+    let opened = std::fs::File::open(&tar_path).expect("open oversized tar");
+    match extract(opened, &dest, "app", &lim) {
+        Err(ExtractError::Rejected { reason, digest }) => {
+            assert!(
+                reason.contains("compressed size limit"),
+                "unexpected reason: {reason:?}"
+            );
+            assert_eq!(digest, None);
+        }
+        Err(ExtractError::Write(e)) => panic!("unexpected write error: {e}"),
+        Err(ExtractError::Read(e)) => panic!("unexpected read error: {e}"),
+        Ok(_) => panic!("expected compressed size rejection"),
+    }
+}
+
+#[test]
+fn extract_rejects_empty_file_and_records_full_digest_on_rejected_archive() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let empty_path = dir.path().join("empty.tar");
+    std::fs::write(&empty_path, b"").expect("write empty");
+    let dest_empty = dir.path().join("dest_empty");
+    std::fs::create_dir(&dest_empty).expect("create dest_empty");
+    match extract(
+        std::fs::File::open(&empty_path).expect("open empty"),
+        &dest_empty,
+        "app",
+        &limits(),
+    ) {
+        Err(ExtractError::Rejected { reason, digest }) => {
+            assert_eq!(reason, "the upload is empty");
+            assert_eq!(digest, None);
+        }
+        Err(ExtractError::Write(e)) => panic!("unexpected write error: {e}"),
+        Err(ExtractError::Read(e)) => panic!("unexpected read error: {e}"),
+        Ok(_) => panic!("expected empty rejection"),
+    }
+
+    let bad_path = dir.path().join("bad.tar");
+    write_tar(&bad_path, &[Entry::File("index.html", b"no manifest")]);
+    let mut bad_bytes = std::fs::read(&bad_path).expect("read bad tar");
+    bad_bytes.extend_from_slice(&[0x55; PAST_READAHEAD]);
+    std::fs::write(&bad_path, &bad_bytes).expect("rewrite bad tar");
+    let want_digest = hex::encode(Sha256::digest(&bad_bytes));
+
+    let dest_bad = dir.path().join("dest_bad");
+    std::fs::create_dir(&dest_bad).expect("create dest_bad");
+    match extract(
+        std::fs::File::open(&bad_path).expect("open bad"),
+        &dest_bad,
+        "app",
+        &limits(),
+    ) {
+        Err(ExtractError::Rejected { reason, digest }) => {
+            assert!(reason.contains("manifest.json"), "{reason}");
+            assert_eq!(digest.as_deref(), Some(want_digest.as_str()));
+        }
+        Err(ExtractError::Write(e)) => panic!("unexpected write error: {e}"),
+        Err(ExtractError::Read(e)) => panic!("unexpected read error: {e}"),
+        Ok(_) => panic!("expected manifest rejection"),
+    }
 }
