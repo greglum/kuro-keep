@@ -241,4 +241,128 @@ pub(super) async fn assert_thread_lifecycle(h: Harness, thread_id: String) {
         .expect("new exists");
     assert!(!old_exists, "expired thread must be pruned");
     assert!(new_exists, "recent thread must be retained");
+
+    // 11. Composite (updated_at, id) cursor stays stable across renames and deletions, preserves
+    //     legacy UUID cursors, and rejects malformed cursors with 422.
+    let (s, _) = h
+        .app_api(
+            Method::DELETE,
+            &format!("/_mw/api/v1/threads/{new_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let mut ids = Vec::new();
+    for (title, secs) in [
+        ("Page thread 1", 30.0_f64),
+        ("Page thread 2", 20.0_f64),
+        ("Page thread 3", 10.0_f64),
+    ] {
+        let (s, created) = h
+            .app_api(Method::POST, "/_mw/api/v1/threads", json!({ "title": title }))
+            .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let id = created["id"].as_str().expect("id").to_owned();
+        let uuid = Uuid::parse_str(&id).expect("uuid");
+        sqlx::query("UPDATE threads SET updated_at = now() - make_interval(secs => $2) WHERE id = $1")
+            .bind(uuid)
+            .bind(secs)
+            .execute(&h.db)
+            .await
+            .expect("backdate paged thread");
+        ids.push(id);
+    }
+    let (t1, t2, t3) = (&ids[0], &ids[1], &ids[2]);
+
+    let (s, page1) = h
+        .app_api(Method::GET, "/_mw/api/v1/threads?limit=2", Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let page1_ids: Vec<&str> = page1["items"]
+        .as_array()
+        .expect("page1 items")
+        .iter()
+        .map(|v| v["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(page1_ids, vec![t3.as_str(), t2.as_str()]);
+    let cursor = page1["next_cursor"].as_str().expect("composite next_cursor");
+    assert!(cursor.contains('_'), "expected composite cursor, got {cursor}");
+
+    // Renaming T2 advances T2.updated_at; the saved cursor still returns only [T1].
+    let (s, _) = h
+        .app_api(
+            Method::PATCH,
+            &format!("/_mw/api/v1/threads/{t2}"),
+            json!({ "title": "Renamed thread 2" }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let page2_path = format!("/_mw/api/v1/threads?limit=2&cursor={cursor}");
+    let (s, page2_renamed) = h.app_api(Method::GET, &page2_path, Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    let renamed_ids: Vec<&str> = page2_renamed["items"]
+        .as_array()
+        .expect("page2 renamed items")
+        .iter()
+        .map(|v| v["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(renamed_ids, vec![t1.as_str()]);
+    assert!(page2_renamed["next_cursor"].is_null());
+
+    // Deleting the boundary row T2 still leaves the cursor valid for [T1].
+    let (s, _) = h
+        .app_api(Method::DELETE, &format!("/_mw/api/v1/threads/{t2}"), Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, page2_deleted) = h.app_api(Method::GET, &page2_path, Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    let deleted_ids: Vec<&str> = page2_deleted["items"]
+        .as_array()
+        .expect("page2 deleted items")
+        .iter()
+        .map(|v| v["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(deleted_ids, vec![t1.as_str()]);
+    assert!(page2_deleted["next_cursor"].is_null());
+
+    // Legacy UUID cursor still works for an existing row and returns empty for a deleted row.
+    let (s, legacy) = h
+        .app_api(
+            Method::GET,
+            &format!("/_mw/api/v1/threads?limit=2&cursor={t3}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let legacy_ids: Vec<&str> = legacy["items"]
+        .as_array()
+        .expect("legacy items")
+        .iter()
+        .map(|v| v["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(legacy_ids, vec![t1.as_str()]);
+
+    let (s, legacy_deleted) = h
+        .app_api(
+            Method::GET,
+            &format!("/_mw/api/v1/threads?limit=2&cursor={t2}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(legacy_deleted["items"].as_array().expect("empty").len(), 0);
+    assert!(legacy_deleted["next_cursor"].is_null());
+
+    for bad in ["not-a-cursor", ""] {
+        let (s, err) = h
+            .app_api(
+                Method::GET,
+                &format!("/_mw/api/v1/threads?cursor={bad}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {err}");
+        assert_eq!(err["error"]["code"], "validation_failed", "{bad}");
+    }
 }

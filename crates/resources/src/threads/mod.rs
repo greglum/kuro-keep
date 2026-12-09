@@ -41,7 +41,36 @@ pub(crate) const MAX_SYSTEM_PROMPT_CHARS: usize = 16_000;
 #[derive(Deserialize)]
 pub(crate) struct ListQuery {
     limit: Option<i64>,
-    cursor: Option<Uuid>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadCursor {
+    Composite(OffsetDateTime, Uuid),
+    LegacyId(Uuid),
+}
+
+fn encode_cursor(updated_at: OffsetDateTime, id: Uuid) -> String {
+    format!("{}_{}", updated_at.unix_timestamp_nanos(), id)
+}
+
+fn invalid_cursor() -> ApiError {
+    ApiError::validation("The cursor is invalid.")
+        .field("/cursor")
+        .fix("Send back the cursor of the previous page unchanged, or none for the first page.")
+}
+
+fn parse_cursor(raw: &str) -> ApiResult<ThreadCursor> {
+    if let Ok(id) = Uuid::parse_str(raw) {
+        return Ok(ThreadCursor::LegacyId(id));
+    }
+    let Some((ts_raw, id_raw)) = raw.split_once('_') else {
+        return Err(invalid_cursor());
+    };
+    let nanos: i128 = ts_raw.parse().map_err(|_| invalid_cursor())?;
+    let updated_at = OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| invalid_cursor())?;
+    let id = Uuid::parse_str(id_raw).map_err(|_| invalid_cursor())?;
+    Ok(ThreadCursor::Composite(updated_at, id))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -104,23 +133,30 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     require_threads_enabled(&state, &app.app_id, app.session.principal.id).await?;
     let limit = page_limit(q.limit);
-    let cursor_ts: Option<OffsetDateTime> = if let Some(cid) = q.cursor {
-        sqlx::query_scalar(
-            "SELECT updated_at FROM threads WHERE id = $1 AND app_id = $2 AND principal_id = $3",
-        )
-        .bind(cid)
-        .bind(&app.app_id)
-        .bind(app.session.principal.id)
-        .fetch_optional(&state.kernel.db)
-        .await?
-    } else {
-        None
+    let cursor_pair: Option<(OffsetDateTime, Uuid)> = match q.cursor.as_deref() {
+        None => None,
+        Some(raw) => match parse_cursor(raw)? {
+            ThreadCursor::Composite(ts, id) => Some((ts, id)),
+            ThreadCursor::LegacyId(cid) => {
+                let Some(ts) = sqlx::query_scalar::<_, OffsetDateTime>(
+                    "SELECT updated_at FROM threads WHERE id = $1 AND app_id = $2 AND principal_id = $3",
+                )
+                .bind(cid)
+                .bind(&app.app_id)
+                .bind(app.session.principal.id)
+                .fetch_optional(&state.kernel.db)
+                .await?
+                else {
+                    return Ok(Json(json!({ "items": [], "next_cursor": null })));
+                };
+                Some((ts, cid))
+            }
+        },
     };
-    if q.cursor.is_some() && cursor_ts.is_none() {
-        return Ok(Json(json!({ "items": [], "next_cursor": null })));
-    }
-    let items: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object(
+    let rows: Vec<(OffsetDateTime, Uuid, Value)> = sqlx::query_as(
+        "SELECT t.updated_at,
+                t.id,
+                jsonb_build_object(
                   'id', t.id,
                   'title', t.title,
                   'default_model', t.default_model,
@@ -139,14 +175,15 @@ pub async fn list(
     )
     .bind(&app.app_id)
     .bind(app.session.principal.id)
-    .bind(cursor_ts)
-    .bind(q.cursor)
+    .bind(cursor_pair.map(|(ts, _)| ts))
+    .bind(cursor_pair.map(|(_, id)| id))
     .bind(limit)
     .fetch_all(&state.kernel.db)
     .await?;
-    let next = (items.len() as i64 == limit)
-        .then(|| items.last().and_then(|v| v["id"].as_str().map(str::to_owned)))
+    let next = (rows.len() as i64 == limit)
+        .then(|| rows.last().map(|(ts, id, _)| encode_cursor(*ts, *id)))
         .flatten();
+    let items: Vec<Value> = rows.into_iter().map(|(_, _, item)| item).collect();
     Ok(Json(json!({ "items": items, "next_cursor": next })))
 }
 
@@ -390,4 +427,45 @@ pub async fn remove(
         return Err(ctx.err(Code::NotFound));
     }
     Ok(Json(json!({ "deleted": true, "id": id })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_cursor_round_trips_and_validates_inputs() {
+        let id = Uuid::new_v4();
+        for nanos in [1_700_000_000_123_456_789_i128, -123_456_789_i128] {
+            let ts = OffsetDateTime::from_unix_timestamp_nanos(nanos).expect("timestamp");
+            let encoded = encode_cursor(ts, id);
+            assert_eq!(
+                parse_cursor(&encoded).expect("composite"),
+                ThreadCursor::Composite(ts, id)
+            );
+        }
+
+        assert_eq!(
+            parse_cursor(&id.to_string()).expect("legacy"),
+            ThreadCursor::LegacyId(id),
+            "legacy bare UUID cursor stays accepted"
+        );
+
+        let extra = format!("1700000000_{id}_extra");
+        let bad_ts = format!("notanint_{id}");
+        let overflow_ts = format!("999999999999999999999999999999_{id}");
+        for bad in [
+            "",
+            "not-a-cursor",
+            "1700000000",
+            "1700000000_not-a-uuid",
+            &bad_ts,
+            &overflow_ts,
+            &extra,
+        ] {
+            let err = parse_cursor(bad).expect_err(bad);
+            assert_eq!(err.code, Code::ValidationFailed, "{bad}");
+            assert_eq!(err.field.as_deref(), Some("/cursor"), "{bad}");
+        }
+    }
 }
