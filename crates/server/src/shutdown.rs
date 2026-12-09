@@ -2,7 +2,7 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
 };
 
@@ -15,6 +15,8 @@ pub(crate) struct Shutdown {
     rx: watch::Receiver<bool>,
     triggered: Arc<AtomicBool>,
     lock_lost: Arc<AtomicBool>,
+    serving: Arc<AtomicBool>,
+    lock_pid: Arc<AtomicI32>,
     lock_lost_tx: Option<Arc<watch::Sender<bool>>>,
     lock_lost_rx: watch::Receiver<bool>,
 }
@@ -39,6 +41,8 @@ impl Shutdown {
             rx,
             triggered,
             lock_lost: Arc::new(AtomicBool::new(false)),
+            serving: Arc::new(AtomicBool::new(false)),
+            lock_pid: Arc::new(AtomicI32::new(0)),
             lock_lost_tx: Some(Arc::new(lock_lost_tx)),
             lock_lost_rx,
         }
@@ -53,6 +57,8 @@ impl Shutdown {
             rx,
             triggered,
             lock_lost: Arc::new(AtomicBool::new(false)),
+            serving: Arc::new(AtomicBool::new(false)),
+            lock_pid: Arc::new(AtomicI32::new(0)),
             lock_lost_tx: None,
             lock_lost_rx,
         }
@@ -67,6 +73,8 @@ impl Shutdown {
             rx,
             triggered: Arc::new(AtomicBool::new(false)),
             lock_lost: Arc::new(AtomicBool::new(false)),
+            serving: Arc::new(AtomicBool::new(false)),
+            lock_pid: Arc::new(AtomicI32::new(0)),
             lock_lost_tx: Some(Arc::new(lock_lost_tx)),
             lock_lost_rx,
         }
@@ -81,6 +89,8 @@ impl Shutdown {
             rx,
             triggered: Arc::new(AtomicBool::new(false)),
             lock_lost: Arc::new(AtomicBool::new(false)),
+            serving: Arc::new(AtomicBool::new(false)),
+            lock_pid: Arc::new(AtomicI32::new(0)),
             lock_lost_tx: None,
             lock_lost_rx,
         }
@@ -111,6 +121,23 @@ impl Shutdown {
 
     pub(crate) fn is_lock_lost(&self) -> bool {
         self.lock_lost.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_serving(&self) {
+        self.serving.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_serving(&self) -> bool {
+        self.serving.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_lock_pid(&self, pid: i32) {
+        self.lock_pid.store(pid, Ordering::Release);
+    }
+
+    pub(crate) fn lock_pid(&self) -> Option<i32> {
+        let pid = self.lock_pid.load(Ordering::Acquire);
+        (pid > 0).then_some(pid)
     }
 
     pub(crate) fn triggered_flag(&self) -> Arc<AtomicBool> {

@@ -332,13 +332,29 @@ pub async fn reconcile<'e>(
 }
 
 /// Every open operation becomes `unresolved` with `reason`: startup recovery
-/// (`process_restart`) and the end of shutdown (`shutdown`). Nothing is redispatched.
-pub async fn mark_open_unresolved(db: &PgPool, reason: &str) -> Result<u64, sqlx::Error> {
+/// (`process_restart`) and the end of shutdown (`shutdown`), fenced on `lock_owner` when set.
+pub async fn mark_open_unresolved(
+    db: &PgPool,
+    reason: &str,
+    lock_owner: Option<(i32, i32, i32)>,
+) -> Result<u64, sqlx::Error> {
+    let (pid, ns, id) = match lock_owner {
+        Some((p, n, i)) => (Some(p), Some(n), Some(i)),
+        None => (None, None, None),
+    };
     Ok(sqlx::query(
         "UPDATE paid_operations SET state = 'unresolved', unresolved_reason = $1, finished_at = now()
-          WHERE state IN ('reserved', 'dispatched')",
+          WHERE state IN ('reserved', 'dispatched')
+            AND ($2::int4 IS NULL OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_locks
+                 WHERE locktype = 'advisory' AND pid = $2
+                   AND classid = $3::int4::oid AND objid = $4::int4::oid
+                   AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted))",
     )
     .bind(reason)
+    .bind(pid)
+    .bind(ns)
+    .bind(id)
     .execute(db)
     .await?
     .rows_affected())

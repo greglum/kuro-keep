@@ -79,6 +79,12 @@ impl Handle {
     /// tasks `grace` to finish, cancels the rest (they record `unresolved`), then marks any
     /// operation still open as `unresolved` (`shutdown`).
     pub async fn shutdown(&self, grace: Duration) {
+        self.shutdown_fenced(grace, None).await;
+    }
+
+    /// Variant of [`Self::shutdown`] that fences the final `paid_operations` reconciliation on
+    /// `lock_owner` still holding its PostgreSQL advisory lock when provided.
+    pub async fn shutdown_fenced(&self, grace: Duration, lock_owner: Option<(i32, i32, i32)>) {
         self.state.tracker.close();
         let started = Instant::now();
         if tokio::time::timeout(grace, self.state.tracker.wait())
@@ -94,7 +100,7 @@ impl Handle {
         );
         match tokio::time::timeout(
             grace.min(Duration::from_secs(5)),
-            ledger::mark_open_unresolved(&self.state.kernel.db, "shutdown"),
+            ledger::mark_open_unresolved(&self.state.kernel.db, "shutdown", lock_owner),
         )
         .await
         {
@@ -154,22 +160,27 @@ where
 /// `started` is closed as `process_restart` too: a hard stop (or a runtime torn down before an
 /// `OpenRow` close ran) leaves it behind.
 pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
-    init_with_cancel(kernel, std::future::pending()).await
+    init_with_cancel(kernel, std::future::pending(), None).await
 }
 
-/// Variant of [`init`] whose startup recovery queries respect `shutdown_grace_secs` and abort
-/// promptly when `cancel` resolves on server shutdown.
+/// Variant of [`init`] whose startup recovery queries respect `shutdown_grace_secs`, abort
+/// promptly when `cancel` resolves on server shutdown, and fence writes on `lock_owner`.
 pub async fn init_with_cancel(
     kernel: Kernel,
     cancel: impl std::future::Future<Output = ()>,
+    lock_owner: Option<(i32, i32, i32)>,
 ) -> Result<(Router<Kernel>, Handle), String> {
     let grace = std::time::Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
     let deadline = tokio::time::Instant::now() + grace;
+    let (lock_pid, lock_ns, lock_id) = match lock_owner {
+        Some((p, n, i)) => (Some(p), Some(n), Some(i)),
+        None => (None, None, None),
+    };
     tokio::pin!(cancel);
     let recovered = run_recovery_step(
         deadline,
         cancel.as_mut(),
-        ledger::mark_open_unresolved(&kernel.db, "process_restart"),
+        ledger::mark_open_unresolved(&kernel.db, "process_restart", lock_owner),
     )
     .await?
     .map_err(|e| format!("paid-operation recovery failed: {}", state::db_kind(&e)))?;
@@ -187,8 +198,16 @@ pub async fn init_with_cancel(
         sqlx::query(
             "UPDATE resource_requests SET outcome = 'process_restart', finished_at = now(),
                     duration_ms = (extract(epoch FROM now() - started_at) * 1000)::bigint
-              WHERE outcome = 'started'",
+              WHERE outcome = 'started'
+                AND ($1::int4 IS NULL OR EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_locks
+                     WHERE locktype = 'advisory' AND pid = $1
+                       AND classid = $2::int4::oid AND objid = $3::int4::oid
+                       AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted))",
         )
+        .bind(lock_pid)
+        .bind(lock_ns)
+        .bind(lock_id)
         .execute(&kernel.db),
     )
     .await?
@@ -200,8 +219,16 @@ pub async fn init_with_cancel(
         cancel.as_mut(),
         sqlx::query(
             "UPDATE threads SET active_turn_id = NULL, active_turn_expires_at = NULL
-              WHERE active_turn_id IS NOT NULL",
+              WHERE active_turn_id IS NOT NULL
+                AND ($1::int4 IS NULL OR EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_locks
+                     WHERE locktype = 'advisory' AND pid = $1
+                       AND classid = $2::int4::oid AND objid = $3::int4::oid
+                       AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted))",
         )
+        .bind(lock_pid)
+        .bind(lock_ns)
+        .bind(lock_id)
         .execute(&kernel.db),
     )
     .await?

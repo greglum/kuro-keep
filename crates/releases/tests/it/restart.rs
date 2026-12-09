@@ -247,10 +247,9 @@ async fn cancelled_startup_recovery_rolls_back_claim_and_leaves_new_upload_untou
     let notify = cancel.clone();
     let cancelled_flag = cancelled.clone();
     let kernel = e.kernel.clone();
-    let recovery =
-        tokio::spawn(
-            async move { releases::init_with_cancel(kernel, notify.notified(), cancelled_flag).await },
-        );
+    let recovery = tokio::spawn(async move {
+        releases::init_with_cancel(kernel, notify.notified(), cancelled_flag, None).await
+    });
 
     let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -374,6 +373,7 @@ async fn timed_out_startup_recovery_finishes_within_grace_and_terminates_backend
         kernel,
         std::future::pending(),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
     )
     .await;
     assert!(res.is_err(), "timed-out recovery must fail");

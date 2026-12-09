@@ -81,6 +81,7 @@ impl Drop for EgressLease {
 pub struct Egress {
     db: PgPool,
     budget: u64,
+    lock_owner: Option<(i32, i32, i32)>,
     counters: RwLock<HashMap<(String, Date), Arc<Counter>>>,
 }
 
@@ -90,10 +91,13 @@ fn current_month() -> Date {
 }
 
 impl Egress {
-    pub fn new(db: PgPool, budget: u64) -> Self {
+    /// Construct an egress tracker whose flushes fence PostgreSQL writes on `lock_owner` still
+    /// holding its advisory lock.
+    pub fn new_fenced(db: PgPool, budget: u64, lock_owner: Option<(i32, i32, i32)>) -> Self {
         Self {
             db,
             budget,
+            lock_owner,
             counters: RwLock::default(),
         }
     }
@@ -224,6 +228,15 @@ impl Egress {
     /// Persist every changed counter (`served` bytes only) and drop finished months once written
     /// and drained of in-flight streams. Lock order is strictly `self.counters -> counter.state`.
     pub async fn flush(&self) {
+        self.flush_fenced(self.lock_owner).await;
+    }
+
+    /// Persist changed counters while `lock_owner` still holds its PostgreSQL advisory lock.
+    pub async fn flush_fenced(&self, lock_owner: Option<(i32, i32, i32)>) {
+        let (lock_pid, lock_ns, lock_id) = match lock_owner.or(self.lock_owner) {
+            Some((p, n, i)) => (Some(p), Some(n), Some(i)),
+            None => (None, None, None),
+        };
         let month = current_month();
         let snapshot: Vec<((String, Date), Arc<Counter>)> = match self.counters.read() {
             Ok(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -236,16 +249,29 @@ impl Egress {
             };
             if served != flushed {
                 let written = sqlx::query(
-                    "INSERT INTO public_egress (app_id, month, bytes) VALUES ($1, $2, $3)
+                    "INSERT INTO public_egress (app_id, month, bytes)
+                     SELECT $1, $2, $3
+                      WHERE $4::int4 IS NULL OR EXISTS (
+                          SELECT 1 FROM pg_catalog.pg_locks
+                           WHERE locktype = 'advisory' AND pid = $4
+                             AND classid = $5::int4::oid AND objid = $6::int4::oid
+                             AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted)
                      ON CONFLICT (app_id, month) DO UPDATE
                         SET bytes = GREATEST(public_egress.bytes, EXCLUDED.bytes)",
                 )
                 .bind(&app)
                 .bind(m)
                 .bind(i64::try_from(served).unwrap_or(i64::MAX))
+                .bind(lock_pid)
+                .bind(lock_ns)
+                .bind(lock_id)
                 .execute(&self.db)
                 .await;
                 match written {
+                    Ok(res) if res.rows_affected() == 0 => {
+                        tracing::warn!("skipping egress flush after serve lock loss");
+                        return;
+                    }
                     Ok(_) => {
                         if let Ok(mut st) = c.state.lock() {
                             st.flushed = st.flushed.max(served);
@@ -288,7 +314,7 @@ mod tests {
         let db = PgPoolOptions::new()
             .connect_lazy("postgres://127.0.0.1:1/unused")
             .expect("lazy pool");
-        let egress = Egress::new(db, budget);
+        let egress = Egress::new_fenced(db, budget, None);
         let counter = Arc::new(Counter::default());
         (egress, counter)
     }

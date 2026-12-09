@@ -4,8 +4,8 @@ use std::{future::Future, time::Duration};
 
 use sqlx::{Connection, PgConnection, PgPool};
 
-const LOCK_NAMESPACE: i32 = 0x4b55_524f; // KURO
-const LOCK_ID: i32 = 0x4b45_4550; // KEEP
+pub(crate) const LOCK_NAMESPACE: i32 = 0x4b55_524f; // KURO
+pub(crate) const LOCK_ID: i32 = 0x4b45_4550; // KEEP
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -65,17 +65,25 @@ pub(crate) async fn run_with_startup(
         () = &mut cancel => return Ok(()),
         res = tokio::time::timeout(
             query_budget,
-            sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_try_advisory_lock($1, $2)")
-                .bind(LOCK_NAMESPACE)
-                .bind(LOCK_ID)
-                .fetch_one(&mut conn),
+            sqlx::query_scalar::<_, Option<i32>>(
+                "SELECT CASE WHEN pg_catalog.pg_try_advisory_lock($1, $2)
+                             THEN pg_catalog.pg_backend_pid()
+                             ELSE NULL
+                        END",
+            )
+            .bind(LOCK_NAMESPACE)
+            .bind(LOCK_ID)
+            .fetch_one(&mut conn),
         ) => res,
     };
-    let acquired = lock_res
+    let lock_pid = lock_res
         .map_err(|_| "timed out acquiring the serve lock")?
         .map_err(|e| format!("cannot acquire the serve lock: {e}"))?;
-    if !acquired {
+    let Some(pid) = lock_pid else {
         return Err("another kurokeep serve holds the lock for this control database".into());
+    };
+    if let Some(s) = shutdown {
+        s.set_lock_pid(pid);
     }
 
     tokio::pin!(service);
@@ -84,7 +92,9 @@ pub(crate) async fn run_with_startup(
         error = watch(&mut conn) => {
             if let Some(s) = shutdown {
                 s.trigger_lock_loss();
-                let _ = tokio::time::timeout(LOCK_LOSS_CLEANUP_TIMEOUT, &mut service).await;
+                if !s.is_serving() {
+                    let _ = tokio::time::timeout(LOCK_LOSS_CLEANUP_TIMEOUT, &mut service).await;
+                }
             }
             Err(error)
         }
@@ -264,6 +274,68 @@ mod tests {
         assert!(
             cleaned_up.load(Ordering::SeqCst),
             "service should observe shutdown and complete bounded cleanup before returning"
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_loss_while_serving_drops_service_immediately_without_waiting() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let base = std::env::var("MW_TEST_DATABASE_BASE")
+            .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/".into());
+        let url = format!("{base}mw_server_instance_lock_serving_loss");
+        kernel::test_db::create_database(&url, false).await;
+        let db = PgPool::connect(&url).await.unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let cleaned_flag = Arc::clone(&cleaned_up);
+        let shutdown = crate::shutdown::Shutdown::manual();
+        shutdown.mark_serving();
+        let owner_shutdown = shutdown.clone();
+        let service_shutdown = owner_shutdown.clone();
+        let owner_db = db.clone();
+        let owner = tokio::spawn(async move {
+            run_with_startup(&owner_db, None, Some(&owner_shutdown), async move {
+                started_tx.send(()).unwrap();
+                service_shutdown.wait().await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                cleaned_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let stopped = sqlx::query_scalar::<_, bool>(
+            "SELECT pg_catalog.pg_terminate_backend(pid, 5000)
+             FROM pg_catalog.pg_locks
+             WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+               AND locktype = 'advisory' AND classid = $1::int::oid AND objid = $2::int::oid
+               AND objsubid = 2 AND mode = 'ExclusiveLock' AND granted",
+        )
+        .bind(LOCK_NAMESPACE)
+        .bind(LOCK_ID)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(stopped);
+
+        let err = tokio::time::timeout(Duration::from_secs(4), owner)
+            .await
+            .expect("lock loss while serving should exit immediately without 6s cleanup wait")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("serve lock"), "{err}");
+        assert!(
+            !cleaned_up.load(Ordering::SeqCst),
+            "serving process should drop service future immediately when lock is lost"
         );
     }
 }

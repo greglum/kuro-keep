@@ -62,6 +62,10 @@ impl Handle {
     pub async fn flush(&self) {
         self.egress.flush().await;
     }
+
+    pub async fn flush_fenced(&self, lock_owner: Option<(i32, i32, i32)>) {
+        self.egress.flush_fenced(lock_owner).await;
+    }
 }
 
 /// The routes this crate owns, split by time policy.
@@ -76,15 +80,23 @@ pub struct Routes {
 /// egress counters on shutdown. Runs startup writes and starts the flusher, so call it only to
 /// serve.
 pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
-    init_with_cancel(kernel, std::future::pending(), Arc::new(AtomicBool::new(false))).await
+    init_with_cancel(
+        kernel,
+        std::future::pending(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )
+    .await
 }
 
 /// Variant of [`init`] whose interrupted-upload staging-lock wait aborts cleanly when `cancel`
-/// resolves or `cancelled` latches on server shutdown.
+/// resolves or `cancelled` latches on server shutdown, and whose egress flushes fence on
+/// `lock_owner`.
 pub async fn init_with_cancel(
     kernel: Kernel,
     cancel: impl std::future::Future<Output = ()>,
     cancelled: Arc<AtomicBool>,
+    lock_owner: Option<(i32, i32, i32)>,
 ) -> Result<(Routes, Handle), String> {
     let c = &kernel.config;
     tokio::pin!(cancel);
@@ -96,9 +108,10 @@ pub async fn init_with_cancel(
     )
     .await?;
     recovery::clear_interrupted_uploads(&kernel, &cancelled, cancel.as_mut()).await?;
-    let egress = Arc::new(Egress::new(
+    let egress = Arc::new(Egress::new_fenced(
         kernel.db.clone(),
         c.limits.public_egress_budget_bytes,
+        lock_owner,
     ));
     egress.spawn_flusher();
     let request_limit = DefaultBodyLimit::max(c.limits.request_body_bytes as usize);

@@ -115,3 +115,54 @@ async fn completed_streams_persist_and_enforce_monthly_budget() {
     assert_eq!(spent.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(spent.json()["error"]["code"], "egress_budget_exhausted");
 }
+
+#[tokio::test]
+async fn fenced_flush_skips_upsert_after_advisory_lock_is_lost() {
+    let (e, app, host) = setup(150 * 1024).await;
+    let first = e.get(&host, "/media/blob.bin").await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.body.len(), BLOB_BYTES);
+
+    let mut lock_conn = e.kernel.db.acquire().await.expect("acquire lock conn");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock_conn)
+        .await
+        .expect("backend pid");
+    let (ns, id) = (0x5445_5354_i32, 1_i32);
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
+        .bind(ns)
+        .bind(id)
+        .fetch_one(&mut *lock_conn)
+        .await
+        .expect("acquire advisory lock");
+    assert!(acquired);
+
+    e.handle.flush_fenced(Some((pid, ns, id))).await;
+    assert_eq!(persisted_bytes(&e, &app).await, Some(BLOB_BYTES as i64));
+
+    let second = e
+        .send(
+            "GET",
+            &host,
+            "/media/blob.bin",
+            &[("range", "bytes=0-1023")],
+            vec![],
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(second.body.len(), 1024);
+
+    let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1, $2)")
+        .bind(ns)
+        .bind(id)
+        .fetch_one(&mut *lock_conn)
+        .await
+        .expect("unlock advisory lock");
+    assert!(unlocked);
+
+    e.handle.flush_fenced(Some((pid, ns, id))).await;
+    assert_eq!(persisted_bytes(&e, &app).await, Some(BLOB_BYTES as i64));
+
+    e.handle.flush().await;
+    assert_eq!(persisted_bytes(&e, &app).await, Some((BLOB_BYTES + 1024) as i64));
+}

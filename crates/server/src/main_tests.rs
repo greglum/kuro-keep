@@ -388,3 +388,127 @@ async fn lock_loss_during_graceful_shutdown_aborts_grace_sleep_and_skips_reconci
     drop(client);
     db.close().await;
 }
+
+#[tokio::test]
+async fn fenced_shutdown_reconciliation_only_runs_while_advisory_lock_is_held() {
+    async fn wait_listening(addr: std::net::SocketAddr) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::net::TcpStream::connect(addr).await.is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server never started listening"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn seed_reserved_op(db: &PgPool) -> String {
+        sqlx::query_scalar(
+            "WITH req AS (
+                INSERT INTO resource_requests
+                    (id, app_id, principal_id, resource_id, operation, outcome)
+                VALUES (gen_random_uuid(), 'app', gen_random_uuid(), 'res', 'model.generate', 'started')
+                RETURNING id, principal_id
+            ), op AS (
+                INSERT INTO paid_operations
+                    (request_id, app_id, principal_id, resource_id, resource_revision, operation, period, state, est_tokens)
+                SELECT id, 'app', principal_id, 'res', 1, 'model.generate', CURRENT_DATE, 'reserved', 10
+                FROM req
+                RETURNING request_id::text
+            )
+            SELECT request_id FROM op",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    let base = std::env::var("MW_TEST_DATABASE_BASE")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/".into());
+    let url = format!("{base}mw_server_fenced_shutdown");
+    kernel::test_db::create_database(&url, false).await;
+    let db = PgPool::connect(&url).await.unwrap();
+    kernel::MIGRATOR.run(&db).await.unwrap();
+
+    let mut lock_conn = db.acquire().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(&mut *lock_conn)
+        .await
+        .unwrap();
+    let acquired: bool = sqlx::query_scalar("SELECT pg_catalog.pg_try_advisory_lock($1, $2)")
+        .bind(super::instance_lock::LOCK_NAMESPACE)
+        .bind(super::instance_lock::LOCK_ID)
+        .fetch_one(&mut *lock_conn)
+        .await
+        .unwrap();
+    assert!(acquired);
+
+    let mut base_kernel = kernel_on(&db);
+    let mut cfg = (*base_kernel.config).clone();
+    cfg.limits.shutdown_grace_secs = 2;
+
+    // Positive check: while the advisory lock stays held, graceful shutdown marks open ops.
+    let probe1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.listen = probe1.local_addr().unwrap();
+    drop(probe1);
+    base_kernel.config = Arc::new(cfg.clone());
+    let shutdown1 = shutdown::Shutdown::manual();
+    shutdown1.set_lock_pid(pid);
+    let task1 = tokio::spawn(super::serve(base_kernel.clone(), shutdown1.clone()));
+    wait_listening(cfg.listen).await;
+    let op_held = seed_reserved_op(&db).await;
+    shutdown1.trigger_signal();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), task1)
+            .await
+            .expect("held-lock shutdown completes")
+            .unwrap(),
+        Ok(())
+    );
+    let state_held: String =
+        sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1::uuid")
+            .bind(&op_held)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(state_held, "unresolved");
+
+    // Fencing check: once the advisory lock drops, shutdown skips marking even before watch fires.
+    let probe2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = probe2.local_addr().unwrap();
+    cfg.listen = addr2;
+    drop(probe2);
+    base_kernel.config = Arc::new(cfg);
+    let shutdown2 = shutdown::Shutdown::manual();
+    shutdown2.set_lock_pid(pid);
+    let task2 = tokio::spawn(super::serve(base_kernel, shutdown2.clone()));
+    wait_listening(addr2).await;
+    let op_lost = seed_reserved_op(&db).await;
+    let unlocked: bool = sqlx::query_scalar("SELECT pg_catalog.pg_advisory_unlock($1, $2)")
+        .bind(super::instance_lock::LOCK_NAMESPACE)
+        .bind(super::instance_lock::LOCK_ID)
+        .fetch_one(&mut *lock_conn)
+        .await
+        .unwrap();
+    assert!(unlocked);
+    shutdown2.trigger_signal();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), task2)
+            .await
+            .expect("lost-lock shutdown completes")
+            .unwrap(),
+        Ok(())
+    );
+    let state_lost: String =
+        sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1::uuid")
+            .bind(&op_lost)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        state_lost, "reserved",
+        "fenced shutdown must not touch open paid operations once advisory lock is gone"
+    );
+    drop(lock_conn);
+    db.close().await;
+}
