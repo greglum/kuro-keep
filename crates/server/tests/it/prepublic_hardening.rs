@@ -96,8 +96,8 @@ public_url = "http://console.localhost"
 
     for (args, expected_err) in [
         (
-            vec!["release-statu", "--config", cfg_str, "demo"],
-            "unknown command or arguments: release-statu",
+            vec!["release-unknown", "--config", cfg_str, "demo"],
+            "unknown command or arguments: release-unknown",
         ),
         (
             vec!["release-status", "--config", cfg_str, "--bogus"],
@@ -218,11 +218,11 @@ public_url = "http://console.localhost"
     }
 
     // 2. Against a real empty database, mistyped invocation never initializes `_sqlx_migrations`.
-    let out = run_cli(&url, &["release-statu", "--config", cfg_str, "demo"]);
+    let out = run_cli(&url, &["release-unknown", "--config", cfg_str, "demo"]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("unknown command or arguments: release-statu"),
+        stderr.contains("unknown command or arguments: release-unknown"),
         "stderr: {stderr}"
     );
 

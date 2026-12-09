@@ -96,7 +96,7 @@ fn invocation_validates_commands_flags_and_missing_values() {
     ));
 
     for args in [
-        vec!["release-statu", "demo"],
+        vec!["release-unknown", "demo"],
         vec!["release-status", "--bogus"],
         vec!["release-status", "--", "--bogus"],
         vec!["release-status", "Bad_Id"],
