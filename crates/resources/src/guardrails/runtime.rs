@@ -2,7 +2,6 @@
 
 use kernel::ApiResult;
 use sqlx::PgPool;
-use uuid::Uuid;
 
 pub(super) use super::hits::aggregate_hits;
 pub(crate) use super::hits::{HitContext, load_policies, record_hits_and_enforce_locks};
@@ -12,6 +11,7 @@ use super::{
         evaluate_text_bounded,
     },
     patterns::{TextHints, card_re, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re},
+    prepared::{GuardCaller, GuardInput},
     tool_json::{evaluate_immutable_text, evaluate_tool_arguments, evaluate_tool_definitions},
 };
 use crate::{
@@ -19,40 +19,6 @@ use crate::{
     process_metrics::ProcessMetrics,
     state::State,
 };
-
-/// Check active lockouts and evaluate input policies on discrete `system_segments` (when non-empty)
-/// or combined `system`, `messages`, `tools`, and `response_format` under one shared budget.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn evaluate_input_with_segments(
-    state: &State,
-    request_id: Uuid,
-    app_id: &str,
-    principal_id: Uuid,
-    api_key_id: Option<Uuid>,
-    system: &mut Option<String>,
-    system_segments: &mut [String],
-    messages: &mut [Message],
-    tools: &mut [ToolDefinition],
-    response_format: Option<&mut crate::model::ResponseFormat>,
-) -> ApiResult<()> {
-    let db = &state.kernel.db;
-    let pending = super::prepared::prepare_input(
-        state,
-        request_id,
-        app_id,
-        principal_id,
-        api_key_id,
-        system,
-        system_segments,
-        messages,
-        tools,
-        response_format,
-    )
-    .await?;
-    pending
-        .record(db, &state.metrics, request_id, app_id, principal_id, api_key_id)
-        .await
-}
 
 struct ScanState {
     remaining: usize,
@@ -344,30 +310,26 @@ pub(super) fn evaluate_input_parts(
 }
 
 /// Check active lockouts and evaluate input policies on `system`, `messages`, and `tools` in place.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_input(
     state: &State,
-    request_id: Uuid,
-    app_id: &str,
-    principal_id: Uuid,
-    api_key_id: Option<Uuid>,
+    caller: GuardCaller<'_>,
     system: &mut Option<String>,
     messages: &mut [Message],
     tools: &mut [ToolDefinition],
 ) -> ApiResult<()> {
-    evaluate_input_with_segments(
+    let pending = super::prepared::prepare_input(
         state,
-        request_id,
-        app_id,
-        principal_id,
-        api_key_id,
-        system,
-        &mut [],
-        messages,
-        tools,
-        None,
+        caller,
+        GuardInput {
+            system,
+            system_segments: &mut [],
+            messages,
+            tools,
+            response_format: None,
+        },
     )
-    .await
+    .await?;
+    pending.record(&state.kernel.db, &state.metrics, caller).await
 }
 
 pub(super) fn evaluate_texts_in_memory(
@@ -388,14 +350,10 @@ pub(super) fn evaluate_texts_in_memory(
 /// Evaluate pre-loaded output policies across response text (decoded as JSON when
 /// `response_format` is active) and any tool-call arguments in one shared `MAX_EVAL_BYTES` budget,
 /// recording hits and rolling lockouts once per response.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_output_parts_with_policies(
     db: &PgPool,
     metrics: &ProcessMetrics,
-    request_id: Uuid,
-    app_id: &str,
-    principal_id: Uuid,
-    api_key_id: Option<Uuid>,
+    caller: GuardCaller<'_>,
     policies: &[PolicySpec],
     text: &str,
     tool_calls: &[crate::model::ToolCall],
@@ -486,10 +444,10 @@ pub(crate) async fn evaluate_output_parts_with_policies(
             db,
             metrics,
             HitContext {
-                request_id,
-                app_id,
-                principal_id,
-                api_key_id,
+                request_id: caller.request_id,
+                app_id: caller.app_id,
+                principal_id: caller.principal_id,
+                api_key_id: caller.api_key_id,
                 stage: EvalStage::Output,
             },
             policies,

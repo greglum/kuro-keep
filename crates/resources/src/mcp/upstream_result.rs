@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::tools::{RpcErr, api_err_to_tool_or_rpc, tool_result};
 use crate::{
-    guardrails::{engine::PolicySpec, runtime::evaluate_output_parts_with_policies},
+    guardrails::{engine::PolicySpec, prepared::GuardCaller, runtime::evaluate_output_parts_with_policies},
     model::ToolCall,
     state::State,
 };
@@ -75,10 +75,12 @@ pub(super) async fn guard_output(
     let checked = evaluate_output_parts_with_policies(
         &state.kernel.db,
         &state.metrics,
-        ctx.id,
-        &key.app_id,
-        key.principal.id,
-        Some(key.id),
+        GuardCaller {
+            request_id: ctx.id,
+            app_id: &key.app_id,
+            principal_id: key.principal.id,
+            api_key_id: Some(key.id),
+        },
         policies,
         "",
         &wrapped,

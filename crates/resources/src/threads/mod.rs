@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use self::guard::{redact_for_storage, require_threads_enabled, require_threads_enabled_in};
 use crate::{
+    guardrails::prepared::GuardCaller,
     model::{Message, Role},
     state::State,
 };
@@ -167,10 +168,12 @@ pub async fn create(
     let mut title_msg = vec![Message::text(Role::User, title)];
     crate::guardrails::runtime::evaluate_input(
         &state,
-        ctx.id,
-        &app.app_id,
-        app.session.principal.id,
-        None,
+        GuardCaller {
+            request_id: ctx.id,
+            app_id: &app.app_id,
+            principal_id: app.session.principal.id,
+            api_key_id: None,
+        },
         &mut system_prompt,
         &mut title_msg,
         &mut [],
@@ -321,10 +324,12 @@ pub async fn update(
         let mut title_msg = vec![Message::text(Role::User, title)];
         crate::guardrails::runtime::evaluate_input(
             &state,
-            ctx.id,
-            &app.app_id,
-            app.session.principal.id,
-            None,
+            GuardCaller {
+                request_id: ctx.id,
+                app_id: &app.app_id,
+                principal_id: app.session.principal.id,
+                api_key_id: None,
+            },
             &mut none_sys,
             &mut title_msg,
             &mut [],

@@ -26,6 +26,7 @@ use super::{
 use crate::{
     accounting::{chat_tokens, lookup_duplicate, request_hash},
     capabilities::{self, ProviderOptions},
+    guardrails::prepared::{GuardInput, prepare_or_recheck_parts},
     model::{Message, Role},
     paid::{self, Spec},
     requests::{self, Ask},
@@ -217,17 +218,7 @@ pub async fn turn(
         Err(e) => {
             // An overlapping same-key retry can pass the first lookup just before the original
             // reservation commits, then observe the active lease or updated branch here.
-            return refuse_or_duplicate(
-                &state,
-                ctx.id,
-                &ask,
-                &app.app_id,
-                app.session.principal.id,
-                &key,
-                &expected_hash,
-                e,
-            )
-            .await;
+            return refuse_or_duplicate(&state, &ask, &key, &expected_hash, e).await;
         }
     };
 
@@ -241,64 +232,36 @@ pub async fn turn(
                 "Keep a conversation branch within {} messages, or start a new thread.",
                 limits.model_max_items
             ));
-        return refuse_or_duplicate(
-            &state,
-            ctx.id,
-            &ask,
-            &app.app_id,
-            app.session.principal.id,
-            &key,
-            &expected_hash,
-            e,
-        )
-        .await;
+        return refuse_or_duplicate(&state, &ask, &key, &expected_hash, e).await;
     }
     if let Err(e) = check_branch_chars(
         &branch.system_prompt,
         &branch.messages,
         limits.model_max_input_chars,
     ) {
-        return refuse_or_duplicate(
-            &state,
-            ctx.id,
-            &ask,
-            &app.app_id,
-            app.session.principal.id,
-            &key,
-            &expected_hash,
-            e,
-        )
-        .await;
+        return refuse_or_duplicate(&state, &ask, &key, &expected_hash, e).await;
     }
 
-    let pending_hits = match crate::guardrails::prepared::prepare_or_recheck_parts(
+    let pending_hits = match prepare_or_recheck_parts(
         &state.kernel.db,
         &state.metrics,
         &state.guardrail_cache,
         &ask,
         Some((&key, &expected_hash)),
-        &mut branch.system_prompt,
-        &mut [],
-        &mut branch.messages,
-        &mut [],
-        None,
+        GuardInput {
+            system: &mut branch.system_prompt,
+            system_segments: &mut [],
+            messages: &mut branch.messages,
+            tools: &mut [],
+            response_format: None,
+        },
     )
     .await
     {
         Ok(Ok(p)) => p,
         Ok(Err(dup)) => return dup,
         Err(e) => {
-            return refuse_or_duplicate(
-                &state,
-                ctx.id,
-                &ask,
-                &app.app_id,
-                app.session.principal.id,
-                &key,
-                &expected_hash,
-                e,
-            )
-            .await;
+            return refuse_or_duplicate(&state, &ask, &key, &expected_hash, e).await;
         }
     };
     let output_policies = pending_hits.output_policies.clone();
@@ -308,17 +271,7 @@ pub async fn turn(
         &branch.messages,
         limits.model_max_input_chars,
     ) {
-        return refuse_or_duplicate(
-            &state,
-            ctx.id,
-            &ask,
-            &app.app_id,
-            app.session.principal.id,
-            &key,
-            &expected_hash,
-            e,
-        )
-        .await;
+        return refuse_or_duplicate(&state, &ask, &key, &expected_hash, e).await;
     }
 
     let redacted_user_content = branch
@@ -399,23 +352,26 @@ pub async fn turn(
     crate::sse::response(sse_stream)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn refuse_or_duplicate(
     state: &State,
-    ctx_id: Uuid,
     ask: &requests::Ask<'_>,
-    app_id: &str,
-    principal_id: Uuid,
     key: &crate::accounting::IdemKey,
     expected_hash: &str,
     fallback: ApiError,
 ) -> Response {
-    match recheck_duplicate(state, app_id, principal_id, key, expected_hash).await {
+    match recheck_duplicate(state, ask.app, ask.principal, key, expected_hash).await {
         Ok(Some((orig_id, billing_state))) => {
             if let Err(e) = requests::admit(&state.kernel.db, &state.metrics, ask).await {
                 return e.into_response();
             }
-            paid::duplicate(&state.kernel.db, &state.metrics, ctx_id, orig_id, &billing_state).await
+            paid::duplicate(
+                &state.kernel.db,
+                &state.metrics,
+                ask.ctx.id,
+                orig_id,
+                &billing_state,
+            )
+            .await
         }
         Err(conflict) => requests::refused(&state.kernel.db, &state.metrics, ask, conflict)
             .await
