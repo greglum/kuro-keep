@@ -126,11 +126,23 @@ pub fn command(p: &Plan<'_>) -> Vec<Vec<u8>> {
 
 /// A returned string as the declared type: numbers and booleans come back as text.
 fn typed(raw: &str, kind: Option<Kind>) -> Value {
+    let int_value = || {
+        raw.parse::<i64>()
+            .map(Value::from)
+            .or_else(|_| raw.parse::<u64>().map(Value::from))
+            .ok()
+    };
     match kind {
-        Some(Kind::Number | Kind::Integer) => match raw.parse::<i64>() {
-            Ok(i) => json!(i),
-            Err(_) => raw.parse::<f64>().ok().map_or(json!(raw), |f| json!(f)),
-        },
+        Some(Kind::Integer) => int_value().unwrap_or_else(|| Value::String(raw.to_owned())),
+        Some(Kind::Number) => int_value()
+            .or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .and_then(serde_json::Number::from_f64)
+                    .map(Value::Number)
+            })
+            .unwrap_or_else(|| Value::String(raw.to_owned())),
         Some(Kind::Bool) if raw == "true" || raw == "false" => json!(raw == "true"),
         _ => json!(raw),
     }
@@ -177,7 +189,11 @@ pub fn hits(reply: &Reply, p: &Plan<'_>) -> Result<Vec<Hit>, &'static str> {
         }
         let score = payload
             .remove(SCORE)
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|f| f.is_finite())
+            })
             .ok_or("redis result has no distance")?;
         out.push(hit_check::hit(
             &Value::Object(payload),
@@ -387,5 +403,144 @@ mod tests {
         ]));
         let h = hits(&reply, &p).expect("hits");
         assert_eq!(h[0].document_id, "007");
+    }
+
+    fn numeric_reply(field: &str, value: &str, distance: &str) -> Reply {
+        let b = |s: &str| Reply::Bulk(Some(s.as_bytes().to_vec()));
+        Reply::Array(Some(vec![
+            Reply::Int(1),
+            b("doc:num"),
+            Reply::Array(Some(vec![
+                b("doc_id"),
+                b("guide"),
+                b("visibility"),
+                b("corpus"),
+                b(field),
+                b(value),
+                b(SCORE),
+                b(distance),
+            ])),
+        ]))
+    }
+
+    fn fixed_numeric_setup(
+        field: &str,
+        kind: Kind,
+        op: &str,
+        want: Value,
+    ) -> (crate::search::config::StoreCorpus, Vec<Checked>) {
+        let mut c = corpus("docs-idx");
+        c.metadata = vec![crate::search::config::MetaField {
+            name: field.into(),
+            kind,
+        }];
+        c.fixed_filter = serde_json::from_value(json!([{ "field": field, "op": op, "value": want }]))
+            .expect("fixed filter");
+        let decl = crate::search::config::declared(&c);
+        let fixed =
+            crate::search::filter::check(&c.fixed_filter, &decl, "/fixed_filter").expect("checked fixed");
+        (c, fixed)
+    }
+
+    #[test]
+    fn exact_u64_and_integer_bounds_are_enforced_in_hits() {
+        let target: u64 = 9_223_372_036_854_775_808; // 9_223_372_036_854_775_808
+        let (int_corpus, int_terms) = fixed_numeric_setup("tenant_num", Kind::Integer, "eq", json!(target));
+        let int_plan = Plan {
+            corpus: &int_corpus,
+            vector: &[0.5],
+            k: 2,
+            terms: &int_terms,
+            restricted: &[],
+        };
+        let exact = hits(
+            &numeric_reply("tenant_num", &target.to_string(), "0.25"),
+            &int_plan,
+        )
+        .expect("exact u64 match");
+        assert_eq!(exact[0].metadata["tenant_num"], json!(target));
+        assert!(
+            hits(
+                &numeric_reply("tenant_num", &(target + 1).to_string(), "0.25"),
+                &int_plan
+            )
+            .is_err()
+        );
+
+        let (min_corpus, min_terms) = fixed_numeric_setup("tenant_num", Kind::Integer, "eq", json!(i64::MIN));
+        let min_plan = Plan {
+            corpus: &min_corpus,
+            vector: &[0.5],
+            k: 2,
+            terms: &min_terms,
+            restricted: &[],
+        };
+        assert!(
+            hits(
+                &numeric_reply("tenant_num", "-9223372036854775809", "0.25"),
+                &min_plan
+            )
+            .is_err()
+        );
+
+        let (max_corpus, max_terms) = fixed_numeric_setup("tenant_num", Kind::Integer, "eq", json!(u64::MAX));
+        let max_plan = Plan {
+            corpus: &max_corpus,
+            vector: &[0.5],
+            k: 2,
+            terms: &max_terms,
+            restricted: &[],
+        };
+        assert!(
+            hits(
+                &numeric_reply("tenant_num", "18446744073709551616", "0.25"),
+                &max_plan
+            )
+            .is_err()
+        );
+
+        let (gte_corpus, gte_terms) = fixed_numeric_setup("year", Kind::Integer, "gte", json!(2023));
+        let gte_plan = Plan {
+            corpus: &gte_corpus,
+            vector: &[0.5],
+            k: 2,
+            terms: &gte_terms,
+            restricted: &[],
+        };
+        assert!(hits(&numeric_reply("year", "2023.5", "0.25"), &gte_plan).is_err());
+    }
+
+    #[test]
+    fn number_preserves_u64_and_rejects_non_finite_values_and_scores() {
+        let target: u64 = 9_223_372_036_854_775_808;
+        let (num_corpus, num_terms) = fixed_numeric_setup("seq", Kind::Number, "eq", json!(target));
+        let num_plan = Plan {
+            corpus: &num_corpus,
+            vector: &[0.5],
+            k: 2,
+            terms: &num_terms,
+            restricted: &[],
+        };
+        let matched =
+            hits(&numeric_reply("seq", &target.to_string(), "0.5"), &num_plan).expect("exact u64 number");
+        assert_eq!(matched[0].metadata["seq"], json!(target));
+        assert!(hits(&numeric_reply("seq", &(target + 1).to_string(), "0.5"), &num_plan).is_err());
+        assert!(hits(&numeric_reply("seq", &target.to_string(), "NaN"), &num_plan).is_err());
+        assert!(hits(&numeric_reply("seq", &target.to_string(), "inf"), &num_plan).is_err());
+
+        let (float_corpus, float_terms) = fixed_numeric_setup("weight", Kind::Number, "gte", json!(12.0));
+        let float_plan = Plan {
+            corpus: &float_corpus,
+            vector: &[0.5],
+            k: 2,
+            terms: &float_terms,
+            restricted: &[],
+        };
+        let float_hit = hits(&numeric_reply("weight", "12.5", "0.1"), &float_plan).expect("finite float");
+        assert_eq!(float_hit[0].metadata["weight"], json!(12.5));
+        assert!(hits(&numeric_reply("weight", "NaN", "0.1"), &float_plan).is_err());
+        assert!(hits(&numeric_reply("weight", "inf", "0.1"), &float_plan).is_err());
+        assert_eq!(typed("NaN", Some(Kind::Number)), json!("NaN"));
+        assert_eq!(typed("inf", Some(Kind::Number)), json!("inf"));
     }
 }
