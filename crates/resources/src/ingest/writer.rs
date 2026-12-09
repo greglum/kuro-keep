@@ -73,7 +73,6 @@ pub async fn acquire_writer_permit(state: &State) -> ApiResult<OwnedSemaphorePer
 /// control-DB/role identity, primary-only reader/writer store parity, effective
 /// `transaction_read_only`, and every individual schema/table privilege INSIDE that exact
 /// transaction so proxies or reconnects cannot route verification and mutation to different backends.
-#[allow(clippy::too_many_arguments)]
 pub async fn open_verified_writer_tx(
     state: &State,
     resource_id: &str,

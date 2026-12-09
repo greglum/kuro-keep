@@ -27,6 +27,7 @@ use crate::{
     process_metrics::ProcessMetrics,
     sse::{event as sse_event, guarded_to_sse},
     state::{State, db_kind},
+    telemetry::record::SpanScope,
 };
 
 pub(crate) struct TurnDispatch {
@@ -123,12 +124,14 @@ pub(crate) async fn own_turn_lifecycle(
             };
             let _ = ready_tx.send(Err(error));
             turn_state.telemetry.record_thread_turn(
-                &turn_trace,
-                &turn_app,
-                &turn_res,
+                SpanScope {
+                    trace: &turn_trace,
+                    app_id: &turn_app,
+                    resource_id: &turn_res,
+                    request_id,
+                    start_unix_nano: turn_start,
+                },
                 turn_thread,
-                request_id,
-                turn_start,
                 Some(released.outcome),
             );
             return;
@@ -139,12 +142,14 @@ pub(crate) async fn own_turn_lifecycle(
         let released = paid::release(&d.state, request_id, Code::Unavailable, "client_disconnect").await;
         release_turn_lease(&db, d.thread_id, request_id).await;
         turn_state.telemetry.record_thread_turn(
-            &turn_trace,
-            &turn_app,
-            &turn_res,
+            SpanScope {
+                trace: &turn_trace,
+                app_id: &turn_app,
+                resource_id: &turn_res,
+                request_id,
+                start_unix_nano: turn_start,
+            },
             turn_thread,
-            request_id,
-            turn_start,
             Some(released.outcome),
         );
         return;
@@ -159,12 +164,14 @@ pub(crate) async fn own_turn_lifecycle(
         let released = paid::release(&d.state, request_id, Code::Unavailable, "client_disconnect").await;
         release_turn_lease(&db, d.thread_id, request_id).await;
         turn_state.telemetry.record_thread_turn(
-            &turn_trace,
-            &turn_app,
-            &turn_res,
+            SpanScope {
+                trace: &turn_trace,
+                app_id: &turn_app,
+                resource_id: &turn_res,
+                request_id,
+                start_unix_nano: turn_start,
+            },
             turn_thread,
-            request_id,
-            turn_start,
             Some(released.outcome),
         );
         return;
@@ -380,12 +387,14 @@ async fn run_turn_owner(
         release_turn_lease(&owner.db, owner.thread_id, owner.request_id).await;
     }
     owner.telemetry.record_thread_turn(
-        &owner.trace,
-        &owner.app_id,
-        &owner.resource_id,
+        SpanScope {
+            trace: &owner.trace,
+            app_id: &owner.app_id,
+            resource_id: &owner.resource_id,
+            request_id: owner.request_id,
+            start_unix_nano: owner.turn_start_unix_nano,
+        },
         owner.thread_id,
-        owner.request_id,
-        owner.turn_start_unix_nano,
         turn_error,
     );
 }

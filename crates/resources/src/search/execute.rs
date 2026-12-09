@@ -12,6 +12,7 @@ use crate::{
     paid,
     requests::{self, Ask},
     state::{Client, State},
+    telemetry::record::{SearchOutcome, SpanScope},
 };
 
 /// Where one corpus lives once the grants passed.
@@ -254,17 +255,21 @@ pub(super) async fn search(
             Err(e) => ("unknown", None, Some(e.code.as_str())),
         };
         state.telemetry.record_search(
-            &search_trace,
+            SpanScope {
+                trace: &search_trace,
+                app_id: ask.app,
+                resource_id: ask.resource,
+                request_id: ask.ctx.id,
+                start_unix_nano: start_ns,
+            },
             ask.op.as_str(),
             provider,
-            ask.app,
-            ask.resource,
             &corpus_name,
-            ask.ctx.id,
-            start_ns,
-            hits,
-            None,
-            err,
+            SearchOutcome {
+                hit_count: hits,
+                cost_micros: None,
+                error_code: err,
+            },
         );
     }
     row.finish(match &result {

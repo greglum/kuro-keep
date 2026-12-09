@@ -25,6 +25,7 @@ use crate::{
     requests::{self, Ask},
     sql,
     state::{Client, State},
+    telemetry::record::SpanScope,
 };
 
 pub use app_info::*;
@@ -108,12 +109,14 @@ pub(crate) async fn run_sql(
         Err(e) => (None, false, Some(e.code.as_str())),
     };
     state.telemetry.record_sql(
-        &sql_trace,
-        &s.app_id,
-        &s.resource_id,
+        SpanScope {
+            trace: &sql_trace,
+            app_id: &s.app_id,
+            resource_id: &s.resource_id,
+            request_id: ctx.id,
+            start_unix_nano: start_ns,
+        },
         operation,
-        ctx.id,
-        start_ns,
         rows,
         trunc,
         err,

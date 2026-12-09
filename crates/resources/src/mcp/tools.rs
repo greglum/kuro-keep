@@ -14,6 +14,7 @@ use crate::{
     requests::{self, Ask, OpenRow},
     search,
     state::State,
+    telemetry::record::SpanScope,
 };
 
 #[derive(Debug)]
@@ -274,12 +275,14 @@ pub(crate) async fn call_tool(
         Err(_) => Some("rpc_error"),
     };
     state.telemetry.record_tool(
-        &tool_trace,
-        &key.app_id,
-        resource_id,
+        SpanScope {
+            trace: &tool_trace,
+            app_id: &key.app_id,
+            resource_id,
+            request_id: ctx.id,
+            start_unix_nano: start_ns,
+        },
         name,
-        ctx.id,
-        start_ns,
         err_code,
     );
     res

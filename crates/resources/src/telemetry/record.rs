@@ -12,7 +12,7 @@ use super::{
 };
 use crate::ledger::{Terminal, Transition};
 
-pub use operations::SearchSpanCtx;
+pub use operations::{SearchOutcome, SearchSpanCtx, SpanScope};
 
 const MAX_SPAN_STR_BYTES: usize = 256;
 
@@ -154,7 +154,6 @@ impl Telemetry {
     }
 
     /// Record a completed `chat` invocation with optional TTFT and committed ledger settlement.
-    #[allow(clippy::too_many_arguments)]
     pub fn record_chat(
         &self,
         ticket: &crate::paid::Ticket,
