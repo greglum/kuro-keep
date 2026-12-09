@@ -58,6 +58,22 @@ fn require_kind(ctx: &RequestCtx, uri: &Uri) -> ApiResult<()> {
     }
 }
 
+/// Reject browser subresource requests (such as `<img>` or `fetch`) when Fetch Metadata headers are
+/// present; non-browser callers that omit them still pass.
+fn require_navigation(ctx: &RequestCtx, headers: &HeaderMap) -> ApiResult<()> {
+    let only = |name, want| {
+        headers
+            .get_all(name)
+            .iter()
+            .all(|v| v.to_str().ok() == Some(want))
+    };
+    if only("sec-fetch-mode", "navigate") && only("sec-fetch-dest", "document") {
+        Ok(())
+    } else {
+        Err(ctx.err(Code::Forbidden))
+    }
+}
+
 fn callback_url(ctx: &RequestCtx) -> String {
     let path = match ctx.origin.kind {
         OriginKind::App => "/_mw/auth/callback",
@@ -97,17 +113,19 @@ pub(crate) async fn login(
     State(st): State<AccessState>,
     ctx: RequestCtx,
     uri: Uri,
+    headers: HeaderMap,
     Params(q): Params<LoginQuery>,
 ) -> ApiResult<Response> {
     require_kind(&ctx, &uri)?;
-    st.limiter.check(&ctx)?;
-    st.login_starts.check(&ctx)?;
+    require_navigation(&ctx, &headers)?;
     let return_to = q.return_to.unwrap_or_else(|| "/".into());
     if !valid_return_to(&return_to) {
         return Err(ApiError::validation(
             "return_to must be a relative path on this origin.",
         ));
     }
+    st.limiter.check(&ctx)?;
+    st.login_starts.check(&ctx)?;
     let discovery = st.oidc.discovery().await?;
     let (state, nonce, verifier, binding) = (random_token(), random_token(), random_token(), random_token());
     let config = &st.kernel.config;
@@ -169,7 +187,8 @@ struct Flow {
     app_id: Option<String>,
 }
 
-/// Every failed callback also clears the login binding cookie, so a stale flow cannot linger.
+/// Every failed callback after validation clears the login binding cookie, so a stale flow cannot
+/// linger; subresource or disallowed-origin requests return early without clearing it or debiting.
 pub(crate) async fn callback(
     State(st): State<AccessState>,
     ctx: RequestCtx,
@@ -177,8 +196,11 @@ pub(crate) async fn callback(
     headers: HeaderMap,
     Params(q): Params<CallbackQuery>,
 ) -> Response {
+    if let Err(e) = require_kind(&ctx, &uri).and_then(|()| require_navigation(&ctx, &headers)) {
+        return e.into_response();
+    }
     let config = st.kernel.config.clone();
-    match callback_inner(st, ctx, uri, headers, q).await {
+    match callback_inner(st, ctx, headers, q).await {
         Ok(r) => r,
         Err(e) => {
             let mut r = e.into_response();
@@ -194,12 +216,9 @@ pub(crate) async fn callback(
 async fn callback_inner(
     st: AccessState,
     ctx: RequestCtx,
-    uri: Uri,
     headers: HeaderMap,
     q: CallbackQuery,
 ) -> ApiResult<Response> {
-    require_kind(&ctx, &uri)?;
-    st.limiter.check(&ctx)?;
     let config = &st.kernel.config;
     let refuse = |reason: &'static str| {
         let total = ANON_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -217,6 +236,7 @@ async fn callback_inner(
     let Some(binding) = read_cookie(&headers, config.cookie_name(LOGIN_COOKIE)) else {
         return Err(refuse("missing_binding"));
     };
+    st.limiter.check(&ctx)?;
     // Consume the flow first: whatever happens next, this state cannot be used again. Only the
     // browser holding the binding cookie can consume it, so a leaked state cannot burn it.
     let flow: Option<Flow> = sqlx::query_as(
