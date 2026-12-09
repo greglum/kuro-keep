@@ -59,11 +59,11 @@ async fn sync_rolls_back_pins_and_revision_when_success_audit_fails() {
     .await
     .expect("seed pins and failing audit trigger");
 
-    let snapshot = "SELECT negotiated_protocol_version,
+    let snapshot = "SELECT negotiated_protocol_version, sync_generation,
                            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.tool_name)
                               FROM mcp_upstream_tools t WHERE t.upstream_id = u.id)
                       FROM mcp_upstreams u WHERE u.id = 'up-a'";
-    let before: (String, Value) = sqlx::query_as(snapshot)
+    let before: (String, i64, Value) = sqlx::query_as(snapshot)
         .fetch_one(&db)
         .await
         .expect("original state");
@@ -100,7 +100,7 @@ async fn sync_rolls_back_pins_and_revision_when_success_audit_fails() {
         failed.expect_err("audit insert must fail the sync").code,
         kernel::Code::Internal
     );
-    let after: (String, Value) = sqlx::query_as(snapshot)
+    let after: (String, i64, Value) = sqlx::query_as(snapshot)
         .fetch_one(&db)
         .await
         .expect("rolled back state");
@@ -125,6 +125,11 @@ async fn sync_rolls_back_pins_and_revision_when_success_audit_fails() {
         counts,
         json!({"added": 1, "changed": 1, "removed": 1, "unapproved": 2})
     );
+    let synced_gen: i64 = sqlx::query_scalar("SELECT sync_generation FROM mcp_upstreams WHERE id = 'up-a'")
+        .fetch_one(&db)
+        .await
+        .expect("sync_generation after retry");
+    assert_eq!(synced_gen, 1);
     let events: Vec<(Value, Value)> = sqlx::query_as(
         "SELECT detail - 'elapsed_ms', detail -> 'elapsed_ms' FROM audit_events
           WHERE action = 'mcp_upstream.tools_sync' AND outcome = 'success' AND target_kind = 'mcp_upstream'
@@ -143,6 +148,80 @@ async fn sync_rolls_back_pins_and_revision_when_success_audit_fails() {
         *detail,
         json!({"pages": 2, "tools": 2, "added": 1, "changed": 1, "removed": 1, "unapproved": 2})
     );
+}
+
+#[tokio::test]
+async fn stale_concurrent_sync_conflicts_without_overwriting_newer_catalog_or_approval() {
+    let base = std::env::var("MW_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/mw_resources_lib".into());
+    let actor = Uuid::new_v4();
+    let url = kernel::test_db::create_isolated_database(&base, &format!("mw_sg_{}", actor.simple())).await;
+    let db = PgPool::connect(&url).await.expect("connect");
+    kernel::MIGRATOR.run(&db).await.expect("migrations");
+    let old_sha = store::definition_sha256("old_tool", None, "", &json!({"type": "object"}), None);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO principals (id, issuer, subject) VALUES ('{actor}', 'https://issuer.test', 'op');
+INSERT INTO mcp_upstreams (id, display_name, endpoint_url, created_by, negotiated_protocol_version)
+VALUES ('up-a', 'A', 'https://upstream.test/mcp', '{actor}', '2025-11-25');
+INSERT INTO mcp_upstream_tools (upstream_id, tool_name, input_schema, definition_sha256, approved, approved_sha256, approved_by, approved_at)
+VALUES ('up-a', 'old_tool', '{{\"type\":\"object\"}}', '{old_sha}', true, '{old_sha}', '{actor}', now())"
+    )))
+    .execute(&db)
+    .await
+    .expect("seed");
+
+    let r0 = load(&db, "up-a").await.expect("load").expect("upstream");
+    assert_eq!(r0.sync_generation, 0);
+    let tool =
+        |n: &str| answer::Tool::read(&json!({"name": n, "inputSchema": {"type": "object"}})).expect("tool");
+    let mk = || Call {
+        actor,
+        request: Uuid::new_v4(),
+        id: "up-a".into(),
+        mode: Mode::Sync,
+        gone: CancellationToken::new(),
+    };
+    let stop = CancellationToken::new();
+    let f_new = client::Found {
+        revision: "2026-07-28",
+        pages: 1,
+        tools: vec![tool("old_tool"), tool("new_tool")],
+    };
+    let c_new = mk();
+    let counts = store::save(&db, &r0, &f_new, &c_new, &stop, Instant::now(), &mut json!({}))
+        .await
+        .expect("newer sync");
+    assert_eq!(
+        counts,
+        json!({"added": 1, "changed": 0, "removed": 0, "unapproved": 0})
+    );
+    let r1 = load(&db, "up-a").await.expect("reload").expect("upstream");
+    assert_eq!((r1.sync_generation, &r1.updated_at), (1, &r0.updated_at));
+
+    sqlx::query("UPDATE mcp_upstream_tools SET approved = true, approved_sha256 = definition_sha256, approved_by = $1, approved_at = now() WHERE upstream_id = 'up-a' AND tool_name = 'new_tool'")
+        .bind(actor).execute(&db).await.expect("approve");
+
+    let f_old = client::Found {
+        revision: "2025-11-25",
+        pages: 1,
+        tools: vec![tool("old_tool")],
+    };
+    let (c_old, mut det) = (mk(), json!({}));
+    let err = store::save(&db, &r0, &f_old, &c_old, &stop, Instant::now(), &mut det)
+        .await
+        .expect_err("conflict");
+    assert_eq!(
+        (err.code, det["reason"].as_str()),
+        (kernel::Code::Conflict, Some("changed"))
+    );
+
+    let got: (bool, bool, Option<String>, i64, i64) = sqlx::query_as(
+        "SELECT t.removed_upstream, t.approved, u.negotiated_protocol_version, u.sync_generation,
+ (SELECT count(*) FROM audit_events WHERE action = 'mcp_upstream.tools_sync' AND outcome = 'success' AND request_id = $1)
+ FROM mcp_upstreams u JOIN mcp_upstream_tools t ON t.upstream_id = u.id AND t.tool_name = 'new_tool' WHERE u.id = 'up-a'",
+    )
+    .bind(c_old.request).fetch_one(&db).await.expect("preserved");
+    assert_eq!(got, (false, true, Some("2026-07-28".into()), 1, 0));
 }
 
 #[tokio::test]

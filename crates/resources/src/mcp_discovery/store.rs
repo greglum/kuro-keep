@@ -84,21 +84,28 @@ pub(super) async fn save(
 }
 
 async fn pin(tx: &mut PgConnection, row: &Row, found: &Found) -> ApiResult<Value> {
-    let unchanged: Option<bool> =
-        sqlx::query_scalar("SELECT to_jsonb(updated_at) = $2 FROM mcp_upstreams WHERE id = $1 FOR UPDATE")
-            .bind(&row.id)
-            .bind(&row.updated_at)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let unchanged: Option<bool> = sqlx::query_scalar(
+        "SELECT to_jsonb(updated_at) = $2 AND sync_generation = $3 FROM mcp_upstreams WHERE id = $1 FOR UPDATE",
+    )
+    .bind(&row.id)
+    .bind(&row.updated_at)
+    .bind(row.sync_generation)
+    .fetch_optional(&mut *tx)
+    .await?;
     if unchanged != Some(true) {
         return Err(ApiError::new(Code::Conflict));
     }
-    // Leave updated_at unchanged so the hint write never moves the fence an operator's patch sets.
-    sqlx::query("UPDATE mcp_upstreams SET negotiated_protocol_version = $2 WHERE id = $1")
-        .bind(&row.id)
-        .bind(found.revision)
-        .execute(&mut *tx)
-        .await?;
+    // Leave updated_at unchanged so the hint and sync fence never move an operator patch fence.
+    sqlx::query(
+        "UPDATE mcp_upstreams
+            SET negotiated_protocol_version = $2,
+                sync_generation = sync_generation + 1
+          WHERE id = $1",
+    )
+    .bind(&row.id)
+    .bind(found.revision)
+    .execute(&mut *tx)
+    .await?;
     let (mut added, mut changed, mut unapproved) = (0, 0, 0);
     let mut names = Vec::with_capacity(found.tools.len());
     for t in &found.tools {

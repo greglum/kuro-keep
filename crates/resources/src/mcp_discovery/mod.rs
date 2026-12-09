@@ -280,7 +280,7 @@ async fn prepare(
     // The credential may have been replaced for an endpoint saved after the audited one, so it is
     // sent only while the audited row stands. `updated_at` also catches a change made and undone.
     match load(db, &call.id).await? {
-        Some(now) if now.settings() == settings && now.updated_at == row.updated_at => Ok((upstream, row)),
+        Some(now) if now.settings() == settings && now.updated_at == row.updated_at => Ok((upstream, now)),
         _ => Err(stop(detail, Code::Conflict, "changed")),
     }
 }

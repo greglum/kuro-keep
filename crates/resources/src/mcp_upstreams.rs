@@ -22,12 +22,13 @@ pub struct Row {
     pub auth: sqlx::types::Json<Auth>,
     pub allow_private_network: bool,
     pub enabled: bool,
+    pub sync_generation: i64,
     pub created_by: uuid::Uuid,
     pub created_at: Value,
     pub updated_at: Value,
 }
 
-pub const COLUMNS: &str = "id, display_name, endpoint_url, auth, allow_private_network, enabled, created_by, \
+pub const COLUMNS: &str = "id, display_name, endpoint_url, auth, allow_private_network, enabled, sync_generation, created_by, \
      to_jsonb(created_at) AS created_at, to_jsonb(updated_at) AS updated_at";
 
 impl Row {
