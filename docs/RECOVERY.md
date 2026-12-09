@@ -143,12 +143,17 @@ Then:
 6. `recovery.sh promote <stamp>`. It refuses unless `mw_restore` holds that set (`restore` names
    it in the database's comment once every check passes). It stops the middleware server, carries
    over revocations made since `restore`, drops from the held list any resource the live database
-   has turned off since, changes the database name in `secrets/control_db_url` to `mw_restore`,
-   points `artifacts_dir` and `staging_dir` in `config/middleware.toml` at the copy, keeps the old
-   files as `*.pre-restore`, runs `systemctl restart middleware`, and records when it stopped the
-   old server in `state/restore-<stamp>.promoted`. If any step fails before the restart, it puts
-   both files back and starts the old server again. It then schedules step 8 with `systemd-run`
-   for when the wait in step 4 ends (`systemctl list-timers 'mw-reenable-*'`). Startup applies any newer
+   has turned off since, records when it stopped the old server in
+   `state/restore-<stamp>.promoted`, changes the database name in `secrets/control_db_url` to
+   `mw_restore`, points `artifacts_dir` and `staging_dir` in `config/middleware.toml` at the copy,
+   keeps the old files as `*.pre-restore`, and runs `systemctl restart middleware`. If any step
+   fails before both files switch, it removes that marker, puts both files back, and starts the
+   old server again. After the switch, it still schedules step 8 with `systemd-run` for when the
+   wait in step 4 ends (`systemctl list-timers 'mw-reenable-*'`), even if `systemctl restart middleware`
+   fails and exits non-zero, so held resources are not stranded. When a restart fails after the
+   switch, a second `recovery.sh promote` is refused: fix startup and run
+   `systemctl restart middleware`, or stop `mw-reenable-<stamp>.timer` (and ensure any active
+   reenable run finished) before putting `*.pre-restore` back. Startup applies any newer
    migrations, closes uploads that were mid-flight, and marks every paid operation that was
    `reserved` or `dispatched` as `unresolved`. The restart also clears the in-memory guardrail
    policy cache. The copy keeps the policy generation from its backup, or the startup

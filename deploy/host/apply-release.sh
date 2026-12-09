@@ -13,7 +13,7 @@
 #
 # Layout under /srv/middleware: see docs/OPERATIONS.md. State files:
 #   state/current, state/previous  image references (previous = where a rollback goes)
-#   state/rejected                 images rolled away from; never restored by a rollback
+#   state/rejected                 images rolled away from or failed during automatic promotion
 #   state/history                  one line per run
 #   state/promote.lock             flock, held for the whole run, released when the process exits
 #
@@ -269,6 +269,15 @@ restore() {
     # A failed first deployment has nothing to fall back to: stop it rather than serve it.
     "${COMPOSE[@]}" down || log "could not stop the failed first deployment"
     rm -f "$ROOT/current"
+  fi
+  if [[ $mode == promote && $auto_update == 1 && $image != "$current" ]]; then
+    if ! grep -qxF "$image" "$STATE/rejected" 2>/dev/null; then
+      if printf '%s\n' "$image" >> "$STATE/rejected"; then
+        log "recorded $image in $STATE/rejected so automatic updates will not retry it"
+      else
+        log "could not record $image in $STATE/rejected"
+      fi
+    fi
   fi
   printf '%s %s FAILED %s %s\n' "$(date -u +%FT%TZ)" "$mode" "$image" "$1" >> "$STATE/history"
   exit 1

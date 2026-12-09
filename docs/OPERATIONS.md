@@ -25,8 +25,12 @@ polling work with systemd `ProtectHome=true`.
    (for example `kuro-?keep`) until every running digest was signed after the rename.
 3. **Atomic swap and rollback**: `pull-update.sh` calls `deploy/host/apply-release.sh promote
    <repo@sha256:...> <verify-host>`, reusing `state/promote.lock`, `check-config`, pre-schema
-   backup, `/readyz` health check, and automatic rollback guarantees below. Run
-   `bash deploy/host/tests/pull-update-probe.sh` to verify these paths offline.
+   backup, `/readyz` health check, and automatic rollback guarantees below. On a non-schema
+   promotion failure in automatic mode (`KUROKEEP_AUTO_UPDATE=1`), `apply-release.sh` restores
+   the previous release and records the failed digest in `state/rejected` so the update timer
+   does not retry it (manual `deploy/promote.sh` promotions remain allowed). Run
+   `bash deploy/host/tests/pull-update-probe.sh` and
+   `bash deploy/host/tests/apply-release-probe.sh` to verify these paths offline.
 
 | Task | Run | Details in |
 | --- | --- | --- |

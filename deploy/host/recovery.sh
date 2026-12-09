@@ -232,10 +232,9 @@ if not all(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", i) for i in ids):
 print("UPDATE resources SET enabled = true WHERE id IN (%s);" % ", ".join("'%s'" % i for i in ids) if ids else "")
 PY
   ) || exit 1
-  live=$(live_db) || die "cannot read the live database name from secrets/control_db_url"
-  [[ -z $stmt ]] || ctl -d "$live" -c "$stmt"
+  [[ -z $stmt ]] || ctl -d "$RESTORE_DB" -c "$stmt"
   mv -- "$held" "$held.done"
-  log "re-enabled $(grep -c . "$held.done" || true) held resource(s) in $live"
+  log "re-enabled $(grep -c . "$held.done" || true) held resource(s) in $RESTORE_DB"
   exit 0
 fi
 
@@ -255,8 +254,8 @@ if [[ $mode == promote ]]; then
   # Stop the server so no revocation lands between the sync and the switch; if the sync fails,
   # start it again unchanged.
   "${compose[@]}" stop middleware
-  # Until the restart below, any failure starts the old server again on the old files.
-  trap 'echo "recovery: promote failed; starting the server again on the old files" >&2; "${compose[@]}" start middleware' EXIT
+  # Until both files finish switching, any failure removes .promoted and starts the old server again.
+  trap 'rm -f -- "$promoted" || echo "recovery: could not remove $promoted" >&2; echo "recovery: promote failed; starting the server again on the old files" >&2; "${compose[@]}" start middleware' EXIT
   stopped=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   ( sync_revocations ) || exit 1
   # A held resource the live database has turned off since restore must stay off: drop it.
@@ -266,6 +265,9 @@ if [[ $mode == promote ]]; then
     grep -vFx -f <(printf '%s\n' "$off") "$held" >"$held.next" || true
     mv -- "$held.next" "$held"
   fi
+  # Write .promoted under the rollback trap before switching files: a failed write restarts the
+  # old server cleanly, while any post-cutover failure preserves .promoted for reenable.
+  printf '%s\n' "$stopped" >"$promoted"
   url=$ROOT/secrets/control_db_url conf=$ROOT/config/middleware.toml
   cp -p -- "$url" "$url.pre-restore"
   cp -p -- "$conf" "$conf.pre-restore"
@@ -291,19 +293,24 @@ with open(url, "w") as f:
     f.write(new_url)
 PY
   trap - EXIT
-  systemctl restart middleware
-  # When the old server stopped taking requests: reenable waits a full window after this.
-  printf '%s\n' "$stopped" >"$promoted"
+  restart_failed=0
+  systemctl restart middleware || restart_failed=1
   # Schedule reenable for when that wait ends (plus a minute), so held resources never stay off by
   # oversight. A transient timer does not survive a reboot: then run reenable by hand.
-  # The server is already running on the copy, so a config that cannot be read does not stop
-  # promote: no timer is scheduled, and reenable by hand refuses until the config parses.
+  # Both files already point at the copy, so a config that cannot be read does not skip
+  # scheduling checks: no timer is scheduled, and reenable by hand refuses until the config parses.
   if hold_secs=$(idempotency_wait) && delay=$(( hold_secs + 60 )) && command -v systemd-run >/dev/null \
     && systemd-run --quiet --unit "mw-reenable-$stamp" --on-active="${delay}s" \
       /bin/bash "$HERE/recovery.sh" reenable "$stamp"; then
     log "reenable is scheduled in ${delay}s (systemctl list-timers mw-reenable-$stamp)"
   else
     log "could not schedule reenable: run recovery.sh reenable $stamp after the window"
+  fi
+  if ((restart_failed != 0)); then
+    echo "recovery: systemctl restart middleware failed after switching to $RESTORE_DB and data/restore ($url.pre-restore and $conf.pre-restore hold the old files)" >&2
+    log "fix startup and run systemctl restart middleware, or stop mw-reenable-$stamp.timer and put $url.pre-restore and $conf.pre-restore back (a second recovery.sh promote is refused once control_db_url names $RESTORE_DB)"
+    log "state/restore-$stamp.promoted is recorded so recovery.sh reenable $stamp can run after the wait"
+    exit 1
   fi
   log "the server now runs on $RESTORE_DB and data/restore ($url.pre-restore and $conf.pre-restore hold the old files)"
   log "next: reconcile unresolved operations in the console (docs/RECOVERY.md step 7)"

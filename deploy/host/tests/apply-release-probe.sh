@@ -195,6 +195,7 @@ check "restore ran up --force-recreate (2nd full up)" ups_with_recreate 2
 check "FAILED history line" last_history_has "FAILED $NEW_IMAGE compose did not become healthy"
 check "state/current still the old image" file_is "$ROOT/state/current" "$OLD_IMAGE"
 check "no backup (schema unchanged)" no_call "backup.sh"
+check "manual failure leaves state/rejected absent" test ! -e "$ROOT/state/rejected"
 finish "case 2: unhealthy image, same schema"
 
 # --- Case 3: unhealthy image, schema changed (readyz never 200) -----------------------------------
@@ -334,5 +335,22 @@ check "manual promotion accepts a rejected digest" test "$RC" -eq 0
 check "manual promotion recorded the target digest" file_is "$ROOT/state/current" "$NEW_IMAGE"
 finish "case 11: automatic and manual digest guards"
 
-if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 11 cases PASS"
+echo "case 12: automatic promotion failure records digest in state/rejected and stops retries"
+case_ok=1; setup_root 12
+run_case 12-fail KUROKEEP_AUTO_UPDATE=1 PROBE_FAIL_UP=1
+check "exit 1" test "$RC" -eq 1
+check "config restored" file_is "$ROOT/config/middleware.toml" "old = true"
+check "current back on the old release" link_is "$OLD_DIR"
+check "digest recorded in state/rejected" grep -qxF "$NEW_IMAGE" "$ROOT/state/rejected"
+check "logs automatic rejection" grep -qF "recorded $NEW_IMAGE in $ROOT/state/rejected" <<<"$OUT"
+run_case 12-retry KUROKEEP_AUTO_UPDATE=1
+check "automatic retry exits non-zero" test "$RC" -ne 0
+check "names the rejection" grep -qF "is listed in $ROOT/state/rejected" <<<"$OUT"
+check "retry pulls nothing" no_call "docker pull"
+run_case 12-manual
+check "manual promotion still accepts the digest" test "$RC" -eq 0
+check "manual promotion recorded the target digest" file_is "$ROOT/state/current" "$NEW_IMAGE"
+finish "case 12: automatic promotion failure rejection"
+
+if [[ $failures -eq 0 ]]; then echo "apply-release probe: all 12 cases PASS"
 else echo "apply-release probe: $failures case(s) FAIL"; exit 1; fi
