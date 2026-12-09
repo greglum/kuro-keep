@@ -340,9 +340,7 @@ async fn openai_responses_chaining_idor_optout_guardrail_and_failover() {
     assert!(r3_prev.is_none());
 
     // 5. Route failover + Idempotency-Key replay.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let dead = closed.local_addr().expect("addr");
-    drop(closed);
+    let dead = crate::fixtures::serve::closed_addr().expect("closed addr");
     let bad_m = format!("bad-resp-{}", &Uuid::new_v4().simple().to_string()[..8]);
     add_model(
         &h,

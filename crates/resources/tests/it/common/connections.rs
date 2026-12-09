@@ -46,10 +46,9 @@ pub async fn redis_server() -> (String, Arc<store_fixture::Recorder>) {
     (format!("redis://{addr}"), rec)
 }
 
-/// A port nothing listens on: bound, then released.
-pub async fn closed_port() -> u16 {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    l.local_addr().expect("addr").port()
+/// A verified-refused loopback port outside OS ephemeral port ranges.
+pub fn closed_port() -> u16 {
+    super::serve::closed_addr().expect("closed port").port()
 }
 
 /// A raw TCP listener on 127.0.0.1 that counts accepted connections and never answers.

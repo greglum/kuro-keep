@@ -201,9 +201,31 @@ async fn provider_failures_after_sending_are_unresolved() {
 }
 
 #[tokio::test]
+async fn closed_port_is_non_ephemeral_and_refuses_connections_across_ephemeral_binds() {
+    let port = closed_port();
+    assert!(
+        port < 32_768,
+        "closed port {port} must stay outside ephemeral ranges"
+    );
+    let mut held = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral");
+        let bound = l.local_addr().expect("addr").port();
+        assert_ne!(bound, port, "ephemeral bind must not collide with closed_port");
+        held.push(l);
+    }
+    let err = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect_err("closed port must refuse connections");
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
+#[tokio::test]
 async fn requests_that_never_left_release_without_charge() {
     let e = ready().await;
-    let port = closed_port().await;
+    let port = closed_port();
     let (origin, rec) = openai_server().await;
     let (listener_port, accepts) = counting_listener().await;
     let refused_endpoints = [
