@@ -121,7 +121,11 @@ fn parse_api_key_scopes(raw_scopes: &[String]) -> Option<Vec<Operation>> {
     }
     let mut scopes = Vec::with_capacity(raw_scopes.len());
     for raw in raw_scopes {
-        scopes.push(Operation::parse(raw)?);
+        let op = Operation::parse(raw)?;
+        if !crate::api_keys::is_allowed_api_key_scope(op) {
+            return None;
+        }
+        scopes.push(op);
     }
     Some(scopes)
 }
@@ -562,10 +566,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_api_key_scopes_rejects_empty_and_unknown_entries() {
+    fn parse_api_key_scopes_rejects_empty_unknown_and_disallowed_entries() {
         assert_eq!(parse_api_key_scopes(&[]), None);
         assert_eq!(
             parse_api_key_scopes(&["model.generate".into(), "bogus.scope".into()]),
+            None
+        );
+        assert_eq!(parse_api_key_scopes(&["model.decide".into()]), None);
+        assert_eq!(
+            parse_api_key_scopes(&["model.generate".into(), "model.decide".into()]),
             None
         );
         assert_eq!(
