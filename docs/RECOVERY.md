@@ -216,7 +216,7 @@ step then prints `WARNING: no enabled operator is left in the restored copy`. It
 an error, because the copy is still safe to promote. After promoting, run
 `kurokeep bootstrap-operator <issuer> <subject>` on the host for one operator. It makes that
 principal an operator, clears its disable, and records `principal.bootstrap_operator` and
-`principal.enable` audit events with source `cli` and no actor. Only the CLI clears a disable this
+`principal.enable` audit events with source `cli` and no actor. If `<subject>` starts with `-`, place options such as `--config` before `--` and pass the positional arguments after `--` (for example `kurokeep bootstrap-operator -- <issuer> <subject>`). Only the CLI clears a disable this
 way: the config's `bootstrap_operators` list promotes at start but never enables a disabled
 principal.
 

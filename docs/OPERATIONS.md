@@ -88,8 +88,10 @@ authority** (Let's Encrypt by default); without them no certificate is issued.
    `secrets/oidc_client_secret` by hand in an SSM Session Manager shell. Run Command is logged, so
    keep the secret out of it.
 3. **First operator:** their `(issuer, subject)` goes in `bootstrap_operators` (empty is accepted
-   and starts with no operator; `kurokeep bootstrap-operator <issuer> <subject>` also works). The
-   host refuses a config or site.env containing `REPLACE-`, the marker on `client_id` and the
+   and starts with no operator; `kurokeep bootstrap-operator <issuer> <subject>` also works; if
+   `<subject>` starts with `-`, place options such as `--config` before `--` and pass the
+   positional arguments after `--`, for example `kurokeep bootstrap-operator -- <issuer> <subject>`).
+   The host refuses a config or site.env containing `REPLACE-`, the marker on `client_id` and the
    operator subject in the example config. The issuer and `*.example.test` hosts carry no marker:
    an unreplaced issuer fails OIDC discovery, an unreplaced host never receives requests.
 4. Promote the first image with `--config` and `--site-env`. PostgreSQL runs
