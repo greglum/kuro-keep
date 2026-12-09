@@ -83,7 +83,7 @@ pub(crate) async fn run_with_startup(
         biased;
         error = watch(&mut conn) => {
             if let Some(s) = shutdown {
-                s.trigger();
+                s.trigger_lock_loss();
                 let _ = tokio::time::timeout(LOCK_LOSS_CLEANUP_TIMEOUT, &mut service).await;
             }
             Err(error)

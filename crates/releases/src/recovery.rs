@@ -21,8 +21,12 @@ const INTERRUPTED_REASON: &str = "upload interrupted by a restart";
 
 async fn check_cancel_or_deadline(
     deadline: tokio::time::Instant,
+    cancelled: &AtomicBool,
     mut cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("shutdown signal received during release recovery".into());
+    }
     tokio::select! {
         biased;
         () = &mut cancel => return Err("shutdown signal received during release recovery".into()),
@@ -37,11 +41,12 @@ async fn check_cancel_or_deadline(
 pub(crate) async fn ensure_dirs(
     dirs: &[&Path],
     grace: Duration,
+    cancelled: &Arc<AtomicBool>,
     mut cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + grace;
     for dir in dirs {
-        check_cancel_or_deadline(deadline, &mut cancel).await?;
+        check_cancel_or_deadline(deadline, cancelled, &mut cancel).await?;
         run_recovery_step(deadline, &mut cancel, tokio::fs::create_dir_all(dir))
             .await?
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -101,11 +106,12 @@ enum BlockingOutcome<T> {
 }
 
 fn run_if_before_deadline<T>(
+    cancelled: &AtomicBool,
     aborted: &AtomicBool,
     deadline: std::time::Instant,
     work: impl FnOnce() -> T,
 ) -> BlockingOutcome<T> {
-    if aborted.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) || aborted.load(Ordering::Acquire) {
         return BlockingOutcome::Cancelled;
     }
     if std::time::Instant::now() >= deadline {
@@ -117,6 +123,7 @@ fn run_if_before_deadline<T>(
 async fn run_blocking_under_lock<T, F>(
     lock: &Arc<std::fs::File>,
     deadline: tokio::time::Instant,
+    cancelled: &Arc<AtomicBool>,
     mut cancel: impl Future<Output = ()> + Unpin,
     work: F,
 ) -> Result<T, String>
@@ -124,16 +131,17 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    check_cancel_or_deadline(deadline, &mut cancel).await?;
+    check_cancel_or_deadline(deadline, cancelled, &mut cancel).await?;
     // Hold the staging lock inside the blocking closure until removal finishes or the process
     // exits, so a cancelled delete can never drop the flock while still modifying files.
     let hold = Arc::clone(lock);
     let aborted = Arc::new(AtomicBool::new(false));
     let aborted_check = Arc::clone(&aborted);
+    let cancelled_check = Arc::clone(cancelled);
     let deadline_std = deadline.into_std();
     let handle = tokio::task::spawn_blocking(move || {
         let _hold = hold;
-        run_if_before_deadline(&aborted_check, deadline_std, work)
+        run_if_before_deadline(&cancelled_check, &aborted_check, deadline_std, work)
     });
     match run_recovery_step(deadline, &mut cancel, handle).await {
         Ok(Ok(BlockingOutcome::Done(val))) => Ok(val),
@@ -152,9 +160,10 @@ async fn remove_under_lock(
     path: PathBuf,
     is_dir: bool,
     deadline: tokio::time::Instant,
+    cancelled: &Arc<AtomicBool>,
     cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<std::io::Result<()>, String> {
-    run_blocking_under_lock(lock, deadline, cancel, move || {
+    run_blocking_under_lock(lock, deadline, cancelled, cancel, move || {
         if is_dir {
             std::fs::remove_dir_all(&path)
         } else {
@@ -234,11 +243,12 @@ async fn run_recovery_tx<'q>(
     work_deadline: tokio::time::Instant,
     recovery_deadline: tokio::time::Instant,
     cleanup_reserve: Duration,
+    cancelled: &Arc<AtomicBool>,
     mut cancel: impl Future<Output = ()> + Unpin,
     action: &str,
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
 ) -> Result<(), String> {
-    check_cancel_or_deadline(work_deadline, &mut cancel).await?;
+    check_cancel_or_deadline(work_deadline, cancelled, &mut cancel).await?;
     let mut conn = run_recovery_step(work_deadline, &mut cancel, db.acquire())
         .await?
         .map_err(|e| format!("cannot {action}: {e}"))?;
@@ -276,7 +286,7 @@ async fn run_recovery_tx<'q>(
         run_recovery_step(work_deadline, &mut cancel, query.execute(&mut *tx))
             .await?
             .map_err(|e| format!("cannot {action}: {e}"))?;
-        check_cancel_or_deadline(work_deadline, &mut cancel).await?;
+        check_cancel_or_deadline(work_deadline, cancelled, &mut cancel).await?;
         let remaining = recovery_deadline.saturating_duration_since(tokio::time::Instant::now());
         let commit_budget = (remaining / 2).min(cleanup_reserve / 2);
         if commit_budget.is_zero() {
@@ -317,6 +327,7 @@ async fn claim_interrupted_uploads(
     work_deadline: tokio::time::Instant,
     recovery_deadline: tokio::time::Instant,
     cleanup_reserve: Duration,
+    cancelled: &Arc<AtomicBool>,
     cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<(), String> {
     run_recovery_tx(
@@ -325,6 +336,7 @@ async fn claim_interrupted_uploads(
         work_deadline,
         recovery_deadline,
         cleanup_reserve,
+        cancelled,
         cancel,
         "claim interrupted uploads",
         sqlx::query(
@@ -345,6 +357,7 @@ async fn close_interrupted_upload(
     work_deadline: tokio::time::Instant,
     recovery_deadline: tokio::time::Instant,
     cleanup_reserve: Duration,
+    cancelled: &Arc<AtomicBool>,
     cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<(), String> {
     run_recovery_tx(
@@ -353,6 +366,7 @@ async fn close_interrupted_upload(
         work_deadline,
         recovery_deadline,
         cleanup_reserve,
+        cancelled,
         cancel,
         "close interrupted upload",
         sqlx::query(
@@ -372,16 +386,20 @@ async fn close_interrupted_upload(
 /// uses this staging directory (deploys stop the old server first; docs/OPERATIONS.md).
 pub(crate) async fn clear_interrupted_uploads(
     kernel: &Kernel,
+    cancelled: &Arc<AtomicBool>,
     mut cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<(), String> {
     let dir = &kernel.config.staging_dir;
-    let lock = acquire_staging_lock(dir, &mut cancel).await?;
     let grace = Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
+    let initial_deadline = tokio::time::Instant::now() + grace;
+    check_cancel_or_deadline(initial_deadline, cancelled, &mut cancel).await?;
+    let lock = acquire_staging_lock(dir, &mut cancel).await?;
     let recovery_deadline = tokio::time::Instant::now() + grace;
     let cleanup_reserve = (grace / 4).min(Duration::from_secs(3));
     let work_deadline = recovery_deadline
         .checked_sub(cleanup_reserve)
         .unwrap_or(recovery_deadline);
+    check_cancel_or_deadline(work_deadline, cancelled, &mut cancel).await?;
     let mut entries = run_recovery_step(work_deadline, &mut cancel, tokio::fs::read_dir(dir))
         .await?
         .map_err(|e| e.to_string())?;
@@ -397,7 +415,7 @@ pub(crate) async fn clear_interrupted_uploads(
             .await?
             .map(|t| t.is_dir())
             .unwrap_or(false);
-        remove_under_lock(&lock, p.clone(), is_dir, work_deadline, &mut cancel)
+        remove_under_lock(&lock, p.clone(), is_dir, work_deadline, cancelled, &mut cancel)
             .await?
             .map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
     }
@@ -407,6 +425,7 @@ pub(crate) async fn clear_interrupted_uploads(
     // reuse `(app_id, release_id)` until directory removal succeeds and the row becomes
     // `rejected`. A crash or I/O error mid-cleanup leaves the row claimed for the next startup
     // to retry.
+    check_cancel_or_deadline(work_deadline, cancelled, &mut cancel).await?;
     let stale_ids: Vec<uuid::Uuid> = run_recovery_step(
         work_deadline,
         &mut cancel,
@@ -425,10 +444,12 @@ pub(crate) async fn clear_interrupted_uploads(
             work_deadline,
             recovery_deadline,
             cleanup_reserve,
+            cancelled,
             &mut cancel,
         )
         .await?;
     }
+    check_cancel_or_deadline(work_deadline, cancelled, &mut cancel).await?;
     let claimed: Vec<(uuid::Uuid, String, Option<String>)> = run_recovery_step(
         work_deadline,
         &mut cancel,
@@ -444,7 +465,9 @@ pub(crate) async fn clear_interrupted_uploads(
     for (upload_id, app, release) in claimed {
         if let Some(release) = release {
             let target = db::release_dir(kernel, &app, &release);
-            match remove_under_lock(&lock, target.clone(), true, work_deadline, &mut cancel).await? {
+            match remove_under_lock(&lock, target.clone(), true, work_deadline, cancelled, &mut cancel)
+                .await?
+            {
                 Ok(()) => tracing::warn!(
                     app,
                     release,
@@ -461,6 +484,7 @@ pub(crate) async fn clear_interrupted_uploads(
             work_deadline,
             recovery_deadline,
             cleanup_reserve,
+            cancelled,
             &mut cancel,
         )
         .await?;

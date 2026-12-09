@@ -24,7 +24,7 @@ mod routing;
 mod stage;
 mod upload;
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use axum::{
     Router,
@@ -76,24 +76,26 @@ pub struct Routes {
 /// egress counters on shutdown. Runs startup writes and starts the flusher, so call it only to
 /// serve.
 pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
-    init_with_cancel(kernel, std::future::pending()).await
+    init_with_cancel(kernel, std::future::pending(), Arc::new(AtomicBool::new(false))).await
 }
 
 /// Variant of [`init`] whose interrupted-upload staging-lock wait aborts cleanly when `cancel`
-/// resolves on server shutdown.
+/// resolves or `cancelled` latches on server shutdown.
 pub async fn init_with_cancel(
     kernel: Kernel,
     cancel: impl std::future::Future<Output = ()>,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<(Routes, Handle), String> {
     let c = &kernel.config;
     tokio::pin!(cancel);
     recovery::ensure_dirs(
         &[&c.artifacts_dir, &c.staging_dir],
         std::time::Duration::from_secs(c.limits.shutdown_grace_secs),
+        &cancelled,
         cancel.as_mut(),
     )
     .await?;
-    recovery::clear_interrupted_uploads(&kernel, cancel.as_mut()).await?;
+    recovery::clear_interrupted_uploads(&kernel, &cancelled, cancel.as_mut()).await?;
     let egress = Arc::new(Egress::new(
         kernel.db.clone(),
         c.limits.public_egress_budget_bytes,

@@ -18,7 +18,8 @@ async fn ensure_dirs_honors_pretriggered_cancel() {
     tokio::pin!(waiter);
     cancel.notify_one();
 
-    let err = super::ensure_dirs(&[&child], Duration::from_secs(5), waiter)
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let err = super::ensure_dirs(&[&child], Duration::from_secs(5), &cancelled, waiter)
         .await
         .expect_err("pretriggered cancel stops directory setup");
     assert!(err.contains("shutdown"), "{err}");
@@ -87,9 +88,11 @@ async fn run_blocking_under_lock_keeps_staging_lock_until_task_finishes() {
     });
     let waiter = cancel.notified();
     tokio::pin!(waiter);
+    let cancelled = Arc::new(AtomicBool::new(false));
     let err = super::run_blocking_under_lock(
         &lock,
         tokio::time::Instant::now() + Duration::from_secs(10),
+        &cancelled,
         waiter,
         move || {
             let _ = started_tx.send(());
@@ -140,6 +143,7 @@ async fn run_blocking_under_lock_does_not_start_work_when_cancelled_or_expired()
 
     let ran = Arc::new(AtomicBool::new(false));
     let ran_cancel = Arc::clone(&ran);
+    let cancelled = Arc::new(AtomicBool::new(false));
     let cancel = tokio::sync::Notify::new();
     let waiter = cancel.notified();
     tokio::pin!(waiter);
@@ -147,6 +151,7 @@ async fn run_blocking_under_lock_does_not_start_work_when_cancelled_or_expired()
     let err = super::run_blocking_under_lock(
         &lock,
         tokio::time::Instant::now() + Duration::from_secs(10),
+        &cancelled,
         waiter,
         move || {
             ran_cancel.store(true, Ordering::SeqCst);
@@ -162,7 +167,7 @@ async fn run_blocking_under_lock_does_not_start_work_when_cancelled_or_expired()
     let expired = tokio::time::Instant::now()
         .checked_sub(Duration::from_secs(1))
         .expect("expired instant");
-    let err = super::run_blocking_under_lock(&lock, expired, std::future::pending(), move || {
+    let err = super::run_blocking_under_lock(&lock, expired, &cancelled, std::future::pending(), move || {
         ran_expired.store(true, Ordering::SeqCst);
     })
     .await
@@ -189,18 +194,31 @@ async fn run_recovery_step_expires_on_deadline() {
 
 #[test]
 fn queued_blocking_work_skips_execution_after_deadline_even_before_abort_flag() {
+    let cancelled_false = AtomicBool::new(false);
     let aborted = AtomicBool::new(false);
     let expired = std::time::Instant::now()
         .checked_sub(Duration::from_secs(1))
         .expect("expired std instant");
     let mut direct_ran = false;
-    let out = super::run_if_before_deadline(&aborted, expired, || {
+    let out = super::run_if_before_deadline(&cancelled_false, &aborted, expired, || {
         direct_ran = true;
     });
     assert!(matches!(out, super::BlockingOutcome::TimedOut));
     assert!(
         !direct_ran,
         "worker deadline guard must skip work before abort flag flips"
+    );
+
+    let cancelled_true = AtomicBool::new(true);
+    let future = std::time::Instant::now() + Duration::from_secs(10);
+    let mut cancel_ran = false;
+    let out_cancel = super::run_if_before_deadline(&cancelled_true, &aborted, future, || {
+        cancel_ran = true;
+    });
+    assert!(matches!(out_cancel, super::BlockingOutcome::Cancelled));
+    assert!(
+        !cancel_ran,
+        "worker shutdown latch guard must skip work even before deadline"
     );
 
     let dir = std::env::temp_dir().join(format!(
@@ -221,6 +239,7 @@ fn queued_blocking_work_skips_execution_after_deadline_even_before_abort_flag() 
         .expect("single blocking thread runtime");
     let ran_queued = Arc::new(AtomicBool::new(false));
     let ran_flag = Arc::clone(&ran_queued);
+    let cancelled = Arc::new(AtomicBool::new(false));
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
 
@@ -234,6 +253,7 @@ fn queued_blocking_work_skips_execution_after_deadline_even_before_abort_flag() 
         let err = super::run_blocking_under_lock(
             &lock,
             tokio::time::Instant::now() + Duration::from_millis(50),
+            &cancelled,
             std::future::pending(),
             move || {
                 ran_flag.store(true, Ordering::SeqCst);
@@ -250,6 +270,47 @@ fn queued_blocking_work_skips_execution_after_deadline_even_before_abort_flag() 
     assert!(
         !ran_queued.load(Ordering::SeqCst),
         "queued task started after deadline must not execute work"
+    );
+
+    let ran_latched = Arc::new(AtomicBool::new(false));
+    let ran_latched_flag = Arc::clone(&ran_latched);
+    let (started2_tx, started2_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release2_tx, release2_rx) = std::sync::mpsc::channel::<()>();
+    let cancelled_queued = Arc::new(AtomicBool::new(false));
+    let cancelled_flip = Arc::clone(&cancelled_queued);
+
+    rt.block_on(async {
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = started2_tx.send(());
+            let _ = release2_rx.recv();
+        });
+        let _ = started2_rx.await;
+
+        let blocker_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancelled_flip.store(true, Ordering::Release);
+            let _ = release2_tx.send(());
+        });
+
+        let err = super::run_blocking_under_lock(
+            &lock,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            &cancelled_queued,
+            std::future::pending(),
+            move || {
+                ran_latched_flag.store(true, Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect_err("queued work must abort when shutdown latches");
+        assert!(err.contains("shutdown"), "{err}");
+        let _ = blocker_task.await;
+        let _ = busy.await;
+        let _ = tokio::task::spawn_blocking(|| {}).await;
+    });
+    assert!(
+        !ran_latched.load(Ordering::SeqCst),
+        "queued task started after shutdown latch must not execute work"
     );
 
     drop(lock);

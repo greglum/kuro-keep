@@ -201,16 +201,17 @@ async fn build_app(
         resources_handle.abort_startup(grace).await;
         return Ok(None);
     }
-    let (releases, handle) = match releases::init_with_cancel(kernel.clone(), shutdown.wait()).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            resources_handle.abort_startup(grace).await;
-            if shutdown.is_triggered() {
-                return Ok(None);
+    let (releases, handle) =
+        match releases::init_with_cancel(kernel.clone(), shutdown.wait(), shutdown.triggered_flag()).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                resources_handle.abort_startup(grace).await;
+                if shutdown.is_triggered() {
+                    return Ok(None);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-    };
+        };
     let bounded = Router::new()
         .merge(health::router())
         .merge(openapi::router())
@@ -290,9 +291,22 @@ async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), Strin
     // and open operations are marked unresolved, never silently released.
     tokio::select! {
         result = server => result.map_err(|e| e.to_string())?,
-        _ = async { shutdown.wait().await; tokio::time::sleep(grace).await } => {
-            tracing::warn!("shutdown grace elapsed with requests still open");
+        _ = async {
+            shutdown.wait().await;
+            if !shutdown.is_lock_lost() {
+                tokio::time::sleep(grace).await;
+            }
+        } => {
+            if !shutdown.is_lock_lost() {
+                tracing::warn!("shutdown grace elapsed with requests still open");
+            }
         }
+    }
+    if shutdown.is_lock_lost() {
+        // Another server may already own the control database; stop local resources without
+        // flushing egress counters or marking open paid operations unresolved.
+        resources.abort_startup(grace).await;
+        return Ok(());
     }
     if tokio::time::timeout(grace, releases.flush()).await.is_err() {
         tracing::warn!(

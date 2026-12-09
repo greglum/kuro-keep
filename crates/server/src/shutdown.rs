@@ -1,4 +1,10 @@
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use tokio::sync::watch;
 
@@ -7,6 +13,8 @@ use tokio::sync::watch;
 pub(crate) struct Shutdown {
     tx: Option<Arc<watch::Sender<bool>>>,
     rx: watch::Receiver<bool>,
+    triggered: Arc<AtomicBool>,
+    lock_lost: Arc<AtomicBool>,
 }
 
 impl Shutdown {
@@ -14,18 +22,32 @@ impl Shutdown {
     pub(crate) fn install() -> Self {
         let (tx, rx) = watch::channel(false);
         let tx = Arc::new(tx);
+        let triggered = Arc::new(AtomicBool::new(false));
         let signal_tx = Arc::clone(&tx);
+        let signal_flag = Arc::clone(&triggered);
         tokio::spawn(async move {
             wait_os_signal().await;
+            signal_flag.store(true, Ordering::Release);
             let _ = signal_tx.send(true);
             std::future::pending::<()>().await;
         });
-        Self { tx: Some(tx), rx }
+        Self {
+            tx: Some(tx),
+            rx,
+            triggered,
+            lock_lost: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn from_receiver(rx: watch::Receiver<bool>) -> Self {
-        Self { tx: None, rx }
+        let triggered = Arc::new(AtomicBool::new(*rx.borrow()));
+        Self {
+            tx: None,
+            rx,
+            triggered,
+            lock_lost: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     #[cfg(test)]
@@ -34,23 +56,40 @@ impl Shutdown {
         Self {
             tx: Some(Arc::new(tx)),
             rx,
+            triggered: Arc::new(AtomicBool::new(false)),
+            lock_lost: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Non-triggering handle for unit tests and non-`serve` commands.
     pub(crate) fn never() -> Self {
         let (_tx, rx) = watch::channel(false);
-        Self { tx: None, rx }
+        Self {
+            tx: None,
+            rx,
+            triggered: Arc::new(AtomicBool::new(false)),
+            lock_lost: Arc::new(AtomicBool::new(false)),
+        }
     }
 
-    pub(crate) fn trigger(&self) {
+    pub(crate) fn trigger_lock_loss(&self) {
+        self.lock_lost.store(true, Ordering::Release);
+        self.triggered.store(true, Ordering::Release);
         if let Some(tx) = &self.tx {
             let _ = tx.send(true);
         }
     }
 
     pub(crate) fn is_triggered(&self) -> bool {
-        *self.rx.borrow()
+        self.triggered.load(Ordering::Acquire) || *self.rx.borrow()
+    }
+
+    pub(crate) fn is_lock_lost(&self) -> bool {
+        self.lock_lost.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn triggered_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.triggered)
     }
 
     pub(crate) async fn wait(&self) {

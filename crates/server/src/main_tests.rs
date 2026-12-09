@@ -230,3 +230,74 @@ fn bounded_runtime_shutdown_returns_despite_stalled_blocking_task() {
     assert!(started.elapsed() < Duration::from_secs(1));
     let _ = release_tx.send(());
 }
+
+#[tokio::test]
+async fn serve_skips_paid_operations_reconciliation_on_lock_loss() {
+    let base = std::env::var("MW_TEST_DATABASE_BASE")
+        .unwrap_or_else(|_| "postgres://postgres:dev@127.0.0.1:55432/".into());
+    let url = format!("{base}mw_server_lock_loss_serve");
+    kernel::test_db::create_database(&url, false).await;
+    let db = PgPool::connect(&url).await.unwrap();
+    kernel::MIGRATOR.run(&db).await.unwrap();
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let mut kernel = kernel_on(&db);
+    let mut cfg = (*kernel.config).clone();
+    cfg.listen = addr;
+    kernel.config = Arc::new(cfg);
+
+    let shutdown = shutdown::Shutdown::manual();
+    let task = tokio::spawn(super::serve(kernel, shutdown.clone()));
+
+    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < connect_deadline,
+            "server never started listening"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let op_id: String = sqlx::query_scalar(
+        "WITH req AS (
+            INSERT INTO resource_requests
+                (id, app_id, principal_id, resource_id, operation, outcome)
+            VALUES (gen_random_uuid(), 'app', gen_random_uuid(), 'res', 'model.generate', 'started')
+            RETURNING id, principal_id
+        ), op AS (
+            INSERT INTO paid_operations
+                (request_id, app_id, principal_id, resource_id, resource_revision, operation, period, state, est_tokens)
+            SELECT id, 'app', principal_id, 'res', 1, 'model.generate', CURRENT_DATE, 'reserved', 10
+            FROM req
+            RETURNING request_id::text
+        )
+        SELECT request_id FROM op",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+
+    shutdown.trigger_lock_loss();
+    let res = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("serve stops after lock loss")
+        .expect("serve task joined");
+    assert_eq!(res, Ok(()));
+
+    let state: String = sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1::uuid")
+        .bind(&op_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        state, "reserved",
+        "lock-loss exit must not mark another owner's paid operations unresolved"
+    );
+    db.close().await;
+}
