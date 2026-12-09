@@ -111,15 +111,49 @@ impl Handle {
     }
 }
 
+async fn run_recovery_step<T, E, Fut>(
+    deadline: tokio::time::Instant,
+    mut cancel: impl std::future::Future<Output = ()> + Unpin,
+    fut: Fut,
+) -> Result<Result<T, E>, String>
+where
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::select! {
+        biased;
+        () = &mut cancel => Err("shutdown signal received during resource recovery".into()),
+        res = tokio::time::timeout_at(deadline, fut) => match res {
+            Ok(inner) => Ok(inner),
+            Err(_) => Err("resource startup recovery timed out".into()),
+        },
+    }
+}
+
 /// Startup recovery, then the router and shutdown handle. Every paid operation still `reserved` or
 /// `dispatched` belongs to a process that no longer exists, so it becomes `unresolved`
 /// (`process_restart`) before anything is served. Nothing is redispatched. A request row still
 /// `started` is closed as `process_restart` too: a hard stop (or a runtime torn down before an
 /// `OpenRow` close ran) leaves it behind.
 pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
-    let recovered = ledger::mark_open_unresolved(&kernel.db, "process_restart")
-        .await
-        .map_err(|e| format!("paid-operation recovery failed: {}", state::db_kind(&e)))?;
+    init_with_cancel(kernel, std::future::pending()).await
+}
+
+/// Variant of [`init`] whose startup recovery queries respect `shutdown_grace_secs` and abort
+/// promptly when `cancel` resolves on server shutdown.
+pub async fn init_with_cancel(
+    kernel: Kernel,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<(Router<Kernel>, Handle), String> {
+    let grace = std::time::Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
+    let deadline = tokio::time::Instant::now() + grace;
+    tokio::pin!(cancel);
+    let recovered = run_recovery_step(
+        deadline,
+        cancel.as_mut(),
+        ledger::mark_open_unresolved(&kernel.db, "process_restart"),
+    )
+    .await?
+    .map_err(|e| format!("paid-operation recovery failed: {}", state::db_kind(&e)))?;
     if recovered > 0 {
         tracing::warn!(
             count = recovered,
@@ -128,27 +162,39 @@ pub async fn init(kernel: Kernel) -> Result<(Router<Kernel>, Handle), String> {
     }
     // Like the paid-operation step above, this assumes one middleware per control database
     // (Compose runs one service; Kubernetes runs one replica with the Recreate strategy).
-    if let Err(e) = sqlx::query(
-        "UPDATE resource_requests SET outcome = 'process_restart', finished_at = now(),
-                duration_ms = (extract(epoch FROM now() - started_at) * 1000)::bigint
-          WHERE outcome = 'started'",
+    if let Err(e) = run_recovery_step(
+        deadline,
+        cancel.as_mut(),
+        sqlx::query(
+            "UPDATE resource_requests SET outcome = 'process_restart', finished_at = now(),
+                    duration_ms = (extract(epoch FROM now() - started_at) * 1000)::bigint
+              WHERE outcome = 'started'",
+        )
+        .execute(&kernel.db),
     )
-    .execute(&kernel.db)
-    .await
+    .await?
     {
         tracing::warn!(kind = %state::db_kind(&e), "could not close request rows left open by a restart");
     }
-    if let Err(e) = sqlx::query(
-        "UPDATE threads SET active_turn_id = NULL, active_turn_expires_at = NULL
-          WHERE active_turn_id IS NOT NULL",
+    if let Err(e) = run_recovery_step(
+        deadline,
+        cancel.as_mut(),
+        sqlx::query(
+            "UPDATE threads SET active_turn_id = NULL, active_turn_expires_at = NULL
+              WHERE active_turn_id IS NOT NULL",
+        )
+        .execute(&kernel.db),
     )
-    .execute(&kernel.db)
-    .await
+    .await?
     {
         tracing::warn!(kind = %state::db_kind(&e), "could not release thread turn leases left open by a restart");
     }
-    let telemetry =
-        telemetry::Telemetry::init(&kernel.config.telemetry, kernel.config.dev_insecure_cookies).await?;
+    let telemetry = run_recovery_step(
+        deadline,
+        cancel.as_mut(),
+        telemetry::Telemetry::init(&kernel.config.telemetry, kernel.config.dev_insecure_cookies),
+    )
+    .await??;
     let state = state::Shared::with_telemetry(kernel, telemetry);
     let handle = Handle { state: state.clone() };
     Ok((router(state), handle))
@@ -374,4 +420,36 @@ fn router(state: state::State) -> Router<Kernel> {
             telemetry::http_span::server_span_layer,
         ))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn run_recovery_step_cancels_and_times_out() {
+        let cancel = tokio::sync::Notify::new();
+        let waiter = cancel.notified();
+        tokio::pin!(waiter);
+        cancel.notify_one();
+        let started = Instant::now();
+        let err = super::run_recovery_step(
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            waiter,
+            std::future::pending::<Result<(), &str>>(),
+        )
+        .await
+        .expect_err("cancel stops blocked recovery step");
+        assert!(err.contains("shutdown"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let err = super::run_recovery_step(
+            tokio::time::Instant::now() + Duration::from_millis(20),
+            std::future::pending(),
+            std::future::pending::<Result<(), &str>>(),
+        )
+        .await
+        .expect_err("deadline stops stalled recovery step");
+        assert!(err.contains("timed out"), "{err}");
+    }
 }

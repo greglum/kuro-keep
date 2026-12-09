@@ -62,15 +62,16 @@ async fn main() {
             if matches!(db_cmd, cli::DbCommand::Serve) {
                 let shutdown = shutdown::Shutdown::install();
                 let startup_deadline = tokio::time::Instant::now() + SERVE_MIGRATION_TIMEOUT;
-                let kernel =
-                    match Kernel::connect_with_retry(config, SERVE_CONNECT_WINDOW, shutdown.wait()).await {
-                        Ok(kernel) => kernel,
-                        Err(_) if shutdown.is_triggered() => {
-                            tracing::info!("shutdown signal received before control database connected");
-                            return;
-                        }
-                        Err(e) => fail(e),
-                    };
+                let connect_window = SERVE_CONNECT_WINDOW
+                    .min(startup_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                let kernel = match Kernel::connect_with_retry(config, connect_window, shutdown.wait()).await {
+                    Ok(kernel) => kernel,
+                    Err(_) if shutdown.is_triggered() => {
+                        tracing::info!("shutdown signal received before control database connected");
+                        return;
+                    }
+                    Err(e) => fail(e),
+                };
                 run_with_options(
                     kernel,
                     &kernel::MIGRATOR,
@@ -177,7 +178,12 @@ async fn build_app(
     if shutdown.is_triggered() {
         return Ok(None);
     }
-    let (resource_routes, resources_handle) = resources::init(kernel.clone()).await?;
+    let (resource_routes, resources_handle) =
+        match resources::init_with_cancel(kernel.clone(), shutdown.wait()).await {
+            Ok(pair) => pair,
+            Err(_) if shutdown.is_triggered() => return Ok(None),
+            Err(e) => return Err(e),
+        };
     if shutdown.is_triggered() {
         resources_handle.shutdown(grace).await;
         return Ok(None);
