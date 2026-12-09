@@ -21,7 +21,7 @@ impl Shutdown {
     }
 
     #[cfg(test)]
-    fn from_receiver(rx: watch::Receiver<bool>) -> Self {
+    pub(crate) fn from_receiver(rx: watch::Receiver<bool>) -> Self {
         Self { rx }
     }
 

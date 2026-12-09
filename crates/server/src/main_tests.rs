@@ -7,7 +7,10 @@ use sqlx::{
     migrate::{Migration, MigrationType, Migrator},
 };
 
-use super::{cli, migrate, migration_bound, migration_limits, remaining_migration_bound, run};
+use super::{
+    cli, migrate, migration_bound, migration_limits, remaining_startup_budget, run, run_with_options,
+    shutdown,
+};
 
 /// A migrator of one migration per statement, recorded in its own table so the real
 /// migrations' history is untouched. Locking is off: a wait on the shared advisory lock would
@@ -94,7 +97,8 @@ async fn a_bounded_migration_run_stops_at_its_bound() {
     let serve = migrator(
         "_mw_test_bound_serve",
         &[
-            "DO $$ BEGIN IF current_setting('statement_timeout')::interval = interval '75 seconds' \
+            "DO $$ BEGIN IF current_setting('statement_timeout')::interval > interval '0 seconds' \
+             AND current_setting('statement_timeout')::interval <= interval '75 seconds' \
            THEN RAISE EXCEPTION 'bounded as serve'; END IF; END $$",
         ],
     );
@@ -159,16 +163,51 @@ fn only_serve_bounds_its_migrations() {
             "{limits}"
         );
     }
+    let now = tokio::time::Instant::now();
     assert_eq!(
-        remaining_migration_bound(&cli::DbCommand::Migrate, Duration::from_secs(10)),
+        remaining_startup_budget(now + Duration::from_secs(30), now),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        remaining_startup_budget(now.checked_sub(Duration::from_secs(1)).unwrap(), now),
         None
     );
-    assert_eq!(
-        remaining_migration_bound(&cli::DbCommand::Serve, Duration::from_secs(20)),
-        Some(Duration::from_secs(55))
+}
+
+#[tokio::test]
+async fn run_with_options_stops_on_expired_deadline_or_triggered_shutdown() {
+    let url = kernel::test_db::test_database_url("postgres://postgres:dev@127.0.0.1:55432/mw_server");
+    kernel::test_db::create_database(&url, false).await;
+    let db = PgPool::connect(&url).await.unwrap();
+    let probe = migrator(
+        "_mw_test_bound_skip",
+        &["DO $$ BEGIN RAISE EXCEPTION 'migration ran unexpectedly'; END $$"],
     );
-    assert_eq!(
-        remaining_migration_bound(&cli::DbCommand::Serve, Duration::from_secs(90)),
-        Some(Duration::from_secs(1))
-    );
+
+    let expired = tokio::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap();
+    let expired_err = run_with_options(
+        kernel_on(&db),
+        &probe,
+        cli::DbCommand::Migrate,
+        Some(expired),
+        shutdown::Shutdown::never(),
+    )
+    .await
+    .unwrap_err();
+    assert!(expired_err.contains("startup budget elapsed"), "{expired_err}");
+
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tx.send(true).unwrap();
+    let cancelled_res = run_with_options(
+        kernel_on(&db),
+        &probe,
+        cli::DbCommand::Migrate,
+        Some(tokio::time::Instant::now() + Duration::from_secs(60)),
+        shutdown::Shutdown::from_receiver(rx),
+    )
+    .await;
+    assert_eq!(cancelled_res, Ok(()));
+    db.close().await;
 }

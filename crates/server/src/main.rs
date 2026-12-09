@@ -61,7 +61,7 @@ async fn main() {
         cli::ConfigCommand::Db(db_cmd) => {
             if matches!(db_cmd, cli::DbCommand::Serve) {
                 let shutdown = shutdown::Shutdown::install();
-                let startup_started = tokio::time::Instant::now();
+                let startup_deadline = tokio::time::Instant::now() + SERVE_MIGRATION_TIMEOUT;
                 let kernel =
                     match Kernel::connect_with_retry(config, SERVE_CONNECT_WINDOW, shutdown.wait()).await {
                         Ok(kernel) => kernel,
@@ -71,10 +71,15 @@ async fn main() {
                         }
                         Err(e) => fail(e),
                     };
-                let limit = remaining_migration_bound(&db_cmd, startup_started.elapsed());
-                run_with_options(kernel, &kernel::MIGRATOR, db_cmd, limit, shutdown)
-                    .await
-                    .unwrap_or_else(|e| fail(e));
+                run_with_options(
+                    kernel,
+                    &kernel::MIGRATOR,
+                    db_cmd,
+                    Some(startup_deadline),
+                    shutdown,
+                )
+                .await
+                .unwrap_or_else(|e| fail(e));
             } else {
                 let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
                 run(kernel, &kernel::MIGRATOR, db_cmd)
@@ -88,25 +93,38 @@ async fn main() {
 /// Run `migrator` under `command`'s bound, then `command`, so the bound and the command come
 /// from the same parsed command value.
 async fn run(kernel: Kernel, migrator: &Migrator, command: cli::DbCommand) -> Result<(), String> {
-    let limit = migration_bound(&command);
-    run_with_options(kernel, migrator, command, limit, shutdown::Shutdown::never()).await
+    let deadline = migration_bound(&command).map(|d| tokio::time::Instant::now() + d);
+    run_with_options(kernel, migrator, command, deadline, shutdown::Shutdown::never()).await
 }
 
 async fn run_with_options(
     kernel: Kernel,
     migrator: &Migrator,
     command: cli::DbCommand,
-    migration_limit: Option<Duration>,
+    startup_deadline: Option<tokio::time::Instant>,
     shutdown: shutdown::Shutdown,
 ) -> Result<(), String> {
     let serve_db = matches!(command, cli::DbCommand::Serve).then(|| kernel.db.clone());
+    let lock_cancel = shutdown.clone();
     let execute = async {
         if shutdown.is_triggered() {
             return Ok(());
         }
-        migrate(&kernel.db, migrator, migration_limit)
-            .await
-            .map_err(|e| format!("migration failed: {e}"))?;
+        let migration_limit = match startup_deadline {
+            None => None,
+            Some(deadline) => match remaining_startup_budget(deadline, tokio::time::Instant::now()) {
+                Some(left) => Some(left),
+                None => {
+                    return Err("migration failed: startup budget elapsed before migrations".into());
+                }
+            },
+        };
+        let migrate_res = tokio::select! {
+            biased;
+            () = shutdown.wait() => return Ok(()),
+            res = migrate(&kernel.db, migrator, migration_limit) => res,
+        };
+        migrate_res.map_err(|e| format!("migration failed: {e}"))?;
         if shutdown.is_triggered() {
             return Ok(());
         }
@@ -120,7 +138,7 @@ async fn run_with_options(
         }
     };
     match serve_db {
-        Some(db) => instance_lock::run(&db, execute).await,
+        Some(db) => instance_lock::run_with_startup(&db, startup_deadline, lock_cancel.wait(), execute).await,
         None => execute.await,
     }
 }
@@ -135,10 +153,45 @@ fn fail(e: impl std::fmt::Display) -> ! {
 /// upload, which streams and enforces its own size limit and read deadline. Origin layers wrap
 /// everything.
 pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle, resources::Handle), String> {
+    let shutdown = shutdown::Shutdown::never();
+    match build_app(kernel, &shutdown).await? {
+        Some(parts) => Ok(parts),
+        None => Err("app initialization cancelled".into()),
+    }
+}
+
+async fn build_app(
+    kernel: Kernel,
+    shutdown: &shutdown::Shutdown,
+) -> Result<Option<(Router, releases::Handle, resources::Handle)>, String> {
+    if shutdown.is_triggered() {
+        return Ok(None);
+    }
     let limits = &kernel.config.limits;
-    let access_routes = access::init(kernel.clone()).await?;
+    let grace = Duration::from_secs(limits.shutdown_grace_secs);
+    let access_routes = tokio::select! {
+        biased;
+        () = shutdown.wait() => return Ok(None),
+        res = access::init(kernel.clone()) => res?,
+    };
+    if shutdown.is_triggered() {
+        return Ok(None);
+    }
     let (resource_routes, resources_handle) = resources::init(kernel.clone()).await?;
-    let (releases, handle) = releases::init(kernel.clone()).await?;
+    if shutdown.is_triggered() {
+        resources_handle.shutdown(grace).await;
+        return Ok(None);
+    }
+    let (releases, handle) = match releases::init_with_cancel(kernel.clone(), shutdown.wait()).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            resources_handle.shutdown(grace).await;
+            if shutdown.is_triggered() {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+    };
     let bounded = Router::new()
         .merge(health::router())
         .merge(openapi::router())
@@ -158,7 +211,7 @@ pub async fn app(kernel: Kernel) -> Result<(Router, releases::Handle, resources:
         kernel,
         admission::Slots::new(kernel::config::MAX_CONCURRENT_REQUESTS),
     )?;
-    Ok((router, handle, resources_handle))
+    Ok(Some((router, handle, resources_handle)))
 }
 
 pub(crate) fn wrap_origin_layers(
@@ -189,7 +242,9 @@ pub(crate) fn wrap_origin_layers(
 async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), String> {
     let addr = kernel.config.listen;
     let grace = Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
-    let (router, releases, resources) = app(kernel.clone()).await?;
+    let Some((router, releases, resources)) = build_app(kernel.clone(), &shutdown).await? else {
+        return Ok(());
+    };
     if !shutdown.is_triggered() {
         tokio::spawn(retention(kernel.clone()));
         let listener = tokio::net::TcpListener::bind(addr)
@@ -250,12 +305,9 @@ fn migration_bound(command: &cli::DbCommand) -> Option<Duration> {
     matches!(command, cli::DbCommand::Serve).then_some(SERVE_MIGRATION_TIMEOUT)
 }
 
-fn remaining_migration_bound(command: &cli::DbCommand, connect_elapsed: Duration) -> Option<Duration> {
-    matches!(command, cli::DbCommand::Serve).then(|| {
-        SERVE_MIGRATION_TIMEOUT
-            .saturating_sub(connect_elapsed)
-            .max(Duration::from_secs(1))
-    })
+fn remaining_startup_budget(deadline: tokio::time::Instant, now: tokio::time::Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(now);
+    (!left.is_zero()).then_some(left)
 }
 
 /// The session limits `migrate` sets: `bound` per statement (0 turns the statement timeout
@@ -282,28 +334,31 @@ const CLIENT_WRITE_STALL: Duration = Duration::from_secs(60);
 /// request behind it. RESET returns the connection to the pool's defaults; after a timeout the
 /// connection is mid-statement, so it is not reused: the error ends the process.
 async fn migrate(db: &PgPool, migrator: &Migrator, bound: Option<Duration>) -> Result<(), String> {
-    let mut conn = db.acquire().await.map_err(|e| e.to_string())?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(migration_limits(bound)))
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| e.to_string())?;
     let run = async {
-        kernel::reconcile_legacy_checksums(&mut conn, migrator)
+        let mut conn = db.acquire().await.map_err(|e| e.to_string())?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration_limits(bound)))
+            .execute(&mut *conn)
             .await
             .map_err(|e| e.to_string())?;
-        migrator.run(&mut *conn).await.map_err(|e| e.to_string())
+        let inner = async {
+            kernel::reconcile_legacy_checksums(&mut conn, migrator)
+                .await
+                .map_err(|e| e.to_string())?;
+            migrator.run(&mut *conn).await.map_err(|e| e.to_string())
+        }
+        .await;
+        sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout; RESET client_connection_check_interval")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        inner
     };
-    let result = match bound {
+    match bound {
         None => run.await,
         Some(bound) => tokio::time::timeout(bound, run)
             .await
             .map_err(|_| format!("migrations did not finish within {bound:?}"))?,
-    };
-    sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout; RESET client_connection_check_interval")
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| e.to_string())?;
-    result
+    }
 }
 
 #[cfg(test)]

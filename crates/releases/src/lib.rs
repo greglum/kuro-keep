@@ -75,13 +75,22 @@ pub struct Routes {
 /// egress counters on shutdown. Runs startup writes and starts the flusher, so call it only to
 /// serve.
 pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
+    init_with_cancel(kernel, std::future::pending()).await
+}
+
+/// Variant of [`init`] whose interrupted-upload staging-lock wait aborts cleanly when `cancel`
+/// resolves on server shutdown.
+pub async fn init_with_cancel(
+    kernel: Kernel,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<(Routes, Handle), String> {
     let c = &kernel.config;
     for dir in [&c.artifacts_dir, &c.staging_dir] {
         tokio::fs::create_dir_all(dir)
             .await
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    clear_interrupted_uploads(&kernel).await?;
+    clear_interrupted_uploads(&kernel, cancel).await?;
     let egress = Arc::new(Egress::new(
         kernel.db.clone(),
         c.limits.public_egress_budget_bytes,
@@ -150,18 +159,45 @@ pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> 
 
 const INTERRUPTED_REASON: &str = "upload interrupted by a restart";
 
+async fn acquire_staging_lock(
+    dir: &std::path::Path,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<std::fs::File, String> {
+    tokio::pin!(cancel);
+    loop {
+        let path = dir.to_path_buf();
+        let res = tokio::select! {
+            biased;
+            () = &mut cancel => return Err("shutdown signal received while waiting for release staging lock".into()),
+            r = tokio::task::spawn_blocking(move || stage::lock_staging(&path, false)) => r,
+        };
+        match res
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?
+        {
+            Some(lock) => return Ok(lock),
+            None => {
+                tokio::select! {
+                    biased;
+                    () = &mut cancel => return Err("shutdown signal received while waiting for release staging lock".into()),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            }
+        }
+    }
+}
+
 /// Uploads interrupted by a restart never finished validation. Their staging files go, and their
 /// rows are closed so the id is free unless the artifact directory already exists. Both happen
 /// under the staging lock, waiting for a `release-stage` CLI upload already in progress, so a
 /// restart never removes its files or closes its `staged` row. Assumes no other server process
 /// uses this staging directory (deploys stop the old server first; docs/OPERATIONS.md).
-async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
+async fn clear_interrupted_uploads(
+    kernel: &Kernel,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
     let dir = &kernel.config.staging_dir;
-    let path = dir.clone();
-    let _lock = tokio::task::spawn_blocking(move || stage::lock_staging(&path, true))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
+    let _lock = acquire_staging_lock(dir, cancel).await?;
     let mut entries = tokio::fs::read_dir(dir).await.map_err(|e| e.to_string())?;
     while let Some(e) = entries.next_entry().await.map_err(|e| e.to_string())? {
         if e.file_name() == stage::INTAKE_LOCK_FILE {
@@ -237,4 +273,48 @@ async fn fallback(State(st): State<Arc<Shared>>, ctx: RequestCtx, req: Request) 
 pub async fn prune(kernel: &Kernel) {
     retention::prune_rows(kernel).await;
     retention::remove_retired(kernel).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn acquire_staging_lock_cancels_while_held_and_succeeds_when_released() {
+        let dir = std::env::temp_dir().join(format!(
+            "mw-releases-staging-lock-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create staging dir");
+
+        let holder = super::stage::lock_staging(&dir, false)
+            .expect("initial lock call")
+            .expect("holder acquires non-blocking lock");
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify = cancel.clone();
+        let waiter = cancel.notified();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            notify.notify_one();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let started = Instant::now();
+        let err = super::acquire_staging_lock(&dir, waiter)
+            .await
+            .expect_err("held lock should cancel cleanly");
+        assert!(err.contains("shutdown"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        trigger.abort();
+
+        drop(holder);
+        let acquired = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::acquire_staging_lock(&dir, std::future::pending()),
+        )
+        .await
+        .expect("acquire completes within timeout")
+        .expect("lock succeeds once holder drops");
+        drop(acquired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

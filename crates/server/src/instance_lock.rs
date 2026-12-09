@@ -10,30 +10,63 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+async fn run(db: &PgPool, service: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    run_with_startup(db, None, std::future::pending(), service).await
+}
+
 /// Keep the advisory lock on a standalone session for the entire serving lifecycle. If
 /// ownership cannot be confirmed, return immediately so the process exits without running
-/// shutdown reconciliation for a database another process may now own.
-pub(crate) async fn run(
+/// shutdown reconciliation for a database another process may now own. Bounds lock setup to
+/// `startup_deadline` and returns cleanly if `cancel` resolves before the lock is acquired.
+pub(crate) async fn run_with_startup(
     db: &PgPool,
+    startup_deadline: Option<tokio::time::Instant>,
+    cancel: impl Future<Output = ()>,
     service: impl Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
-    let mut conn = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        PgConnection::connect_with(db.connect_options().as_ref()),
-    )
-    .await
-    .map_err(|_| "timed out connecting the serve lock session")?
-    .map_err(|e| format!("cannot connect the serve lock session: {e}"))?;
-    let acquired = tokio::time::timeout(
-        QUERY_TIMEOUT,
-        sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_try_advisory_lock($1, $2)")
-            .bind(LOCK_NAMESPACE)
-            .bind(LOCK_ID)
-            .fetch_one(&mut conn),
-    )
-    .await
-    .map_err(|_| "timed out acquiring the serve lock")?
-    .map_err(|e| format!("cannot acquire the serve lock: {e}"))?;
+    let budget = |cap: Duration| -> Result<Duration, String> {
+        match startup_deadline {
+            None => Ok(cap),
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    Err("startup budget elapsed before acquiring the serve lock".into())
+                } else {
+                    Ok(cap.min(left))
+                }
+            }
+        }
+    };
+    tokio::pin!(cancel);
+    let connect_budget = budget(CONNECT_TIMEOUT)?;
+    let options = db.connect_options();
+    let connect_res = tokio::select! {
+        biased;
+        () = &mut cancel => return Ok(()),
+        res = tokio::time::timeout(
+            connect_budget,
+            PgConnection::connect_with(options.as_ref()),
+        ) => res,
+    };
+    let mut conn = connect_res
+        .map_err(|_| "timed out connecting the serve lock session")?
+        .map_err(|e| format!("cannot connect the serve lock session: {e}"))?;
+    let query_budget = budget(QUERY_TIMEOUT)?;
+    let lock_res = tokio::select! {
+        biased;
+        () = &mut cancel => return Ok(()),
+        res = tokio::time::timeout(
+            query_budget,
+            sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_try_advisory_lock($1, $2)")
+                .bind(LOCK_NAMESPACE)
+                .bind(LOCK_ID)
+                .fetch_one(&mut conn),
+        ) => res,
+    };
+    let acquired = lock_res
+        .map_err(|_| "timed out acquiring the serve lock")?
+        .map_err(|e| format!("cannot acquire the serve lock: {e}"))?;
     if !acquired {
         return Err("another kurokeep serve holds the lock for this control database".into());
     }
@@ -127,5 +160,32 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("serve lock"), "{err}");
         assert_eq!(run(&db, async { Ok(()) }).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn run_with_startup_respects_expired_deadline_and_pre_cancel() {
+        let lazy = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let expired = tokio::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = run_with_startup(&lazy, Some(expired), pending(), async {
+            panic!("service should not run when deadline expired");
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("startup budget elapsed"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let future_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let cancelled = run_with_startup(&lazy, Some(future_deadline), std::future::ready(()), async {
+            panic!("service should not run when cancelled");
+        })
+        .await;
+        assert_eq!(cancelled, Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
