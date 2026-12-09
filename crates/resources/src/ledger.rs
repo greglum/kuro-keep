@@ -47,6 +47,15 @@ pub struct Floor {
     pub cost: Option<i64>,
 }
 
+impl Floor {
+    pub fn from_bound(bound: (i64, i64), pricing: Option<Pricing>) -> Self {
+        Self {
+            tokens: bound.0.saturating_add(bound.1),
+            cost: pricing.map(|p| reservation_cost_micros(&p, bound.0, bound.1)),
+        }
+    }
+}
+
 impl Terminal {
     /// `unresolved` for `reason`, holding the most the call could still be billed. `bound` is
     /// `(input bytes and overheads, output cap)`: the admission estimate can undercount input.
@@ -62,11 +71,10 @@ impl Terminal {
             None => bound,
             Some((input, output)) => (input.max(bound.0), output.max(bound.1)),
         };
-        let floor = Floor {
-            tokens: input.saturating_add(output),
-            cost: pricing.map(|p| reservation_cost_micros(&p, input, output)),
-        };
-        Self::Unresolved { reason, floor }
+        Self::Unresolved {
+            reason,
+            floor: Floor::from_bound((input, output), pricing),
+        }
     }
 
     /// The SSE/JSON `usage` object: known tokens and cost, or nulls, plus the billing state.
@@ -95,13 +103,21 @@ pub enum DispatchIntent {
     Stale,
 }
 
-/// Persist dispatch intent. Must commit before the provider call.
-pub async fn mark_dispatched(db: &PgPool, id: Uuid) -> Result<DispatchIntent, sqlx::Error> {
+/// Persist dispatch intent and the worst-case recovery hold. Must commit before the provider call.
+pub async fn mark_dispatched(
+    db: &PgPool,
+    id: Uuid,
+    floor: Option<Floor>,
+) -> Result<DispatchIntent, sqlx::Error> {
     let n = sqlx::query(
-        "UPDATE paid_operations SET state = 'dispatched', dispatched_at = now()
+        "UPDATE paid_operations
+            SET state = 'dispatched', dispatched_at = now(),
+                recovery_tokens = $2, recovery_cost_micros = $3
           WHERE request_id = $1 AND state = 'reserved'",
     )
     .bind(id)
+    .bind(floor.map(|f| f.tokens))
+    .bind(floor.and_then(|f| f.cost))
     .execute(db)
     .await?
     .rows_affected();
@@ -332,10 +348,23 @@ pub async fn reconcile<'e>(
 }
 
 /// Every open operation becomes `unresolved` with `reason`: startup recovery
-/// (`process_restart`) and the end of shutdown (`shutdown`). Nothing is redispatched.
+/// (`process_restart`) and the end of shutdown (`shutdown`). Nothing is redispatched. Dispatched
+/// rows raise their holds to any persisted recovery floor so crash recovery holds the bound.
 pub async fn mark_open_unresolved(db: &PgPool, reason: &str) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE paid_operations SET state = 'unresolved', unresolved_reason = $1, finished_at = now()
+        "UPDATE paid_operations
+            SET state = 'unresolved',
+                unresolved_reason = $1,
+                finished_at = now(),
+                est_tokens = CASE
+                    WHEN state = 'dispatched' THEN GREATEST(est_tokens, COALESCE(recovery_tokens, est_tokens))
+                    ELSE est_tokens
+                END,
+                est_cost_micros = CASE
+                    WHEN state = 'dispatched' AND recovery_cost_micros IS NOT NULL
+                        THEN GREATEST(COALESCE(est_cost_micros, recovery_cost_micros), recovery_cost_micros)
+                    ELSE est_cost_micros
+                END
           WHERE state IN ('reserved', 'dispatched')",
     )
     .bind(reason)

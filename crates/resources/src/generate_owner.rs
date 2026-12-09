@@ -97,7 +97,15 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
             None => tx.closed().await,
         }
     };
-    let slot = match paid::dispatch(&state, &t, gone).await {
+    let bound = (request_input_bound(&req), i64::from(req.max_tokens));
+    let slot = match paid::dispatch(
+        &state,
+        &t,
+        Some(ledger::Floor::from_bound(bound, t.model.pricing)),
+        gone,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(released) => {
             state
@@ -136,7 +144,6 @@ pub(crate) async fn own_stream(state: State, args: StreamOwnerArgs) {
             .record_chat_drop(&t, &timer, released.outcome, released.confirmed);
         return;
     }
-    let bound = (request_input_bound(&req), i64::from(req.max_tokens));
     let upstream_started = std::time::Instant::now();
     let Driven {
         usage,
