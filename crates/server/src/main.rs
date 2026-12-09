@@ -7,6 +7,7 @@ mod instance_lock;
 mod management_headers;
 mod openapi;
 mod origin_paths;
+mod shutdown;
 mod telemetry;
 mod write_stall;
 
@@ -58,16 +59,28 @@ async fn main() {
     match parsed {
         cli::ConfigCommand::CheckConfig => println!("config ok"),
         cli::ConfigCommand::Db(db_cmd) => {
-            let kernel = match db_cmd {
-                cli::DbCommand::Serve => {
-                    Kernel::connect_with_retry(config, SERVE_CONNECT_WINDOW, shutdown_signal()).await
-                }
-                _ => Kernel::connect(config).await,
+            if matches!(db_cmd, cli::DbCommand::Serve) {
+                let shutdown = shutdown::Shutdown::install();
+                let startup_started = tokio::time::Instant::now();
+                let kernel =
+                    match Kernel::connect_with_retry(config, SERVE_CONNECT_WINDOW, shutdown.wait()).await {
+                        Ok(kernel) => kernel,
+                        Err(_) if shutdown.is_triggered() => {
+                            tracing::info!("shutdown signal received before control database connected");
+                            return;
+                        }
+                        Err(e) => fail(e),
+                    };
+                let limit = remaining_migration_bound(&db_cmd, startup_started.elapsed());
+                run_with_options(kernel, &kernel::MIGRATOR, db_cmd, limit, shutdown)
+                    .await
+                    .unwrap_or_else(|e| fail(e));
+            } else {
+                let kernel = Kernel::connect(config).await.unwrap_or_else(|e| fail(e));
+                run(kernel, &kernel::MIGRATOR, db_cmd)
+                    .await
+                    .unwrap_or_else(|e| fail(e));
             }
-            .unwrap_or_else(|e| fail(e));
-            run(kernel, &kernel::MIGRATOR, db_cmd)
-                .await
-                .unwrap_or_else(|e| fail(e));
         }
     }
 }
@@ -75,17 +88,34 @@ async fn main() {
 /// Run `migrator` under `command`'s bound, then `command`, so the bound and the command come
 /// from the same parsed command value.
 async fn run(kernel: Kernel, migrator: &Migrator, command: cli::DbCommand) -> Result<(), String> {
+    let limit = migration_bound(&command);
+    run_with_options(kernel, migrator, command, limit, shutdown::Shutdown::never()).await
+}
+
+async fn run_with_options(
+    kernel: Kernel,
+    migrator: &Migrator,
+    command: cli::DbCommand,
+    migration_limit: Option<Duration>,
+    shutdown: shutdown::Shutdown,
+) -> Result<(), String> {
     let serve_db = matches!(command, cli::DbCommand::Serve).then(|| kernel.db.clone());
     let execute = async {
-        migrate(&kernel.db, migrator, migration_bound(&command))
+        if shutdown.is_triggered() {
+            return Ok(());
+        }
+        migrate(&kernel.db, migrator, migration_limit)
             .await
             .map_err(|e| format!("migration failed: {e}"))?;
+        if shutdown.is_triggered() {
+            return Ok(());
+        }
         match command {
             cli::DbCommand::Migrate => {
                 println!("migrations applied");
                 Ok(())
             }
-            cli::DbCommand::Serve => serve(kernel).await,
+            cli::DbCommand::Serve => serve(kernel, shutdown).await,
             cli::DbCommand::Operator(op) => cli::run(&kernel, op).await,
         }
     };
@@ -156,30 +186,32 @@ pub(crate) fn wrap_origin_layers(
         .with_state(kernel))
 }
 
-async fn serve(kernel: Kernel) -> Result<(), String> {
+async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), String> {
     let addr = kernel.config.listen;
     let grace = Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
     let (router, releases, resources) = app(kernel.clone()).await?;
-    tokio::spawn(retention(kernel.clone()));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| e.to_string())?;
-    // `tap_io` only supplies the `SocketAddr` connect info, which axum implements for
-    // `TcpListener` and `TapIo` listeners.
-    let listener = write_stall::StallListener::new(listener, CLIENT_WRITE_STALL).tap_io(|_| {});
-    tracing::info!(%addr, "listening");
-    let server = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal());
-    // After the signal, in-flight requests get `grace`; then the egress counters flush (also
-    // within `grace`, so a slow control database cannot hold shutdown), then paid owners drain
-    // and open operations are marked unresolved, never silently released.
-    tokio::select! {
-        result = server => result.map_err(|e| e.to_string())?,
-        _ = async { shutdown_signal().await; tokio::time::sleep(grace).await } => {
-            tracing::warn!("shutdown grace elapsed with requests still open");
+    if !shutdown.is_triggered() {
+        tokio::spawn(retention(kernel.clone()));
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        // `tap_io` only supplies the `SocketAddr` connect info, which axum implements for
+        // `TcpListener` and `TapIo` listeners.
+        let listener = write_stall::StallListener::new(listener, CLIENT_WRITE_STALL).tap_io(|_| {});
+        tracing::info!(%addr, "listening");
+        let server = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.wait_owned());
+        // After the signal, in-flight requests get `grace`; then the egress counters flush (also
+        // within `grace`, so a slow control database cannot hold shutdown), then paid owners drain
+        // and open operations are marked unresolved, never silently released.
+        tokio::select! {
+            result = server => result.map_err(|e| e.to_string())?,
+            _ = async { shutdown.wait().await; tokio::time::sleep(grace).await } => {
+                tracing::warn!("shutdown grace elapsed with requests still open");
+            }
         }
     }
     if tokio::time::timeout(grace, releases.flush()).await.is_err() {
@@ -202,21 +234,6 @@ async fn retention(kernel: Kernel) {
     }
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c().await.ok();
-    };
-    #[cfg(unix)]
-    let term = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            s.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
-}
-
 /// Longest the migrations `serve` runs at startup may take, as a whole and per statement. The
 /// port opens only after them, and `deploy/compose.yaml`'s healthcheck (start_period 30 s, then
 /// 5 failed probes 15 s apart) marks the container unhealthy at about 105 s, before
@@ -231,6 +248,14 @@ const SERVE_MIGRATION_TIMEOUT: Duration = Duration::from_secs(75);
 /// operator's path for a long backfill, and the other commands run them unbounded.
 fn migration_bound(command: &cli::DbCommand) -> Option<Duration> {
     matches!(command, cli::DbCommand::Serve).then_some(SERVE_MIGRATION_TIMEOUT)
+}
+
+fn remaining_migration_bound(command: &cli::DbCommand, connect_elapsed: Duration) -> Option<Duration> {
+    matches!(command, cli::DbCommand::Serve).then(|| {
+        SERVE_MIGRATION_TIMEOUT
+            .saturating_sub(connect_elapsed)
+            .max(Duration::from_secs(1))
+    })
 }
 
 /// The session limits `migrate` sets: `bound` per statement (0 turns the statement timeout
@@ -282,169 +307,5 @@ async fn migrate(db: &PgPool, migrator: &Migrator, bound: Option<Duration>) -> R
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use std::{borrow::Cow, sync::Arc, time::Duration};
-
-    use sqlx::{
-        Connection, PgConnection, PgPool, SqlSafeStr,
-        migrate::{Migration, MigrationType, Migrator},
-    };
-
-    use super::{cli, migrate, migration_bound, migration_limits, run};
-
-    /// A migrator of one migration per statement, recorded in its own table so the real
-    /// migrations' history is untouched. Locking is off: a wait on the shared advisory lock would
-    /// also end a bounded run and hide whether the bound did.
-    fn migrator(table: &'static str, statements: &[&'static str]) -> Migrator {
-        let migrations = statements.iter().zip(1..).map(|(sql, version)| {
-            Migration::new(
-                version,
-                Cow::Borrowed("test"),
-                MigrationType::Simple,
-                sql.into_sql_str(),
-                false,
-            )
-        });
-        let mut migrator = Migrator::with_migrations(migrations.collect());
-        migrator.set_locking(false);
-        migrator.dangerous_set_table_name(table);
-        migrator
-    }
-
-    async fn drop_tables(url: &str) {
-        let mut conn = PgConnection::connect(url).await.unwrap();
-        sqlx::raw_sql(
-            "DROP TABLE IF EXISTS _mw_test_bound_slow, _mw_test_bound_serve, _mw_test_bound_migrate",
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    }
-
-    /// A kernel on `db` for `run`; the config is never read before the migrations end. Each call
-    /// writes its own directory, so test runs from other worktrees cannot rewrite the file
-    /// while this one loads it.
-    fn kernel_on(db: &PgPool) -> kernel::Kernel {
-        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mw-server-migration-bound-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let toml = format!(
-            r#"
-            listen = "127.0.0.1:0"
-            database_url = "env:MW_TEST_UNUSED"
-            artifacts_dir = "{dir}/artifacts"
-            staging_dir = "{dir}/staging"
-            console_dir = "{dir}"
-            connection_secrets_dir = "{dir}"
-            dev_insecure_cookies = true
-            [oidc]
-            issuer = "http://127.0.0.1:9"
-            client_id = "middleware-test"
-            [[origins]]
-            host = "console.localhost"
-            kind = "management"
-            public_url = "http://console.localhost"
-            "#,
-            dir = dir.display(),
-        );
-        let path = dir.join("middleware.toml");
-        std::fs::write(&path, toml).unwrap();
-        kernel::Kernel {
-            config: Arc::new(kernel::Config::load(&path).unwrap()),
-            db: db.clone(),
-        }
-    }
-
-    /// The bound ends a run that outlasts it, though each statement stays inside the statement
-    /// timeout; `serve` runs its migrations under the 75 s bound (its check fails the run, so
-    /// it never starts serving) and `migrate` under none.
-    #[tokio::test]
-    async fn a_bounded_migration_run_stops_at_its_bound() {
-        let url = kernel::test_db::test_database_url("postgres://postgres:dev@127.0.0.1:55432/mw_server");
-        kernel::test_db::create_database(&url, false).await;
-        drop_tables(&url).await;
-        let db = PgPool::connect(&url).await.unwrap();
-
-        let slow = migrator("_mw_test_bound_slow", &["SELECT pg_sleep(0.1)"; 4]);
-        let started = std::time::Instant::now();
-        let result = migrate(&db, &slow, Some(Duration::from_millis(200))).await;
-        assert_eq!(result, Err("migrations did not finish within 200ms".into()));
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{:?}",
-            started.elapsed()
-        );
-
-        let serve = migrator(
-            "_mw_test_bound_serve",
-            &[
-                "DO $$ BEGIN IF current_setting('statement_timeout')::interval = interval '75 seconds' \
-               THEN RAISE EXCEPTION 'bounded as serve'; END IF; END $$",
-            ],
-        );
-        // Unbounded, the check passes and `serve` starts: the timeout then fails the test.
-        let served = tokio::time::timeout(
-            Duration::from_secs(10),
-            run(kernel_on(&db), &serve, cli::DbCommand::Serve),
-        )
-        .await
-        .expect("serve ran its migrations unbounded");
-        assert!(
-            served.as_ref().is_err_and(|e| e.contains("bounded as serve")),
-            "{served:?}"
-        );
-        let unbounded = migrator(
-            "_mw_test_bound_migrate",
-            &[
-                "DO $$ BEGIN IF current_setting('statement_timeout')::interval <> interval '0' \
-               THEN RAISE EXCEPTION 'migrate ran its migrations bounded'; END IF; END $$",
-            ],
-        );
-        assert_eq!(
-            run(kernel_on(&db), &unbounded, cli::DbCommand::Migrate).await,
-            Ok(())
-        );
-        // The timed-out connection may still be in the pool mid-statement.
-        db.close().await;
-        drop_tables(&url).await;
-    }
-
-    /// `serve` runs migrations inside the deploy health window, so only it is bounded; the
-    /// operator's `migrate` and the other commands must not be cut at 75 s.
-    #[test]
-    fn only_serve_bounds_its_migrations() {
-        assert_eq!(
-            migration_bound(&cli::DbCommand::Serve),
-            Some(Duration::from_secs(75))
-        );
-        for command in [
-            cli::DbCommand::Migrate,
-            cli::DbCommand::Operator(cli::OperatorCommand::BootstrapOperator {
-                issuer: "i".into(),
-                subject: "s".into(),
-            }),
-            cli::DbCommand::Operator(cli::OperatorCommand::Backup { out: "out".into() }),
-            cli::DbCommand::Operator(cli::OperatorCommand::ReleaseStage {
-                app: "app".into(),
-                archive: "archive.tar.gz".into(),
-            }),
-            cli::DbCommand::Operator(cli::OperatorCommand::ReleaseStatus { app: "app".into() }),
-        ] {
-            assert_eq!(migration_bound(&command), None, "{command:?}");
-        }
-        let bounded = migration_limits(migration_bound(&cli::DbCommand::Serve));
-        assert!(bounded.contains("statement_timeout = 75000;"), "{bounded}");
-        let unbounded = migration_limits(None);
-        assert!(unbounded.contains("statement_timeout = 0;"), "{unbounded}");
-        for limits in [bounded, unbounded] {
-            assert!(limits.contains("lock_timeout = '30s'"), "{limits}");
-            assert!(
-                limits.contains("client_connection_check_interval = '1s'"),
-                "{limits}"
-            );
-        }
-    }
-}
+#[path = "main_tests.rs"]
+mod tests;
