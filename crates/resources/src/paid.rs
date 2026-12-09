@@ -39,7 +39,7 @@ use crate::{
     capabilities::Shape,
     config::{ModelConfig, ResourceConfig, load_revision, model_timeout},
     connection::{self, Settings},
-    ledger::{self, DispatchIntent, Terminal},
+    ledger::{self, DispatchIntent, Floor, Terminal},
     model::Provider,
     process_metrics::ProcessMetrics,
     requests::{self, Ask},
@@ -233,6 +233,7 @@ async fn authorized(
 pub async fn dispatch_or_err(
     state: &State,
     t: &Ticket,
+    floor: Option<Floor>,
     gone: impl Future<Output = ()>,
 ) -> Result<OwnedSemaphorePermit, (Code, &'static str)> {
     let id = t.request_id;
@@ -246,7 +247,7 @@ pub async fn dispatch_or_err(
             _ => return Err((Code::Overloaded, "overloaded")),
         },
     };
-    match ledger::mark_dispatched(&state.kernel.db, id).await {
+    match ledger::mark_dispatched(&state.kernel.db, id, floor).await {
         Ok(DispatchIntent::Marked) => {}
         Ok(DispatchIntent::Stale) => {
             drop(slot);
@@ -288,9 +289,10 @@ pub struct ReleaseOutcome {
 pub async fn dispatch(
     state: &State,
     t: &Ticket,
+    floor: Option<Floor>,
     gone: impl Future<Output = ()>,
 ) -> Result<OwnedSemaphorePermit, ReleaseOutcome> {
-    match dispatch_or_err(state, t, gone).await {
+    match dispatch_or_err(state, t, floor, gone).await {
         Ok(slot) => Ok(slot),
         Err((code, outcome)) => Err(release(state, t.request_id, code, outcome).await),
     }
@@ -298,7 +300,7 @@ pub async fn dispatch(
 
 /// Persist dispatch intent, or attempt to release the hold (nothing has been sent).
 pub async fn intend(state: &State, id: Uuid) -> Result<(), ReleaseOutcome> {
-    match ledger::mark_dispatched(&state.kernel.db, id).await {
+    match ledger::mark_dispatched(&state.kernel.db, id, None).await {
         Ok(DispatchIntent::Marked) => Ok(()),
         Ok(DispatchIntent::Stale) => Err(release(state, id, Code::Conflict, "conflict").await),
         Err(e) => {

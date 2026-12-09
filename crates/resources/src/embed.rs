@@ -83,7 +83,15 @@ async fn own(
         .embed
         .clone()
         .ok_or_else(|| ApiError::new(Code::UnsupportedCapability))?;
-    let _slot = match paid::dispatch(&state, &t, gone.cancelled()).await {
+    let bound = (text_bound(inputs.iter().map(String::as_str)), 0);
+    let _slot = match paid::dispatch(
+        &state,
+        &t,
+        Some(ledger::Floor::from_bound(bound, t.model.pricing)),
+        gone.cancelled(),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(released) => {
             state.telemetry.record_ticket_outcome(
@@ -104,7 +112,6 @@ async fn own(
             return Err(ApiError::new(released.code).request(id));
         }
     };
-    let bound = (text_bound(inputs.iter().map(String::as_str)), 0);
     let model_name = spec.model.clone();
     let req = EmbedRequest {
         model: spec.model,

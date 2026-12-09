@@ -209,7 +209,7 @@ pub async fn operations(
     let limit = page_limit(q.limit);
     let filter = q.state.as_deref().unwrap_or("unresolved");
     let sql = format!(
-        "SELECT request_id, to_jsonb(p) - 'reconciled_by' FROM paid_operations p
+        "SELECT request_id, to_jsonb(p) - 'reconciled_by' - 'recovery_tokens' - 'recovery_cost_micros' FROM paid_operations p
           WHERE state = $1 AND {}
           ORDER BY request_id DESC LIMIT $3",
         optional(q.cursor.is_some(), "request_id < $2", "$2::uuid IS NULL"),

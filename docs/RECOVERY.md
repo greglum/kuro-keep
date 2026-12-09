@@ -155,7 +155,7 @@ Then:
    `systemctl restart middleware`, or stop `mw-reenable-<stamp>.timer` (and ensure any active
    reenable run finished) before putting `*.pre-restore` back. Startup applies any newer
    migrations, closes uploads that were mid-flight, and marks every paid operation that was
-   `reserved` or `dispatched` as `unresolved`. The restart also clears the in-memory guardrail
+   `reserved` or `dispatched` as `unresolved`; for `dispatched` operations, startup recovery also raises the held token and cost estimates to their persisted worst-case recovery bounds when higher. The restart also clears the in-memory guardrail
    policy cache. The copy keeps the policy generation from its backup, or the startup
    migration initializes it for older backups. A later `promote.sh` run with `--config` replaces
    `config/middleware.toml`, so that config must carry the restore directories too, or the server
