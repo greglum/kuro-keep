@@ -5,6 +5,10 @@
 use crate::common::{env, key, unique};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 #[tokio::test]
 async fn ingestion_generation_superseding_receipt_replay_exclusive_ownership_and_tombstones() {
@@ -457,6 +461,79 @@ async fn ingestion_generation_superseding_receipt_replay_exclusive_ownership_and
     assert_eq!(del["grants_removed"], 1);
     let (s, _) = e.call("DELETE", &del_path, &[], Value::Null).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Case 5: deletion committing while upload awaits lock_document fails job admission (409).
+    let doc = |t: &str, c: &str| json!({"app_id": e.app, "corpus": corpus, "document_id": "guide-race", "title": t, "source_ref": "r.md", "visibility": "corpus", "content": c});
+    let (s, b) = e
+        .call(
+            "POST",
+            &ingest_path,
+            &[("idempotency-key", &key())],
+            doc("R1", "Init."),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let disp0 = e.rec.total();
+    let state_sql = "SELECT COALESCE((SELECT generation FROM corpus_document_generations WHERE (resource_id, corpus, document_id) = ($1, $2, 'guide-race')), 0), (SELECT count(*) FROM corpus_ingest_jobs WHERE (resource_id, corpus, document_id) = ($1, $2, 'guide-race')), count(*) FILTER (WHERE state = 'released_no_charge'), count(*) FILTER (WHERE state = 'reserved') FROM paid_operations WHERE app_id = $3 AND resource_id = $4";
+    let (_, j0, rel0, _): (i64, i64, i64, i64) = sqlx::query_as(state_sql)
+        .bind(&vec_res)
+        .bind(&corpus)
+        .bind(&e.app)
+        .bind(&model)
+        .fetch_one(e.db())
+        .await
+        .unwrap();
+    let mut del_tx = e.db().begin().await.unwrap();
+    let (pid, del_gen): (i32, i64) = sqlx::query_as(
+        "WITH l AS (SELECT pg_advisory_xact_lock(hashtextextended(format('doc:%s:%s:%s', $1, $2, 'guide-race'), 0))), g AS (INSERT INTO corpus_document_generations (resource_id, corpus, document_id, generation) VALUES ($1, $2, 'guide-race', 1) ON CONFLICT (resource_id, corpus, document_id) DO UPDATE SET generation = corpus_document_generations.generation + 1 RETURNING generation), d AS (INSERT INTO corpus_document_deletions (resource_id, resource_revision, store_system_id, store_database, store_schema, corpus, document_id, grants_removed) VALUES ($1, 2, $3, $4, 'vec', $2, 'guide-race', 0) RETURNING 1) SELECT pg_backend_pid(), g.generation FROM l, g, d",
+    ).bind(&vec_res).bind(&corpus).bind(sys_id).bind(&db_name).fetch_one(&mut *del_tx).await.unwrap();
+    let (done, rk) = (AtomicBool::new(false), key());
+    let up = async {
+        let h = [("idempotency-key", rk.as_str())];
+        let r = e.call("POST", &ingest_path, &h, doc("R2", "Late.")).await;
+        done.store(true, Ordering::Release);
+        r
+    };
+    let wait = async {
+        let mut b = false;
+        for _ in 0..500 {
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+            b = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))")
+                .bind(pid).fetch_one(e.db()).await.unwrap();
+            if b {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        del_tx.commit().await.unwrap();
+        b
+    };
+    let ((rs, rb), blocked) = tokio::join!(up, wait);
+    assert!(blocked, "upload never blocked on lock_document");
+    assert_eq!(rs, StatusCode::CONFLICT, "{rb}");
+    assert_eq!(e.rec.total(), disp0);
+    let post: (i64, i64, i64, i64) = sqlx::query_as(state_sql)
+        .bind(&vec_res)
+        .bind(&corpus)
+        .bind(&e.app)
+        .bind(&model)
+        .fetch_one(e.db())
+        .await
+        .unwrap();
+    assert_eq!(post, (del_gen, j0, rel0 + 1, 0));
+    let race_del = format!("{ingest_path}/{corpus}/guide-race");
+    let (s, d) = e.call("DELETE", &race_del, &[], Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    let gone: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM vec.documents WHERE corpus_id = $1 AND id = 'guide-race')",
+    )
+    .bind(&corpus)
+    .fetch_one(e.db())
+    .await
+    .unwrap();
+    assert!(!gone);
 
     // Release exclusive mutable store ownership so other tests sharing `vec` remain isolated.
     sqlx::query("DELETE FROM corpus_mutable_stores WHERE resource_id = $1")

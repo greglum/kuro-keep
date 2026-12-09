@@ -74,14 +74,20 @@ pub struct PendingJob<'a> {
     pub chunks: &'a [String],
 }
 
-/// Persist the job in `'pending'` state BEFORE provider dispatch, locking the resource row
-/// `FOR SHARE` to confirm `enabled` and `current_revision` still match before claiming exclusive
-/// mutable-store ownership and advancing per-document generation under `lock_document`.
+/// Persist the job in `'pending'` state BEFORE provider dispatch, locking the document and resource
+/// row (`FOR SHARE`) to confirm no deletion started and `enabled` / `current_revision` still match
+/// before claiming exclusive mutable-store ownership and advancing per-document generation.
 pub async fn create_pending_job(db: &PgPool, j: &PendingJob<'_>) -> ApiResult<()> {
     let pending_chunks = serde_json::to_value(j.chunks).map_err(ApiError::internal)?;
     let count = i32::try_from(j.chunks.len()).map_err(|_| ApiError::internal("chunk count"))?;
     let mut tx = db.begin().await?;
     lock_document(&mut tx, j.resource_id, j.corpus, j.document_id).await?;
+    if has_pending_deletion(&mut tx, j.resource_id, j.corpus, j.document_id).await? {
+        return Err(ApiError::with_message(
+            Code::Conflict,
+            "This document is being deleted; finish deletion before ingesting it again.",
+        ));
+    }
     let current: Option<(i32, bool)> =
         sqlx::query_as("SELECT current_revision, enabled FROM resources WHERE id = $1 FOR SHARE")
             .bind(j.resource_id)
