@@ -211,3 +211,22 @@ async fn run_with_options_stops_on_expired_deadline_or_triggered_shutdown() {
     assert_eq!(cancelled_res, Ok(()));
     db.close().await;
 }
+
+#[test]
+fn bounded_runtime_shutdown_returns_despite_stalled_blocking_task() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started = std::time::Instant::now();
+    super::run_on_bounded_runtime(
+        async move {
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            }));
+            let _ = started_rx.await;
+        },
+        Duration::from_millis(50),
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let _ = release_tx.send(());
+}

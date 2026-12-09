@@ -323,3 +323,39 @@ async fn a_late_owner_cannot_dispatch_a_hold_retention_released() {
     assert_eq!(e.rec.total(), before + 1, "the late call was never sent");
     assert_eq!(e.op_state(id).await, released, "the released row is unchanged");
 }
+
+#[tokio::test]
+async fn abort_startup_skips_db_and_shutdown_bounds_unresolved_mark() {
+    let e = ready().await;
+    let (_router, handle) = resources::init(e.kernel.clone()).await.expect("init");
+    let mut lock_tx = e.kernel.db.begin().await.expect("lock tx");
+    sqlx::query("LOCK TABLE paid_operations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("lock paid_operations");
+
+    let abort_start = std::time::Instant::now();
+    handle.abort_startup(Duration::from_secs(5)).await;
+    assert!(abort_start.elapsed() < Duration::from_secs(1));
+
+    let shutdown_start = std::time::Instant::now();
+    handle.shutdown(Duration::from_millis(150)).await;
+    assert!(shutdown_start.elapsed() < Duration::from_secs(1));
+
+    lock_tx.rollback().await.expect("unlock");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND state <> 'idle' AND query LIKE '%paid_operations%'",
+        )
+        .fetch_one(&e.kernel.db)
+        .await
+        .expect("poll active queries");
+        if active == 0 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

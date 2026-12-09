@@ -92,13 +92,32 @@ impl Handle {
             waited_ms = started.elapsed().as_millis() as u64,
             "resource owners drained"
         );
-        match ledger::mark_open_unresolved(&self.state.kernel.db, "shutdown").await {
-            Ok(0) => {}
-            Ok(n) => tracing::warn!(count = n, "open paid operations marked unresolved at shutdown"),
-            Err(e) => {
+        match tokio::time::timeout(
+            grace.min(Duration::from_secs(5)),
+            ledger::mark_open_unresolved(&self.state.kernel.db, "shutdown"),
+        )
+        .await
+        {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => tracing::warn!(count = n, "open paid operations marked unresolved at shutdown"),
+            Ok(Err(e)) => {
                 tracing::error!(kind = %state::db_kind(&e), "could not mark open operations at shutdown")
             }
+            Err(_) => {
+                tracing::error!("timed out marking open operations unresolved at shutdown")
+            }
         }
+        self.state
+            .telemetry
+            .shutdown(grace.min(Duration::from_secs(5)))
+            .await;
+    }
+
+    /// Abort startup cleanly before serving traffic, without issuing shutdown database writes
+    /// that could outlive `grace`.
+    pub async fn abort_startup(&self, grace: Duration) {
+        self.state.tracker.close();
+        self.state.shutdown.cancel();
         self.state
             .telemetry
             .shutdown(grace.min(Duration::from_secs(5)))

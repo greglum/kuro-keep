@@ -217,3 +217,121 @@ async fn success_audits(db: &sqlx::PgPool, app: &str) -> i64 {
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn cancelled_startup_recovery_rolls_back_claim_and_leaves_new_upload_untouched() {
+    use std::time::Duration;
+
+    let app = unique("rc");
+    let e = env(&[(&app, "public")]).await;
+    let db = &e.kernel.db;
+    let u_old = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO releases (upload_id, app_id, release_id, state) VALUES ($1, $2, 'v1', 'staged')",
+    )
+    .bind(u_old)
+    .bind(&app)
+    .execute(db)
+    .await
+    .unwrap();
+
+    let mut blocker = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM releases WHERE upload_id = $1 FOR UPDATE")
+        .bind(u_old)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+
+    let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notify = cancel.clone();
+    let kernel = e.kernel.clone();
+    let recovery = tokio::spawn(async move { releases::init_with_cancel(kernel, notify.notified()).await });
+
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND wait_event_type = 'Lock' AND query LIKE '%UPDATE releases SET reason%'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waiting >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < lock_deadline,
+            "recovery never blocked on claim lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    cancel.notify_one();
+    let res = tokio::time::timeout(Duration::from_secs(2), recovery)
+        .await
+        .expect("cancelled recovery returns within 2s")
+        .expect("recovery task joined");
+    assert!(res.is_err(), "cancelled recovery must return Err");
+
+    let uploaded = e
+        .upload(&app, release(&app, "v2", &[("index.html", b"<html></html>")]))
+        .await;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{:?}", uploaded.body);
+
+    let u_concurrent = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO releases (upload_id, app_id, release_id, state) VALUES ($1, $2, 'v3', 'staged')",
+    )
+    .bind(u_concurrent)
+    .bind(&app)
+    .execute(db)
+    .await
+    .unwrap();
+
+    blocker.commit().await.unwrap();
+
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND state <> 'idle' AND query LIKE '%UPDATE releases SET reason%'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < drain_deadline,
+            "aborted claim query lingered past 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let old_row: (String, Option<String>) =
+        sqlx::query_as("SELECT state, reason FROM releases WHERE upload_id = $1")
+            .bind(u_old)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(old_row, ("staged".to_owned(), None));
+
+    let concurrent_row: (String, Option<String>) =
+        sqlx::query_as("SELECT state, reason FROM releases WHERE upload_id = $1")
+            .bind(u_concurrent)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(concurrent_row, ("staged".to_owned(), None));
+
+    let v2_row: (String, Option<String>) =
+        sqlx::query_as("SELECT state, reason FROM releases WHERE app_id = $1 AND release_id = 'v2'")
+            .bind(&app)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(v2_row, ("validated".to_owned(), None));
+}

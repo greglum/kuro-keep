@@ -31,14 +31,27 @@ commands:
   release-activate <app> <release> --expected-version N";
 
 const SERVE_CONNECT_WINDOW: Duration = Duration::from_secs(60);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
     std::process::exit(2)
 }
 
-#[tokio::main]
-async fn main() {
+fn run_on_bounded_runtime<F: std::future::Future<Output = ()>>(future: F, shutdown_timeout: Duration) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| fail(format!("cannot start async runtime: {e}")));
+    runtime.block_on(future);
+    runtime.shutdown_timeout(shutdown_timeout);
+}
+
+fn main() {
+    run_on_bounded_runtime(async_main(), RUNTIME_SHUTDOWN_TIMEOUT);
+}
+
+async fn async_main() {
     telemetry::init_tracing();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(invocation) = cli::parse_invocation(&args).unwrap_or_else(|e| fail(e)) else {
@@ -185,13 +198,13 @@ async fn build_app(
             Err(e) => return Err(e),
         };
     if shutdown.is_triggered() {
-        resources_handle.shutdown(grace).await;
+        resources_handle.abort_startup(grace).await;
         return Ok(None);
     }
     let (releases, handle) = match releases::init_with_cancel(kernel.clone(), shutdown.wait()).await {
         Ok(pair) => pair,
         Err(e) => {
-            resources_handle.shutdown(grace).await;
+            resources_handle.abort_startup(grace).await;
             if shutdown.is_triggered() {
                 return Ok(None);
             }
@@ -251,28 +264,34 @@ async fn serve(kernel: Kernel, shutdown: shutdown::Shutdown) -> Result<(), Strin
     let Some((router, releases, resources)) = build_app(kernel.clone(), &shutdown).await? else {
         return Ok(());
     };
-    if !shutdown.is_triggered() {
-        tokio::spawn(retention(kernel.clone()));
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| e.to_string())?;
-        // `tap_io` only supplies the `SocketAddr` connect info, which axum implements for
-        // `TcpListener` and `TapIo` listeners.
-        let listener = write_stall::StallListener::new(listener, CLIENT_WRITE_STALL).tap_io(|_| {});
-        tracing::info!(%addr, "listening");
-        let server = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown.wait_owned());
-        // After the signal, in-flight requests get `grace`; then the egress counters flush (also
-        // within `grace`, so a slow control database cannot hold shutdown), then paid owners drain
-        // and open operations are marked unresolved, never silently released.
-        tokio::select! {
-            result = server => result.map_err(|e| e.to_string())?,
-            _ = async { shutdown.wait().await; tokio::time::sleep(grace).await } => {
-                tracing::warn!("shutdown grace elapsed with requests still open");
-            }
+    if shutdown.is_triggered() {
+        resources.abort_startup(grace).await;
+        return Ok(());
+    }
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            resources.abort_startup(grace).await;
+            return Err(e.to_string());
+        }
+    };
+    tokio::spawn(retention(kernel.clone()));
+    // `tap_io` only supplies the `SocketAddr` connect info, which axum implements for
+    // `TcpListener` and `TapIo` listeners.
+    let listener = write_stall::StallListener::new(listener, CLIENT_WRITE_STALL).tap_io(|_| {});
+    tracing::info!(%addr, "listening");
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown.wait_owned());
+    // After the signal, in-flight requests get `grace`; then the egress counters flush (also
+    // within `grace`, so a slow control database cannot hold shutdown), then paid owners drain
+    // and open operations are marked unresolved, never silently released.
+    tokio::select! {
+        result = server => result.map_err(|e| e.to_string())?,
+        _ = async { shutdown.wait().await; tokio::time::sleep(grace).await } => {
+            tracing::warn!("shutdown grace elapsed with requests still open");
         }
     }
     if tokio::time::timeout(grace, releases.flush()).await.is_err() {

@@ -37,6 +37,7 @@ use kernel::{
     config::OriginKind,
     context::{RequestCtx, Session},
 };
+use sqlx::Acquire;
 
 pub use app_origin::is_platform;
 use egress::Egress;
@@ -186,15 +187,7 @@ async fn acquire_staging_lock(
     }
 }
 
-async fn check_cancel(mut cancel: impl std::future::Future<Output = ()> + Unpin) -> Result<(), String> {
-    tokio::select! {
-        biased;
-        () = &mut cancel => Err("shutdown signal received during release recovery".into()),
-        () = std::future::ready(()) => Ok(()),
-    }
-}
-
-async fn run_recovery_query<T, E, Fut>(
+async fn run_recovery_step<T, E, Fut>(
     deadline: tokio::time::Instant,
     mut cancel: impl std::future::Future<Output = ()> + Unpin,
     fut: Fut,
@@ -212,6 +205,86 @@ where
     }
 }
 
+async fn run_recovery_tx<'q>(
+    db: &sqlx::PgPool,
+    deadline: tokio::time::Instant,
+    mut cancel: impl std::future::Future<Output = ()> + Unpin,
+    action: &str,
+    query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+) -> Result<(), String> {
+    let mut conn = run_recovery_step(deadline, &mut cancel, db.acquire())
+        .await?
+        .map_err(|e| format!("cannot {action}: {e}"))?;
+    conn.close_on_drop();
+    let res = async {
+        let mut tx = run_recovery_step(deadline, &mut cancel, conn.begin())
+            .await?
+            .map_err(|e| format!("cannot {action}: {e}"))?;
+        run_recovery_step(
+            deadline,
+            &mut cancel,
+            sqlx::query("SET LOCAL client_connection_check_interval = '1s'").execute(&mut *tx),
+        )
+        .await?
+        .map_err(|e| format!("cannot {action}: {e}"))?;
+        run_recovery_step(deadline, &mut cancel, query.execute(&mut *tx))
+            .await?
+            .map_err(|e| format!("cannot {action}: {e}"))?;
+        run_recovery_step(deadline, &mut cancel, tx.commit())
+            .await?
+            .map_err(|e| format!("cannot {action}: {e}"))?;
+        Ok::<(), String>(())
+    }
+    .await;
+    if res.is_err() {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), conn.close()).await;
+        return res;
+    }
+    res
+}
+
+async fn claim_interrupted_uploads(
+    db: &sqlx::PgPool,
+    stale_ids: &[uuid::Uuid],
+    deadline: tokio::time::Instant,
+    cancel: impl std::future::Future<Output = ()> + Unpin,
+) -> Result<(), String> {
+    run_recovery_tx(
+        db,
+        deadline,
+        cancel,
+        "claim interrupted uploads",
+        sqlx::query(
+            "UPDATE releases SET reason = $1 \
+             WHERE upload_id = ANY($2) AND state = 'staged' AND reason IS NULL",
+        )
+        .bind(INTERRUPTED_REASON)
+        .bind(stale_ids),
+    )
+    .await
+}
+
+async fn close_interrupted_upload(
+    db: &sqlx::PgPool,
+    upload_id: uuid::Uuid,
+    deadline: tokio::time::Instant,
+    cancel: impl std::future::Future<Output = ()> + Unpin,
+) -> Result<(), String> {
+    run_recovery_tx(
+        db,
+        deadline,
+        cancel,
+        "close interrupted upload",
+        sqlx::query(
+            "UPDATE releases SET state = 'rejected' \
+             WHERE upload_id = $1 AND state = 'staged' AND reason = $2",
+        )
+        .bind(upload_id)
+        .bind(INTERRUPTED_REASON),
+    )
+    .await
+}
+
 /// Uploads interrupted by a restart never finished validation. Their staging files go, and their
 /// rows are closed so the id is free unless the artifact directory already exists. Both happen
 /// under the staging lock, waiting for a `release-stage` CLI upload already in progress, so a
@@ -226,17 +299,25 @@ async fn clear_interrupted_uploads(
     let _lock = acquire_staging_lock(dir, cancel.as_mut()).await?;
     let recovery_deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
-    let mut entries = tokio::fs::read_dir(dir).await.map_err(|e| e.to_string())?;
-    while let Some(e) = entries.next_entry().await.map_err(|e| e.to_string())? {
+    let mut entries = run_recovery_step(recovery_deadline, cancel.as_mut(), tokio::fs::read_dir(dir))
+        .await?
+        .map_err(|e| e.to_string())?;
+    while let Some(e) = run_recovery_step(recovery_deadline, cancel.as_mut(), entries.next_entry())
+        .await?
+        .map_err(|e| e.to_string())?
+    {
         if e.file_name() == stage::INTAKE_LOCK_FILE {
             continue;
         }
-        check_cancel(cancel.as_mut()).await?;
         let p = e.path();
-        let removed = if e.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
-            tokio::fs::remove_dir_all(&p).await
+        let is_dir = run_recovery_step(recovery_deadline, cancel.as_mut(), e.file_type())
+            .await?
+            .map(|t| t.is_dir())
+            .unwrap_or(false);
+        let removed = if is_dir {
+            run_recovery_step(recovery_deadline, cancel.as_mut(), tokio::fs::remove_dir_all(&p)).await?
         } else {
-            tokio::fs::remove_file(&p).await
+            run_recovery_step(recovery_deadline, cancel.as_mut(), tokio::fs::remove_file(&p)).await?
         };
         removed.map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
     }
@@ -246,16 +327,20 @@ async fn clear_interrupted_uploads(
     // reuse `(app_id, release_id)` until directory removal succeeds and the row becomes
     // `rejected`. A crash or I/O error mid-cleanup leaves the row claimed for the next startup
     // to retry.
-    run_recovery_query(
+    let stale_ids: Vec<uuid::Uuid> = run_recovery_step(
         recovery_deadline,
         cancel.as_mut(),
-        sqlx::query("UPDATE releases SET reason = $1 WHERE state = 'staged' AND reason IS NULL")
-            .bind(INTERRUPTED_REASON)
-            .execute(&kernel.db),
+        sqlx::query_scalar(
+            "SELECT upload_id FROM releases WHERE state = 'staged' AND reason IS NULL ORDER BY upload_id",
+        )
+        .fetch_all(&kernel.db),
     )
     .await?
-    .map_err(|e| format!("cannot claim interrupted uploads: {e}"))?;
-    let claimed: Vec<(uuid::Uuid, String, Option<String>)> = run_recovery_query(
+    .map_err(|e| format!("cannot list interrupted uploads to claim: {e}"))?;
+    if !stale_ids.is_empty() {
+        claim_interrupted_uploads(&kernel.db, &stale_ids, recovery_deadline, cancel.as_mut()).await?;
+    }
+    let claimed: Vec<(uuid::Uuid, String, Option<String>)> = run_recovery_step(
         recovery_deadline,
         cancel.as_mut(),
         sqlx::query_as(
@@ -268,10 +353,15 @@ async fn clear_interrupted_uploads(
     .await?
     .map_err(|e| format!("cannot list interrupted uploads: {e}"))?;
     for (upload_id, app, release) in claimed {
-        check_cancel(cancel.as_mut()).await?;
         if let Some(release) = release {
             let target = db::release_dir(kernel, &app, &release);
-            match tokio::fs::remove_dir_all(&target).await {
+            match run_recovery_step(
+                recovery_deadline,
+                cancel.as_mut(),
+                tokio::fs::remove_dir_all(&target),
+            )
+            .await?
+            {
                 Ok(()) => tracing::warn!(
                     app,
                     release,
@@ -281,19 +371,7 @@ async fn clear_interrupted_uploads(
                 Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
             }
         }
-        run_recovery_query(
-            recovery_deadline,
-            cancel.as_mut(),
-            sqlx::query(
-                "UPDATE releases SET state = 'rejected' \
-                 WHERE upload_id = $1 AND state = 'staged' AND reason = $2",
-            )
-            .bind(upload_id)
-            .bind(INTERRUPTED_REASON)
-            .execute(&kernel.db),
-        )
-        .await?
-        .map_err(|e| format!("cannot close interrupted upload {upload_id}: {e}"))?;
+        close_interrupted_upload(&kernel.db, upload_id, recovery_deadline, cancel.as_mut()).await?;
     }
     Ok(())
 }
@@ -362,27 +440,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_recovery_query_cancels_and_times_out_while_preserving_lock() {
-        let cancel = tokio::sync::Notify::new();
-        let waiter = cancel.notified();
-        tokio::pin!(waiter);
-        cancel.notify_one();
-        let err = super::run_recovery_query(
-            tokio::time::Instant::now() + Duration::from_secs(10),
-            waiter,
-            std::future::pending::<Result<(), &str>>(),
-        )
-        .await
-        .expect_err("cancel stops recovery query");
-        assert!(err.contains("shutdown"), "{err}");
+    async fn run_recovery_step_cancels_and_times_out_while_holding_and_releasing_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "mw-releases-recovery-step-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create staging dir");
 
-        let err = super::run_recovery_query(
+        let cancel = tokio::sync::Notify::new();
+        {
+            let _held = super::stage::lock_staging(&dir, false)
+                .expect("lock staging")
+                .expect("acquire staging lock");
+            assert!(
+                super::stage::lock_staging(&dir, false)
+                    .expect("contend check")
+                    .is_none(),
+                "staging lock should be held during recovery step"
+            );
+            let waiter = cancel.notified();
+            tokio::pin!(waiter);
+            cancel.notify_one();
+            let err = super::run_recovery_step(
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                waiter,
+                std::future::pending::<Result<(), &str>>(),
+            )
+            .await
+            .expect_err("cancel stops recovery step");
+            assert!(err.contains("shutdown"), "{err}");
+        }
+        let reacquired = super::stage::lock_staging(&dir, false)
+            .expect("post-cancel lock check")
+            .expect("staging lock released after scope exits");
+        drop(reacquired);
+
+        let err = super::run_recovery_step(
             tokio::time::Instant::now() + Duration::from_millis(20),
             std::future::pending(),
             std::future::pending::<Result<(), &str>>(),
         )
         .await
-        .expect_err("deadline stops stalled recovery query");
+        .expect_err("deadline stops stalled recovery step");
         assert!(err.contains("timed out"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
