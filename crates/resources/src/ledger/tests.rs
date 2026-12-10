@@ -162,10 +162,10 @@ async fn mark_open_unresolved_raises_dispatched_rows_to_recovery_floor() {
     .expect("read dispatched");
     assert_eq!(while_open, (50, Some(60), Some(400), Some(500)));
 
-    let count = super::mark_open_unresolved(&db, "process_restart")
+    let count = super::mark_open_unresolved(&db, "process_restart", None, None)
         .await
         .expect("mark_open_unresolved");
-    assert_eq!(count, 5);
+    assert_eq!(count, Some(5));
 
     let read_est = |id: Uuid| {
         let db = db.clone();

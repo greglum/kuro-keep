@@ -10,6 +10,55 @@ use uuid::Uuid;
 
 use crate::support::{env, release, unique};
 
+async fn backend_alive(db: &sqlx::PgPool, pid: i32, backend_start: time::OffsetDateTime) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND pid = $1
+                AND backend_start = $2
+         )",
+    )
+    .bind(pid)
+    .bind(backend_start)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+async fn wait_for_reaper_exit(
+    db: &sqlx::PgPool,
+    staging_dir: &std::path::Path,
+    pid: i32,
+    backend_start: time::OffsetDateTime,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if !backend_alive(db, pid, backend_start).await {
+            return;
+        }
+        let dir = std::fs::File::open(staging_dir).expect("open staging dir");
+        match rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::WOULDBLOCK) => {}
+            Ok(()) => {
+                // Keep the exclusive flock held while rechecking backend identity so exit
+                // between the previous pg_stat_activity query and flock does not false-fail.
+                assert!(
+                    !backend_alive(db, pid, backend_start).await,
+                    "staging directory lock must remain held while deferred recovery backend is alive"
+                );
+                return;
+            }
+            Err(e) => panic!("unexpected flock error on staging dir: {e}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deferred recovery backend remained alive past 2s reaper check"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn startup_clears_staging_and_closes_interrupted_uploads() {
     let app = unique("s");
@@ -216,4 +265,205 @@ async fn success_audits(db: &sqlx::PgPool, app: &str) -> i64 {
     .fetch_one(db)
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn cancelled_startup_recovery_rolls_back_claim_and_leaves_new_upload_untouched() {
+    use std::time::Duration;
+
+    let app = unique("rc");
+    let e = env(&[(&app, "public")]).await;
+    let db = &e.kernel.db;
+    let u_old = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO releases (upload_id, app_id, release_id, state) VALUES ($1, $2, 'v1', 'staged')",
+    )
+    .bind(u_old)
+    .bind(&app)
+    .execute(db)
+    .await
+    .unwrap();
+
+    let mut blocker = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM releases WHERE upload_id = $1 FOR UPDATE")
+        .bind(u_old)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+
+    let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let notify = cancel.clone();
+    let cancelled_flag = cancelled.clone();
+    let kernel = e.kernel.clone();
+    let recovery = tokio::spawn(async move {
+        releases::init_with_cancel(kernel, notify.notified(), cancelled_flag, None, None).await
+    });
+
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (recovery_pid, recovery_backend_start): (i32, time::OffsetDateTime) = loop {
+        let waiting: Option<(i32, time::OffsetDateTime)> = sqlx::query_as(
+            "SELECT pid, backend_start FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND wait_event_type = 'Lock' AND query LIKE '%UPDATE releases SET reason%' \
+             LIMIT 1",
+        )
+        .fetch_optional(db)
+        .await
+        .unwrap();
+        if let Some(identity) = waiting {
+            break identity;
+        }
+        assert!(
+            tokio::time::Instant::now() < lock_deadline,
+            "recovery never blocked on claim lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    cancelled.store(true, std::sync::atomic::Ordering::Release);
+    cancel.notify_one();
+    let res = tokio::time::timeout(Duration::from_secs(2), recovery)
+        .await
+        .expect("cancelled recovery returns within 2s")
+        .expect("recovery task joined");
+    assert!(res.is_err(), "cancelled recovery must return Err");
+
+    wait_for_reaper_exit(
+        db,
+        &e.kernel.config.staging_dir,
+        recovery_pid,
+        recovery_backend_start,
+    )
+    .await;
+
+    let uploaded = e
+        .upload(&app, release(&app, "v2", &[("index.html", b"<html></html>")]))
+        .await;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{:?}", uploaded.body);
+
+    let u_concurrent = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO releases (upload_id, app_id, release_id, state) VALUES ($1, $2, 'v3', 'staged')",
+    )
+    .bind(u_concurrent)
+    .bind(&app)
+    .execute(db)
+    .await
+    .unwrap();
+
+    blocker.commit().await.unwrap();
+
+    let old_row: (String, Option<String>) =
+        sqlx::query_as("SELECT state, reason FROM releases WHERE upload_id = $1")
+            .bind(u_old)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(old_row, ("staged".to_owned(), None));
+
+    let concurrent_row: (String, Option<String>) =
+        sqlx::query_as("SELECT state, reason FROM releases WHERE upload_id = $1")
+            .bind(u_concurrent)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(concurrent_row, ("staged".to_owned(), None));
+
+    let v2_row: (String, Option<String>) =
+        sqlx::query_as("SELECT state, reason FROM releases WHERE app_id = $1 AND release_id = 'v2'")
+            .bind(&app)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(v2_row, ("validated".to_owned(), None));
+}
+
+#[tokio::test]
+async fn timed_out_startup_recovery_finishes_within_grace_and_terminates_backend() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let app = unique("rt");
+    let e = env(&[(&app, "public")]).await;
+    let db = &e.kernel.db;
+    let u_old = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO releases (upload_id, app_id, release_id, state) VALUES ($1, $2, 'v1', 'staged')",
+    )
+    .bind(u_old)
+    .bind(&app)
+    .execute(db)
+    .await
+    .unwrap();
+
+    let mut blocker = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM releases WHERE upload_id = $1 FOR UPDATE")
+        .bind(u_old)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+
+    let mut cfg = (*e.kernel.config).clone();
+    cfg.limits.shutdown_grace_secs = 2;
+    let kernel = kernel::Kernel {
+        config: Arc::new(cfg),
+        db: db.clone(),
+    };
+
+    let started = Instant::now();
+    let recovery = tokio::spawn(async move {
+        releases::init_with_cancel(
+            kernel,
+            std::future::pending(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+            None,
+        )
+        .await
+    });
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (recovery_pid, recovery_backend_start): (i32, time::OffsetDateTime) = loop {
+        let waiting: Option<(i32, time::OffsetDateTime)> = sqlx::query_as(
+            "SELECT pid, backend_start FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND wait_event_type = 'Lock' AND query LIKE '%UPDATE releases SET reason%' \
+             LIMIT 1",
+        )
+        .fetch_optional(db)
+        .await
+        .unwrap();
+        if let Some(identity) = waiting {
+            break identity;
+        }
+        assert!(
+            tokio::time::Instant::now() < lock_deadline,
+            "recovery never blocked on claim lock before grace timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let staging_dir = e.kernel.config.staging_dir.clone();
+    let res = tokio::time::timeout(Duration::from_millis(2500), recovery)
+        .await
+        .expect("timed-out recovery returns within 2500ms")
+        .expect("recovery task joined");
+    assert!(res.is_err(), "timed-out recovery must fail");
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "recovery overran 2s grace budget: {:?}",
+        started.elapsed()
+    );
+
+    wait_for_reaper_exit(db, &staging_dir, recovery_pid, recovery_backend_start).await;
+
+    blocker.commit().await.unwrap();
+    let old_row: (String, Option<String>) =
+        sqlx::query_as("SELECT state, reason FROM releases WHERE upload_id = $1")
+            .bind(u_old)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(old_row, ("staged".to_owned(), None));
 }

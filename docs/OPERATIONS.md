@@ -67,13 +67,14 @@ bucket; no secrets), generated `.env` (adds `MIDDLEWARE_IMAGE`), `config/middlew
 proxy, init and backup files extracted from that image), `current ->` the active one, `data/`
 (artifacts, staging, `incoming/` for archives being published, local recovery sets), `pgdata/`, `caddy/`, and `state/` (`current`,
 `previous`, `rejected`, `history`, `promote.lock`, `egress-quota`). `middleware.service` starts
-the stack at boot; Compose restarts a failing container at most five times.
+the stack at boot; Compose restarts services unless stopped (`restart: unless-stopped`), while `serve` retries transient database connection errors for up to 60 seconds within its 75-second startup budget. If a promotion does not become healthy within the `--wait` timeout, same-schema updates restore the previous release, schema-changing updates stop `middleware` and `caddy` for recovery, and a failed first deployment takes the stack down.
 
 At shutdown its `compose stop` runs under systemd's default 90 s stop timeout, while the
 middleware may take up to its 80 s stop grace and PostgreSQL up to 60 s after it. If systemd
 times out it kills only the `compose` client; dockerd keeps stopping each container within its own
 grace, and PostgreSQL recovers from its WAL if it is cut short. Set `TimeoutStopSec=150` in your
-host systemd unit definition at the next planned instance rebuild.
+host systemd unit definition at the next planned instance rebuild. In `config/middleware.toml`,
+`[limits] shutdown_grace_secs` defaults to `20` and accepts `1` through `86400` seconds.
 
 ## First-time setup
 

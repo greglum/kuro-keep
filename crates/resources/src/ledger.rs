@@ -13,7 +13,10 @@
 //! operator reconciliation (`reconcile`, with a reason, audited by the caller) resolves
 //! `unresolved`.
 
-use kernel::{ApiResult, Code};
+use kernel::{
+    ApiResult, Code,
+    serve_fence::{ServeFence, begin_fenced_tx},
+};
 use serde_json::Value;
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
@@ -347,30 +350,29 @@ pub async fn reconcile<'e>(
     Ok(MovedRow::into_transition(row))
 }
 
-/// Every open operation becomes `unresolved` with `reason`: startup recovery
-/// (`process_restart`) and the end of shutdown (`shutdown`). Nothing is redispatched. Dispatched
-/// rows raise their holds to any persisted recovery floor so crash recovery holds the bound.
-pub async fn mark_open_unresolved(db: &PgPool, reason: &str) -> Result<u64, sqlx::Error> {
-    Ok(sqlx::query(
-        "UPDATE paid_operations
-            SET state = 'unresolved',
-                unresolved_reason = $1,
-                finished_at = now(),
-                est_tokens = CASE
-                    WHEN state = 'dispatched' THEN GREATEST(est_tokens, COALESCE(recovery_tokens, est_tokens))
-                    ELSE est_tokens
-                END,
-                est_cost_micros = CASE
-                    WHEN state = 'dispatched' AND recovery_cost_micros IS NOT NULL
-                        THEN GREATEST(COALESCE(est_cost_micros, recovery_cost_micros), recovery_cost_micros)
-                    ELSE est_cost_micros
-                END
-          WHERE state IN ('reserved', 'dispatched')",
+/// Every open operation becomes `unresolved` with `reason`: startup recovery (`process_restart`)
+/// and shutdown (`shutdown`), raising dispatched holds to any recovery floor while fenced.
+pub async fn mark_open_unresolved(
+    db: &PgPool,
+    reason: &str,
+    fence: Option<ServeFence>,
+    tx_timeout: Option<std::time::Duration>,
+) -> Result<Option<u64>, sqlx::Error> {
+    let Some(mut tx) = begin_fenced_tx(db, fence, tx_timeout).await? else {
+        return Ok(None);
+    };
+    let rows = sqlx::query(
+        "UPDATE paid_operations SET state = 'unresolved', unresolved_reason = $1, finished_at = now(),
+est_tokens = CASE WHEN state = 'dispatched' THEN GREATEST(est_tokens, COALESCE(recovery_tokens, est_tokens)) ELSE est_tokens END,
+est_cost_micros = CASE WHEN state = 'dispatched' AND recovery_cost_micros IS NOT NULL THEN GREATEST(COALESCE(est_cost_micros, recovery_cost_micros), recovery_cost_micros) ELSE est_cost_micros END
+WHERE state IN ('reserved', 'dispatched')",
     )
     .bind(reason)
-    .execute(db)
+    .execute(&mut *tx)
     .await?
-    .rows_affected())
+    .rows_affected();
+    tx.commit().await?;
+    Ok(Some(rows))
 }
 
 /// Release `reserved` holds older than `older_than_secs` with no charge, at most `batch` per

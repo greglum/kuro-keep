@@ -238,6 +238,9 @@ impl Config {
         if positive.contains(&0) {
             return invalid("every limit must be positive and finite".into());
         }
+        if l.shutdown_grace_secs > 86_400 {
+            return invalid("shutdown_grace_secs must be at most 86400".into());
+        }
         if l.model_max_items > 1024 {
             return invalid("model_max_items must be at most 1024".into());
         }

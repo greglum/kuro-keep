@@ -17,13 +17,14 @@ pub mod openapi;
 pub mod pack;
 mod preview;
 mod receive;
+mod recovery;
 mod reserve;
 mod retention;
 mod routing;
 mod stage;
 mod upload;
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use axum::{
     Router,
@@ -61,6 +62,18 @@ impl Handle {
     pub async fn flush(&self) {
         self.egress.flush().await;
     }
+
+    pub async fn flush_fenced(&self, fence: Option<kernel::serve_fence::ServeFence>) {
+        self.egress.flush_fenced(fence).await;
+    }
+
+    pub async fn flush_fenced_within(
+        &self,
+        fence: Option<kernel::serve_fence::ServeFence>,
+        retry_window: std::time::Duration,
+    ) {
+        self.egress.flush_fenced_within(fence, retry_window).await;
+    }
 }
 
 /// The routes this crate owns, split by time policy.
@@ -75,16 +88,42 @@ pub struct Routes {
 /// egress counters on shutdown. Runs startup writes and starts the flusher, so call it only to
 /// serve.
 pub async fn init(kernel: Kernel) -> Result<(Routes, Handle), String> {
+    init_with_cancel(
+        kernel,
+        std::future::pending(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`init`] whose interrupted-upload staging-lock wait aborts cleanly when `cancel`
+/// resolves or `cancelled` latches on server shutdown, bounds startup to `startup_deadline`, and
+/// fences egress flushes on `fence`.
+pub async fn init_with_cancel(
+    kernel: Kernel,
+    cancel: impl std::future::Future<Output = ()>,
+    cancelled: Arc<AtomicBool>,
+    fence: Option<kernel::serve_fence::ServeFence>,
+    startup_deadline: Option<tokio::time::Instant>,
+) -> Result<(Routes, Handle), String> {
     let c = &kernel.config;
-    for dir in [&c.artifacts_dir, &c.staging_dir] {
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    clear_interrupted_uploads(&kernel).await?;
-    let egress = Arc::new(Egress::new(
+    tokio::pin!(cancel);
+    recovery::ensure_dirs(
+        &[&c.artifacts_dir, &c.staging_dir],
+        std::time::Duration::from_secs(c.limits.shutdown_grace_secs),
+        &cancelled,
+        cancel.as_mut(),
+        startup_deadline,
+    )
+    .await?;
+    recovery::clear_interrupted_uploads(&kernel, &cancelled, cancel.as_mut(), fence, startup_deadline)
+        .await?;
+    let egress = Arc::new(Egress::new_fenced(
         kernel.db.clone(),
         c.limits.public_egress_budget_bytes,
+        fence,
     ));
     egress.spawn_flusher();
     let request_limit = DefaultBodyLimit::max(c.limits.request_body_bytes as usize);
@@ -146,78 +185,6 @@ pub async fn activate(kernel: &Kernel, app: &str, release: &str, expected_versio
 /// `kurokeep release-status`: active release, `release_version` and visibility. Read only.
 pub async fn status(kernel: &Kernel, app: &str) -> ApiResult<serde_json::Value> {
     admin::app_head(kernel, app).await
-}
-
-const INTERRUPTED_REASON: &str = "upload interrupted by a restart";
-
-/// Uploads interrupted by a restart never finished validation. Their staging files go, and their
-/// rows are closed so the id is free unless the artifact directory already exists. Both happen
-/// under the staging lock, waiting for a `release-stage` CLI upload already in progress, so a
-/// restart never removes its files or closes its `staged` row. Assumes no other server process
-/// uses this staging directory (deploys stop the old server first; docs/OPERATIONS.md).
-async fn clear_interrupted_uploads(kernel: &Kernel) -> Result<(), String> {
-    let dir = &kernel.config.staging_dir;
-    let path = dir.clone();
-    let _lock = tokio::task::spawn_blocking(move || stage::lock_staging(&path, true))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
-    let mut entries = tokio::fs::read_dir(dir).await.map_err(|e| e.to_string())?;
-    while let Some(e) = entries.next_entry().await.map_err(|e| e.to_string())? {
-        if e.file_name() == stage::INTAKE_LOCK_FILE {
-            continue;
-        }
-        let p = e.path();
-        let removed = if e.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
-            tokio::fs::remove_dir_all(&p).await
-        } else {
-            tokio::fs::remove_file(&p).await
-        };
-        removed.map_err(|err| format!("cannot clear staging entry {}: {err}", p.display()))?;
-    }
-    // Commit the claim before deleting any artifact files: `reason IS NOT NULL` permanently
-    // blocks a delayed `stage.rs` validation (`WHERE state = 'staged' AND reason IS NULL`),
-    // while keeping `state = 'staged'` still holds `releases_app_release` so no new upload can
-    // reuse `(app_id, release_id)` until directory removal succeeds and the row becomes
-    // `rejected`. A crash or I/O error mid-cleanup leaves the row claimed for the next startup
-    // to retry.
-    sqlx::query("UPDATE releases SET reason = $1 WHERE state = 'staged' AND reason IS NULL")
-        .bind(INTERRUPTED_REASON)
-        .execute(&kernel.db)
-        .await
-        .map_err(|e| format!("cannot claim interrupted uploads: {e}"))?;
-    let claimed: Vec<(uuid::Uuid, String, Option<String>)> = sqlx::query_as(
-        "SELECT upload_id, app_id, release_id FROM releases \
-         WHERE state = 'staged' AND reason = $1 ORDER BY upload_id",
-    )
-    .bind(INTERRUPTED_REASON)
-    .fetch_all(&kernel.db)
-    .await
-    .map_err(|e| format!("cannot list interrupted uploads: {e}"))?;
-    for (upload_id, app, release) in claimed {
-        if let Some(release) = release {
-            let target = db::release_dir(kernel, &app, &release);
-            match tokio::fs::remove_dir_all(&target).await {
-                Ok(()) => tracing::warn!(
-                    app,
-                    release,
-                    "removed the files of an upload interrupted by a restart"
-                ),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("cannot remove {}: {e}", target.display())),
-            }
-        }
-        sqlx::query(
-            "UPDATE releases SET state = 'rejected' \
-             WHERE upload_id = $1 AND state = 'staged' AND reason = $2",
-        )
-        .bind(upload_id)
-        .bind(INTERRUPTED_REASON)
-        .execute(&kernel.db)
-        .await
-        .map_err(|e| format!("cannot close interrupted upload {upload_id}: {e}"))?;
-    }
-    Ok(())
 }
 
 /// Dispatch by origin kind. Only reached when no explicit route matched.
