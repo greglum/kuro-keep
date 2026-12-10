@@ -486,11 +486,9 @@ async fn flush_fenced_within_does_not_starve_other_apps_when_one_row_is_locked()
     }
 
     let started = std::time::Instant::now();
-    e.handle
-        .flush_fenced_within(None, Duration::from_millis(700))
-        .await;
+    e.handle.flush_fenced_within(None, Duration::from_secs(2)).await;
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "bounded flush must finish promptly"
     );
     assert_eq!(

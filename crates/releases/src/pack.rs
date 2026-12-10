@@ -135,11 +135,66 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn create_temp_archive(out: &Path) -> Result<(PathBuf, File), String> {
-    let parent = out
-        .parent()
+fn output_parent(out: &Path) -> &Path {
+    out.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn check_output_outside_build(dir: &Path, out: &Path) -> Result<(), String> {
+    if out.as_os_str().is_empty() {
+        return Err("output path must not be empty".into());
+    }
+    let canonical_dir = fs::canonicalize(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let inside_err = || {
+        format!(
+            "output path {} must be outside the build directory {}",
+            out.display(),
+            dir.display()
+        )
+    };
+    let parent = output_parent(out);
+    match fs::canonicalize(parent) {
+        Ok(canonical_parent) => {
+            if canonical_parent.starts_with(&canonical_dir) {
+                return Err(inside_err());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            for ancestor in parent.ancestors().skip(1) {
+                let candidate = if ancestor.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    ancestor
+                };
+                match fs::canonicalize(candidate) {
+                    Ok(canonical_ancestor) => {
+                        if canonical_ancestor.starts_with(&canonical_dir) {
+                            return Err(inside_err());
+                        }
+                        break;
+                    }
+                    Err(ae) if ae.kind() == io::ErrorKind::NotFound => continue,
+                    Err(ae) => return Err(format!("cannot inspect output path {}: {ae}", out.display())),
+                }
+            }
+        }
+        Err(e) => return Err(format!("cannot inspect output path {}: {e}", out.display())),
+    }
+    match fs::canonicalize(out) {
+        Ok(canonical_out) => {
+            if canonical_out.starts_with(&canonical_dir) {
+                return Err(inside_err());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot inspect output path {}: {e}", out.display())),
+    }
+    Ok(())
+}
+
+fn create_temp_archive(out: &Path) -> Result<(PathBuf, File), String> {
+    let parent = output_parent(out);
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -271,6 +326,7 @@ pub fn pack(
     )
     .map_err(|e| format!("invalid pack spec: {e}"))?;
     let root_fd = open_dir_root(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    check_output_outside_build(dir, out)?;
     let mut files = BTreeMap::new();
     walk(&root_fd, "", &mut files)?;
     let manifest = Manifest {

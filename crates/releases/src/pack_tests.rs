@@ -277,3 +277,81 @@ fn pack_supports_255_byte_output_basename() {
         digest_file(&out).expect("digest long name").sha256
     );
 }
+
+#[test]
+fn pack_rejects_output_inside_build_tree_and_allows_adjacent_output() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let build = tmp.path().join("build");
+    write_fixture_build(&build);
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, "{}").expect("write spec");
+
+    // Existing entry point must survive untouched without writing temp files.
+    let existing_html = build.join("index.html");
+    let err = pack(&build, "demo", "v1", &spec, &existing_html).expect_err("reject existing build file");
+    assert!(err.contains("outside the build directory"), "{err}");
+    assert_eq!(
+        fs::read(&existing_html).expect("read index"),
+        b"<html>hello</html>"
+    );
+
+    // New archive paths at the root, inside subdirectories, nonexistent subdirectories, or the dir itself fail before walking.
+    let root_archive = build.join("release.tar.gz");
+    for candidate in [
+        root_archive.clone(),
+        build.join("sub/release.tar.gz"),
+        build.join("missing/nested/release.tar.gz"),
+        build.clone(),
+        build.join("."),
+    ] {
+        let err =
+            pack(&build, "demo", "v1", &spec, &candidate).expect_err("reject destination inside build tree");
+        assert!(
+            err.contains("outside the build directory"),
+            "{}: {err}",
+            candidate.display()
+        );
+    }
+    assert!(!root_archive.exists());
+    assert!(!build.join("sub/release.tar.gz").exists());
+
+    // Destination check runs before walking (so forbidden dotfiles do not mask the output error).
+    fs::write(build.join(".env"), b"SECRET=1").expect("write dotfile");
+    let err = pack(&build, "demo", "v1", &spec, &root_archive)
+        .expect_err("reject build destination before walking");
+    assert!(err.contains("outside the build directory"), "{err}");
+    fs::remove_file(build.join(".env")).expect("remove dotfile");
+
+    #[cfg(unix)]
+    {
+        let alias = tmp.path().join("build-alias");
+        std::os::unix::fs::symlink(&build, &alias).expect("symlink build root");
+        let via_alias = alias.join("release.tar.gz");
+        let err = pack(&build, "demo", "v1", &spec, &via_alias).expect_err("reject aliased root out");
+        assert!(err.contains("outside the build directory"), "{err}");
+        assert!(!root_archive.exists());
+
+        let sub_alias = tmp.path().join("sub-alias");
+        std::os::unix::fs::symlink(build.join("sub"), &sub_alias).expect("symlink build sub");
+        let err = pack(&build, "demo", "v1", &spec, &sub_alias.join("release.tar.gz"))
+            .expect_err("reject aliased sub out");
+        assert!(err.contains("outside the build directory"), "{err}");
+        assert!(!build.join("sub/release.tar.gz").exists());
+
+        let err =
+            pack(&alias, "demo", "v1", &spec, &root_archive).expect_err("reject aliased dir vs real out");
+        assert!(err.contains("outside the build directory"), "{err}");
+        assert!(!root_archive.exists());
+    }
+
+    // Sibling path sharing the directory name prefix succeeds cleanly.
+    let adjacent_dir = tmp.path().join("build-out");
+    fs::create_dir_all(&adjacent_dir).expect("mkdir adjacent dir");
+    let adjacent_out = adjacent_dir.join("release.tar.gz");
+    let summary = pack(&build, "demo", "v1", &spec, &adjacent_out).expect("pack into adjacent dir");
+    assert!(adjacent_out.exists());
+    assert_eq!(
+        summary.archive_sha256,
+        digest_file(&adjacent_out).expect("digest adjacent").sha256
+    );
+}
