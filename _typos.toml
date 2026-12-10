@@ -20,3 +20,4 @@ Hel = "Hel"                 # partial SSE chunk
 ags = "ags"
 lits = "lits"
 Unparseable = "Unparseable"
+WRONLY = "WRONLY"
