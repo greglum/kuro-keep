@@ -16,9 +16,22 @@ fn inside_build_err(out: &Path, dir: &Path) -> String {
     )
 }
 
+fn ends_with_dir_marker(out: &Path) -> bool {
+    let bytes = out.as_os_str().as_encoded_bytes();
+    let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    if bytes.last().copied().is_some_and(is_sep) {
+        return true;
+    }
+    bytes == b"."
+        || bytes == b".."
+        || (bytes.len() >= 2 && is_sep(bytes[bytes.len() - 2]) && bytes[bytes.len() - 1] == b'.')
+        || (bytes.len() >= 3 && is_sep(bytes[bytes.len() - 3]) && &bytes[bytes.len() - 2..] == b"..")
+}
+
 #[cfg(unix)]
 mod imp {
     use std::{
+        collections::BTreeSet,
         ffi::OsString,
         fs::{self, File},
         io,
@@ -28,12 +41,12 @@ mod imp {
 
     use rustix::{
         fd::{AsFd as _, BorrowedFd, OwnedFd},
-        fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat, renameat, statat, unlinkat},
+        fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, renameat, statat, unlinkat},
         io::Errno,
     };
 
-    use super::{inside_build_err, output_parent};
-    use crate::pack::build_tree::DirRoot;
+    use super::{ends_with_dir_marker, inside_build_err, output_parent};
+    use crate::pack::build_tree::{DirRoot, dir_id};
 
     pub(in crate::pack) struct OutputDest {
         parent_fd: OwnedFd,
@@ -55,28 +68,31 @@ mod imp {
         }
     }
 
-    fn dir_id(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
-        let st = fstat(fd).map_err(io::Error::from)?;
-        #[allow(clippy::unnecessary_cast)]
-        Ok((st.st_dev as u64, st.st_ino as u64))
+    fn dir_inside(
+        dir_fd: BorrowedFd<'_>,
+        mut is_blocked: impl FnMut((u64, u64)) -> bool,
+    ) -> io::Result<bool> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut owned: Option<OwnedFd> = None;
+        let mut cur_id = dir_id(dir_fd)?;
+        loop {
+            if is_blocked(cur_id) {
+                return Ok(true);
+            }
+            let cur = owned.as_ref().map_or(dir_fd, |fd| fd.as_fd());
+            let parent = openat(cur, "..", flags, Mode::empty()).map_err(io::Error::from)?;
+            let parent_id = dir_id(parent.as_fd())?;
+            if parent_id == cur_id {
+                return Ok(false);
+            }
+            cur_id = parent_id;
+            owned = Some(parent);
+        }
     }
 
     fn dir_inside_root(dir_fd: BorrowedFd<'_>, root_fd: BorrowedFd<'_>) -> io::Result<bool> {
         let root = dir_id(root_fd)?;
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let mut owned: Option<OwnedFd> = None;
-        loop {
-            let cur = owned.as_ref().map_or(dir_fd, |fd| fd.as_fd());
-            let cur_id = dir_id(cur)?;
-            if cur_id == root {
-                return Ok(true);
-            }
-            let parent = openat(cur, "..", flags, Mode::empty()).map_err(io::Error::from)?;
-            if dir_id(parent.as_fd())? == cur_id {
-                return Ok(false);
-            }
-            owned = Some(parent);
-        }
+        dir_inside(dir_fd, |id| id == root)
     }
 
     fn reject_missing_parent_inside_root(
@@ -127,8 +143,12 @@ mod imp {
             return Err("output path must not be empty".into());
         }
         let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let trailing_slash = out.as_os_str().as_encoded_bytes().ends_with(b"/");
-        let Some(file_name) = out.file_name().map(ToOwned::to_owned) else {
+        let file_name = if ends_with_dir_marker(out) {
+            None
+        } else {
+            out.file_name().map(ToOwned::to_owned)
+        };
+        let Some(file_name) = file_name else {
             if let Ok(fd) = openat(CWD, out, dir_flags, Mode::empty())
                 && dir_inside_root(fd.as_fd(), root_fd.as_fd()).unwrap_or(false)
             {
@@ -158,11 +178,7 @@ mod imp {
         }
 
         match statat(parent_fd.as_fd(), &file_name, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => {
-                if trailing_slash {
-                    return Err(format!("output path {} must name a file", out.display()));
-                }
-            }
+            Err(Errno::NOENT) => {}
             Ok(st) => match FileType::from_raw_mode(st.st_mode) {
                 FileType::Directory => {
                     let child_fd = openat(
@@ -186,11 +202,7 @@ mod imp {
                     return Err(format!("output path {} is a directory", out.display()));
                 }
                 FileType::Symlink => match statat(parent_fd.as_fd(), &file_name, AtFlags::empty()) {
-                    Err(Errno::NOENT) => {
-                        if trailing_slash {
-                            return Err(format!("output path {} must name a file", out.display()));
-                        }
-                    }
+                    Err(Errno::NOENT) => {}
                     Ok(target) if FileType::from_raw_mode(target.st_mode) == FileType::Directory => {
                         let target_fd = openat(parent_fd.as_fd(), &file_name, dir_flags, Mode::empty())
                             .map_err(|e| {
@@ -208,9 +220,6 @@ mod imp {
                         return Err(format!("output path {} is a directory", out.display()));
                     }
                     Ok(_) => {
-                        if trailing_slash {
-                            return Err(format!("output path {} must name a file", out.display()));
-                        }
                         if let Ok(resolved) = fs::canonicalize(out)
                             && let Some(resolved_parent) = resolved.parent()
                             && let Ok(rp_fd) = openat(CWD, resolved_parent, dir_flags, Mode::empty())
@@ -227,11 +236,7 @@ mod imp {
                         ));
                     }
                 },
-                _ => {
-                    if trailing_slash {
-                        return Err(format!("output path {} must name a file", out.display()));
-                    }
-                }
+                _ => {}
             },
             Err(e) => {
                 return Err(format!(
@@ -290,7 +295,8 @@ mod imp {
         pub(in crate::pack) fn apply_dest_permissions(&self, file: &File) -> io::Result<()> {
             match statat(self.parent_fd.as_fd(), &self.file_name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {
-                    let mode = u32::from(st.st_mode) & 0o666;
+                    #[allow(clippy::unnecessary_cast)]
+                    let mode = (st.st_mode as u32) & 0o666;
                     file.set_permissions(fs::Permissions::from_mode(mode))
                 }
                 Ok(_) => Ok(()),
@@ -299,19 +305,41 @@ mod imp {
             }
         }
 
-        pub(in crate::pack) fn commit_temp(
+        pub(in crate::pack) fn ensure_outside_build(
             &self,
             root_fd: &DirRoot,
-            mut temp: TempArchive<'_>,
+            walked_dirs: &BTreeSet<(u64, u64)>,
         ) -> Result<(), String> {
-            if dir_inside_root(self.parent_fd.as_fd(), root_fd.as_fd()).map_err(|e| {
+            let root_id = dir_id(root_fd.as_fd()).map_err(|e| {
+                format!(
+                    "cannot verify build directory {}: {e}",
+                    self.build_display.display()
+                )
+            })?;
+            let inside = dir_inside(self.parent_fd.as_fd(), |id| {
+                id == root_id || walked_dirs.contains(&id)
+            })
+            .map_err(|e| {
                 format!(
                     "cannot verify output directory {}: {e}",
                     self.display_path.display()
                 )
-            })? {
+            })?;
+            if inside {
                 return Err(inside_build_err(&self.display_path, &self.build_display));
             }
+            Ok(())
+        }
+
+        pub(in crate::pack) fn commit_temp(
+            &self,
+            root_fd: &DirRoot,
+            walked_dirs: &BTreeSet<(u64, u64)>,
+            mut temp: TempArchive<'_>,
+        ) -> Result<(), String> {
+            // POSIX has no atomic ancestry-checked renameat; rechecking before temp creation
+            // and before rename closes the walk and archive-write windows.
+            self.ensure_outside_build(root_fd, walked_dirs)?;
             let Some(temp_name) = temp.name.as_ref() else {
                 return Err(format!(
                     "cannot write {}: missing temporary archive",
@@ -334,12 +362,13 @@ mod imp {
 #[cfg(not(unix))]
 mod imp {
     use std::{
+        collections::BTreeSet,
         fs::{self, File},
         io,
         path::{Path, PathBuf},
     };
 
-    use super::{inside_build_err, output_parent};
+    use super::{ends_with_dir_marker, inside_build_err, output_parent};
     use crate::pack::build_tree::DirRoot;
 
     pub(in crate::pack) struct OutputDest {
@@ -412,6 +441,9 @@ mod imp {
         let canonical_dir =
             fs::canonicalize(root_fd).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         check_outside_canonical(&canonical_dir, dir, out)?;
+        if ends_with_dir_marker(out) || out.file_name().is_none() {
+            return Err(format!("output path {} must name a file", out.display()));
+        }
         Ok(OutputDest {
             out_path: out.to_path_buf(),
             build_display: dir.to_path_buf(),
@@ -459,14 +491,23 @@ mod imp {
             Ok(())
         }
 
-        pub(in crate::pack) fn commit_temp(
+        pub(in crate::pack) fn ensure_outside_build(
             &self,
             root_fd: &DirRoot,
-            mut temp: TempArchive<'_>,
+            _walked_dirs: &BTreeSet<(u64, u64)>,
         ) -> Result<(), String> {
             let canonical_dir = fs::canonicalize(root_fd)
                 .map_err(|e| format!("cannot verify {}: {e}", self.build_display.display()))?;
-            check_outside_canonical(&canonical_dir, &self.build_display, &self.out_path)?;
+            check_outside_canonical(&canonical_dir, &self.build_display, &self.out_path)
+        }
+
+        pub(in crate::pack) fn commit_temp(
+            &self,
+            root_fd: &DirRoot,
+            walked_dirs: &BTreeSet<(u64, u64)>,
+            mut temp: TempArchive<'_>,
+        ) -> Result<(), String> {
+            self.ensure_outside_build(root_fd, walked_dirs)?;
             let Some(tmp_path) = temp.path.as_ref() else {
                 return Err(format!(
                     "cannot write {}: missing temporary archive",

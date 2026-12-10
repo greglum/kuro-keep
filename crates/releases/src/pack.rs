@@ -4,7 +4,7 @@
 //! `.git` never ships.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
     path::Path,
@@ -177,13 +177,15 @@ fn write_archive_inner(
 
 fn write_archive_to(
     root_fd: &DirRoot,
+    walked_dirs: &BTreeSet<(u64, u64)>,
     manifest: &Manifest,
     manifest_bytes: &[u8],
     dest: &OutputDest,
 ) -> Result<String, String> {
+    dest.ensure_outside_build(root_fd, walked_dirs)?;
     let (guard, tmp_file) = dest.create_temp()?;
     let digest = write_archive_inner(root_fd, manifest, manifest_bytes, tmp_file, dest)?;
-    dest.commit_temp(root_fd, guard)?;
+    dest.commit_temp(root_fd, walked_dirs, guard)?;
     Ok(digest)
 }
 
@@ -195,7 +197,7 @@ fn write_archive(
     out: &Path,
 ) -> Result<String, String> {
     let dest = open_output_dest(root_fd, Path::new("."), out)?;
-    write_archive_to(root_fd, manifest, manifest_bytes, &dest)
+    write_archive_to(root_fd, &BTreeSet::new(), manifest, manifest_bytes, &dest)
 }
 
 /// Pack `dir` as release `release` of `app`, with routing from the JSON spec at `spec_path`,
@@ -214,7 +216,8 @@ pub fn pack(
     let root_fd = open_dir_root(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     let dest = open_output_dest(&root_fd, dir, out)?;
     let mut files = BTreeMap::new();
-    walk(&root_fd, "", &mut files)?;
+    let mut walked_dirs = BTreeSet::new();
+    walk(&root_fd, "", &mut files, &mut walked_dirs)?;
     let manifest = Manifest {
         schema: 1,
         app: app.to_owned(),
@@ -245,7 +248,7 @@ pub fn pack(
             MAX_MANIFEST_BYTES >> 20
         ));
     }
-    let archive_sha256 = write_archive_to(&root_fd, &manifest, &manifest_bytes, &dest)?;
+    let archive_sha256 = write_archive_to(&root_fd, &walked_dirs, &manifest, &manifest_bytes, &dest)?;
     Ok(PackSummary {
         files: manifest.files.len(),
         unpacked_bytes: manifest.files.values().map(|f| f.size).sum(),
@@ -253,6 +256,9 @@ pub fn pack(
     })
 }
 
+#[cfg(test)]
+#[path = "pack_output_tests.rs"]
+mod output_tests;
 #[cfg(test)]
 #[path = "pack_tests.rs"]
 mod tests;
