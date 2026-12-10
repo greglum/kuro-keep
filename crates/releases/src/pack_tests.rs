@@ -355,3 +355,69 @@ fn pack_rejects_output_inside_build_tree_and_allows_adjacent_output() {
         digest_file(&adjacent_out).expect("digest adjacent").sha256
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn write_archive_to_uses_validated_output_dir_fd_after_parent_symlink_retarget() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let build = tmp.path().join("build");
+    write_fixture_build(&build);
+    let out_dir = tmp.path().join("out-dir");
+    fs::create_dir_all(&out_dir).expect("mkdir out_dir");
+    let out_link = tmp.path().join("out-link");
+    std::os::unix::fs::symlink(&out_dir, &out_link).expect("symlink out_link -> out_dir");
+
+    let root_fd = open_dir_root(&build).expect("open root");
+    let link_dest = out_link.join("index.html");
+    let dest = open_output_dest(&root_fd, &build, &link_dest).expect("open validated out_dir fd");
+    let mut files = BTreeMap::new();
+    walk(&root_fd, "", &mut files).expect("walk");
+    let manifest = Manifest {
+        schema: 1,
+        app: "demo".into(),
+        release: "v1".into(),
+        base: "/_r/v1/".into(),
+        entry: "index.html".into(),
+        files,
+        routing: Routing::default(),
+        stable_paths: Vec::new(),
+        cache: Vec::new(),
+        cross_origin_resource: Vec::new(),
+    };
+    manifest.validate("demo", MAX_PATH_LEN).expect("valid manifest");
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("serialize manifest");
+
+    // Retarget out_link into build between validation and write_archive_to; the retained parent fd
+    // still writes into out_dir and leaves build/index.html untouched.
+    fs::remove_file(&out_link).expect("remove out_link");
+    std::os::unix::fs::symlink(&build, &out_link).expect("retarget out_link -> build");
+    let digest = write_archive_to(&root_fd, &manifest, &manifest_bytes, &dest)
+        .expect("retained output dir fd ignores retargeted parent symlink");
+    assert_eq!(
+        fs::read(build.join("index.html")).expect("read index"),
+        b"<html>hello</html>"
+    );
+    let actual_out = out_dir.join("index.html");
+    assert!(actual_out.exists());
+    assert_eq!(
+        digest,
+        digest_file(&actual_out).expect("digest written archive").sha256
+    );
+
+    // Moving the validated output directory itself inside the build tree before commit fails safely.
+    let movable_dir = tmp.path().join("movable-out");
+    fs::create_dir_all(&movable_dir).expect("mkdir movable_dir");
+    let moved_dest =
+        open_output_dest(&root_fd, &build, &movable_dir.join("index.html")).expect("open movable_dir fd");
+    let relocated = build.join("moved-into-build");
+    fs::rename(&movable_dir, &relocated).expect("move output dir inside build tree");
+    let err = write_archive_to(&root_fd, &manifest, &manifest_bytes, &moved_dest)
+        .expect_err("reject output dir moved inside build tree before commit");
+    assert!(err.contains("outside the build directory"), "{err}");
+    assert!(!relocated.join("index.html").exists());
+    let temp_leftovers: Vec<_> = fs::read_dir(&relocated)
+        .expect("read relocated dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(temp_leftovers.is_empty(), "temp file leaked: {temp_leftovers:?}");
+}
