@@ -342,10 +342,14 @@ async fn abort_startup_skips_db_and_shutdown_bounds_unresolved_mark() {
     handle.abort_startup(Duration::from_secs(5)).await;
     assert!(abort_start.elapsed() < Duration::from_secs(1));
 
+    let short_start = std::time::Instant::now();
+    handle.shutdown(Duration::from_millis(150)).await;
+    assert!(short_start.elapsed() < Duration::from_secs(1));
+
     let shutdown_start = std::time::Instant::now();
     let shutdown_handle = handle.clone();
     let mut shutdown_task = tokio::spawn(async move {
-        shutdown_handle.shutdown(Duration::from_millis(150)).await;
+        shutdown_handle.shutdown(Duration::from_secs(1)).await;
     });
 
     let block_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -369,14 +373,14 @@ async fn abort_startup_skips_db_and_shutdown_bounds_unresolved_mark() {
             tokio::time::Instant::now() < block_deadline,
             "shutdown reconciliation never blocked on paid_operations table lock"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     tokio::time::timeout(Duration::from_secs(2), &mut shutdown_task)
         .await
         .expect("bounded shutdown completes")
         .expect("shutdown task joined");
-    assert!(shutdown_start.elapsed() < Duration::from_secs(1));
+    assert!(shutdown_start.elapsed() < Duration::from_secs(2));
 
     // Keep lock_tx held while confirming PostgreSQL stopped the reconciliation query.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

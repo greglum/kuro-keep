@@ -10,6 +10,22 @@ use uuid::Uuid;
 
 use crate::support::{env, release, unique};
 
+async fn backend_alive(db: &sqlx::PgPool, pid: i32, backend_start: time::OffsetDateTime) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND pid = $1
+                AND backend_start = $2
+         )",
+    )
+    .bind(pid)
+    .bind(backend_start)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
 async fn wait_for_reaper_exit(
     db: &sqlx::PgPool,
     staging_dir: &std::path::Path,
@@ -18,30 +34,23 @@ async fn wait_for_reaper_exit(
 ) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
-        let alive: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT 1 FROM pg_stat_activity
-                  WHERE datname = current_database()
-                    AND pid = $1
-                    AND backend_start = $2
-             )",
-        )
-        .bind(pid)
-        .bind(backend_start)
-        .fetch_one(db)
-        .await
-        .unwrap();
-        if !alive {
+        if !backend_alive(db, pid, backend_start).await {
             return;
         }
         let dir = std::fs::File::open(staging_dir).expect("open staging dir");
-        assert!(
-            matches!(
-                rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive),
-                Err(rustix::io::Errno::WOULDBLOCK)
-            ),
-            "staging directory lock must remain held while deferred recovery backend is alive"
-        );
+        match rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::WOULDBLOCK) => {}
+            Ok(()) => {
+                // Keep the exclusive flock held while rechecking backend identity so exit
+                // between the previous pg_stat_activity query and flock does not false-fail.
+                assert!(
+                    !backend_alive(db, pid, backend_start).await,
+                    "staging directory lock must remain held while deferred recovery backend is alive"
+                );
+                return;
+            }
+            Err(e) => panic!("unexpected flock error on staging dir: {e}"),
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "deferred recovery backend remained alive past 2s reaper check"

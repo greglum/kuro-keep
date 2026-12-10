@@ -424,3 +424,81 @@ async fn handoff_barrier_stays_blocked_after_upsert_until_fenced_tx_commits() {
     assert_eq!(persisted_bytes(&e, &app).await, Some(8192));
     conn_b.close().await.expect("close owner B lock session");
 }
+
+#[tokio::test]
+async fn flush_fenced_within_does_not_starve_other_apps_when_one_row_is_locked() {
+    use std::time::Duration;
+
+    use time::OffsetDateTime;
+
+    let app_a = format!("a-{}", unique("eg"));
+    let app_b = format!("z-{}", unique("eg"));
+    let e = env_with(&[(&app_a, "public"), (&app_b, "public")], |l| {
+        l.upload_unpacked_bytes = 512 * 1024;
+        l.public_egress_budget_bytes = 200 * 1024;
+    })
+    .await;
+    let blob = payload();
+    for app in [&app_a, &app_b] {
+        let archive = release(app, "r1", &[("index.html", b"hi"), ("media/blob.bin", &blob)]);
+        assert_eq!(e.upload(app, archive).await.status, StatusCode::CREATED);
+        assert_eq!(e.activate(app, "r1", 0).await.status, StatusCode::OK);
+    }
+
+    let host_a = app_host(&app_a);
+    let host_b = app_host(&app_b);
+    let seed = e
+        .send(
+            "GET",
+            &host_a,
+            "/media/blob.bin",
+            &[("range", "bytes=0-1023")],
+            vec![],
+        )
+        .await;
+    assert_eq!(seed.status, StatusCode::PARTIAL_CONTENT);
+    e.handle.flush().await;
+    assert_eq!(persisted_bytes(&e, &app_a).await, Some(1024));
+
+    let month = OffsetDateTime::now_utc().date();
+    let month = month.replace_day(1).unwrap_or(month);
+    let mut blocker = e.kernel.db.begin().await.expect("begin blocker tx");
+    let locked_bytes: i64 =
+        sqlx::query_scalar("SELECT bytes FROM public_egress WHERE app_id = $1 AND month = $2 FOR UPDATE")
+            .bind(&app_a)
+            .bind(month)
+            .fetch_one(&mut *blocker)
+            .await
+            .expect("lock app_a public_egress row");
+    assert_eq!(locked_bytes, 1024);
+
+    for host in [&host_a, &host_b] {
+        let resp = e
+            .send(
+                "GET",
+                host,
+                "/media/blob.bin",
+                &[("range", "bytes=0-2047")],
+                vec![],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::PARTIAL_CONTENT);
+    }
+
+    let started = std::time::Instant::now();
+    e.handle
+        .flush_fenced_within(None, Duration::from_millis(700))
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bounded flush must finish promptly"
+    );
+    assert_eq!(
+        persisted_bytes(&e, &app_b).await,
+        Some(2048),
+        "writable app counter must flush even when an earlier app row stays locked"
+    );
+
+    blocker.rollback().await.expect("rollback blocker");
+    assert_eq!(persisted_bytes(&e, &app_a).await, Some(1024));
+}

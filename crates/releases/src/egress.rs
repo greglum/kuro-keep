@@ -256,70 +256,93 @@ impl Egress {
         let retry_deadline = retry_window.and_then(|window| tokio::time::Instant::now().checked_add(window));
         let effective_fence = fence.or(self.fence);
         let month = current_month();
-        let snapshot: Vec<((String, Date), Arc<Counter>)> = match self.counters.read() {
+        let mut snapshot: Vec<((String, Date), Arc<Counter>)> = match self.counters.read() {
             Ok(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             Err(_) => return,
         };
-        for ((app, m), c) in snapshot {
-            let (served, flushed) = match c.state.lock() {
-                Ok(st) => (st.served, st.flushed),
-                Err(_) => continue,
-            };
-            if served != flushed {
-                loop {
-                    let remaining =
-                        retry_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
-                    let tx_budget = match remaining {
-                        Some(r) if r.is_zero() => break,
-                        Some(r) => Some(FLUSH_TX_TIMEOUT.min(r)),
-                        None => Some(FLUSH_TX_TIMEOUT),
-                    };
-                    let attempt_res = async {
-                        let Some(mut tx) =
-                            kernel::serve_fence::begin_fenced_tx(&self.db, effective_fence, tx_budget)
-                                .await?
-                        else {
-                            return Ok(false);
-                        };
-                        sqlx::query(
-                            "INSERT INTO public_egress (app_id, month, bytes) VALUES ($1, $2, $3)
-                             ON CONFLICT (app_id, month) DO UPDATE
-                                SET bytes = GREATEST(public_egress.bytes, EXCLUDED.bytes)",
-                        )
-                        .bind(&app)
-                        .bind(m)
-                        .bind(i64::try_from(served).unwrap_or(i64::MAX))
-                        .execute(&mut *tx)
-                        .await?;
-                        tx.commit().await?;
-                        Ok::<bool, sqlx::Error>(true)
-                    }
-                    .await;
-                    match attempt_res {
-                        Ok(false) => {
-                            tracing::warn!("skipping egress flush after serve lock loss");
-                            return;
-                        }
-                        Ok(true) => {
-                            if let Ok(mut st) = c.state.lock() {
-                                st.flushed = st.flushed.max(served);
-                            }
+        snapshot.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut pending: Vec<(String, Date, Arc<Counter>, u64)> = snapshot
+            .iter()
+            .filter_map(|((app, m), c)| {
+                let st = c.state.lock().ok()?;
+                (st.served != st.flushed).then(|| (app.clone(), *m, Arc::clone(c), st.served))
+            })
+            .collect();
+        while !pending.is_empty() {
+            let total = pending.len();
+            let mut failed = Vec::new();
+            for (idx, (app, m, c, served)) in pending.into_iter().enumerate() {
+                let attempt_budget = match retry_deadline {
+                    Some(d) => {
+                        let r = d.saturating_duration_since(tokio::time::Instant::now());
+                        if r.is_zero() {
+                            failed.clear();
                             break;
                         }
-                        Err(e) => {
-                            tracing::error!(error = %e, "egress flush failed");
-                            let Some(deadline) = retry_deadline else {
-                                break;
-                            };
-                            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                            if left.is_zero() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(250).min(left)).await;
+                        let rem = u32::try_from(total - idx).unwrap_or(1).max(1);
+                        let share = r
+                            .checked_div(rem)
+                            .unwrap_or(r)
+                            .max(Duration::from_millis(1))
+                            .min(r);
+                        FLUSH_TX_TIMEOUT.min(share)
+                    }
+                    None => FLUSH_TX_TIMEOUT,
+                };
+                let attempt = async {
+                    let Some(mut tx) =
+                        kernel::serve_fence::begin_fenced_tx(&self.db, effective_fence, Some(attempt_budget))
+                            .await?
+                    else {
+                        return Ok(false);
+                    };
+                    sqlx::query(
+                        "INSERT INTO public_egress (app_id, month, bytes) VALUES ($1, $2, $3)
+                         ON CONFLICT (app_id, month) DO UPDATE
+                            SET bytes = GREATEST(public_egress.bytes, EXCLUDED.bytes)",
+                    )
+                    .bind(&app)
+                    .bind(m)
+                    .bind(i64::try_from(served).unwrap_or(i64::MAX))
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    Ok::<bool, sqlx::Error>(true)
+                };
+                match tokio::time::timeout(attempt_budget, attempt).await {
+                    Ok(Ok(false)) => {
+                        tracing::warn!("skipping egress flush after serve lock loss");
+                        return;
+                    }
+                    Ok(Ok(true)) => {
+                        if let Ok(mut st) = c.state.lock() {
+                            st.flushed = st.flushed.max(served);
                         }
+                    }
+                    Ok(Err(e)) => {
+                        tracing::error!(error = %e, "egress flush failed");
+                        failed.push((app, m, c, served));
+                    }
+                    Err(_) => {
+                        tracing::error!("egress flush timed out");
+                        failed.push((app, m, c, served));
                     }
                 }
             }
+            if failed.is_empty() {
+                break;
+            }
+            let Some(deadline) = retry_deadline else {
+                break;
+            };
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250).min(left)).await;
+            pending = failed;
+        }
+        for ((app, m), c) in snapshot {
             if m < month {
                 self.evict_if_finished(&app, m, &c);
             }

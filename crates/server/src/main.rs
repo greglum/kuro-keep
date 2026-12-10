@@ -75,9 +75,10 @@ async fn async_main() {
             if matches!(db_cmd, cli::DbCommand::Serve) {
                 let shutdown = shutdown::Shutdown::install();
                 let startup_deadline = tokio::time::Instant::now() + SERVE_MIGRATION_TIMEOUT;
-                let connect_window = SERVE_CONNECT_WINDOW
-                    .min(startup_deadline.saturating_duration_since(tokio::time::Instant::now()));
-                let kernel = match Kernel::connect_with_retry(config, connect_window, shutdown.wait()).await {
+                let connect_deadline = tokio::time::Instant::now()
+                    .checked_add(SERVE_CONNECT_WINDOW)
+                    .map_or(startup_deadline, |d| startup_deadline.min(d));
+                let kernel = match Kernel::connect_until(config, connect_deadline, shutdown.wait()).await {
                     Ok(kernel) => kernel,
                     Err(_) if shutdown.is_triggered() => {
                         tracing::info!("shutdown signal received before control database connected");

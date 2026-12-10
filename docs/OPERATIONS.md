@@ -73,7 +73,8 @@ At shutdown its `compose stop` runs under systemd's default 90 s stop timeout, w
 middleware may take up to its 80 s stop grace and PostgreSQL up to 60 s after it. If systemd
 times out it kills only the `compose` client; dockerd keeps stopping each container within its own
 grace, and PostgreSQL recovers from its WAL if it is cut short. Set `TimeoutStopSec=150` in your
-host systemd unit definition at the next planned instance rebuild.
+host systemd unit definition at the next planned instance rebuild. In `config/middleware.toml`,
+`[limits] shutdown_grace_secs` defaults to `20` and accepts `1` through `86400` seconds.
 
 ## First-time setup
 

@@ -70,6 +70,12 @@ pub(crate) async fn ensure_dirs(
     Ok(())
 }
 
+async fn wait_cancelled(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn acquire_staging_lock(
     dir: &Path,
     deadline: Option<tokio::time::Instant>,
@@ -93,6 +99,7 @@ async fn acquire_staging_lock(
             tokio::select! {
                 biased;
                 () = &mut cancel => return Err(cancelled_err()),
+                () = wait_cancelled(cancelled) => return Err(cancelled_err()),
                 () = tokio::time::sleep_until(d) => return Err(expired_err()),
                 r = blocking => r,
             }
@@ -100,6 +107,7 @@ async fn acquire_staging_lock(
             tokio::select! {
                 biased;
                 () = &mut cancel => return Err(cancelled_err()),
+                () = wait_cancelled(cancelled) => return Err(cancelled_err()),
                 r = blocking => r,
             }
         };
