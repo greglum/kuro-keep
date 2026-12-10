@@ -18,14 +18,14 @@ concurrency:
 
 jobs:
   security:
-    uses: greglum/workflow-kit/.github/workflows/security.yml@ad41e9819fcf323c9e24191cad975c3b445a2a80 # v1.2.7
+    uses: greglum/workflow-kit/.github/workflows/security.yml@bf4cb3355333f1666db08dc713dc29ea4613e200 # v1.2.8
     permissions:
       contents: read
       security-events: write
 
 
   hygiene:
-    uses: greglum/workflow-kit/.github/workflows/hygiene.yml@ad41e9819fcf323c9e24191cad975c3b445a2a80 # v1.2.7
+    uses: greglum/workflow-kit/.github/workflows/hygiene.yml@bf4cb3355333f1666db08dc713dc29ea4613e200 # v1.2.8
     permissions:
       issues: write
       pull-requests: write
