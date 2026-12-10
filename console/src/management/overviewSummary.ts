@@ -1,8 +1,69 @@
-import { request } from '../lib/api.ts';
+import { ApiError, request, requestAll } from '../lib/api.ts';
 import { count, dollars } from '../lib/format.ts';
+import { asApiError } from '../lib/loadState.ts';
 import { href } from '../lib/router.ts';
-import type { AdminOverviewResponse, UsageRow } from '../lib/types.ts';
+import type { AdminOverviewResponse, App, Resource, UsageRow } from '../lib/types.ts';
 import { exactDollars } from './accountingBody.ts';
+import { loadReleases, type ReleaseList } from './releaseStatus.ts';
+
+export interface ReleaseLoadFailure {
+  app: App;
+  error: ApiError;
+}
+
+export interface Fleet {
+  apps: App[];
+  releases: Map<string, ReleaseList>;
+  releaseFailures: ReleaseLoadFailure[];
+  resources: Resource[];
+}
+
+export async function loadFleet(signal: AbortSignal): Promise<{ data: Fleet; requestId: string }> {
+  const [a, r] = await Promise.all([
+    requestAll<App>('/admin/apps', { signal }),
+    requestAll<Resource>('/admin/resources', { signal }),
+  ]);
+  const outcomes = await Promise.all(
+    a.data.items.map((app) =>
+      loadReleases(app.id, signal).then(
+        (res) => ({ ok: true as const, app, list: res.data }),
+        (err: unknown) => {
+          if (signal.aborted) throw err;
+          return { ok: false as const, app, error: asApiError(err) };
+        },
+      ),
+    ),
+  );
+  const releases = new Map<string, ReleaseList>();
+  const releaseFailures: ReleaseLoadFailure[] = [];
+  for (const outcome of outcomes) {
+    if (outcome.ok) releases.set(outcome.app.id, outcome.list);
+    else releaseFailures.push({ app: outcome.app, error: outcome.error });
+  }
+  return {
+    data: { apps: a.data.items, releases, releaseFailures, resources: r.data.items },
+    requestId: a.requestId,
+  };
+}
+
+const MAX_NAMED_FAILURES = 3;
+
+export function releaseLoadFailureError(failures: readonly ReleaseLoadFailure[]): ApiError | null {
+  const lead = failures.find((f) => f.error.kind === 'unauthenticated') ?? failures[0];
+  if (!lead) return null;
+  const shown = failures.slice(0, MAX_NAMED_FAILURES).map((f) => f.app.display_name || f.app.id);
+  const extra = failures.length - shown.length;
+  const subject =
+    extra > 0 ? `${shown.join(', ')}, and ${extra} more ${extra === 1 ? 'app' : 'apps'}` : shown.join(', ');
+  const detail = lead.error.message ? ` (${lead.error.message})` : '';
+  return new ApiError(
+    lead.error.status,
+    lead.error.code,
+    `Could not check releases for ${subject}.${detail}`,
+    lead.error.requestId,
+    { field: lead.error.field, fix: lead.error.fix },
+  );
+}
 
 /** Maximum page size for usage and principal budgets. */
 export const LIST_LIMIT = 200;

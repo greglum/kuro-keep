@@ -84,6 +84,11 @@ export function McpUpstreamsView({ nav }: { nav: ComponentChildren }) {
       }
       reload();
     },
+    ({ id }) => {
+      if (editingRef.current?.u.id === id) showEditor(null);
+      setNotice(`Deleted ${id}.`);
+      reload();
+    },
   );
 
   useEffect(() => {

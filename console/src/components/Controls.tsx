@@ -140,10 +140,10 @@ export function InlineConfirm({
         type="button"
         class="button button-small button-primary"
         aria-describedby={children ? textId : undefined}
-        aria-disabled={sent || undefined}
+        aria-disabled={sent || busy || disabled || undefined}
         onKeyDown={onEscape}
         onClick={() => {
-          if (sent) return;
+          if (sent || busy || disabled) return;
           rowRef.current = confirmRef.current?.closest('tr, li') ?? confirmRef.current?.parentElement?.parentElement ?? null;
           setPhase('sent');
           onConfirm();

@@ -1,8 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { configure } from '../src/lib/api.ts';
-import { allowanceWarning, gatewayOverviewRows, heldCostLabel, loadAdminOverview } from '../src/management/overviewSummary.ts';
-import type { AdminOverviewResponse, UsageRow } from '../src/lib/types.ts';
+import { ApiError, configure } from '../src/lib/api.ts';
+import {
+  allowanceWarning,
+  gatewayOverviewRows,
+  heldCostLabel,
+  loadAdminOverview,
+  loadFleet,
+  releaseLoadFailureError,
+} from '../src/management/overviewSummary.ts';
+import type { AdminOverviewResponse, App, Release, Resource, UsageRow } from '../src/lib/types.ts';
 
 test('gateway overview uses one aggregate with exact totals beyond the old list limits', async (t) => {
   const server: AdminOverviewResponse = {
@@ -79,4 +86,93 @@ test('allowanceWarning counts held cost as admission does and names it only when
     percent: 100,
     held: 'a held amount that cannot be shown exactly',
   });
+});
+
+test('loadFleet records per-app release failures instead of coercing them to null', async (t) => {
+  const apps: App[] = [
+    { id: 'healthy', display_name: 'Healthy App', enabled: true, asset_visibility: 'public', active_release: 'v1', release_version: 1 },
+    { id: 'broken', display_name: 'Broken App', enabled: true, asset_visibility: 'public', active_release: 'v1', release_version: 1 },
+  ];
+  const healthyRel: Release = { upload_id: 'u1', release: 'v2', state: 'validated', created_at: 100 };
+  const resources: Resource[] = [];
+
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.startsWith('/api/v1/admin/apps?')) return Response.json({ items: apps, next_cursor: null });
+    if (url.startsWith('/api/v1/admin/resources?')) return Response.json({ items: resources, next_cursor: null });
+    if (url.startsWith('/api/v1/admin/apps/healthy/releases?')) {
+      return Response.json({ items: [healthyRel], active_release: 'v1', release_version: 1, next_cursor: null });
+    }
+    if (url.startsWith('/api/v1/admin/apps/broken/releases?')) {
+      return Response.json(
+        { error: { code: 'internal', message: 'Release storage check timed out.', request_id: 'req-rel-500' } },
+        { status: 500, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    throw new Error(`unexpected URL: ${url}`);
+  });
+  configure({ mode: 'management', apiBase: '/api/v1', basePath: '/', managementOrigin: '', managementBasePath: '/', workbench: null });
+
+  const result = await loadFleet(new AbortController().signal);
+  assert.equal(result.data.apps.length, 2);
+  assert.equal(result.data.releases.get('healthy')?.items.length, 1);
+  assert.equal(result.data.releases.has('broken'), false);
+  assert.equal(result.data.releaseFailures.length, 1);
+  const failure = result.data.releaseFailures[0];
+  assert.ok(failure);
+  assert.equal(failure.app.id, 'broken');
+  assert.equal(failure.error.status, 500);
+  assert.equal(failure.error.requestId, 'req-rel-500');
+
+  const wrapped = releaseLoadFailureError(result.data.releaseFailures);
+  assert.ok(wrapped);
+  assert.equal(wrapped.status, 500);
+  assert.equal(wrapped.code, 'internal');
+  assert.equal(wrapped.requestId, 'req-rel-500');
+  assert.equal(wrapped.message, 'Could not check releases for Broken App. (Release storage check timed out.)');
+});
+
+test('releaseLoadFailureError coalesces many app failures and prioritizes unauthenticated errors', () => {
+  assert.equal(releaseLoadFailureError([]), null);
+
+  const mkApp = (id: string, display_name: string): App => ({
+    id,
+    display_name,
+    enabled: true,
+    asset_visibility: 'public',
+    active_release: null,
+    release_version: 0,
+  });
+  const serverErr = new ApiError(503, 'unavailable', 'Database busy.', 'r503');
+  const authErr = new ApiError(401, 'unauthenticated', 'Session expired.', 'r401');
+
+  const combined = releaseLoadFailureError([
+    { app: mkApp('a1', 'App 1'), error: serverErr },
+    { app: mkApp('a2', 'App 2'), error: serverErr },
+    { app: mkApp('a3', 'App 3'), error: authErr },
+    { app: mkApp('a4', 'App 4'), error: serverErr },
+    { app: mkApp('a5', 'App 5'), error: serverErr },
+  ]);
+  assert.ok(combined);
+  assert.equal(combined.kind, 'unauthenticated');
+  assert.equal(combined.requestId, 'r401');
+  assert.equal(combined.message, 'Could not check releases for App 1, App 2, App 3, and 2 more apps. (Session expired.)');
+});
+
+test('loadFleet propagates AbortError instead of recording an aborted read as a release failure', async (t) => {
+  const apps: App[] = [
+    { id: 'app-a', display_name: 'App A', enabled: true, asset_visibility: 'public', active_release: null, release_version: 0 },
+  ];
+  const ctrl = new AbortController();
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.startsWith('/api/v1/admin/apps?')) return Response.json({ items: apps, next_cursor: null });
+    if (url.startsWith('/api/v1/admin/resources?')) return Response.json({ items: [], next_cursor: null });
+    if (url.startsWith('/api/v1/admin/apps/app-a/releases?')) {
+      ctrl.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    throw new Error(`unexpected URL: ${url}`);
+  });
+  configure({ mode: 'management', apiBase: '/api/v1', basePath: '/', managementOrigin: '', managementBasePath: '/', workbench: null });
+
+  await assert.rejects(loadFleet(ctrl.signal), (err: unknown) => err instanceof DOMException && err.name === 'AbortError');
 });
