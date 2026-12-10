@@ -94,8 +94,7 @@ pub async fn begin_fenced_tx<'a>(
         let limits = format!(
             "SET LOCAL lock_timeout = '{ms}ms'; \
              SET LOCAL statement_timeout = '{ms}ms'; \
-             SET LOCAL idle_in_transaction_session_timeout = '{ms}ms'; \
-             SET LOCAL client_connection_check_interval = '1s'"
+             SET LOCAL idle_in_transaction_session_timeout = '{ms}ms'"
         );
         sqlx::raw_sql(sqlx::AssertSqlSafe(limits))
             .execute(&mut *tx)
@@ -104,14 +103,26 @@ pub async fn begin_fenced_tx<'a>(
     let Some(f) = fence else {
         return Ok(Some(tx));
     };
+    if !fence_tx(&mut tx, f).await? {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    Ok(Some(tx))
+}
+
+/// Acquire `ShareLock(K2)` on `tx` and check in a separate statement that `fence` still holds `K1`.
+pub async fn fence_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    fence: ServeFence,
+) -> Result<bool, sqlx::Error> {
     // Acquire ShareLock before inspecting pg_locks in a separate round trip so ownership handoff
     // cannot interleave between checking ownership and committing the write.
     sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock_shared($1, $2)")
-        .bind(f.namespace)
-        .bind(f.write_fence_id)
-        .execute(&mut *tx)
+        .bind(fence.namespace)
+        .bind(fence.write_fence_id)
+        .execute(&mut **tx)
         .await?;
-    let still_owner: bool = sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1
                FROM pg_catalog.pg_locks l
@@ -129,15 +140,10 @@ pub async fn begin_fenced_tx<'a>(
                 AND l.granted
          )",
     )
-    .bind(f.pid)
-    .bind(f.backend_start)
-    .bind(f.namespace)
-    .bind(f.owner_lock_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !still_owner {
-        tx.rollback().await?;
-        return Ok(None);
-    }
-    Ok(Some(tx))
+    .bind(fence.pid)
+    .bind(fence.backend_start)
+    .bind(fence.namespace)
+    .bind(fence.owner_lock_id)
+    .fetch_one(&mut **tx)
+    .await
 }

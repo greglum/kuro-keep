@@ -187,10 +187,15 @@ async fn build_app(
     let serve_fence = shutdown.serve_fence();
     let access_fut = async {
         match startup_deadline {
-            Some(d) => match tokio::time::timeout_at(d, access::init(kernel.clone())).await {
-                Ok(res) => res,
-                Err(_) => Err("startup budget elapsed during access initialization".into()),
-            },
+            Some(d) => {
+                if tokio::time::Instant::now() >= d {
+                    return Err("startup budget elapsed during access initialization".into());
+                }
+                match tokio::time::timeout_at(d, access::init(kernel.clone())).await {
+                    Ok(res) => res,
+                    Err(_) => Err("startup budget elapsed during access initialization".into()),
+                }
+            }
             None => access::init(kernel.clone()).await,
         }
     };
@@ -296,10 +301,16 @@ async fn serve(
         return Ok(());
     }
     let bind_res = match startup_deadline {
-        Some(d) => match tokio::time::timeout_at(d, tokio::net::TcpListener::bind(addr)).await {
-            Ok(res) => res.map_err(|e| e.to_string()),
-            Err(_) => Err("startup budget elapsed before binding listen socket".into()),
-        },
+        Some(d) => {
+            if tokio::time::Instant::now() >= d {
+                Err("startup budget elapsed before binding listen socket".into())
+            } else {
+                match tokio::time::timeout_at(d, tokio::net::TcpListener::bind(addr)).await {
+                    Ok(res) => res.map_err(|e| e.to_string()),
+                    Err(_) => Err("startup budget elapsed before binding listen socket".into()),
+                }
+            }
+        }
         None => tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| e.to_string()),
@@ -311,6 +322,13 @@ async fn serve(
             return Err(e);
         }
     };
+    if let Some(d) = startup_deadline
+        && tokio::time::Instant::now() >= d
+    {
+        drop(listener);
+        resources.abort_startup(grace).await;
+        return Err("startup budget elapsed before serving traffic".into());
+    }
     shutdown.mark_serving();
     tokio::spawn(retention(kernel.clone()));
     // `tap_io` only supplies the `SocketAddr` connect info, which axum implements for
@@ -351,7 +369,7 @@ async fn serve(
             resources.abort_startup(grace).await;
             return Ok(());
         }
-        res = tokio::time::timeout(grace, releases.flush_fenced(serve_fence)) => {
+        res = tokio::time::timeout(grace, releases.flush_fenced_within(serve_fence, grace)) => {
             if res.is_err() {
                 tracing::warn!(
                     "egress flush did not finish within the shutdown grace; counts since the last flush are lost"
@@ -443,11 +461,17 @@ async fn migrate(db: &PgPool, migrator: &Migrator, bound: Option<Duration>) -> R
             migrator.run(&mut *conn).await.map_err(|e| e.to_string())
         }
         .await;
-        sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout; RESET client_connection_check_interval")
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| e.to_string())?;
-        inner
+        let reset = sqlx::raw_sql(
+            "RESET statement_timeout; RESET lock_timeout; RESET client_connection_check_interval",
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string());
+        match (inner, reset) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Ok(_)) => Ok(()),
+        }
     };
     match bound {
         None => run.await,

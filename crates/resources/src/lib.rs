@@ -193,12 +193,11 @@ pub async fn init_with_cancel(
     startup_deadline: Option<tokio::time::Instant>,
 ) -> Result<(Router<Kernel>, Handle), String> {
     let grace = std::time::Duration::from_secs(kernel.config.limits.shutdown_grace_secs);
-    let grace_deadline = tokio::time::Instant::now()
-        .checked_add(grace)
-        .ok_or_else(|| "shutdown_grace_secs exceeds supported deadline range".to_owned())?;
     let deadline = match startup_deadline {
-        Some(d) => d.min(grace_deadline),
-        None => grace_deadline,
+        Some(d) => d,
+        None => tokio::time::Instant::now()
+            .checked_add(grace)
+            .ok_or_else(|| "shutdown_grace_secs exceeds supported deadline range".to_owned())?,
     };
     if tokio::time::Instant::now() >= deadline {
         return Err("resource startup recovery timed out".into());

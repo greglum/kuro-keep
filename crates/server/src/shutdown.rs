@@ -31,10 +31,13 @@ impl Shutdown {
         let signal_tx = Arc::clone(&tx);
         let signal_flag = Arc::clone(&triggered);
         #[cfg(unix)]
-        let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let signals = UnixSignals {
+            sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
+            sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
+        };
         tokio::spawn(async move {
             #[cfg(unix)]
-            wait_os_signal(term).await;
+            wait_os_signal(signals).await;
             #[cfg(not(unix))]
             wait_os_signal().await;
             signal_flag.store(true, Ordering::Release);
@@ -178,18 +181,33 @@ impl Shutdown {
 }
 
 #[cfg(unix)]
-async fn wait_os_signal(mut term: Option<tokio::signal::unix::Signal>) {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c().await.ok();
+struct UnixSignals {
+    sigint: Option<tokio::signal::unix::Signal>,
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+async fn wait_os_signal(mut signals: UnixSignals) {
+    let int_recv = async {
+        match &mut signals.sigint {
+            Some(s) => {
+                s.recv().await;
+            }
+            None => {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
     };
     let term_recv = async {
-        if let Some(s) = &mut term {
+        if let Some(s) = &mut signals.sigterm {
             s.recv().await;
         } else {
             std::future::pending::<()>().await;
         }
     };
-    tokio::select! { _ = ctrl_c => {}, _ = term_recv => {} }
+    tokio::select! { _ = int_recv => {}, _ = term_recv => {} }
 }
 
 #[cfg(not(unix))]

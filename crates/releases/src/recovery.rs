@@ -45,13 +45,12 @@ fn bounded_deadline(
     grace: Duration,
     cap: Option<tokio::time::Instant>,
 ) -> Result<tokio::time::Instant, String> {
-    let grace_deadline = tokio::time::Instant::now()
-        .checked_add(grace)
-        .ok_or_else(|| "shutdown_grace_secs exceeds supported deadline range".to_owned())?;
-    Ok(match cap {
-        Some(d) => d.min(grace_deadline),
-        None => grace_deadline,
-    })
+    match cap {
+        Some(d) => Ok(d),
+        None => tokio::time::Instant::now()
+            .checked_add(grace)
+            .ok_or_else(|| "shutdown_grace_secs exceeds supported deadline range".to_owned()),
+    }
 }
 
 pub(crate) async fn ensure_dirs(
@@ -229,6 +228,7 @@ async fn remove_under_lock(
 async fn run_recovery_tx<'q>(
     db: &sqlx::PgPool,
     lock: &Arc<std::fs::File>,
+    fence: Option<kernel::serve_fence::ServeFence>,
     work_deadline: tokio::time::Instant,
     recovery_deadline: tokio::time::Instant,
     cleanup_reserve: Duration,
@@ -270,8 +270,7 @@ async fn run_recovery_tx<'q>(
         let limits = format!(
             "SET LOCAL lock_timeout = '{query_ms}ms'; \
              SET LOCAL statement_timeout = '{query_ms}ms'; \
-             SET LOCAL idle_in_transaction_session_timeout = '5s'; \
-             SET LOCAL client_connection_check_interval = '1s'"
+             SET LOCAL idle_in_transaction_session_timeout = '5s'"
         );
         run_recovery_step(
             work_deadline,
@@ -280,6 +279,18 @@ async fn run_recovery_tx<'q>(
         )
         .await?
         .map_err(|e| format!("cannot {action}: {e}"))?;
+        if let Some(f) = fence {
+            let still_owner = run_recovery_step(
+                work_deadline,
+                &mut cancel,
+                kernel::serve_fence::fence_tx(&mut tx, f),
+            )
+            .await?
+            .map_err(|e| format!("cannot {action}: {e}"))?;
+            if !still_owner {
+                return Err("serve lock lost during release recovery".into());
+            }
+        }
         run_recovery_step(work_deadline, &mut cancel, query.execute(&mut *tx))
             .await?
             .map_err(|e| format!("cannot {action}: {e}"))?;
@@ -320,6 +331,7 @@ async fn run_recovery_tx<'q>(
 async fn claim_interrupted_uploads(
     db: &sqlx::PgPool,
     lock: &Arc<std::fs::File>,
+    fence: Option<kernel::serve_fence::ServeFence>,
     stale_ids: &[uuid::Uuid],
     work_deadline: tokio::time::Instant,
     recovery_deadline: tokio::time::Instant,
@@ -330,6 +342,7 @@ async fn claim_interrupted_uploads(
     run_recovery_tx(
         db,
         lock,
+        fence,
         work_deadline,
         recovery_deadline,
         cleanup_reserve,
@@ -350,6 +363,7 @@ async fn claim_interrupted_uploads(
 async fn close_interrupted_upload(
     db: &sqlx::PgPool,
     lock: &Arc<std::fs::File>,
+    fence: Option<kernel::serve_fence::ServeFence>,
     upload_id: uuid::Uuid,
     work_deadline: tokio::time::Instant,
     recovery_deadline: tokio::time::Instant,
@@ -360,6 +374,7 @@ async fn close_interrupted_upload(
     run_recovery_tx(
         db,
         lock,
+        fence,
         work_deadline,
         recovery_deadline,
         cleanup_reserve,
@@ -385,6 +400,7 @@ pub(crate) async fn clear_interrupted_uploads(
     kernel: &Kernel,
     cancelled: &Arc<AtomicBool>,
     mut cancel: impl Future<Output = ()> + Unpin,
+    fence: Option<kernel::serve_fence::ServeFence>,
     startup_deadline: Option<tokio::time::Instant>,
 ) -> Result<(), String> {
     let dir = &kernel.config.staging_dir;
@@ -439,6 +455,7 @@ pub(crate) async fn clear_interrupted_uploads(
         claim_interrupted_uploads(
             &kernel.db,
             &lock,
+            fence,
             &stale_ids,
             work_deadline,
             recovery_deadline,
@@ -479,6 +496,7 @@ pub(crate) async fn clear_interrupted_uploads(
         close_interrupted_upload(
             &kernel.db,
             &lock,
+            fence,
             upload_id,
             work_deadline,
             recovery_deadline,

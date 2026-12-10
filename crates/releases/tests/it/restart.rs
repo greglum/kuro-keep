@@ -10,6 +10,46 @@ use uuid::Uuid;
 
 use crate::support::{env, release, unique};
 
+async fn wait_for_reaper_exit(
+    db: &sqlx::PgPool,
+    staging_dir: &std::path::Path,
+    pid: i32,
+    backend_start: time::OffsetDateTime,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let alive: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND pid = $1
+                    AND backend_start = $2
+             )",
+        )
+        .bind(pid)
+        .bind(backend_start)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if !alive {
+            return;
+        }
+        let dir = std::fs::File::open(staging_dir).expect("open staging dir");
+        assert!(
+            matches!(
+                rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+                Err(rustix::io::Errno::WOULDBLOCK)
+            ),
+            "staging directory lock must remain held while deferred recovery backend is alive"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deferred recovery backend remained alive past 2s reaper check"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn startup_clears_staging_and_closes_interrupted_uploads() {
     let app = unique("s");
@@ -280,23 +320,13 @@ async fn cancelled_startup_recovery_rolls_back_claim_and_leaves_new_upload_untou
         .expect("recovery task joined");
     assert!(res.is_err(), "cancelled recovery must return Err");
 
-    let still_alive: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM pg_stat_activity
-              WHERE datname = current_database()
-                AND pid = $1
-                AND backend_start = $2
-         )",
+    wait_for_reaper_exit(
+        db,
+        &e.kernel.config.staging_dir,
+        recovery_pid,
+        recovery_backend_start,
     )
-    .bind(recovery_pid)
-    .bind(recovery_backend_start)
-    .fetch_one(db)
-    .await
-    .unwrap();
-    assert!(
-        !still_alive,
-        "recovery backend must be terminated before staging lock drops and blocker commits"
-    );
+    .await;
 
     let uploaded = e
         .upload(&app, release(&app, "v2", &[("index.html", b"<html></html>")]))
@@ -405,6 +435,7 @@ async fn timed_out_startup_recovery_finishes_within_grace_and_terminates_backend
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    let staging_dir = e.kernel.config.staging_dir.clone();
     let res = tokio::time::timeout(Duration::from_millis(2500), recovery)
         .await
         .expect("timed-out recovery returns within 2500ms")
@@ -416,23 +447,7 @@ async fn timed_out_startup_recovery_finishes_within_grace_and_terminates_backend
         started.elapsed()
     );
 
-    let still_alive: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM pg_stat_activity
-              WHERE datname = current_database()
-                AND pid = $1
-                AND backend_start = $2
-         )",
-    )
-    .bind(recovery_pid)
-    .bind(recovery_backend_start)
-    .fetch_one(db)
-    .await
-    .unwrap();
-    assert!(
-        !still_alive,
-        "timed-out recovery backend must be terminated before returning"
-    );
+    wait_for_reaper_exit(db, &staging_dir, recovery_pid, recovery_backend_start).await;
 
     blocker.commit().await.unwrap();
     let old_row: (String, Option<String>) =

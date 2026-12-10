@@ -392,9 +392,17 @@ async fn in_flight_paid_operation_shutdown_serializes_with_replacement_owner() {
     let shutdown_b = crate::shutdown::Shutdown::manual();
     let owner_shutdown_b = shutdown_b.clone();
     let db_b = db.clone();
+    let op_old_b = op_old.clone();
     let owner_b = tokio::spawn(async move {
+        let query_db = db_b.clone();
         run_with_startup(&db_b, None, Some(&owner_shutdown_b), async move {
-            entered_tx.send(()).unwrap();
+            let state_at_entry: String =
+                sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1::uuid")
+                    .bind(&op_old_b)
+                    .fetch_one(&query_db)
+                    .await
+                    .unwrap();
+            entered_tx.send(state_at_entry).unwrap();
             release_rx.await.unwrap();
             Ok(())
         })
@@ -429,22 +437,18 @@ async fn in_flight_paid_operation_shutdown_serializes_with_replacement_owner() {
     );
 
     blocker.commit().await.unwrap();
+    let state_at_entry = tokio::time::timeout(Duration::from_secs(5), &mut entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state_at_entry, "unresolved",
+        "replacement owner must observe committed unresolved state upon entering service"
+    );
     tokio::time::timeout(Duration::from_secs(5), old_shutdown)
         .await
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), &mut entered_rx)
-        .await
-        .unwrap()
-        .unwrap();
-
-    let state_old: String =
-        sqlx::query_scalar("SELECT state FROM paid_operations WHERE request_id = $1::uuid")
-            .bind(&op_old)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    assert_eq!(state_old, "unresolved");
 
     let op_new = seed_reserved_op(&db).await;
     res_handle_stale

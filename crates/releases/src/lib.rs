@@ -66,6 +66,14 @@ impl Handle {
     pub async fn flush_fenced(&self, fence: Option<kernel::serve_fence::ServeFence>) {
         self.egress.flush_fenced(fence).await;
     }
+
+    pub async fn flush_fenced_within(
+        &self,
+        fence: Option<kernel::serve_fence::ServeFence>,
+        retry_window: std::time::Duration,
+    ) {
+        self.egress.flush_fenced_within(fence, retry_window).await;
+    }
 }
 
 /// The routes this crate owns, split by time policy.
@@ -110,7 +118,8 @@ pub async fn init_with_cancel(
         startup_deadline,
     )
     .await?;
-    recovery::clear_interrupted_uploads(&kernel, &cancelled, cancel.as_mut(), startup_deadline).await?;
+    recovery::clear_interrupted_uploads(&kernel, &cancelled, cancel.as_mut(), fence, startup_deadline)
+        .await?;
     let egress = Arc::new(Egress::new_fenced(
         kernel.db.clone(),
         c.limits.public_egress_budget_bytes,
