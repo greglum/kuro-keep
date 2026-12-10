@@ -125,20 +125,27 @@ test('createActionRunner drops stale dialog callbacks after reset, auto-clears b
   assert.deepEqual(staleSuccesses, ['removed-x']);
 });
 
-test('createActionRunner drops stale errors and completions after unmount and supports attach and re-entrant runs', async () => {
+test('createActionRunner skips local state writes after unmount while preserving parent success notifications', async () => {
   const states: ActionState<string>[] = [];
   const calls: string[] = [];
-  let triggerReentry = false;
+  const successes: string[] = [];
   const gate1 = deferred<{ data: string; requestId: string }>();
   const gate2 = deferred<{ data: string; requestId: string }>();
+  const gate3 = deferred<{ data: string; requestId: string }>();
+  const gate4 = deferred<{ data: string; requestId: string }>();
+  let followPromise: Promise<void> | null = null;
 
   const runner = createActionRunner(
     () => (id: string) => {
       calls.push(id);
-      return id === 'first' ? gate1.promise : gate2.promise;
+      if (id === 'first') return gate1.promise;
+      if (id === 'second') return gate2.promise;
+      if (id === 'third') return gate3.promise;
+      return gate4.promise;
     },
     () => (data: string) => {
-      if (triggerReentry && data === 'first') void runner.run('follow-up');
+      successes.push(data);
+      if (data === 'third-ok') followPromise = runner.run('follow-up');
     },
     (s) => states.push(s),
   );
@@ -148,14 +155,26 @@ test('createActionRunner drops stale errors and completions after unmount and su
   gate1.reject(new ApiError(500, 'internal', 'Late failure', 'r-late'));
   await p1;
   assert.deepEqual(states, [{ status: 'pending' }]);
+  assert.deepEqual(successes, []);
 
-  // Re-attaching (React/Preact effect setup) allows subsequent runs and re-entrant follow-ups from onSuccess.
+  // Re-attaching enables another run; if unmounted mid-flight without reset(), a successful mutation
+  // still notifies its mounted parent via onSuccess while skipping setState on the unmounted child.
   runner.attach();
-  triggerReentry = true;
-  gate1.promise.catch(() => {});
-  const follow = runner.run('follow-up');
+  const p2 = runner.run('second');
+  runner.dispose();
   gate2.resolve({ data: 'second-ok', requestId: 'r2' });
-  await follow;
-  assert.deepEqual(calls, ['first', 'follow-up']);
-  assert.deepEqual(states.at(-1), { status: 'ok', data: 'second-ok', requestId: 'r2' });
+  await p2;
+  assert.deepEqual(successes, ['second-ok']);
+  assert.deepEqual(states, [{ status: 'pending' }, { status: 'pending' }]);
+
+  // Re-attaching again enables new runs and re-entrant follow-ups from onSuccess after active clears.
+  runner.attach();
+  const p3 = runner.run('third');
+  gate3.resolve({ data: 'third-ok', requestId: 'r3' });
+  await p3;
+  assert.ok(followPromise);
+  gate4.resolve({ data: 'follow-up-ok', requestId: 'r4' });
+  await followPromise;
+  assert.deepEqual(calls, ['first', 'second', 'third', 'follow-up']);
+  assert.deepEqual(states.at(-1), { status: 'ok', data: 'follow-up-ok', requestId: 'r4' });
 });

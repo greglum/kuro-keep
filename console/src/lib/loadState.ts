@@ -20,7 +20,7 @@ export type ActionState<T> =
   | { status: 'error'; error: ApiError }
   | { status: 'ok'; data: T; requestId: string };
 
-/** Keep one action run in flight at a time and drop stale completions after reset or unmount. */
+/** Keep one action run in flight at a time, drop local state writes after unmount, and notify on completion. */
 export function createActionRunner<A extends unknown[], T>(
   getFn: () => (...args: A) => Promise<{ data: T; requestId: string }>,
   getOnSuccess: () => ((data: T) => void) | undefined,
@@ -52,13 +52,12 @@ export function createActionRunner<A extends unknown[], T>(
     try {
       const r = await getFn()(...args);
       if (active === mySeq) active = null;
-      if (disposed) return;
       if (seq === mySeq) {
         busyNoticeSeq = null;
-        setState({ status: 'ok', data: r.data, requestId: r.requestId });
+        if (!disposed) setState({ status: 'ok', data: r.data, requestId: r.requestId });
         getOnSuccess()?.(r.data);
       } else {
-        if (busyNoticeSeq !== null && seq === busyNoticeSeq) {
+        if (!disposed && busyNoticeSeq !== null && seq === busyNoticeSeq) {
           busyNoticeSeq = null;
           setState({ status: 'idle' });
         }
@@ -91,7 +90,6 @@ export function createActionRunner<A extends unknown[], T>(
   const dispose = () => {
     disposed = true;
     busyNoticeSeq = null;
-    seq += 1;
   };
 
   return { run, reset, attach, dispose };
