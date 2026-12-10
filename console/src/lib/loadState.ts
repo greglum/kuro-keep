@@ -8,6 +8,74 @@ export function asApiError(err: unknown): ApiError {
   return new ApiError(0, 'unavailable', 'Something went wrong while reading the answer. Try again.', '');
 }
 
+export const ACTION_BUSY_CODE = 'request_in_progress';
+
+export function busyActionError(): ApiError {
+  return new ApiError(0, ACTION_BUSY_CODE, 'The previous request has not finished yet, so this one was not sent.', '');
+}
+
+export type ActionState<T> =
+  | { status: 'idle' }
+  | { status: 'pending' }
+  | { status: 'error'; error: ApiError }
+  | { status: 'ok'; data: T; requestId: string };
+
+/** Keep one action run in flight at a time and drop stale completions after reset or unmount. */
+export function createActionRunner<A extends unknown[], T>(
+  getFn: () => (...args: A) => Promise<{ data: T; requestId: string }>,
+  getOnSuccess: () => ((data: T) => void) | undefined,
+  setState: (state: ActionState<T>) => void,
+) {
+  let seq = 0;
+  let active: number | null = null;
+  let disposed = false;
+
+  const run = async (...args: A) => {
+    if (disposed) return;
+    if (active !== null) {
+      // Only quiet-ignore a repeat trigger while this attempt's pending state is still shown; if
+      // reset() cleared pending (e.g. a reopened dialog), warn instead of silently dropping it.
+      if (active !== seq) {
+        seq += 1;
+        setState({ status: 'error', error: busyActionError() });
+      }
+      return;
+    }
+    seq += 1;
+    const mySeq = seq;
+    active = mySeq;
+    setState({ status: 'pending' });
+    try {
+      const r = await getFn()(...args);
+      if (active === mySeq) active = null;
+      if (!disposed && seq === mySeq) {
+        setState({ status: 'ok', data: r.data, requestId: r.requestId });
+        getOnSuccess()?.(r.data);
+      }
+    } catch (err) {
+      if (active === mySeq) active = null;
+      if (!disposed && seq === mySeq) setState({ status: 'error', error: asApiError(err) });
+    }
+  };
+
+  const reset = () => {
+    if (disposed) return;
+    seq += 1;
+    setState({ status: 'idle' });
+  };
+
+  const attach = () => {
+    disposed = false;
+  };
+
+  const dispose = () => {
+    disposed = true;
+    seq += 1;
+  };
+
+  return { run, reset, attach, dispose };
+}
+
 /** A load together with the key it was made for. */
 export type KeyedLoad<T> = { key: string; load: Load<T> };
 

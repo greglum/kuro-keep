@@ -5,44 +5,31 @@
  */
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
-import { requestAll, type Page as ListPage } from '../lib/api.ts';
+import { type Page as ListPage } from '../lib/api.ts';
 import { count, heldCost } from '../lib/format.ts';
 import { useLoad, type Load } from '../lib/hooks.ts';
 import { href } from '../lib/router.ts';
-import { credentialsOf, type AdminOverviewResponse, type App, type Resource, type UsageRow } from '../lib/types.ts';
+import { credentialsOf, type AdminOverviewResponse, type UsageRow } from '../lib/types.ts';
 import { Page, Section } from '../components/Page.tsx';
 import { Announce, ErrorNotice, Loading, Show } from '../components/State.tsx';
 import { DataTable } from '../components/Table.tsx';
 import { ActivateButton } from './ActivateButton.tsx';
-import { allowanceWarning, gatewayOverviewRows, LIST_LIMIT, loadAdminOverview } from './overviewSummary.ts';
-import { loadReleases, readyRelease, type ReleaseList } from './releaseStatus.ts';
+import {
+  allowanceWarning,
+  gatewayOverviewRows,
+  LIST_LIMIT,
+  loadAdminOverview,
+  loadFleet,
+  releaseLoadError,
+  type Fleet,
+} from './overviewSummary.ts';
+import { readyRelease } from './releaseStatus.ts';
 import { loadUsage } from './Usage.tsx';
 import { resourceHref } from './catalog.ts';
 
-interface Fleet {
-  apps: App[];
-  releases: Map<string, ReleaseList | null>;
-  resources: Resource[];
-}
-
 export function OverviewView() {
   const [live, setLive] = useState('');
-  const [fleet, reloadFleet] = useLoad('ov-fleet', async (signal) => {
-    const [a, r] = await Promise.all([
-      requestAll<App>('/admin/apps', { signal }),
-      requestAll<Resource>('/admin/resources', { signal }),
-    ]);
-    const lists = await Promise.all(
-      a.data.items.map((app) =>
-        loadReleases(app.id, signal).then(
-          (x) => x.data,
-          () => null,
-        ),
-      ),
-    );
-    const releases = new Map(a.data.items.map((app, i) => [app.id, lists[i] ?? null]));
-    return { data: { apps: a.data.items, releases, resources: r.data.items } as Fleet, requestId: a.requestId };
-  });
+  const [fleet, reloadFleet] = useLoad('ov-fleet', loadFleet);
   const [spend, reloadSpend] = useLoad('ov-spend', loadUsage);
   const [overview, reloadOverview] = useLoad('ov-summary', loadAdminOverview);
 
@@ -137,7 +124,7 @@ function NeedsYou({
             </span>
           </li>,
         );
-      else if (!app.active_release && !ready)
+      else if (list && !app.active_release && !ready)
         items.push(
           <li key={`none-${app.id}`}>
             <span>
@@ -198,13 +185,14 @@ function NeedsYou({
   }
   const loads = [fleet, spend, overview];
   const [retryFleet, retrySpend, retryOverview] = retries;
+  const releaseFailures = fleet.status === 'ok' ? fleet.data.releaseFailures : [];
   const failures = [
     [fleet, retryFleet],
     [spend, retrySpend],
     [overview, retryOverview],
   ] as const;
   const loading = loads.some((l) => l.status === 'loading');
-  const failed = loads.some((l) => l.status === 'error');
+  const failed = loads.some((l) => l.status === 'error') || releaseFailures.length > 0;
   return (
     <Section title="Needs you">
       {items.length > 0 ? (
@@ -217,7 +205,10 @@ function NeedsYou({
       {spend.status === 'ok' && spend.data.items.length >= LIST_LIMIT && (
         <p class="small dim">Allowance warnings checked the first {LIST_LIMIT} apps (the usage endpoint limit).</p>
       )}
-      {failures.map(([l, retry], i) => (l.status === 'error' ? <ErrorNotice key={i} error={l.error} retry={retry} /> : null))}
+      {failures.map(([l, retry], i) => (l.status === 'error' ? <ErrorNotice key={`load-${i}`} error={l.error} retry={retry} /> : null))}
+      {releaseFailures.map(({ app, error }) => (
+        <ErrorNotice key={`rel-${app.id}`} error={releaseLoadError(app, error)} retry={retryFleet} />
+      ))}
     </Section>
   );
 }

@@ -1,7 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../src/lib/api.ts';
-import { asApiError, loadFor, loadStarted, settle, type Load } from '../src/lib/loadState.ts';
+import {
+  ACTION_BUSY_CODE,
+  asApiError,
+  createActionRunner,
+  loadFor,
+  loadStarted,
+  settle,
+  type ActionState,
+  type Load,
+} from '../src/lib/loadState.ts';
 
 const ok: Load<number> = { status: 'ok', data: 1, requestId: 'r1' };
 const failed: Load<number> = { status: 'error', error: new ApiError(503, 'unavailable', 'Down.', '') };
@@ -40,4 +49,98 @@ test('settle reports an answer or an error, and nothing once aborted', async () 
 test('asApiError keeps an ApiError as it is', () => {
   const e = new ApiError(403, 'denied', 'No.', 'r1');
   assert.equal(asApiError(e), e);
+});
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test('createActionRunner drops stale callbacks after reset and surfaces busy state instead of silently ignoring', async () => {
+  const states: ActionState<string>[] = [];
+  const successes: string[] = [];
+  const calls: string[] = [];
+  const gates = new Map<string, ReturnType<typeof deferred<{ data: string; requestId: string }>>>();
+
+  const runner = createActionRunner(
+    () => (id: string) => {
+      calls.push(id);
+      const d = deferred<{ data: string; requestId: string }>();
+      gates.set(id, d);
+      return d.promise;
+    },
+    () => (data: string) => successes.push(data),
+    (s) => states.push(s),
+  );
+
+  const p1 = runner.run('grant-x');
+  // Double click while pending stays quietly pending without issuing a second request.
+  await runner.run('grant-x');
+  assert.deepEqual(calls, ['grant-x']);
+  assert.deepEqual(states, [{ status: 'pending' }]);
+
+  // Operator closes Grant X dialog and opens Grant Y dialog, which calls reset() while X is in flight.
+  runner.reset();
+  assert.deepEqual(states.at(-1), { status: 'idle' });
+
+  // Confirming Y while X is still in flight surfaces an explicit busy error instead of returning silently.
+  await runner.run('grant-y');
+  assert.deepEqual(calls, ['grant-x']);
+  const busyState = states.at(-1);
+  assert.equal(busyState?.status, 'error');
+  assert.equal(busyState.error.code, ACTION_BUSY_CODE);
+
+  // When X finally completes, it must neither overwrite Y's state nor run onSuccess (which would close Y's dialog).
+  gates.get('grant-x')?.resolve({ data: 'removed-x', requestId: 'r1' });
+  await p1;
+  assert.deepEqual(successes, []);
+  assert.equal(states.at(-1), busyState);
+
+  // Once X has settled, confirming Y runs and invokes onSuccess cleanly.
+  const p2 = runner.run('grant-y');
+  assert.deepEqual(calls, ['grant-x', 'grant-y']);
+  gates.get('grant-y')?.resolve({ data: 'removed-y', requestId: 'r2' });
+  await p2;
+  assert.deepEqual(successes, ['removed-y']);
+  assert.deepEqual(states.at(-1), { status: 'ok', data: 'removed-y', requestId: 'r2' });
+});
+
+test('createActionRunner drops stale errors and completions after unmount and supports attach and re-entrant runs', async () => {
+  const states: ActionState<string>[] = [];
+  const calls: string[] = [];
+  let triggerReentry = false;
+  const gate1 = deferred<{ data: string; requestId: string }>();
+  const gate2 = deferred<{ data: string; requestId: string }>();
+
+  const runner = createActionRunner(
+    () => (id: string) => {
+      calls.push(id);
+      return id === 'first' ? gate1.promise : gate2.promise;
+    },
+    () => (data: string) => {
+      if (triggerReentry && data === 'first') void runner.run('follow-up');
+    },
+    (s) => states.push(s),
+  );
+
+  const p1 = runner.run('first');
+  runner.dispose();
+  gate1.reject(new ApiError(500, 'internal', 'Late failure', 'r-late'));
+  await p1;
+  assert.deepEqual(states, [{ status: 'pending' }]);
+
+  // Re-attaching (React/Preact effect setup) allows subsequent runs and re-entrant follow-ups from onSuccess.
+  runner.attach();
+  triggerReentry = true;
+  gate1.promise.catch(() => {});
+  const follow = runner.run('follow-up');
+  gate2.resolve({ data: 'second-ok', requestId: 'r2' });
+  await follow;
+  assert.deepEqual(calls, ['first', 'follow-up']);
+  assert.deepEqual(states.at(-1), { status: 'ok', data: 'second-ok', requestId: 'r2' });
 });

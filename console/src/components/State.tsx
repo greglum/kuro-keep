@@ -6,6 +6,7 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import { fieldName, saveReturnHash, signInHref, type ApiError } from '../lib/api.ts';
 import type { ActionState, Load } from '../lib/hooks.ts';
+import { ACTION_BUSY_CODE } from '../lib/loadState.ts';
 import { errorStep, focusAfterRetry, isAlert, isFieldConflict, showsMessage, stepAction } from './errorStep.ts';
 
 export function RequestId({ id }: { id: string | null | undefined }) {
@@ -86,8 +87,11 @@ const titles: Record<ApiError['kind'], string> = {
 };
 
 /** Codes whose kind title would mislead: a 502 `upstream_failed` means a connected provider or
- *  server failed, not Kurokeep. The server's message, which may name it, still shows below. */
-const codeTitles = new Map<string, string>([['upstream_failed', 'A connected service failed']]);
+ *  server failed, not Kurokeep, and `request_in_progress` is a local guard rather than downtime. */
+const codeTitles = new Map<string, string>([
+  ['upstream_failed', 'A connected service failed'],
+  [ACTION_BUSY_CODE, 'Still working on the previous request'],
+]);
 
 /**
  * Reloading unmounts the button that asked for it, so focus moves first to the heading of the

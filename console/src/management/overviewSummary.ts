@@ -1,8 +1,59 @@
-import { request } from '../lib/api.ts';
+import { ApiError, request, requestAll } from '../lib/api.ts';
 import { count, dollars } from '../lib/format.ts';
+import { asApiError } from '../lib/loadState.ts';
 import { href } from '../lib/router.ts';
-import type { AdminOverviewResponse, UsageRow } from '../lib/types.ts';
+import type { AdminOverviewResponse, App, Resource, UsageRow } from '../lib/types.ts';
 import { exactDollars } from './accountingBody.ts';
+import { loadReleases, type ReleaseList } from './releaseStatus.ts';
+
+export interface ReleaseLoadFailure {
+  app: App;
+  error: ApiError;
+}
+
+export interface Fleet {
+  apps: App[];
+  releases: Map<string, ReleaseList>;
+  releaseFailures: ReleaseLoadFailure[];
+  resources: Resource[];
+}
+
+export async function loadFleet(signal: AbortSignal): Promise<{ data: Fleet; requestId: string }> {
+  const [a, r] = await Promise.all([
+    requestAll<App>('/admin/apps', { signal }),
+    requestAll<Resource>('/admin/resources', { signal }),
+  ]);
+  const outcomes = await Promise.all(
+    a.data.items.map((app) =>
+      loadReleases(app.id, signal).then(
+        (res) => ({ ok: true as const, app, list: res.data }),
+        (err: unknown) => {
+          if (signal.aborted) throw err;
+          return { ok: false as const, app, error: asApiError(err) };
+        },
+      ),
+    ),
+  );
+  const releases = new Map<string, ReleaseList>();
+  const releaseFailures: ReleaseLoadFailure[] = [];
+  for (const outcome of outcomes) {
+    if (outcome.ok) releases.set(outcome.app.id, outcome.list);
+    else releaseFailures.push({ app: outcome.app, error: outcome.error });
+  }
+  return {
+    data: { apps: a.data.items, releases, releaseFailures, resources: r.data.items },
+    requestId: a.requestId,
+  };
+}
+
+export function releaseLoadError(app: Pick<App, 'display_name' | 'id'>, error: ApiError): ApiError {
+  const name = app.display_name || app.id;
+  const detail = error.message ? ` (${error.message})` : '';
+  return new ApiError(error.status, error.code, `Could not check releases for ${name}.${detail}`, error.requestId, {
+    field: error.field,
+    fix: error.fix,
+  });
+}
 
 /** Maximum page size for usage and principal budgets. */
 export const LIST_LIMIT = 200;
