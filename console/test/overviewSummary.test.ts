@@ -7,7 +7,7 @@ import {
   heldCostLabel,
   loadAdminOverview,
   loadFleet,
-  releaseLoadError,
+  releaseLoadFailureError,
 } from '../src/management/overviewSummary.ts';
 import type { AdminOverviewResponse, App, Release, Resource, UsageRow } from '../src/lib/types.ts';
 
@@ -123,11 +123,39 @@ test('loadFleet records per-app release failures instead of coercing them to nul
   assert.equal(failure.error.status, 500);
   assert.equal(failure.error.requestId, 'req-rel-500');
 
-  const wrapped = releaseLoadError(failure.app, failure.error);
+  const wrapped = releaseLoadFailureError(result.data.releaseFailures);
+  assert.ok(wrapped);
   assert.equal(wrapped.status, 500);
   assert.equal(wrapped.code, 'internal');
   assert.equal(wrapped.requestId, 'req-rel-500');
   assert.equal(wrapped.message, 'Could not check releases for Broken App. (Release storage check timed out.)');
+});
+
+test('releaseLoadFailureError coalesces many app failures and prioritizes unauthenticated errors', () => {
+  assert.equal(releaseLoadFailureError([]), null);
+
+  const mkApp = (id: string, display_name: string): App => ({
+    id,
+    display_name,
+    enabled: true,
+    asset_visibility: 'public',
+    active_release: null,
+    release_version: 0,
+  });
+  const serverErr = new ApiError(503, 'unavailable', 'Database busy.', 'r503');
+  const authErr = new ApiError(401, 'unauthenticated', 'Session expired.', 'r401');
+
+  const combined = releaseLoadFailureError([
+    { app: mkApp('a1', 'App 1'), error: serverErr },
+    { app: mkApp('a2', 'App 2'), error: serverErr },
+    { app: mkApp('a3', 'App 3'), error: authErr },
+    { app: mkApp('a4', 'App 4'), error: serverErr },
+    { app: mkApp('a5', 'App 5'), error: serverErr },
+  ]);
+  assert.ok(combined);
+  assert.equal(combined.kind, 'unauthenticated');
+  assert.equal(combined.requestId, 'r401');
+  assert.equal(combined.message, 'Could not check releases for App 1, App 2, App 3, and 2 more apps. (Session expired.)');
 });
 
 test('loadFleet propagates AbortError instead of recording an aborted read as a release failure', async (t) => {

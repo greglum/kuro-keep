@@ -1,7 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ErrorKind } from '../src/lib/api.ts';
-import { errorStep, focusAfterRetry, isAlert, showsMessage, STEP_TEXT, stepAction } from '../src/components/errorStep.ts';
+import {
+  errorStep,
+  errorTitle,
+  focusAfterRetry,
+  isAlert,
+  showsMessage,
+  STEP_TEXT,
+  stepAction,
+} from '../src/components/errorStep.ts';
+import { busyActionError } from '../src/lib/loadState.ts';
 
 test('errorStep sends a repeated CSRF refusal to sign in, not to an operator', () => {
   const step = (kind: string, code = '', field = '') => errorStep({ kind, code, field } as Parameters<typeof errorStep>[0]);
@@ -70,4 +79,14 @@ test('focusAfterRetry moves focus only when a retried load succeeds', () => {
   assert.equal(focusAfterRetry('ok', false), false, 'a first or background load leaves focus alone');
   assert.equal(focusAfterRetry('error', true), false, 'a failed retry leaves focus on its alert');
   assert.equal(focusAfterRetry('loading', true), false);
+});
+
+test('busyActionError gets its own notice title while staying an alert with retry guidance', () => {
+  const err = busyActionError();
+  assert.equal(errorTitle(err), 'Still working on the previous request');
+  assert.equal(isAlert(err), true);
+  assert.equal(showsMessage(err), true);
+  const step = errorStep(err);
+  assert.equal(step, 'retry');
+  assert.deepEqual(stepAction(step, false), { kind: 'text', text: STEP_TEXT.retry });
 });

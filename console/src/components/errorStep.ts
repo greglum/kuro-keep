@@ -4,6 +4,30 @@
  * person to sign in again, not to an operator for a grant.
  */
 import type { ApiError } from '../lib/api.ts';
+import { ACTION_BUSY_CODE } from '../lib/loadState.ts';
+
+const TITLES: Record<ApiError['kind'], string> = {
+  unauthenticated: 'Your session ended',
+  denied: 'You don’t have access to this',
+  validation: 'The server did not accept that',
+  conflict: 'Something changed since you loaded this',
+  budget: 'The allowance for this period is used up',
+  not_found: 'Not found',
+  unavailable: 'The service is unavailable',
+};
+
+/** Codes whose kind title would mislead: a 502 `upstream_failed` means a connected provider or
+ *  server failed, not Kurokeep, and `request_in_progress` is a local guard rather than downtime. */
+const CODE_TITLES = new Map<string, string>([
+  ['upstream_failed', 'A connected service failed'],
+  [ACTION_BUSY_CODE, 'Still working on the previous request'],
+]);
+
+/** User-facing alert or warning title, kept here so notice title rules run under `npm test`. */
+export function errorTitle(error: Pick<ApiError, 'kind' | 'code' | 'field' | 'message'>): string {
+  if (isFieldConflict(error)) return error.message;
+  return CODE_TITLES.get(error.code) ?? TITLES[error.kind];
+}
 
 type ErrorStep = 'sign-in' | 'fresh-session' | 'ask-for-grant' | 'reload' | 'wait-for-allowance' | 'retry' | null;
 

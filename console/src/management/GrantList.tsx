@@ -68,6 +68,7 @@ export function GrantList({ options, version }: { options: Options; version: num
       setConfirm(null);
       reload();
     },
+    reload,
   );
 
   const many = manyIssuers(options.principals);

@@ -6,8 +6,14 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import { fieldName, saveReturnHash, signInHref, type ApiError } from '../lib/api.ts';
 import type { ActionState, Load } from '../lib/hooks.ts';
-import { ACTION_BUSY_CODE } from '../lib/loadState.ts';
-import { errorStep, focusAfterRetry, isAlert, isFieldConflict, showsMessage, stepAction } from './errorStep.ts';
+import {
+  errorStep,
+  errorTitle,
+  focusAfterRetry,
+  isAlert,
+  showsMessage,
+  stepAction,
+} from './errorStep.ts';
 
 export function RequestId({ id }: { id: string | null | undefined }) {
   if (!id) return null;
@@ -76,23 +82,6 @@ export function Empty({ children }: { children: ComponentChildren }) {
   return <div class="state state-empty">{children}</div>;
 }
 
-const titles: Record<ApiError['kind'], string> = {
-  unauthenticated: 'Your session ended',
-  denied: 'You don’t have access to this',
-  validation: 'The server did not accept that',
-  conflict: 'Something changed since you loaded this',
-  budget: 'The allowance for this period is used up',
-  not_found: 'Not found',
-  unavailable: 'The service is unavailable',
-};
-
-/** Codes whose kind title would mislead: a 502 `upstream_failed` means a connected provider or
- *  server failed, not Kurokeep, and `request_in_progress` is a local guard rather than downtime. */
-const codeTitles = new Map<string, string>([
-  ['upstream_failed', 'A connected service failed'],
-  [ACTION_BUSY_CODE, 'Still working on the previous request'],
-]);
-
 /**
  * Reloading unmounts the button that asked for it, so focus moves first to the heading of the
  * section being reloaded (the view's h1 outside a section). The next Tab enters the new content,
@@ -129,10 +118,9 @@ function nextStep(error: ApiError, retry?: () => void) {
 
 export function ErrorNotice({ error, retry }: { error: ApiError; retry?: () => void }) {
   const tone = isAlert(error) ? 'error' : 'warn';
-  const ownTitle = isFieldConflict(error);
   return (
     <div class={`notice notice-${tone}`} role={tone === 'error' ? 'alert' : undefined}>
-      <p class="notice-title">{ownTitle ? error.message : (codeTitles.get(error.code) ?? titles[error.kind])}</p>
+      <p class="notice-title">{errorTitle(error)}</p>
       {showsMessage(error) && <p>{error.message}</p>}
       {error.fix && <p>{error.fix}</p>}
       {nextStep(error, retry)}

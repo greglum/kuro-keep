@@ -46,13 +46,23 @@ export async function loadFleet(signal: AbortSignal): Promise<{ data: Fleet; req
   };
 }
 
-export function releaseLoadError(app: Pick<App, 'display_name' | 'id'>, error: ApiError): ApiError {
-  const name = app.display_name || app.id;
-  const detail = error.message ? ` (${error.message})` : '';
-  return new ApiError(error.status, error.code, `Could not check releases for ${name}.${detail}`, error.requestId, {
-    field: error.field,
-    fix: error.fix,
-  });
+const MAX_NAMED_FAILURES = 3;
+
+export function releaseLoadFailureError(failures: readonly ReleaseLoadFailure[]): ApiError | null {
+  const lead = failures.find((f) => f.error.kind === 'unauthenticated') ?? failures[0];
+  if (!lead) return null;
+  const shown = failures.slice(0, MAX_NAMED_FAILURES).map((f) => f.app.display_name || f.app.id);
+  const extra = failures.length - shown.length;
+  const subject =
+    extra > 0 ? `${shown.join(', ')}, and ${extra} more ${extra === 1 ? 'app' : 'apps'}` : shown.join(', ');
+  const detail = lead.error.message ? ` (${lead.error.message})` : '';
+  return new ApiError(
+    lead.error.status,
+    lead.error.code,
+    `Could not check releases for ${subject}.${detail}`,
+    lead.error.requestId,
+    { field: lead.error.field, fix: lead.error.fix },
+  );
 }
 
 /** Maximum page size for usage and principal budgets. */

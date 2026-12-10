@@ -20,7 +20,7 @@ import {
   LIST_LIMIT,
   loadAdminOverview,
   loadFleet,
-  releaseLoadError,
+  releaseLoadFailureError,
   type Fleet,
 } from './overviewSummary.ts';
 import { readyRelease } from './releaseStatus.ts';
@@ -185,14 +185,14 @@ function NeedsYou({
   }
   const loads = [fleet, spend, overview];
   const [retryFleet, retrySpend, retryOverview] = retries;
-  const releaseFailures = fleet.status === 'ok' ? fleet.data.releaseFailures : [];
+  const releaseFailureError = fleet.status === 'ok' ? releaseLoadFailureError(fleet.data.releaseFailures) : null;
   const failures = [
     [fleet, retryFleet],
     [spend, retrySpend],
     [overview, retryOverview],
   ] as const;
   const loading = loads.some((l) => l.status === 'loading');
-  const failed = loads.some((l) => l.status === 'error') || releaseFailures.length > 0;
+  const failed = loads.some((l) => l.status === 'error') || releaseFailureError !== null;
   return (
     <Section title="Needs you">
       {items.length > 0 ? (
@@ -206,9 +206,7 @@ function NeedsYou({
         <p class="small dim">Allowance warnings checked the first {LIST_LIMIT} apps (the usage endpoint limit).</p>
       )}
       {failures.map(([l, retry], i) => (l.status === 'error' ? <ErrorNotice key={`load-${i}`} error={l.error} retry={retry} /> : null))}
-      {releaseFailures.map(({ app, error }) => (
-        <ErrorNotice key={`rel-${app.id}`} error={releaseLoadError(app, error)} retry={retryFleet} />
-      ))}
+      {releaseFailureError && <ErrorNotice key="rel-failures" error={releaseFailureError} retry={retryFleet} />}
     </Section>
   );
 }

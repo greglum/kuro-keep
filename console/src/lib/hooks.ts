@@ -38,19 +38,23 @@ export function useLoadAll<T>(key: string, path: string) {
 export function useAction<A extends unknown[], T>(
   fn: (...args: A) => Promise<{ data: T; requestId: string }>,
   onSuccess?: (data: T) => void,
+  onStaleSuccess?: (data: T) => void,
 ): [ActionState<T>, (...args: A) => Promise<void>, () => void] {
   const [state, setState] = useState<ActionState<T>>({ status: 'idle' });
   const fnRef = useRef(fn);
   const doneRef = useRef(onSuccess);
+  const staleDoneRef = useRef(onStaleSuccess);
   useLayoutEffect(() => {
     fnRef.current = fn;
     doneRef.current = onSuccess;
+    staleDoneRef.current = onStaleSuccess;
   });
   const [runner] = useState(() =>
     createActionRunner(
       () => fnRef.current,
       () => doneRef.current,
       setState,
+      () => staleDoneRef.current,
     ),
   );
   useEffect(() => {

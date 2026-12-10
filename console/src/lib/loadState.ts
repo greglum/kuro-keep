@@ -25,9 +25,11 @@ export function createActionRunner<A extends unknown[], T>(
   getFn: () => (...args: A) => Promise<{ data: T; requestId: string }>,
   getOnSuccess: () => ((data: T) => void) | undefined,
   setState: (state: ActionState<T>) => void,
+  getOnStaleSuccess?: () => ((data: T) => void) | undefined,
 ) {
   let seq = 0;
   let active: number | null = null;
+  let busyNoticeSeq: number | null = null;
   let disposed = false;
 
   const run = async (...args: A) => {
@@ -37,6 +39,7 @@ export function createActionRunner<A extends unknown[], T>(
       // reset() cleared pending (e.g. a reopened dialog), warn instead of silently dropping it.
       if (active !== seq) {
         seq += 1;
+        busyNoticeSeq = seq;
         setState({ status: 'error', error: busyActionError() });
       }
       return;
@@ -44,22 +47,39 @@ export function createActionRunner<A extends unknown[], T>(
     seq += 1;
     const mySeq = seq;
     active = mySeq;
+    busyNoticeSeq = null;
     setState({ status: 'pending' });
     try {
       const r = await getFn()(...args);
       if (active === mySeq) active = null;
-      if (!disposed && seq === mySeq) {
+      if (disposed) return;
+      if (seq === mySeq) {
+        busyNoticeSeq = null;
         setState({ status: 'ok', data: r.data, requestId: r.requestId });
         getOnSuccess()?.(r.data);
+      } else {
+        if (busyNoticeSeq !== null && seq === busyNoticeSeq) {
+          busyNoticeSeq = null;
+          setState({ status: 'idle' });
+        }
+        getOnStaleSuccess?.()?.(r.data);
       }
     } catch (err) {
       if (active === mySeq) active = null;
-      if (!disposed && seq === mySeq) setState({ status: 'error', error: asApiError(err) });
+      if (disposed) return;
+      if (seq === mySeq) {
+        busyNoticeSeq = null;
+        setState({ status: 'error', error: asApiError(err) });
+      } else if (busyNoticeSeq !== null && seq === busyNoticeSeq) {
+        busyNoticeSeq = null;
+        setState({ status: 'idle' });
+      }
     }
   };
 
   const reset = () => {
     if (disposed) return;
+    busyNoticeSeq = null;
     seq += 1;
     setState({ status: 'idle' });
   };
@@ -70,6 +90,7 @@ export function createActionRunner<A extends unknown[], T>(
 
   const dispose = () => {
     disposed = true;
+    busyNoticeSeq = null;
     seq += 1;
   };
 

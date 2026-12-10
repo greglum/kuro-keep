@@ -29,6 +29,7 @@ export function ReleasesPanel({ appId, canPreview, onLive }: { appId: string; ca
       setRetiring(null);
       reload();
     },
+    reload,
   );
   const changed = (rel: string) => {
     if (rel) setLive(`Release ${rel} is live.`);
