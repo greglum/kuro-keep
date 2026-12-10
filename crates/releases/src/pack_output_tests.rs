@@ -99,7 +99,7 @@ fn pack_rejects_output_inside_build_tree_and_allows_adjacent_output() {
 
 #[cfg(unix)]
 #[test]
-fn write_archive_to_uses_validated_output_dir_fd_after_parent_symlink_retarget() {
+fn write_archive_to_rejects_retargeted_or_relocated_output_dirs() {
     use std::os::unix::fs::PermissionsExt as _;
 
     use rustix::fd::AsFd as _;
@@ -129,21 +129,45 @@ fn write_archive_to_uses_validated_output_dir_fd_after_parent_symlink_retarget()
     }
     let (manifest, manifest_bytes) = manifest_from_files(files);
 
-    // Retarget out_link into build between validation and write_archive_to; the retained parent fd
-    // still writes into out_dir and leaves build/index.html untouched.
+    // Retarget out_link into build before write_archive_to; ensure_outside_build rejects the
+    // changed parent before creating a temp file and leaves both out_dir and build untouched.
     fs::remove_file(&out_link).expect("remove out_link");
     std::os::unix::fs::symlink(&build, &out_link).expect("retarget out_link -> build");
-    let digest = write_archive_to(&root_fd, &walked_dirs, &manifest, &manifest_bytes, &dest)
-        .expect("retained output dir fd ignores retargeted parent symlink");
+    fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o500)).expect("chmod 0500 out_dir");
+    let err = write_archive_to(&root_fd, &walked_dirs, &manifest, &manifest_bytes, &dest)
+        .expect_err("reject retargeted parent symlink");
+    fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700)).expect("restore 0700 out_dir");
+    assert!(err.contains("changed during packing"), "{err}");
     assert_eq!(
         fs::read(build.join("index.html")).expect("read index"),
         b"<html>hello</html>"
     );
-    let actual_out = out_dir.join("index.html");
-    assert!(actual_out.exists());
-    assert_eq!(
-        digest,
-        digest_file(&actual_out).expect("digest written archive").sha256
+    assert!(
+        fs::read_dir(&out_dir).expect("read out_dir").next().is_none(),
+        "unexpected file created in old out_dir"
+    );
+
+    // Retargeting a parent symlink between two outside directories before commit_temp also fails
+    // without claiming success or leaving temporary archives behind.
+    let out_dir_b = tmp.path().join("out-dir-b");
+    fs::create_dir_all(&out_dir_b).expect("mkdir out_dir_b");
+    let out_link_b = tmp.path().join("out-link-b");
+    std::os::unix::fs::symlink(&out_dir, &out_link_b).expect("symlink out_link_b -> out_dir");
+    let dest_b = open_output_dest(&root_fd, &build, &out_link_b.join("release.tar.gz")).expect("open dest_b");
+    let (guard_b, _tmp_b) = dest_b.create_temp().expect("create temp in out_dir");
+    fs::remove_file(&out_link_b).expect("remove out_link_b");
+    std::os::unix::fs::symlink(&out_dir_b, &out_link_b).expect("retarget out_link_b -> out_dir_b");
+    let err = dest_b
+        .commit_temp(&root_fd, &walked_dirs, guard_b)
+        .expect_err("reject retargeted parent symlink before commit");
+    assert!(err.contains("changed during packing"), "{err}");
+    assert!(
+        fs::read_dir(&out_dir).expect("read out_dir").next().is_none(),
+        "temp file leaked in out_dir"
+    );
+    assert!(
+        fs::read_dir(&out_dir_b).expect("read out_dir_b").next().is_none(),
+        "unexpected archive in out_dir_b"
     );
 
     // Moving the validated output directory inside the build tree is rejected before creating a temp file.
@@ -208,4 +232,35 @@ fn write_archive_to_uses_validated_output_dir_fd_after_parent_symlink_retarget()
     .expect_err("reject output under walked dir id");
     fs::set_permissions(&mounted_nested, fs::Permissions::from_mode(0o700)).expect("restore 0700 mounted");
     assert!(err.contains("outside the build directory"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pack_succeeds_in_write_only_output_dir_and_search_only_ancestor() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let build = tmp.path().join("build");
+    write_fixture_build(&build);
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, "{}").expect("write spec");
+
+    let search_only = tmp.path().join("search-only");
+    let write_only = search_only.join("write-only");
+    fs::create_dir_all(&write_only).expect("mkdir write_only");
+    fs::set_permissions(&write_only, fs::Permissions::from_mode(0o300)).expect("chmod 0300 write_only");
+    fs::set_permissions(&search_only, fs::Permissions::from_mode(0o111)).expect("chmod 0111 search_only");
+
+    let out = write_only.join("release.tar.gz");
+    let res = pack(&build, "demo", "v1", &spec, &out);
+
+    let _ = fs::set_permissions(&search_only, fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&write_only, fs::Permissions::from_mode(0o700));
+
+    let summary = res.expect("pack succeeds into 0300 dir below 0111 search-only ancestor");
+    assert!(out.exists());
+    assert_eq!(
+        summary.archive_sha256,
+        digest_file(&out).expect("digest archive").sha256
+    );
 }
