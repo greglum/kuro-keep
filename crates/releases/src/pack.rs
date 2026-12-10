@@ -4,10 +4,10 @@
 //! `.git` never ships.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use serde::Deserialize;
@@ -16,8 +16,10 @@ use sha2::{Digest, Sha256};
 use crate::manifest::{CacheRule, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, Routing};
 
 mod build_tree;
+mod output;
 
 use build_tree::{DirRoot, open_dir_root, open_regular_under, walk};
+use output::{OutputDest, open_output_dest};
 
 const MAX_PATH_LEN: usize = 512;
 
@@ -119,83 +121,14 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-struct TempFileGuard(Option<PathBuf>);
-
-impl TempFileGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn create_temp_archive(out: &Path) -> Result<(PathBuf, File), String> {
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        opts.mode(0o600);
-    }
-    for _ in 0..8 {
-        let nonce = hex::encode(rand::random::<[u8; 8]>());
-        let candidate = parent.join(format!(".kurokeep-pack-{nonce}.tmp"));
-        match opts.open(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "cannot create temporary archive {}: {e}",
-                    candidate.display()
-                ));
-            }
-        }
-    }
-    Err(format!(
-        "cannot allocate temporary archive alongside {}",
-        out.display()
-    ))
-}
-
-#[cfg(unix)]
-fn apply_dest_permissions(file: &File, out: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    match fs::symlink_metadata(out) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let mode = meta.permissions().mode() & 0o666;
-            file.set_permissions(fs::Permissions::from_mode(mode))
-        }
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-#[cfg(not(unix))]
-fn apply_dest_permissions(_file: &File, _out: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 fn write_archive_inner(
     root_fd: &DirRoot,
     manifest: &Manifest,
     manifest_bytes: &[u8],
     file: File,
-    out: &Path,
+    dest: &OutputDest,
 ) -> Result<String, String> {
-    let io = |e: io::Error| format!("cannot write {}: {e}", out.display());
+    let io = |e: io::Error| format!("cannot write {}: {e}", dest.display());
     let hw = HashingWriter::new(BufWriter::new(file));
     let gz = flate2::GzBuilder::new()
         .mtime(0)
@@ -237,24 +170,34 @@ fn write_archive_inner(
     hw.flush().map_err(io)?;
     let (bw, digest) = hw.finish();
     let file = bw.into_inner().map_err(|e| io(e.into_error()))?;
-    apply_dest_permissions(&file, out).map_err(io)?;
+    dest.apply_dest_permissions(&file).map_err(io)?;
     file.sync_all().map_err(io)?;
     Ok(digest)
 }
 
+fn write_archive_to(
+    root_fd: &DirRoot,
+    walked_dirs: &BTreeSet<(u64, u64)>,
+    manifest: &Manifest,
+    manifest_bytes: &[u8],
+    dest: &OutputDest,
+) -> Result<String, String> {
+    dest.ensure_outside_build(root_fd, walked_dirs)?;
+    let (guard, tmp_file) = dest.create_temp()?;
+    let digest = write_archive_inner(root_fd, manifest, manifest_bytes, tmp_file, dest)?;
+    dest.commit_temp(root_fd, walked_dirs, guard)?;
+    Ok(digest)
+}
+
+#[cfg(test)]
 fn write_archive(
     root_fd: &DirRoot,
     manifest: &Manifest,
     manifest_bytes: &[u8],
     out: &Path,
 ) -> Result<String, String> {
-    let io = |e: io::Error| format!("cannot write {}: {e}", out.display());
-    let (tmp_path, tmp_file) = create_temp_archive(out)?;
-    let mut guard = TempFileGuard(Some(tmp_path.clone()));
-    let digest = write_archive_inner(root_fd, manifest, manifest_bytes, tmp_file, out)?;
-    fs::rename(&tmp_path, out).map_err(io)?;
-    guard.disarm();
-    Ok(digest)
+    let dest = open_output_dest(root_fd, Path::new("."), out)?;
+    write_archive_to(root_fd, &BTreeSet::new(), manifest, manifest_bytes, &dest)
 }
 
 /// Pack `dir` as release `release` of `app`, with routing from the JSON spec at `spec_path`,
@@ -271,8 +214,10 @@ pub fn pack(
     )
     .map_err(|e| format!("invalid pack spec: {e}"))?;
     let root_fd = open_dir_root(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let dest = open_output_dest(&root_fd, dir, out)?;
     let mut files = BTreeMap::new();
-    walk(&root_fd, "", &mut files)?;
+    let mut walked_dirs = BTreeSet::new();
+    walk(&root_fd, "", &mut files, &mut walked_dirs)?;
     let manifest = Manifest {
         schema: 1,
         app: app.to_owned(),
@@ -303,7 +248,7 @@ pub fn pack(
             MAX_MANIFEST_BYTES >> 20
         ));
     }
-    let archive_sha256 = write_archive(&root_fd, &manifest, &manifest_bytes, out)?;
+    let archive_sha256 = write_archive_to(&root_fd, &walked_dirs, &manifest, &manifest_bytes, &dest)?;
     Ok(PackSummary {
         files: manifest.files.len(),
         unpacked_bytes: manifest.files.values().map(|f| f.size).sum(),
@@ -311,6 +256,9 @@ pub fn pack(
     })
 }
 
+#[cfg(test)]
+#[path = "pack_output_tests.rs"]
+mod output_tests;
 #[cfg(test)]
 #[path = "pack_tests.rs"]
 mod tests;

@@ -2,10 +2,9 @@ use crate::hash::digest_file;
 
 use super::*;
 
-fn walk_manifest(dir: &Path) -> (DirRoot, Manifest, Vec<u8>) {
-    let root_fd = open_dir_root(dir).expect("open root");
-    let mut files = BTreeMap::new();
-    walk(&root_fd, "", &mut files).expect("walk");
+pub(super) fn manifest_from_files(
+    files: BTreeMap<String, crate::manifest::FileEntry>,
+) -> (Manifest, Vec<u8>) {
     let manifest = Manifest {
         schema: 1,
         app: "demo".into(),
@@ -20,10 +19,19 @@ fn walk_manifest(dir: &Path) -> (DirRoot, Manifest, Vec<u8>) {
     };
     manifest.validate("demo", MAX_PATH_LEN).expect("valid manifest");
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("serialize manifest");
+    (manifest, manifest_bytes)
+}
+
+fn walk_manifest(dir: &Path) -> (DirRoot, Manifest, Vec<u8>) {
+    let root_fd = open_dir_root(dir).expect("open root");
+    let mut files = BTreeMap::new();
+    let mut walked_dirs = BTreeSet::new();
+    walk(&root_fd, "", &mut files, &mut walked_dirs).expect("walk");
+    let (manifest, manifest_bytes) = manifest_from_files(files);
     (root_fd, manifest, manifest_bytes)
 }
 
-fn write_fixture_build(dir: &Path) {
+pub(super) fn write_fixture_build(dir: &Path) {
     fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
     fs::create_dir_all(dir.join(".well-known")).expect("mkdir .well-known");
     fs::write(dir.join("index.html"), b"<html>hello</html>").expect("write index");

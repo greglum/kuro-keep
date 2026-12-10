@@ -1,7 +1,7 @@
 //! Build-tree traversal and symlink-safe file opening for release packing.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     path::Path,
@@ -140,9 +140,21 @@ pub(super) fn open_regular_under(root: &DirRoot, key: &str) -> io::Result<File> 
     Ok(file)
 }
 
+#[cfg(unix)]
+pub(super) fn dir_id(fd: rustix::fd::BorrowedFd<'_>) -> io::Result<(u64, u64)> {
+    let st = rustix::fs::fstat(fd).map_err(io::Error::from)?;
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
 /// Walk the build directory in sorted order and record digests for every regular file.
 #[cfg(unix)]
-pub(super) fn walk(dir: &DirRoot, rel: &str, out: &mut BTreeMap<String, FileEntry>) -> Result<(), String> {
+pub(super) fn walk(
+    dir: &DirRoot,
+    rel: &str,
+    out: &mut BTreeMap<String, FileEntry>,
+    visited_dirs: &mut BTreeSet<(u64, u64)>,
+) -> Result<(), String> {
     use rustix::{
         fd::{AsFd as _, OwnedFd},
         fs::{Dir, Mode, OFlags, openat},
@@ -150,6 +162,8 @@ pub(super) fn walk(dir: &DirRoot, rel: &str, out: &mut BTreeMap<String, FileEntr
     };
 
     let dir_fd = dir.as_fd();
+    let id = dir_id(dir_fd).map_err(|e| format!("cannot inspect directory: {e}"))?;
+    visited_dirs.insert(id);
     let mut names = Vec::new();
     let entries =
         Dir::read_from(dir_fd).map_err(|e| format!("cannot read directory: {}", io::Error::from(e)))?;
@@ -178,7 +192,7 @@ pub(super) fn walk(dir: &DirRoot, rel: &str, out: &mut BTreeMap<String, FileEntr
         let file = File::from(fd);
         let ft = file.metadata().map_err(|e| format!("{key}: {e}"))?.file_type();
         match classify_entry(&key, ft)? {
-            EntryKind::Dir => walk(&OwnedFd::from(file), &key, out)?,
+            EntryKind::Dir => walk(&OwnedFd::from(file), &key, out, visited_dirs)?,
             EntryKind::File => record_file(key, file, out)?,
         }
     }
@@ -187,7 +201,18 @@ pub(super) fn walk(dir: &DirRoot, rel: &str, out: &mut BTreeMap<String, FileEntr
 
 /// Walk the build directory in sorted order and record digests for every regular file.
 #[cfg(not(unix))]
-pub(super) fn walk(root: &DirRoot, rel: &str, out: &mut BTreeMap<String, FileEntry>) -> Result<(), String> {
+pub(super) fn walk(
+    root: &DirRoot,
+    rel: &str,
+    out: &mut BTreeMap<String, FileEntry>,
+    visited_dirs: &mut BTreeSet<(u64, u64)>,
+) -> Result<(), String> {
+    let _ = visited_dirs;
+    walk_inner(root, rel, out)
+}
+
+#[cfg(not(unix))]
+fn walk_inner(root: &DirRoot, rel: &str, out: &mut BTreeMap<String, FileEntry>) -> Result<(), String> {
     let dir = if rel.is_empty() {
         root.to_path_buf()
     } else {
@@ -206,7 +231,7 @@ pub(super) fn walk(root: &DirRoot, rel: &str, out: &mut BTreeMap<String, FileEnt
         let key = child_key(rel, &name)?;
         let ft = e.file_type().map_err(|e| e.to_string())?;
         match classify_entry(&key, ft)? {
-            EntryKind::Dir => walk(root, &key, out)?,
+            EntryKind::Dir => walk_inner(root, &key, out)?,
             EntryKind::File => {
                 let file = open_regular_under(root, &key).map_err(|e| format!("{key}: {e}"))?;
                 record_file(key, file, out)?;
