@@ -83,6 +83,12 @@ struct ToolBlockState {
     closed: bool,
 }
 
+impl ToolBlockState {
+    fn has_header(&self) -> bool {
+        !self.id.is_empty() && !self.name.is_empty()
+    }
+}
+
 pub(super) struct StreamParams {
     pub rx: mpsc::Receiver<StreamMsg>,
     pub pending: VecDeque<StreamMsg>,
@@ -182,8 +188,18 @@ impl StreamFold {
         }
     }
 
-    fn flush_buffered_tools(&mut self) {
+    fn flush_buffered_tools(&mut self) -> bool {
         self.close_active_block();
+        if self
+            .tool_blocks
+            .iter()
+            .flatten()
+            .any(|slot| !slot.started && !slot.has_header())
+        {
+            self.abort.set(ConsumerAbort::UpstreamFailed);
+            self.push_error("api_error", "Tool call missing required id or name.");
+            return false;
+        }
         for tool_idx in 0..self.tool_blocks.len() {
             let Some(slot) = self.tool_blocks[tool_idx].as_mut() else {
                 continue;
@@ -218,6 +234,7 @@ impl StreamFold {
                 }),
             ));
         }
+        true
     }
 
     fn push_text_delta(&mut self, text: String) {
@@ -228,7 +245,9 @@ impl StreamFold {
         let block_index = match self.active_block {
             Some(ActiveBlock::Text { block_index }) => block_index,
             _ => {
-                self.flush_buffered_tools();
+                if !self.flush_buffered_tools() {
+                    return;
+                }
                 let block_index = self.next_block_index;
                 self.active_block = Some(ActiveBlock::Text { block_index });
                 self.queue.push_back(sse_event(
@@ -278,17 +297,28 @@ impl StreamFold {
         });
         if slot.id.is_empty()
             && let Some(id) = d.id
+            && !id.is_empty()
         {
             slot.id = id;
         }
         if slot.name.is_empty()
             && let Some(name) = d.name
+            && !name.is_empty()
         {
             slot.name = name;
         }
         if slot.closed {
             self.abort.set(ConsumerAbort::UpstreamFailed);
             self.push_error("api_error", "Tool call resumed after its content block closed.");
+            return;
+        }
+        if !slot.has_header() {
+            if !d.arguments_delta.is_empty() {
+                slot.buffered_args.push_str(&d.arguments_delta);
+            }
+            if matches!(self.active_block, Some(ActiveBlock::Text { .. })) {
+                self.close_active_block();
+            }
             return;
         }
 
@@ -336,7 +366,9 @@ impl StreamFold {
 
     fn push_done(&mut self, finish_reason: Option<&'static str>) {
         self.ensure_started();
-        self.flush_buffered_tools();
+        if !self.flush_buffered_tools() {
+            return;
+        }
         let stop_reason = map_stop_reason(finish_reason, self.saw_tool_calls);
         self.queue.push_back(sse_event(
             "message_delta",

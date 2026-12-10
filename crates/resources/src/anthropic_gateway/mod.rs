@@ -248,6 +248,9 @@ async fn collect_json_response(
                 }));
             }
             for tc in &tool_calls {
+                if tc.id.is_empty() || tc.name.is_empty() {
+                    return anthropic_error(ApiError::new(Code::UpstreamFailed));
+                }
                 let Ok(args) = parse_arguments_object(&tc.arguments) else {
                     return anthropic_error(ApiError::new(Code::UpstreamFailed));
                 };
