@@ -70,7 +70,7 @@ fn match_grouped_card(
     })
 }
 
-fn has_payment_card_iin(bytes: &[u8], group: (usize, usize)) -> bool {
+fn has_payment_card_prefix(bytes: &[u8], group: (usize, usize)) -> bool {
     let slice = &bytes[group.0..group.1];
     match slice.first().copied() {
         Some(b'3' | b'4' | b'5' | b'6') => true,
@@ -132,14 +132,14 @@ pub(super) fn credit_card_spans(text: &str, check_luhn: bool) -> Vec<(usize, usi
                     end_idx += 1;
                 }
                 if let Some(used) = match_grouped_card(bytes, &groups[i..=end_idx], is_hyphen, check_luhn) {
-                    // When a space-separated non-IIN prefix (e.g. year `2024`) happens to form a
+                    // When a space-separated non-issuer prefix (e.g. year `2024`) happens to form a
                     // Luhn-valid window with the first 3 groups of a real card (`2024 4532 0151 1283 0366`),
-                    // prefer the shifted payment-card IIN window starting at `i + 1`.
+                    // prefer the shifted payment-card issuer window starting at `i + 1`.
                     let shifted_card_preferred = !is_hyphen
-                        && !has_payment_card_iin(bytes, groups[i])
+                        && !has_payment_card_prefix(bytes, groups[i])
                         && i + 1 < groups.len()
                         && groups[i + 1].1 - groups[i + 1].0 == 4
-                        && has_payment_card_iin(bytes, groups[i + 1])
+                        && has_payment_card_prefix(bytes, groups[i + 1])
                         && {
                             let mut shift_end = i + 1;
                             while shift_end + 1 < groups.len()
