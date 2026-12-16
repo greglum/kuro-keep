@@ -10,7 +10,9 @@ use super::{
         EvalStage, GuardrailAction, GuardrailRule, MAX_EVAL_BYTES, PiiKind, PolicySpec, RuleHit,
         evaluate_text_bounded,
     },
-    patterns::{TextHints, card_re, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re},
+    patterns::{
+        TextHints, email_re, find_credit_card_spans, find_secret_spans, injection_re, phone_re, ssn_re,
+    },
     prepared::{GuardCaller, GuardInput},
     tool_json::{evaluate_immutable_text, evaluate_tool_arguments, evaluate_tool_definitions},
 };
@@ -51,29 +53,11 @@ fn count_cross_regex(re: &regex_lite::Regex, text: &str, crosses: &impl Fn(usize
     re.find_iter(text).filter(|m| crosses(m.start(), m.end())).count()
 }
 
-fn count_cross_card(text: &str, crosses: &impl Fn(usize, usize) -> bool) -> usize {
-    let bytes = text.as_bytes();
-    let mut count = 0usize;
-    for m in card_re().find_iter(text) {
-        if !crosses(m.start(), m.end()) {
-            continue;
-        }
-        let prev_digit = m.start() > 0 && bytes[m.start() - 1].is_ascii_digit();
-        let next_digit = m.end() < bytes.len() && bytes[m.end()].is_ascii_digit();
-        if prev_digit || next_digit {
-            continue;
-        }
-        let digits: Vec<u8> = m
-            .as_str()
-            .bytes()
-            .filter(u8::is_ascii_digit)
-            .map(|b| b - b'0')
-            .collect();
-        if luhn_valid(&digits) {
-            count += 1;
-        }
-    }
-    count
+fn count_cross_spans(spans: Vec<(usize, usize)>, crosses: &impl Fn(usize, usize) -> bool) -> usize {
+    spans
+        .into_iter()
+        .filter(|&(start, end)| crosses(start, end))
+        .count()
 }
 
 fn evaluate_cross_segment_system(policies: &[PolicySpec], system_segments: &[String], s: &mut ScanState) {
@@ -111,10 +95,12 @@ fn evaluate_cross_segment_system(policies: &[PolicySpec], system_segments: &[Str
                         }
                         let count = match kind {
                             PiiKind::Ssn => count_cross_regex(ssn_re(), &joined, &crosses),
-                            PiiKind::CreditCard => count_cross_card(&joined, &crosses),
+                            PiiKind::CreditCard => {
+                                count_cross_spans(find_credit_card_spans(&joined), &crosses)
+                            }
                             PiiKind::Email => count_cross_regex(email_re(), &joined, &crosses),
                             PiiKind::Phone => count_cross_regex(phone_re(), &joined, &crosses),
-                            PiiKind::SecretKey => count_cross_regex(secret_re(), &joined, &crosses),
+                            PiiKind::SecretKey => count_cross_spans(find_secret_spans(&joined), &crosses),
                         };
                         if count > 0 {
                             policy_matched = true;

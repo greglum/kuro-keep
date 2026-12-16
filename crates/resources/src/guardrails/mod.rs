@@ -3,6 +3,7 @@
 
 pub mod admin;
 pub(crate) mod cache;
+mod card_scan;
 pub mod engine;
 mod hits;
 pub(crate) mod output;
@@ -11,3 +12,6 @@ pub(crate) mod prepared;
 pub mod runtime;
 mod structured_json;
 mod tool_json;
+
+#[cfg(test)]
+mod eval_table_tests;
