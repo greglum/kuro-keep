@@ -14,4 +14,6 @@ mod structured_json;
 mod tool_json;
 
 #[cfg(test)]
+mod eval_table_cases;
+#[cfg(test)]
 mod eval_table_tests;
