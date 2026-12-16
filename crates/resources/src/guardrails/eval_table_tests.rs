@@ -108,15 +108,13 @@ fn evaluate_detector(
             }
             (true, false) => {
                 metrics.fn_count += 1;
-                metrics
-                    .failures
-                    .push(format!("{name} FN [{}]: missed {:?}", case.id, case.input));
+                metrics.failures.push(format!("{name} FN [{}]", case.id));
             }
             (false, true) => {
                 metrics.fp += 1;
                 metrics.failures.push(format!(
-                    "{name} FP [{}]: falsely matched ({matched_count} hits) {:?}",
-                    case.id, case.input
+                    "{name} FP [{}]: falsely matched ({matched_count} hits)",
+                    case.id
                 ));
             }
             (false, false) => {
@@ -303,12 +301,14 @@ fn redaction_preserves_adjacent_non_pii_tokens() {
         }],
         None,
     )];
-    let secret_cases = [
+    let token_cases = [
         (
+            "kko_trailing_hyphen_prose",
             concat!("Token ", "kko_", "Ab12_-xy", ".", "0123456789abcdef-", " end"),
             "Token [REDACTED:SECRET_KEY] end",
         ),
         (
+            "kko_trailing_hyphen_json",
             concat!(
                 r#"{"token":""#,
                 "kko_",
@@ -320,11 +320,11 @@ fn redaction_preserves_adjacent_non_pii_tokens() {
             r#"{"token":"[REDACTED:SECRET_KEY]"}"#,
         ),
     ];
-    for (input, expected) in secret_cases {
+    for (label, input, expected) in token_cases {
         let out = evaluate_text(&secret_policies, EvalStage::Input, input);
         assert_eq!(
             out.text, expected,
-            "secret redaction corrupted boundary for {input:?}"
+            "token redaction corrupted boundary for {label}"
         );
     }
 }
