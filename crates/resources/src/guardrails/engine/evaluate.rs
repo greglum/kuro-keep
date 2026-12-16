@@ -1,7 +1,7 @@
 use regex_lite::Regex;
 
 use super::super::patterns::{
-    TextHints, card_re, email_re, injection_re, luhn_valid, phone_re, secret_re, ssn_re,
+    TextHints, email_re, find_credit_card_spans, find_secret_spans, injection_re, phone_re, ssn_re,
 };
 use super::{
     EvalOutcome, EvalStage, GuardrailAction, GuardrailRule, MAX_EVAL_BYTES, PiiKind, PolicySpec, RuleHit,
@@ -41,37 +41,35 @@ fn apply_regex(
     Ok(count)
 }
 
-fn apply_credit_card(text: &mut String, redact: bool, max_bytes: usize) -> Result<usize, ()> {
-    let bytes = text.as_bytes();
-    let mut spans = Vec::new();
-    for m in card_re().find_iter(text) {
-        let prev_digit = m.start() > 0 && bytes[m.start() - 1].is_ascii_digit();
-        let next_digit = m.end() < bytes.len() && bytes[m.end()].is_ascii_digit();
-        if prev_digit || next_digit {
-            continue;
-        }
-        let digits: Vec<u8> = m
-            .as_str()
-            .bytes()
-            .filter(u8::is_ascii_digit)
-            .map(|b| b - b'0')
-            .collect();
-        if luhn_valid(&digits) {
-            spans.push((m.start(), m.end()));
-        }
-    }
+fn apply_spans(
+    spans: &[(usize, usize)],
+    text: &mut String,
+    redact: bool,
+    tag: &str,
+    max_bytes: usize,
+) -> Result<usize, ()> {
     if !spans.is_empty() && redact {
         let mut out = String::new();
         let mut cursor = 0;
-        for (start, end) in &spans {
+        for (start, end) in spans {
             push_chunk(&mut out, &text[cursor..*start], max_bytes)?;
-            push_chunk(&mut out, PiiKind::CreditCard.tag(), max_bytes)?;
+            push_chunk(&mut out, tag, max_bytes)?;
             cursor = *end;
         }
         push_chunk(&mut out, &text[cursor..], max_bytes)?;
         *text = out;
     }
     Ok(spans.len())
+}
+
+fn apply_credit_card(text: &mut String, redact: bool, max_bytes: usize) -> Result<usize, ()> {
+    let spans = find_credit_card_spans(text);
+    apply_spans(&spans, text, redact, PiiKind::CreditCard.tag(), max_bytes)
+}
+
+fn apply_secret_key(text: &mut String, redact: bool, max_bytes: usize) -> Result<usize, ()> {
+    let spans = find_secret_spans(text);
+    apply_spans(&spans, text, redact, PiiKind::SecretKey.tag(), max_bytes)
 }
 
 pub fn evaluate_text(policies: &[PolicySpec], stage: EvalStage, input: &str) -> EvalOutcome {
@@ -133,9 +131,7 @@ pub fn evaluate_text_bounded(
                             PiiKind::Phone => {
                                 apply_regex(phone_re(), &mut text, redact, kind.tag(), max_bytes)
                             }
-                            PiiKind::SecretKey => {
-                                apply_regex(secret_re(), &mut text, redact, kind.tag(), max_bytes)
-                            }
+                            PiiKind::SecretKey => apply_secret_key(&mut text, redact, max_bytes),
                         };
                         let Ok(count) = res else {
                             return overflow(redacted, hits);
