@@ -2,7 +2,7 @@
 
 Use this page to hand a local release qualification to the next reviewer or
 release owner. It records what was proved, where the proof lives, and what was
-not covered. The latest record (`2026-12-07`) appears first below, followed by the `2026-11-29` qualification record.
+not covered. Records appear newest first: `2026-12-18` (`v0.5.0`), `2026-12-07`, then `2026-11-29`.
 
 ## How to use this page
 
@@ -18,6 +18,83 @@ For a new qualification, copy the record layout below. Pin every revision by
 full SHA. Declare the budget in source before measuring. Keep failed runs as
 evidence and say why they failed. List every limitation that a reader might
 assume was covered.
+
+## Record: 2026-12-18 (`v0.5.0`)
+
+### Pinned revisions (source)
+
+| Role | Commit |
+| --- | --- |
+| Qualified `main` and `v0.5.0` tag (PR #195) | 852522f38b7c6340df76778e45ab7f07f16777ef |
+| Comparison baseline (previous qualified `main`) | 9bc30155ca35ce3792f965595ae912c4f449d24b |
+
+### Repository, E2E, and quickstart gates (evidence)
+
+| Gate on `852522f3` | Result | Run |
+| --- | --- | --- |
+| CI on `main`, including offline host probes, Compose and Helm checks, and `cargo audit` | success | `50260110594` |
+| CodeQL | success | `50260110532` |
+| Nightly: full Compose E2E with axe-core (13 PASS, 0 failed, 0 skipped), `cargo deny`, Trivy, MSRV, egress mutants, coverage | success | `50260152285` |
+| `scripts/quickstart-proof.sh` in CI on images built from this commit | 9 of 9 checks, then 8 of 8 after a second `up` (failover skipped) | `50260110594` |
+
+`make check` was not run locally. The CI jobs above ran its parts.
+
+### Load benchmark (evidence)
+
+`scripts/bench-load.sh --bootstrap-local` on `deploy/compose.local.yaml`, with images built from the commit named. Limits were not changed.
+
+**First run, failed.** Started on a shared Mac at a one-minute load average of 65. No request errors.
+
+| Image | Sample | Chat p50 ms | Chat p95 ms | Chat req/s | Chat | SQL |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `852522f3` | sample-1 | 53.45 | 70.79 | 217.46 | FAIL (p50 limit 50 ms) | PASS |
+| `852522f3` | sample-2 | 56.53 | 81.23 | 210.71 | FAIL (p50 limit 50 ms) | PASS |
+| `852522f3` | sample-3 | 30.34 | 38.60 | 390.22 | PASS | PASS |
+
+**Second run, passed.** One exclusive job alternated the two images, at a load average of 10 to 14. All 24 samples passed with no request errors.
+
+| Order | Image | Chat p50 ms | Chat req/s | SQL p50 ms | SQL req/s |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `9bc30155` | 31.04, 27.45, 26.58 | 302, 409, 444 | 10.16, 8.73, 8.49 | 920, 1262, 1360 |
+| 2 | `852522f3` | 28.10, 27.95, 26.69 | 402, 366, 388 | 9.00, 8.99, 8.55 | 1224, 1121, 1184 |
+| 3 | `852522f3` | 26.51, 25.34, 27.42 | 448, 471, 409 | 8.53, 8.15, 8.87 | 1360, 1433, 1247 |
+| 4 | `9bc30155` | 27.63, 27.38, 26.23 | 429, 434, 453 | 8.87, 8.81, 8.41 | 1313, 1321, 1384 |
+
+Mean chat throughput was 412 req/s for `9bc30155` and 414 req/s for `852522f3`, so the first failure came from load on the machine, not from the release. The `9bc30155` image itself ran at 617 to 748 req/s on 2026-12-07, so absolute figures from the two dates are not comparable.
+
+### Published images (evidence)
+
+Release workflow `50326568379` built, signed, attested and published from tag `v0.5.0`. All three packages answer an anonymous registry request.
+
+| Item | Digest |
+| --- | --- |
+| `ghcr.io/greglum/kurokeep:0.5.0` | sha256:f17a7dde89523249c48afb3307b19b027cbd7b05ea467de26501b2cd4b19f6b7 |
+| `ghcr.io/greglum/kurokeep-fixtures:0.5.0` | sha256:be0486c374a1bff9e04c555cdcd9d10c626689f8f356befec7e4e2e8ef0b4212 |
+| `ghcr.io/greglum/charts/kurokeep:0.5.0` | sha256:4abec6c1d897ed33c00c34258d709571f8792286e98fdcf001d9f77662c175ff |
+
+**Recorded visitor run (2026-12-18 16:10 UTC, Apple Silicon, Colima, `linux/arm64`).** A fresh clone of the tag in an empty directory, a Docker configuration with no registry login, and neither Kurokeep image present locally:
+
+```
+git clone --branch v0.5.0 --depth 1 https://github.com/greglum/kuro-keep.git
+docker compose -f deploy/compose.quickstart.yaml up -d                        # exit 0, pulled, nothing built
+scripts/quickstart-proof.sh --expect-image ghcr.io/greglum/kurokeep:0.5.0     # 9 of 9 PASS
+docker compose -f deploy/compose.quickstart.yaml up -d                        # exit 0, second run
+scripts/quickstart-proof.sh --expect-image ghcr.io/greglum/kurokeep:0.5.0 --skip-failover   # 8 of 8 PASS
+docker compose -f deploy/compose.quickstart.yaml down -v                      # exit 0
+```
+
+The stack was ready 18 seconds after `up` started. That includes pulling both Kurokeep images, but the PostgreSQL image (about 155 MB compressed) and the Debian base layer were already on the machine. The image revision label equals the tag commit. The full transcript is in the pull request that added this record.
+
+### Independent reviews (evidence)
+
+- PR #195: `gemini-4-neon` requested changes at `ed062ebd`. The fixes were re-reviewed by `gemini-4-neon` at `006c0b33`, whose tree is identical to the merge commit: **Approve**.
+
+### Limitations and open human items
+
+- One gateway instance and one PostgreSQL instance, with synthetic fixtures. Cloud KMS/SSM, ACME TLS, real model providers and multi-region latency are not covered.
+- The published images were run on `linux/arm64` only. CI ran the same proof on `linux/amd64` images it built from the same commit.
+- `release.yml` publishes the Helm chart before the final image tags. If the tag step fails, rerun the job so the chart does not point at a missing image.
+- PR #74 is still open, superseded by merged PR #77, for a human to close.
 
 ## Record: 2026-12-07
 
