@@ -1,11 +1,12 @@
-# Local quickstart stack for Kurokeep.
-# Pulls KUROKEEP_IMAGE when available or builds all images cleanly from local source (`--build`),
-# starts PostgreSQL + pgvector, fixture OIDC issuer, deterministic model provider,
-# and seeds synthetic resources with zero external credentials or spend.
+# Local quickstart stack for Kurokeep: PostgreSQL + pgvector, a fixture OIDC issuer, two
+# deterministic model fixtures, synthetic resources and a published Workbench release. No external
+# credentials or spend.
 #
-#   docker compose -f deploy/compose.quickstart.yaml up -d --build
+#   docker compose -f deploy/compose.quickstart.yaml up -d           # published images
+#   docker compose -f deploy/compose.quickstart.yaml up -d --build   # this source tree
 #
-# Open http://console.localhost:8080 and sign in as `operator-1`.
+# Open http://console.localhost:8080 and http://workbench.localhost:8080, and sign in to each as
+# `operator-1`. KUROKEEP_IMAGE and KUROKEEP_FIXTURES_IMAGE name other images.
 
 name: kurokeep-quickstart
 
@@ -27,7 +28,7 @@ x-fixtures-build: &fixtures-build
   target: fixtures
 
 x-hardened: &hardened
-  image: ${KUROKEEP_IMAGE:-ghcr.io/greglum/kurokeep:latest}
+  image: ${KUROKEEP_IMAGE:-ghcr.io/greglum/kurokeep:0.5.0}
   build: *runtime-build
   pull_policy: missing
   read_only: true
@@ -35,6 +36,16 @@ x-hardened: &hardened
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   tmpfs: [/tmp]
+
+x-fixtures: &fixtures
+  image: ${KUROKEEP_FIXTURES_IMAGE:-ghcr.io/greglum/kurokeep-fixtures:0.5.0}
+  build: *fixtures-build
+  pull_policy: missing
+  network_mode: "service:middleware"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: on-failure:5
 
 services:
   postgres:
@@ -125,10 +136,26 @@ services:
         condition: service_started
     restart: "no"
 
+  # Publishes the Workbench release packed into the image, unless the app already has one.
+  seed-workbench:
+    <<: *hardened
+    entrypoint: ["bash", "/seed/seed.sh", "workbench"]
+    environment:
+      <<: *dev-env
+      KUROKEEP_CONFIG: /etc/middleware/middleware.toml
+      HOME: /tmp
+    volumes:
+      - ./compose.local.toml:/etc/middleware/middleware.toml:ro
+      - ./local/seed:/seed:ro
+      - artifacts:/var/lib/middleware
+    network_mode: "service:middleware"
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    restart: "no"
+
   oidc:
-    build: *fixtures-build
-    image: kurokeep-fixtures:dev
-    pull_policy: never
+    <<: *fixtures
     command:
       - oidc
       - --listen
@@ -147,21 +174,17 @@ services:
       - http://workbench.localhost:8080/_mw/auth/callback
       - --redirect
       - http://fixture.localhost:8080/_mw/auth/callback
-    network_mode: "service:middleware"
-    read_only: true
-    cap_drop: [ALL]
-    restart: on-failure:5
 
   model:
-    build: *fixtures-build
-    image: kurokeep-fixtures:dev
-    pull_policy: never
+    <<: *fixtures
     command: ["model", "--listen", "0.0.0.0:9091"]
-    network_mode: "service:middleware"
-    read_only: true
-    cap_drop: [ALL]
     depends_on: [oidc]
-    restart: on-failure:5
+
+  # Second target of the `chat-demo` route. `stop model` sends that route here.
+  model-backup:
+    <<: *fixtures
+    command: ["model", "--listen", "127.0.0.1:9092"]
+    depends_on: [oidc]
 
 networks:
   data:

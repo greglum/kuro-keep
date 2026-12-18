@@ -9,6 +9,7 @@
 !migrations/**
 !console/
 !console/index.html
+!console/middleware-app.json
 !console/package.json
 !console/package-lock.json
 !console/tsconfig.json

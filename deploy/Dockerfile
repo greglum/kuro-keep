@@ -6,13 +6,19 @@
 # The file uses no BuildKit-only syntax, so the classic builder can build it too.
 # No build argument or layer holds a secret: configuration and credentials are mounted at run time.
 
-# --- Console: portable operator UI (Vite). Output: /console/dist ---
+# --- Console: portable operator UI (Vite). Output: /console/dist, and /console/workbench: the same
+# source built as a release-pinned Workbench app, with its release id and pack spec. ---
 FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS console
 WORKDIR /console
 COPY console/package.json console/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY console/ ./
-RUN npm run build
+RUN npm run build \
+ && release=$(node -p "require('./package.json').version") \
+ && mkdir workbench \
+ && printf '%s\n' "$release" > workbench/release \
+ && node -p "JSON.stringify(require('./middleware-app.json').pack.spec)" > workbench/spec.json \
+ && CONSOLE_RELEASE_BASE="/_r/$release/" npm run build -- --outDir workbench/dist --emptyOutDir
 
 # --- Rust workspace: the `kurokeep` server binary and the `fixtures` binary ---
 FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
@@ -23,6 +29,13 @@ COPY migrations ./migrations
 RUN cargo build --release --locked -p server -p fixtures \
  && install -D -m 0755 target/release/kurokeep /out/kurokeep \
  && install -D -m 0755 target/release/fixtures /out/fixtures
+
+# --- Workbench release archive, packed by the binary that ships with it ---
+FROM builder AS workbench
+COPY --from=console /console/workbench /workbench
+RUN /out/kurokeep pack /workbench/dist workbench "$(cat /workbench/release)" \
+      /workbench/spec.json /workbench/workbench.tar.gz \
+ && chmod 0644 /workbench/workbench.tar.gz /workbench/release
 
 # --- Fixtures: local OIDC issuer and deterministic model provider. Never deployed. ---
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS fixtures
@@ -80,6 +93,10 @@ ENV PATH=/app/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     KUROKEEP_CONFIG=/etc/middleware/middleware.toml
 COPY --from=builder /out/kurokeep /app/bin/kurokeep
 COPY --from=console /console/dist /app/console
+# Ready to publish: `kurokeep release-stage workbench /app/share/workbench.tar.gz`, then
+# `release-activate` with the release id in workbench.release.
+COPY --from=workbench /workbench/workbench.tar.gz /app/share/workbench.tar.gz
+COPY --from=workbench /workbench/release /app/share/workbench.release
 # Deployment files travel with the image, so a host runs compose, proxy, database init and
 # backup files at the same digest as the binary (deploy/host/apply-release.sh extracts them).
 COPY deploy/compose.yaml /app/deploy/runtime/compose.yaml

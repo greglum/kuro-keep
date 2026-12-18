@@ -2,7 +2,10 @@
 # Seed synthetic demo data for the SQL, vector and model resources. Local development only;
 # every value is invented. Needs psql and a built `kurokeep` binary.
 #
-#   seed.sh [migrate|sql|corpus]   one step, or all three in order when none is named
+#   seed.sh [migrate|sql|corpus|workbench]   one step; with none named, the first three in order
+#
+# `workbench` publishes the Workbench release packed into the image. It needs the demo app from
+# MW_SEED_DEMO_APP=1 and leaves an app that already has an active release alone.
 #
 # deploy/compose.local.yaml runs the steps as three one-shot services, because no single image has
 # both: `seed-migrate` and `seed` (corpus) in the kurokeep image, `seed-sql` in the postgres one.
@@ -11,7 +14,8 @@
 #   MW_SEED_CONTROL_URL   URL of the control database (migrated here with `kurokeep migrate`)
 #   MW_READER_PASSWORD    password to set for the mw_sql_reader and mw_vector_reader roles
 #   KUROKEEP_CONFIG       kurokeep config file (or MIDDLEWARE_CONFIG), for migrate and corpus load
-# Optional: MW_FIXTURE_ENDPOINT (http://127.0.0.1:9091), KUROKEEP_BIN / MIDDLEWARE_BIN (kurokeep),
+# Optional: MW_FIXTURE_ENDPOINT (http://127.0.0.1:9091), MW_FIXTURE_BACKUP_ENDPOINT
+# (http://127.0.0.1:9092, the demo route's second target), KUROKEEP_BIN / MIDDLEWARE_BIN (kurokeep),
 # MW_SEED_DEMO_APP (1: also run 04_workbench_demo.sql, a workbench app with operator grants),
 # MW_OPERATOR_ISSUER (http://127.0.0.1:19090), MW_OPERATOR_SUBJECT (operator-1).
 #
@@ -20,11 +24,30 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-: "${MW_SEED_RESOURCE_URL:?set MW_SEED_RESOURCE_URL}"
 step=${1:-all}
 bin=${KUROKEEP_BIN:-${MIDDLEWARE_BIN:-kurokeep}}
 fixture=${MW_FIXTURE_ENDPOINT:-http://127.0.0.1:9091}
+fixture_backup=${MW_FIXTURE_BACKUP_ENDPOINT:-http://127.0.0.1:9092}
 config=${KUROKEEP_CONFIG:-${MIDDLEWARE_CONFIG:-}}
+
+if [[ $step == workbench ]]; then
+  : "${config:?set KUROKEEP_CONFIG or MIDDLEWARE_CONFIG}"
+  share=${MW_WORKBENCH_SHARE:-/app/share}
+  release=$(<"$share/workbench.release")
+  status=$("$bin" release-status --config "$config" workbench)
+  if [[ $status != *'"active_release":null'* ]]; then
+    echo "workbench already has an active release: $status"
+    exit 0
+  fi
+  version=$(sed -n 's/.*"release_version":\([0-9][0-9]*\).*/\1/p' <<<"$status")
+  # An interrupted earlier run can leave this release staged; activation then still succeeds, and
+  # it fails if the release is missing or invalid.
+  "$bin" release-stage --config "$config" workbench "$share/workbench.tar.gz" \
+    || echo "seed: release-stage failed; trying to activate $release as already staged" >&2
+  "$bin" release-activate --config "$config" workbench "$release" --expected-version "${version:?}"
+  exit 0
+fi
+: "${MW_SEED_RESOURCE_URL:?set MW_SEED_RESOURCE_URL}"
 
 # The control schema must exist before 03 inserts resources; migrate is idempotent and safe to
 # run beside a starting server (both take the migration lock).
@@ -50,6 +73,7 @@ SQL
     psql "$MW_SEED_CONTROL_URL" -v ON_ERROR_STOP=1 -q \
       -v op_issuer="${MW_OPERATOR_ISSUER:-http://127.0.0.1:19090}" \
       -v op_subject="${MW_OPERATOR_SUBJECT:-operator-1}" \
+      -v fixture_backup_endpoint="$fixture_backup" \
       -f "$here/04_workbench_demo.sql"
   fi
 fi
