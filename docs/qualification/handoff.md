@@ -32,12 +32,12 @@ assume was covered.
 
 | Gate on `852522f3` | Result | Run |
 | --- | --- | --- |
-| CI on `main`, including offline host probes, Compose and Helm checks, and `cargo audit` | success | `50260110594` |
+| CI on `main`, including four of the five offline host probes, Compose and Helm checks, and `cargo audit` | success | `50260110594` |
 | CodeQL | success | `50260110532` |
 | Nightly: full Compose E2E with axe-core (13 PASS, 0 failed, 0 skipped), `cargo deny`, Trivy, MSRV, egress mutants, coverage | success | `50260152285` |
 | `scripts/quickstart-proof.sh` in CI on images built from this commit | 9 of 9 checks, then 8 of 8 after a second `up` (failover skipped) | `50260110594` |
 
-`make check` was not run locally. The CI jobs above ran its parts.
+`make check` was not run locally. The CI jobs above ran its parts. CI does not run `backup-probe.sh`, so it was run locally on the same `deploy/` files: 3 of 3 cases passed.
 
 ### Load benchmark (evidence)
 
@@ -51,20 +51,20 @@ assume was covered.
 | `852522f3` | sample-2 | 56.53 | 81.23 | 210.71 | FAIL (p50 limit 50 ms) | PASS |
 | `852522f3` | sample-3 | 30.34 | 38.60 | 390.22 | PASS | PASS |
 
-**Second run, passed.** One exclusive job alternated the two images, at a load average of 10 to 14. All 24 samples passed with no request errors.
+**Second run, passed.** One exclusive queue job alternated the two images, at a load average of 10 to 14. Desktop apps outside the queue still used about two cores when it started. All 24 samples passed with no request errors.
 
-| Order | Image | Chat p50 ms | Chat req/s | SQL p50 ms | SQL req/s |
+| Order | Image | Chat p50 ms | Chat p99 ms | Chat req/s | SQL req/s |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `9bc30155` | 31.04, 27.45, 26.58 | 302, 409, 444 | 10.16, 8.73, 8.49 | 920, 1262, 1360 |
-| 2 | `852522f3` | 28.10, 27.95, 26.69 | 402, 366, 388 | 9.00, 8.99, 8.55 | 1224, 1121, 1184 |
-| 3 | `852522f3` | 26.51, 25.34, 27.42 | 448, 471, 409 | 8.53, 8.15, 8.87 | 1360, 1433, 1247 |
-| 4 | `9bc30155` | 27.63, 27.38, 26.23 | 429, 434, 453 | 8.87, 8.81, 8.41 | 1313, 1321, 1384 |
+| 1 | `9bc30155` | 31.04, 27.45, 26.58 | 176.80, 87.47, 43.12 | 302, 409, 444 | 920, 1262, 1360 |
+| 2 | `852522f3` | 28.10, 27.95, 26.69 | 43.58, 103.09, 91.10 | 402, 366, 388 | 1224, 1121, 1184 |
+| 3 | `852522f3` | 26.51, 25.34, 27.42 | 39.78, 35.81, 80.18 | 448, 471, 409 | 1360, 1433, 1247 |
+| 4 | `9bc30155` | 27.63, 27.38, 26.23 | 40.77, 40.57, 37.59 | 429, 434, 453 | 1313, 1321, 1384 |
 
-Mean chat throughput was 412 req/s for `9bc30155` and 414 req/s for `852522f3`, so the first failure came from load on the machine, not from the release. The `9bc30155` image itself ran at 617 to 748 req/s on 2026-12-07, so absolute figures from the two dates are not comparable.
+Chat throughput for `9bc30155` and `852522f3` was 412 and 414 req/s by mean, and 431 and 406 req/s by median. Both images pass the limits with room to spare, so the first failure came from load on the machine. The samples vary too much to rule out a slowdown of around 5 to 15 percent. The `9bc30155` image itself ran at 617 to 748 req/s on 2026-12-07, so absolute figures from the two dates are not comparable.
 
 ### Published images (evidence)
 
-Release workflow `50326568379` built, signed, attested and published from tag `v0.5.0`. All three packages answer an anonymous registry request.
+Release workflow `50326568379` published three packages from tag `v0.5.0`, and all three answer an anonymous registry request. It signed and attested the two container images, not the Helm chart. `gh attestation verify` confirmed that both images were built from this repository at the tag commit. The Cosign signatures were not checked separately.
 
 | Item | Digest |
 | --- | --- |
@@ -92,6 +92,8 @@ The stack was ready 18 seconds after `up` started. That includes pulling both Ku
 ### Limitations and open human items
 
 - One gateway instance and one PostgreSQL instance, with synthetic fixtures. Cloud KMS/SSM, ACME TLS, real model providers and multi-region latency are not covered.
+- The load benchmark used images built locally from the commit, not the published ones.
+- The published Helm chart is unsigned and was linted and rendered, not installed in a cluster.
 - The published images were run on `linux/arm64` only. CI ran the same proof on `linux/amd64` images it built from the same commit.
 - `release.yml` publishes the Helm chart before the final image tags. If the tag step fails, rerun the job so the chart does not point at a missing image.
 - PR #74 is still open, superseded by merged PR #77, for a human to close.
