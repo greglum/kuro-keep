@@ -40,10 +40,12 @@ if [[ $step == workbench ]]; then
     exit 0
   fi
   version=$(sed -n 's/.*"release_version":\([0-9][0-9]*\).*/\1/p' <<<"$status")
-  # An interrupted earlier run can leave this release staged; activation then still succeeds, and
-  # it fails if the release is missing or invalid.
-  "$bin" release-stage --config "$config" workbench "$share/workbench.tar.gz" \
-    || echo "seed: release-stage failed; trying to activate $release as already staged" >&2
+  # A run interrupted before activation leaves this release staged. Only that refusal is expected.
+  if ! staged=$("$bin" release-stage --config "$config" workbench "$share/workbench.tar.gz" 2>&1); then
+    echo "$staged" >&2
+    [[ $staged == *"release id is already used"* ]] || exit 1
+    echo "seed: activating $release, staged by an earlier run" >&2
+  fi
   "$bin" release-activate --config "$config" workbench "$release" --expected-version "${version:?}"
   exit 0
 fi

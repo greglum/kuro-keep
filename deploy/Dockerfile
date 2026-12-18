@@ -17,8 +17,10 @@ RUN npm run build \
  && release=$(node -p "require('./package.json').version") \
  && mkdir workbench \
  && printf '%s\n' "$release" > workbench/release \
- && node -p "JSON.stringify(require('./middleware-app.json').pack.spec)" > workbench/spec.json \
- && CONSOLE_RELEASE_BASE="/_r/$release/" npm run build -- --outDir workbench/dist --emptyOutDir
+ && node -p "JSON.stringify({...require('./middleware-app.json').pack.spec, stable_paths: ['config.json']})" \
+      > workbench/spec.json \
+ && CONSOLE_RELEASE_BASE="/_r/$release/" npm run build -- --outDir workbench/dist --emptyOutDir \
+ && printf '{"mode":"app"}\n' > workbench/dist/config.json
 
 # --- Rust workspace: the `kurokeep` server binary and the `fixtures` binary ---
 FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder

@@ -84,6 +84,8 @@ def stack_services(command: list[str], expected: str | None, services: dict) -> 
         expect(middleware["image_ref"] == expected, "middleware container was created from a different image ref")
         expected_id = docker("image", "inspect", "--format", "{{.Id}}", expected).strip()
         expect(middleware["image_id"] == expected_id, "middleware image ID differs from the local image for --expect-image")
+        for names in (("middleware", "seed-migrate", "seed", "seed-workbench"), ("oidc", "model", "model-backup")):
+            expect(len({services[name]["image_id"] for name in names}) == 1, f"{', '.join(names)} do not share one image")
     # Tie localhost traffic to the Compose project whose containers we inspected.
     for port, published in ((8080, APP_PORT), (19090, OIDC_PORT), (9091, urlsplit(MODEL).port)):
         binding = compose_call(command, "port", "middleware", str(port)).strip()

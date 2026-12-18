@@ -52,9 +52,24 @@ bootstrap operator), `user-1`, and `user-2`.
 Stored conversation threads are off by default for every app. To use the Threads panel, choose
 **Enable threads** for `workbench` in Console under **Apps**.
 
-### See a failover
+### Guided tour
 
-Issue an API key for `workbench` under **Access -> API keys**, then stop the first model:
+Sign in to the Console and Workbench as `operator-1`. Issue an API key for the `workbench` app and
+`operator-1` with the `model.generate` scope under **Access -> API keys**, and use it below.
+
+**Redaction.** Email addresses, phone numbers and SSNs are replaced before the prompt reaches the
+model. The fixture repeats what it received, so the answer shows the redacted text:
+
+```
+curl http://console.localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer kkp_..." -H "Content-Type: application/json" \
+  -d '{"model":"fixture-model","messages":[{"role":"user","content":"Reply to ana@example.com"}]}'
+```
+
+**Budget refusal.** Issue a second key with **Monthly budget USD** set to 0. The same call returns
+`429 allowance_exhausted`, the model is never called, and the refusal appears in **Operations**.
+
+**Failover.** Stop the first model and call the route:
 
 ```
 docker compose -f deploy/compose.quickstart.yaml stop model
