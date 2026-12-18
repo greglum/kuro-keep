@@ -46,6 +46,7 @@ ARG CA_CERTIFICATES_VERSION=20250419~deb12u2
 ARG GLIBC_VERSION=2.36-9+deb12u15
 ARG LIBPAM_VERSION=1.5.2-6+deb12u3
 ARG LIBZSTD1_VERSION=1.5.4+dfsg2-5+deb12u1
+ARG SHADOW_VERSION=1:4.13.1+dfsg1-0+deb12u1
 ARG UTIL_LINUX_VERSION=2.38.1-5+deb12u4
 ARG ZLIB1G_VERSION=1:1.2.13.dfsg-1+deb12u1
 RUN apt-get update \
@@ -63,7 +64,9 @@ RUN apt-get update \
       "libsmartcols1=${UTIL_LINUX_VERSION}" \
       "libuuid1=${UTIL_LINUX_VERSION}" \
       "libzstd1=${LIBZSTD1_VERSION}" \
+      "login=${SHADOW_VERSION}" \
       "mount=${UTIL_LINUX_VERSION}" \
+      "passwd=${SHADOW_VERSION}" \
       "util-linux=${UTIL_LINUX_VERSION}" \
       "util-linux-extra=${UTIL_LINUX_VERSION}" \
       "zlib1g=${ZLIB1G_VERSION}" \

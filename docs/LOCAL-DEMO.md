@@ -67,6 +67,14 @@ docker compose -f deploy/compose.quickstart.yaml start model
 The answer still arrives, with `x-kurokeep-model: fixture-model-backup`. **Operations** shows the
 failed first attempt and the one that answered.
 
+## Quickstart proof
+
+`scripts/quickstart-proof.sh` checks a running quickstart stack: seeds and images, console and
+Workbench sign-in, a Workbench answer in a real browser, a scoped API key (200, 403 and 401), a
+spend refusal (429), failover, and that each request appears in Operations. It needs Python 3,
+Node, `CHROME_PATH` and `PLAYWRIGHT_CORE` (as below). CI runs it on every pull request. It stops and
+restarts the `model` service unless you pass `--skip-failover`.
+
 ## End-to-end proof
 
 ```

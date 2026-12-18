@@ -417,6 +417,37 @@ jobs:
           exit-code: '1'
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+      - name: Install Chromium headless shell for the quickstart proof
+        run: |
+          set -euo pipefail
+          tools_dir="$RUNNER_TEMP/quickstart-tools"
+          mkdir -p "$tools_dir"
+          npm --prefix "$tools_dir" install --no-save --no-audit --no-fund playwright-core@1.65.1
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/playwright-quickstart"
+          "$tools_dir/node_modules/.bin/playwright-core" install --with-deps --only-shell chromium
+          shells=("$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell)
+          if [[ ${#shells[@]} != 1 || ! -x ${shells[0]} ]]; then
+            echo 'Expected one executable Chromium headless shell' >&2
+            exit 1
+          fi
+          {
+            echo "CHROME_PATH=${shells[0]}"
+            echo "PLAYWRIGHT_CORE=${tools_dir}/node_modules/playwright-core"
+          } >> "$GITHUB_ENV"
+      - name: Prove the quickstart on these images, then run it again
+        env:
+          KUROKEEP_IMAGE: kurokeep:ci
+          KUROKEEP_FIXTURES_IMAGE: kurokeep-fixtures:ci
+        run: |
+          set -euo pipefail
+          up() { docker compose -f deploy/compose.quickstart.yaml up -d --no-build; }
+          up
+          bash scripts/quickstart-proof.sh --expect-image kurokeep:ci --out .local/quickstart-proof.json
+          up
+          bash scripts/quickstart-proof.sh --expect-image kurokeep:ci --skip-failover --out .local/quickstart-again.json
+      - name: Show quickstart logs on failure
+        if: failure()
+        run: docker compose -f deploy/compose.quickstart.yaml logs --no-color --tail 80
 
   dependency-review:
     name: Dependency review
