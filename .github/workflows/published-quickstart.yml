@@ -63,7 +63,8 @@ jobs:
           seed=$(docker compose -f deploy/compose.quickstart.yaml ps --all --quiet seed-workbench)
           [[ $(docker wait "$seed") == 0 ]]
           echo "Ready $((SECONDS - start)) s after up started, including every image download"
-          # A local build has no registry digest and no release revision, whatever Compose printed.
+          # Compose gives a local build the same name, and it can have a digest too. Only the release
+          # workflow sets the tag commit as the revision.
           for pair in middleware:kurokeep oidc:kurokeep-fixtures; do
             repo=ghcr.io/greglum/${pair#*:}
             container=$(docker compose -f deploy/compose.quickstart.yaml ps --quiet "${pair%%:*}")
