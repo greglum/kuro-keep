@@ -65,7 +65,7 @@ cd kuro-keep
 docker compose -f deploy/compose.quickstart.yaml up -d
 ```
 
-This pulls the published `linux/amd64` or `linux/arm64` images. The first start downloads about 230 MB. Once the images are local, the stack is ready in about 20 seconds (measured 16 to 23 seconds on an Apple Silicon Mac and a GitHub-hosted runner). If you see `Building` in the output, an image could not be pulled and Compose has started the slower source build instead.
+This pulls the published `linux/amd64` or `linux/arm64` images. The first start downloads about 230 MB and took 26 seconds on a clean GitHub-hosted runner with a fast connection. Once the images are local, the stack is ready in about 20 seconds (measured 16 to 23 seconds on an Apple Silicon Mac and a GitHub-hosted runner). If you see `Building` in the output, an image could not be pulled and Compose has started the slower source build instead.
 
 **On macOS with Colima**, clone under your home directory. Colima shares only `$HOME` with containers, so the mounted config and seed files are missing anywhere else.
 

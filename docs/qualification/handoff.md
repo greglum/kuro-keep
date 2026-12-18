@@ -83,10 +83,11 @@ scripts/quickstart-proof.sh --expect-image ghcr.io/greglum/kurokeep:0.5.0 --skip
 docker compose -f deploy/compose.quickstart.yaml down -v                      # exit 0
 ```
 
-The stack was ready 18 seconds after `up` started. That includes pulling both Kurokeep images, but the PostgreSQL image (about 155 MB compressed) and the Debian base layer were already on the machine. The image revision label equals the tag commit. A trimmed transcript is in the pull request that added this record.
+The stack was ready 18 seconds after `up` started. That includes pulling both Kurokeep images, but the PostgreSQL image (about 155 MB compressed) and the Debian base layer were already on the machine. The image revision label equals the tag commit. The same clone command, `up` and 9 of 9 checks also passed on a clean GitHub-hosted `linux/amd64` runner with no login and no cached quickstart images (`.github/workflows/published-quickstart.yml`, run `50336858457`). It was ready 26 seconds after `up` started, every download included, and its scoped-key check also covered `/v1/responses` and `/v1/messages`. A trimmed transcript is in the pull request that added this record.
 
 ### Independent reviews (evidence)
 
+- Release: `claude-fable-5-2` checked the finished release and asked for the `linux/amd64` run above and clearer first-run steps in the README.
 - PR #195: `gemini-4-neon` requested changes at `ed062ebd`. The fixes were re-reviewed by `gemini-4-neon` at `006c0b33`, whose tree is identical to the merge commit: **Approve**.
 
 ### Limitations and open human items
@@ -94,7 +95,7 @@ The stack was ready 18 seconds after `up` started. That includes pulling both Ku
 - One gateway instance and one PostgreSQL instance, with synthetic fixtures. Cloud KMS/SSM, ACME TLS, real model providers and multi-region latency are not covered.
 - The load benchmark used images built locally from the commit, not the published ones.
 - The published Helm chart is unsigned and was linted and rendered, not installed in a cluster.
-- The published images were run on `linux/arm64` only. CI ran the same proof on `linux/amd64` images it built from the same commit.
+- The quickstart was run in headless Chromium on macOS and Linux. Safari, Firefox and Windows were not tested.
 - `release.yml` publishes the Helm chart before the final image tags. If the tag step fails, rerun the job so the chart does not point at a missing image.
 - PR #74 is still open, superseded by merged PR #77, for a human to close.
 
