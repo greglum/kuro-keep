@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-18
+
 ### Removed
 
 - **KuroGate compatibility aliases and legacy `kgk_` API keys**: Removed `KUROGATE_*` environment fallbacks, the `kurogate` prompt body field, `x-kurogate-*` headers, `kurogate://` MCP URIs, and the `io.kurogate.schema` container label. Legacy API keys return `401 Unauthorized` even when a matching row remains. Stop the old Compose update timer before changing host settings, then promote a manually verified digest with the staged settings. See [the host upgrade procedure](docs/OPERATIONS.md#upgrading-an-existing-compose-host).
@@ -13,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Quickstart from published images**: `deploy/compose.quickstart.yaml` pulls `ghcr.io/greglum/kurokeep:0.5.0` and the new `ghcr.io/greglum/kurokeep-fixtures:0.5.0` (local sign-in issuer and model doubles, never for production), so a first run needs no compile. `--build` still builds this source tree.
+- **Workbench on first run**: The image carries a packed Workbench release at `/app/share/workbench.tar.gz`. The quickstart publishes it, and adds `fixture-model-backup` as the second target of the `chat-demo` route.
 - **Bulk approval of upstream MCP tools**: `POST /api/v1/admin/mcp-upstreams/{id}/approve-tools` approves many reviewed tools in one transaction, or none. `GET .../tools` reports `schema_supported`, `schema_error` and `annotations_omitted` for each tool. Upstream sync now rejects a tool whose schema or annotations pass the 64 KiB or 8 KiB limit once their numbers are written out in full, before storing it. For rows already stored, SQL skips `jsonb_pretty` and database transfer above 128 KiB or 16 KiB of `jsonb::text`, and approval and `/mcp` serving enforce the 64 KiB and 8 KiB limits. The Console adds bulk selection and holder pickers.
 - **Upstream MCP tools on `/mcp`**: Operators sync an upstream's tools, which pins each definition by SHA-256 (`migrations/2024_mcp_upstream_tools.sql`), approve the reviewed hash, grant each tool to apps and to people or groups, and turn the upstream on. Keys with the new `mcp.call` scope call them as `upstream__<upstream_id>__<tool_name>` behind schema checks, input and output guardrails, and credential echo refusal. A changed definition loses its approval at once. Restores keep these revocations. See [MCP-UPSTREAMS.md](docs/MCP-UPSTREAMS.md).
 - **Upstream MCP server registrations**: Operators can list, create, update, and delete upstream MCP server records at `/api/v1/admin/mcp-upstreams` (`migrations/2023_mcp_upstreams.sql`). Endpoints pass the egress URL check, secrets are `env:` or `file:` references shown only as `{ref, set}`, and every change is audited. See [MCP-UPSTREAMS.md](docs/MCP-UPSTREAMS.md).

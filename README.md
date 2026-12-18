@@ -1,6 +1,6 @@
 # Kurokeep
 
-[![Release target](https://img.shields.io/badge/release_target-0.5.0-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-0.5.0-blue.svg)](CHANGELOG.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-APACHE)
 [![Safe Rust](https://img.shields.io/badge/unsafe__code-forbid-orange.svg)](Cargo.toml)
 
@@ -10,8 +10,8 @@ One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, rea
 
 - **Zero split-brain between AI and enterprise data:** Replaces five stitched tools (OIDC proxy, LLM gateway, MCP proxy, RAG/SQL backend, static frontend host) with one binary and PostgreSQL, without forcing a fixed chat UI.
 - **Crash-safe pre-dispatch accounting:** Idempotent microdollar holds, RPM/TPM/monthly principal limits, and startup/shutdown reconciliation instead of best-effort post-response logs.
-- **Auditable, low-ops footprint:** `unsafe_code = "forbid"`, linear-time guardrails, SSRF IP pinning, immutable compare-and-set frontend releases, and a 60-second zero-credential local quickstart.
-- **Release status:** The single-replica `v0.5.0` is in development. It adds OTLP tracing, OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`).
+- **Auditable, low-ops footprint:** `unsafe_code = "forbid"`, linear-time guardrails, SSRF IP pinning, immutable compare-and-set frontend releases, and a local quickstart that needs no credentials.
+- **Release status:** `v0.5.0` is the current release and runs as a single replica. It adds OTLP tracing, OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`).
 
 ```
                          +-----------------------------+
@@ -55,32 +55,38 @@ One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, rea
 - **Frontend release hosting (`crates/releases`)**: Content-addressed archive staging (`kurokeep pack`), atomic activation via compare-and-set, instant rollback, and immutable asset headers.
 - **Memory safe by policy**: Workspace `unsafe_code = "forbid"`, Clippy denies `unwrap_used`, `todo`, and `dbg_macro`.
 
-## 60-second quickstart
+## Quickstart
 
-Run the prebuilt multi-arch OCI image (or build from local source with `--build`) alongside PostgreSQL + `pgvector` and synthetic fixture servers with zero paid credentials:
-
-```bash
-docker compose -f deploy/compose.quickstart.yaml up -d --build
-```
-
-Or run the development/E2E compose stack:
+You need Docker with Compose v2 and Git. Nothing else is installed, no account or API key is used, and nothing calls a paid service: sign-in, models and data are local fixtures.
 
 ```bash
-docker compose -f deploy/compose.local.yaml up --build -d
+git clone --branch v0.5.0 --depth 1 https://github.com/greglum/kuro-keep.git
+cd kuro-keep
+docker compose -f deploy/compose.quickstart.yaml up -d
 ```
 
-Once healthy:
+This pulls the published `linux/amd64` or `linux/arm64` images. @@TIMES@@
 
-- **Operator console**: `http://console.localhost:8080` (sign in as `operator-1` via the local fixture issuer)
-- **Workbench & demo origins**: `http://workbench.localhost:8080` (once a release is uploaded/activated; the quickstart seeds the `workbench` app, grants, `facts-sql`, `docs-vector`, and `fixture-model`)
-- **Fixture OIDC issuer**: `http://127.0.0.1:19090`
-- **Deterministic fixture model server**: `http://127.0.0.1:9091`
+**On macOS with Colima**, clone under your home directory. Colima shares only `$HOME` with containers, so the mounted config and seed files are missing anywhere else. Ports 8080, 9091 and 19090 must be free.
 
-See [docs/LOCAL-DEMO.md](docs/LOCAL-DEMO.md) for the full walkthrough and end-to-end verification suite.
+Then open:
+
+| URL | What you see |
+| --- | --- |
+| `http://workbench.localhost:8080` | Workbench, ready to use. Sign in as `operator-1`, then ask the fixture model a question, search the handbook or run a governed SQL query |
+| `http://console.localhost:8080` | Operator console. Sign in as `operator-1`. **Operations** lists the request you just made |
+
+The fixture model is deterministic: it repeats your prompt back as `Fixture answer: ...`. It shows routing, limits, guardrails and accounting, not model quality.
+
+To build the same stack from source instead, add `--build`. @@BUILDTIME@@
+
+To remove everything, data included: `docker compose -f deploy/compose.quickstart.yaml down -v`.
+
+[docs/LOCAL-DEMO.md](docs/LOCAL-DEMO.md) has a guided tour (budget refusal, redaction, failover) and the end-to-end verification suite.
 
 ### Calling the LLM gateways
 
-Issue a scoped virtual API key (`kkp_...`) in Console under **Access -> API keys**, then point OpenAI, Anthropic, or MCP clients at the gateway:
+Issue a scoped virtual API key (`kkp_...`) for the `workbench` app in Console under **Access -> API keys**, then point OpenAI, Anthropic, or MCP clients at the gateway:
 
 ```bash
 # OpenAI Chat Completions

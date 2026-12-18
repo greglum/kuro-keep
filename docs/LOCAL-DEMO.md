@@ -6,19 +6,25 @@ deterministic model provider. Nothing calls a paid service. Every value in
 
 ## Run the quickstart stack
 
-On macOS with Colima, run Compose from a directory under `$HOME` (such as this repository checkout):
+On macOS with Colima, run Compose from a directory under `$HOME` (such as this repository checkout).
 
 ```
-docker compose -f deploy/compose.quickstart.yaml up -d --build
+docker compose -f deploy/compose.quickstart.yaml up -d           # published images
+docker compose -f deploy/compose.quickstart.yaml up -d --build   # this source tree
 ```
 
-Three one-shot services (`seed-migrate`, `seed-sql`, `seed`) migrate the control database,
-create the `facts` and `vec` schemas and their read-only roles in `mw_resources`, register
-the `facts-sql`, `docs-vector`, and `fixture-model` resources, load the synthetic handbook corpus
-(`deploy/local/seed`), and seed the `workbench` demo app (`MW_SEED_DEMO_APP=1`, ready for Console
-API keys and Workbench exploration once a release is uploaded). The development stack
-(`deploy/compose.local.yaml`) skips `MW_SEED_DEMO_APP=1` so `scripts/e2e-local.sh` can exercise app
-creation through the API cleanly.
+Four one-shot services prepare the stack, and running `up` again changes nothing they already did:
+
+- `seed-migrate` migrates the control database.
+- `seed-sql` creates the `facts` and `vec` schemas and their read-only roles in `mw_resources`,
+  registers the `facts-sql`, `docs-vector` and `fixture-model` resources, and adds the `workbench`
+  demo app (`MW_SEED_DEMO_APP=1`) with its grants, budget, guardrail, prompt and route.
+- `seed` loads the synthetic handbook corpus (`deploy/local/seed`).
+- `seed-workbench` publishes the Workbench release packed into the image. It leaves the app alone
+  if it already has an active release.
+
+The development stack (`deploy/compose.local.yaml`) skips the demo app and its release so
+`scripts/e2e-local.sh` can exercise both through the API.
 
 Open `http://console.localhost:8080` and sign in. The fixture issuer offers `operator-1` (a
 bootstrap operator), `user-1`, and `user-2`.
@@ -31,6 +37,35 @@ bootstrap operator), `user-1`, and `user-2`.
 | `127.0.0.1:19090`, `127.0.0.1:9091` | Fixture OIDC issuer, deterministic model fixture (`GET /v1/dispatches` counts calls) |
 
 `docker compose -f deploy/compose.quickstart.yaml down -v` removes everything, data included.
+
+### What is seeded
+
+| Name | What it is |
+| --- | --- |
+| `fixture-model` | Deterministic model fixture. Answers `Fixture answer: <your prompt>` |
+| `fixture-model-backup` | The same fixture as a second process, the fallback target of `chat-demo` |
+| `chat-demo` | Failover route: `fixture-model`, then `fixture-model-backup` |
+| `pii-redact-demo` | Input guardrail that redacts emails, phone numbers and SSNs |
+| `handbook-brief` | Prompt template with one variable |
+| `facts-sql`, `docs-vector` | Read-only SQL operations and the `handbook` corpus |
+
+Stored conversation threads are off by default for every app. To use the Threads panel, choose
+**Enable threads** for `workbench` in Console under **Apps**.
+
+### See a failover
+
+Issue an API key for `workbench` under **Access -> API keys**, then stop the first model:
+
+```
+docker compose -f deploy/compose.quickstart.yaml stop model
+curl -i http://console.localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer kkp_..." -H "Content-Type: application/json" \
+  -d '{"model":"chat-demo","messages":[{"role":"user","content":"Hello"}]}'
+docker compose -f deploy/compose.quickstart.yaml start model
+```
+
+The answer still arrives, with `x-kurokeep-model: fixture-model-backup`. **Operations** shows the
+failed first attempt and the one that answered.
 
 ## End-to-end proof
 
