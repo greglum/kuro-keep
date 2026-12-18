@@ -16,7 +16,7 @@ on:
   issues:
     types: [opened]
   pull_request:
-    types: [opened]
+    types: [opened, ready_for_review]
 
 permissions: {}
 
@@ -24,15 +24,16 @@ jobs:
   gemini:
     # Caller-level filter: unrelated comments (bots, CodeQL) skip as one entry.
     if: >-
-      github.event_name == 'pull_request' || github.event_name == 'issues' ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+      github.event_name == 'issues' ||
       startsWith(github.event.comment.body || github.event.review.body || '', '@gemini-cli')
-    uses: greglum/workflow-kit/.github/workflows/gemini.yml@ad41e9819fcf323c9e24191cad975c3b445a2a80 # v1.2.7
+    uses: greglum/workflow-kit/.github/workflows/gemini.yml@bf4cb3355333f1666db08dc713dc29ea4613e200 # v1.2.8
     permissions:
       contents: read
       issues: write
       pull-requests: write
     with:
-      auto_review: false # true reviews every new same-repo PR
+      auto_review: true # true reviews every new non-draft same-repo PR
       auto_triage: false # true labels every new issue
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

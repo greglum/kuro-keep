@@ -1,6 +1,10 @@
 # Installed by greglum/workflow-kit. CodeRabbit is free on public repositories:
-# install the app at https://github.com/apps/coderabbitai and pick this repo.
-# Repos with few stars may need a manual `@coderabbitai review` comment.
+# install https://github.com/apps/coderabbitai on selected public repos only
+# (never All repositories or private repos; private repos only get a 14-day
+# trial then drop to summaries, and CodeRabbit Verify is toggled in the web app).
+# Automatic review is off so Gemini handles free first-pass reviews without
+# double-commenting or hitting the 10-star auto-review threshold; comment
+# `@coderabbitai review` on larger PRs for an on-demand pass.
 # Schema: https://docs.coderabbit.ai/reference/configuration
 language: en-US
 tone_instructions: "Be direct and brief. Report only problems worth fixing, each with file and line."
@@ -12,7 +16,7 @@ reviews:
   collapse_walkthrough: true
   sequence_diagrams: false
   auto_review:
-    enabled: true
+    enabled: false
     drafts: false
     ignore_usernames: ["dependabot[bot]"]
   path_filters:
