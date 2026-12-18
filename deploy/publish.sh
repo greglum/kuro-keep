@@ -68,7 +68,8 @@ build)
   docker run --rm --network none --read-only --entrypoint sh "$local_ref" -c \
     'kurokeep check-config --config /app/share/middleware.example.toml &&
      ! command -v pg_dump >/dev/null &&
-     test -f /app/console/index.html && test "$(id -u)" = 10001' \
+     test -f /app/console/index.html && test -s /app/share/workbench.tar.gz &&
+     test "$(id -u)" = 10001' \
     || die "smoke check failed"
   echo "publish: built and smoke-checked $local_ref ($arch)"
   ;;

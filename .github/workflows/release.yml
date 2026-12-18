@@ -20,6 +20,7 @@ jobs:
     outputs:
       owner_lc: ${{ steps.info.outputs.owner_lc }}
       primary_image: ${{ steps.info.outputs.primary_image }}
+      fixtures_image: ${{ steps.info.outputs.fixtures_image }}
       schema: ${{ steps.info.outputs.schema }}
       chart_version: ${{ steps.chart.outputs.version }}
     steps:
@@ -52,6 +53,13 @@ jobs:
             echo "Version mismatch across Cargo.toml, console/package.json, and Chart.yaml" >&2
             exit 1
           fi
+          # The quickstart at this tag must pull the images this tag publishes.
+          for image in kurokeep kurokeep-fixtures; do
+            if ! grep -qF ":-ghcr.io/greglum/$image:$cargo_ver}" deploy/compose.quickstart.yaml; then
+              echo "deploy/compose.quickstart.yaml does not default to $image:$cargo_ver" >&2
+              exit 1
+            fi
+          done
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
               echo "Tag ${GITHUB_REF_NAME} is not valid SemVer (vX.Y.Z)" >&2
@@ -86,6 +94,7 @@ jobs:
           {
             echo "owner_lc=$owner_lc"
             echo "primary_image=ghcr.io/$owner_lc/kurokeep"
+            echo "fixtures_image=ghcr.io/$owner_lc/kurokeep-fixtures"
             echo "schema=$schema"
           } >> "$GITHUB_OUTPUT"
 
@@ -126,6 +135,16 @@ jobs:
           provenance: mode=max
           cache-from: type=gha,scope=buildx-amd64
 
+      # Same builder, so the Rust and console layers above are reused.
+      - name: Build native linux/amd64 fixtures image (dry-run)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: fixtures
+          platforms: linux/amd64
+          cache-from: type=gha,scope=buildx-amd64
+
   dry-build-arm64:
     name: Dry-run native build (linux/arm64)
     needs: validate
@@ -163,6 +182,16 @@ jobs:
           provenance: mode=max
           cache-from: type=gha,scope=buildx-arm64
 
+      # Same builder, so the Rust and console layers above are reused.
+      - name: Build native linux/arm64 fixtures image (dry-run)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: fixtures
+          platforms: linux/arm64
+          cache-from: type=gha,scope=buildx-arm64
+
   build-amd64:
     name: Native build (linux/amd64)
     needs: validate
@@ -173,6 +202,7 @@ jobs:
       packages: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      fixtures_digest: ${{ steps.fixtures.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -212,6 +242,25 @@ jobs:
           cache-from: type=gha,scope=buildx-amd64
           cache-to: type=gha,mode=max,scope=buildx-amd64
 
+      # Quickstart doubles only (sign-in issuer, model). Same builder, so layers are reused.
+      - name: Build native linux/amd64 fixtures image
+        id: fixtures
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: fixtures
+          platforms: linux/amd64
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.description=Kurokeep quickstart fixtures. Not for production.
+          outputs: ${{ format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.validate.outputs.fixtures_image) }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=buildx-amd64
+
   build-arm64:
     name: Native build (linux/arm64)
     needs: validate
@@ -222,6 +271,7 @@ jobs:
       packages: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      fixtures_digest: ${{ steps.fixtures.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -261,6 +311,25 @@ jobs:
           cache-from: type=gha,scope=buildx-arm64
           cache-to: type=gha,mode=max,scope=buildx-arm64
 
+      # Quickstart doubles only (sign-in issuer, model). Same builder, so layers are reused.
+      - name: Build native linux/arm64 fixtures image
+        id: fixtures
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: fixtures
+          platforms: linux/arm64
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.description=Kurokeep quickstart fixtures. Not for production.
+          outputs: ${{ format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.validate.outputs.fixtures_image) }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=buildx-arm64
+
   merge:
     name: Merge multi-arch OCI index and publish Helm chart
     needs: [validate, build-amd64, build-arm64]
@@ -298,35 +367,44 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Prepare the multi-arch OCI index
+      - name: Prepare the multi-arch OCI indexes
         id: merge
         env:
           PRIMARY_IMAGE: ${{ needs.validate.outputs.primary_image }}
+          FIXTURES_IMAGE: ${{ needs.validate.outputs.fixtures_image }}
           DIGEST_AMD64: ${{ needs.build-amd64.outputs.digest }}
           DIGEST_ARM64: ${{ needs.build-arm64.outputs.digest }}
+          FIXTURES_AMD64: ${{ needs.build-amd64.outputs.fixtures_digest }}
+          FIXTURES_ARM64: ${{ needs.build-arm64.outputs.fixtures_digest }}
         run: |
           set -euo pipefail
-          for d in "$DIGEST_AMD64" "$DIGEST_ARM64"; do
-            [[ $d =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid platform digest: $d" >&2; exit 1; }
-          done
-          docker buildx imagetools create \
-            --metadata-file /tmp/merge-meta.json \
-            -t "${PRIMARY_IMAGE}:candidate-${GITHUB_SHA}" \
-            "${PRIMARY_IMAGE}@${DIGEST_AMD64}" \
-            "${PRIMARY_IMAGE}@${DIGEST_ARM64}"
-          digest=$(jq -er '.["containerimage.descriptor"].digest' /tmp/merge-meta.json)
-          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid merged index digest: $digest" >&2; exit 1; }
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          index() {
+            local output=$1 image=$2 digest
+            shift 2
+            for d in "$@"; do
+              [[ $d =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid platform digest: $d" >&2; exit 1; }
+            done
+            docker buildx imagetools create \
+              --metadata-file /tmp/merge-meta.json \
+              -t "${image}:candidate-${GITHUB_SHA}" \
+              "${@/#/${image}@}"
+            digest=$(jq -er '.["containerimage.descriptor"].digest' /tmp/merge-meta.json)
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid merged index digest: $digest" >&2; exit 1; }
+            echo "$output=$digest" >> "$GITHUB_OUTPUT"
+          }
+          index digest "$PRIMARY_IMAGE" "$DIGEST_AMD64" "$DIGEST_ARM64"
+          index fixtures_digest "$FIXTURES_IMAGE" "$FIXTURES_AMD64" "$FIXTURES_ARM64"
 
       # Public Rekor/attestation logging runs only once the repository is public.
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
         if: ${{ !github.event.repository.private }}
 
-      - name: Sign container image digest (public repo only)
+      - name: Sign container image digests (public repo only)
         if: ${{ !github.event.repository.private }}
         env:
           IMAGE: ${{ needs.validate.outputs.primary_image }}@${{ steps.merge.outputs.digest }}
-        run: cosign sign --yes "$IMAGE"
+          FIXTURES: ${{ needs.validate.outputs.fixtures_image }}@${{ steps.merge.outputs.fixtures_digest }}
+        run: cosign sign --yes "$IMAGE" "$FIXTURES"
 
       - name: Attest build provenance (public repo only)
         if: ${{ !github.event.repository.private }}
@@ -334,6 +412,14 @@ jobs:
         with:
           subject-name: ${{ needs.validate.outputs.primary_image }}
           subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest fixtures build provenance (public repo only)
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ needs.validate.outputs.fixtures_image }}
+          subject-digest: ${{ steps.merge.outputs.fixtures_digest }}
           push-to-registry: true
 
       - name: Package and publish Helm chart
@@ -355,8 +441,13 @@ jobs:
           PRIMARY_IMAGE: ${{ needs.validate.outputs.primary_image }}
           DIGEST: ${{ steps.merge.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
+          FIXTURES_IMAGE: ${{ needs.validate.outputs.fixtures_image }}
+          FIXTURES_DIGEST: ${{ steps.merge.outputs.fixtures_digest }}
+          VER: ${{ needs.validate.outputs.chart_version }}
         run: |
           set -euo pipefail
+          # Fixtures first: the quickstart at this version needs both images. Never `latest`.
+          docker buildx imagetools create -t "${FIXTURES_IMAGE}:${VER}" "${FIXTURES_IMAGE}@${FIXTURES_DIGEST}"
           tag_args=()
           while IFS= read -r tag; do
             [[ $tag != "$PRIMARY_IMAGE:"* ]] || tag_args+=(-t "$tag")

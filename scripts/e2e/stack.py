@@ -222,8 +222,10 @@ def sign_in(origin: str, subject: str, *, app: bool = False) -> Session:
     return Session(origin, subject, cookies, csrf, app)
 
 
-def compose(*args: str, check: bool = True, timeout: float = 600, profile: bool = False) -> str:
-    cmd = COMPOSE + (["--profile", "e2e"] if profile else []) + list(args)
+def compose(
+    *args: str, check: bool = True, timeout: float = 600, profile: bool = False, command: list[str] | None = None
+) -> str:
+    cmd = (COMPOSE if command is None else command) + (["--profile", "e2e"] if profile else []) + list(args)
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)  # noqa: S603 - docker compose, fixed file
     if check and p.returncode != 0:
         raise Fail(f"{' '.join(args[:3])} exited {p.returncode}: {(p.stderr or p.stdout).strip()[-400:]}")
