@@ -5,7 +5,13 @@
 --   :'op_issuer' :'op_subject'  the operator principal to grant
 --   :'fixture_backup_endpoint'  second model fixture, the fallback target of route chat-demo
 
-INSERT INTO apps (id, display_name, asset_visibility) VALUES ('workbench', 'Workbench', 'protected') ON CONFLICT (id) DO NOTHING;
+-- The header policy is console/middleware-app.json's without strict-transport-security (plain HTTP).
+INSERT INTO apps (id, display_name, asset_visibility, header_policy) VALUES (
+  'workbench', 'Workbench', 'protected', jsonb_build_object(
+    'content-security-policy', 'default-src ''self''; script-src ''self''; style-src ''self''; img-src ''self'' data:; font-src ''self'' data:; connect-src ''self''; frame-ancestors ''none''; base-uri ''none''; form-action ''self''; object-src ''none''',
+    'x-frame-options', 'DENY', 'x-content-type-options', 'nosniff', 'referrer-policy', 'no-referrer',
+    'cross-origin-opener-policy', 'same-origin', 'permissions-policy', 'camera=(), microphone=(), geolocation=()'))
+ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO principals (id, issuer, subject, is_operator)
 VALUES ('00000000-0000-4000-8000-000000000001', :'op_issuer', :'op_subject', true)

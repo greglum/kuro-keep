@@ -21,7 +21,7 @@ Four one-shot services prepare the stack, and running `up` again changes nothing
   demo app (`MW_SEED_DEMO_APP=1`) with its grants, budget, guardrail, prompt and route.
 - `seed` loads the synthetic handbook corpus (`deploy/local/seed`).
 - `seed-workbench` publishes the Workbench release packed into the image. It leaves the app alone
-  if it already has an active release.
+  if it already has an active release, so after rebuilding a changed Workbench run `down -v` first.
 
 The development stack (`deploy/compose.local.yaml`) skips the demo app and its release so
 `scripts/e2e-local.sh` can exercise both through the API.

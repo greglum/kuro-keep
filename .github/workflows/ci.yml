@@ -366,7 +366,8 @@ jobs:
              ! command -v pg_dump >/dev/null &&
              test -x /app/deploy/runtime/host/apply-release.sh &&
              test -x /app/deploy/runtime/host/pull-update.sh &&
-             test -f /app/console/index.html && test "$(id -u)" = 10001'
+             test -f /app/console/index.html && test "$(id -u)" = 10001 &&
+             test -s /app/share/workbench.tar.gz && test -s /app/share/workbench.release'
       - name: Validate rendered Helm runtime config
         run: |
           set -euo pipefail
@@ -394,6 +395,24 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: kurokeep:ci
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - name: Build the fixtures image that the quickstart pulls
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: fixtures
+          push: false
+          load: true
+          tags: kurokeep-fixtures:ci
+          cache-from: type=gha
+      - name: Scan fixtures image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: kurokeep-fixtures:ci
           format: table
           exit-code: '1'
           ignore-unfixed: true

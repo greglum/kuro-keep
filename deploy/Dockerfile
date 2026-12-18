@@ -37,16 +37,8 @@ RUN /out/kurokeep pack /workbench/dist workbench "$(cat /workbench/release)" \
       /workbench/spec.json /workbench/workbench.tar.gz \
  && chmod 0644 /workbench/workbench.tar.gz /workbench/release
 
-# --- Fixtures: local OIDC issuer and deterministic model provider. Never deployed. ---
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS fixtures
-RUN groupadd --system --gid 10001 middleware \
- && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin middleware
-COPY --from=builder /out/fixtures /app/bin/fixtures
-USER 10001:10001
-ENTRYPOINT ["/app/bin/fixtures"]
-
-# --- Runtime ---
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+# --- Base: patched Debian and the unprivileged user, shared by both published images ---
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS base
 # No PostgreSQL client: the host runs pg_dump and pg_restore in the postgres container
 # (deploy/host/recovery.sh). The Debian version is pinned: when a point release replaces it, the
 # build fails on purpose and the pin is updated in a reviewed change.
@@ -77,8 +69,18 @@ RUN apt-get update \
       "zlib1g=${ZLIB1G_VERSION}" \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 middleware \
- && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin middleware \
- && install -d -o 10001 -g 10001 -m 0750 /var/lib/middleware /var/lib/middleware/artifacts /var/lib/middleware/staging
+ && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin middleware
+
+# --- Fixtures: local OIDC issuer and deterministic model provider for the quickstart and tests.
+# Published for local use only. It carries no io.kurokeep.schema label, so hosts refuse to run it.
+FROM base AS fixtures
+COPY --from=builder /out/fixtures /app/bin/fixtures
+USER 10001:10001
+ENTRYPOINT ["/app/bin/fixtures"]
+
+# --- Runtime ---
+FROM base AS runtime
+RUN install -d -o 10001 -g 10001 -m 0750 /var/lib/middleware /var/lib/middleware/artifacts /var/lib/middleware/staging
 ARG OCI_REVISION=dev
 ARG OCI_VERSION=0.5.0
 ARG OCI_SCHEMA=dev
