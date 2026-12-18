@@ -302,6 +302,13 @@ class KeyProof:
         check_answer(response, PRIMARY, marker)
         rid = request_id(response, allow_body=True)
         self.success = (rid, key_id)
+        for path, auth, body in (
+            ("/v1/responses", {"Authorization": f"Bearer {token}"}, {"input": marker, "store": False}),
+            ("/v1/messages", {"x-api-key": token, "anthropic-version": "2023-06-01"},
+             {"max_tokens": 40, "messages": [{"role": "user", "content": marker}]}),
+        ):
+            other = request(f"{WORKBENCH}{path}", "POST", {"model": PRIMARY, **body}, auth)
+            expect(other.status == 200 and marker in other.body.decode(), f"{path} returned HTTP {other.status} or no answer")
         denied = chat(token, BACKUP, nonce())
         anonymous = chat(None, PRIMARY, nonce())
         expect(denied.status == 403 and denied.code == "forbidden", f"ungranted backup model returned HTTP {denied.status}, expected 403 forbidden")

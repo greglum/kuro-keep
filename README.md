@@ -57,7 +57,7 @@ One Safe Rust binary and PostgreSQL to govern internal AI apps, LLM routing, rea
 
 ## Quickstart
 
-You need Docker with Compose v2 and Git. Nothing else is installed, no account or API key is used, and nothing calls a paid service: sign-in, models and data are local fixtures.
+You need Docker with Compose v2, Git, and free ports 8080, 9091 and 19090. Nothing else is installed, no account or API key is used, and nothing calls a paid service: sign-in, models and data are local fixtures.
 
 ```bash
 git clone --branch v0.5.0 --depth 1 https://github.com/greglum/kuro-keep.git
@@ -67,7 +67,7 @@ docker compose -f deploy/compose.quickstart.yaml up -d
 
 This pulls the published `linux/amd64` or `linux/arm64` images. The first start downloads about 230 MB. Once the images are local, the stack is ready in about 20 seconds (measured 16 to 23 seconds on an Apple Silicon Mac and a GitHub-hosted runner). If you see `Building` in the output, an image could not be pulled and Compose has started the slower source build instead.
 
-**On macOS with Colima**, clone under your home directory. Colima shares only `$HOME` with containers, so the mounted config and seed files are missing anywhere else. Ports 8080, 9091 and 19090 must be free.
+**On macOS with Colima**, clone under your home directory. Colima shares only `$HOME` with containers, so the mounted config and seed files are missing anywhere else.
 
 Then open:
 
@@ -86,7 +86,7 @@ To remove everything, data included: `docker compose -f deploy/compose.quickstar
 
 ### Calling the LLM gateways
 
-Issue a scoped virtual API key (`kkp_...`) for the `workbench` app in Console under **Access -> API keys**, then point OpenAI, Anthropic, or MCP clients at the gateway:
+In Console under **Access -> API keys**, issue a key (`kkp_...`) for the `workbench` app and `operator-1` with the `model.generate` scope. The other fixture users have no model access until you grant it. Then point OpenAI, Anthropic, or MCP clients at the gateway:
 
 ```bash
 # OpenAI Chat Completions
