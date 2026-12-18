@@ -48,7 +48,8 @@ try {
   await panel.locator('textarea[name="question"]').fill(`What does the handbook say about visitor hours? ${task.nonce}`);
   await panel.getByRole("checkbox", { name: "Include the result of a SQL operation" }).uncheck();
   await panel.locator('input[name="k"]').fill("1");
-  await panel.getByLabel("Model", { exact: true }).selectOption("fixture-model");
+  // The label wraps its select, so its text also holds the option names.
+  await panel.locator("label", { has: page.locator('span:text-is("Model")') }).locator("select").selectOption("fixture-model");
   await panel.getByRole("button", { name: "Answer", exact: true }).click();
 
   step = "render the nonce in a completed answer";
