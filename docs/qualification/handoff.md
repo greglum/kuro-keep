@@ -2,7 +2,7 @@
 
 Use this page to hand a local release qualification to the next reviewer or
 release owner. It records what was proved, where the proof lives, and what was
-not covered. The latest record (`2026-12-07`) appears first below, followed by the `2026-11-29` qualification record.
+not covered. Records appear newest first: `2026-12-18` (`v0.5.0`), `2026-12-07`, then `2026-11-29`.
 
 ## How to use this page
 
@@ -18,6 +18,86 @@ For a new qualification, copy the record layout below. Pin every revision by
 full SHA. Declare the budget in source before measuring. Keep failed runs as
 evidence and say why they failed. List every limitation that a reader might
 assume was covered.
+
+## Record: 2026-12-18 (`v0.5.0`)
+
+### Pinned revisions (source)
+
+| Role | Commit |
+| --- | --- |
+| Qualified `main` and `v0.5.0` tag (PR #195) | 852522f38b7c6340df76778e45ab7f07f16777ef |
+| Comparison baseline (previous qualified `main`) | 9bc30155ca35ce3792f965595ae912c4f449d24b |
+
+### Repository, E2E, and quickstart gates (evidence)
+
+| Gate on `852522f3` | Result | Run |
+| --- | --- | --- |
+| CI on `main`, including four of the five offline host probes, Compose and Helm checks, and `cargo audit` | success | `50260110594` |
+| CodeQL | success | `50260110532` |
+| Nightly: full Compose E2E with axe-core (13 PASS, 0 failed, 0 skipped), `cargo deny`, Trivy, MSRV, egress mutants, coverage | success | `50260152285` |
+| `scripts/quickstart-proof.sh` in CI on images built from this commit | 9 of 9 checks, then 8 of 8 after a second `up` (failover skipped) | `50260110594` |
+
+`make check` was not run locally. The CI jobs above ran its parts. CI does not run `backup-probe.sh`, so it was run locally on the same `deploy/` files: 3 of 3 cases passed.
+
+### Load benchmark (evidence)
+
+`scripts/bench-load.sh --bootstrap-local` on `deploy/compose.local.yaml`, with images built from the commit named. Limits were not changed.
+
+**First run, failed.** Started on a shared Mac at a one-minute load average of 65. No request errors.
+
+| Image | Sample | Chat p50 ms | Chat p95 ms | Chat req/s | Chat | SQL |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `852522f3` | sample-1 | 53.45 | 70.79 | 217.46 | FAIL (p50 limit 50 ms) | PASS |
+| `852522f3` | sample-2 | 56.53 | 81.23 | 210.71 | FAIL (p50 limit 50 ms) | PASS |
+| `852522f3` | sample-3 | 30.34 | 38.60 | 390.22 | PASS | PASS |
+
+**Second run, passed.** One exclusive queue job alternated the two images, at a load average of 10 to 14. Desktop apps outside the queue still used about two cores when it started. All 24 samples passed with no request errors.
+
+| Order | Image | Chat p50 ms | Chat p99 ms | Chat req/s | SQL req/s |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `9bc30155` | 31.04, 27.45, 26.58 | 176.80, 87.47, 43.12 | 302, 409, 444 | 920, 1262, 1360 |
+| 2 | `852522f3` | 28.10, 27.95, 26.69 | 43.58, 103.09, 91.10 | 402, 366, 388 | 1224, 1121, 1184 |
+| 3 | `852522f3` | 26.51, 25.34, 27.42 | 39.78, 35.81, 80.18 | 448, 471, 409 | 1360, 1433, 1247 |
+| 4 | `9bc30155` | 27.63, 27.38, 26.23 | 40.77, 40.57, 37.59 | 429, 434, 453 | 1313, 1321, 1384 |
+
+Chat throughput for `9bc30155` and `852522f3` was 412 and 414 req/s by mean, and 431 and 406 req/s by median. Both images pass the limits with room to spare, so the first failure came from load on the machine. The samples vary too much to rule out a slowdown of around 5 to 15 percent. The `9bc30155` image itself ran at 617 to 748 req/s on 2026-12-07, so absolute figures from the two dates are not comparable.
+
+### Published images (evidence)
+
+Release workflow `50326568379` published three packages from tag `v0.5.0`, and all three answer an anonymous registry request. It signed and attested the two container images, not the Helm chart. `gh attestation verify` confirmed that both images were built from this repository at the tag commit. The Cosign signatures were not checked separately.
+
+| Item | Digest |
+| --- | --- |
+| `ghcr.io/greglum/kurokeep:0.5.0` | sha256:f17a7dde89523249c48afb3307b19b027cbd7b05ea467de26501b2cd4b19f6b7 |
+| `ghcr.io/greglum/kurokeep-fixtures:0.5.0` | sha256:be0486c374a1bff9e04c555cdcd9d10c626689f8f356befec7e4e2e8ef0b4212 |
+| `ghcr.io/greglum/charts/kurokeep:0.5.0` | sha256:4abec6c1d897ed33c00c34258d709571f8792286e98fdcf001d9f77662c175ff |
+
+**Recorded visitor run (2026-12-18 16:10 UTC, Apple Silicon, Colima, `linux/arm64`).** A fresh clone of the tag in an empty directory, a Docker configuration with no registry login, and neither Kurokeep image present locally:
+
+```
+git clone --branch v0.5.0 --depth 1 https://github.com/greglum/kuro-keep.git
+docker compose -f deploy/compose.quickstart.yaml up -d                        # exit 0, pulled, nothing built
+scripts/quickstart-proof.sh --expect-image ghcr.io/greglum/kurokeep:0.5.0     # 9 of 9 PASS
+docker compose -f deploy/compose.quickstart.yaml up -d                        # exit 0, second run
+scripts/quickstart-proof.sh --expect-image ghcr.io/greglum/kurokeep:0.5.0 --skip-failover   # 8 of 8 PASS
+docker compose -f deploy/compose.quickstart.yaml down -v                      # exit 0
+```
+
+The stack was ready 18 seconds after `up` started. That includes pulling both Kurokeep images, but the PostgreSQL image (about 155 MB compressed) and the Debian base layer were already on the machine. The image revision label equals the tag commit. The same clone command, `up` and 9 of 9 checks also passed on a clean GitHub-hosted `linux/amd64` runner with no login and no cached quickstart images (`.github/workflows/published-quickstart.yml`, runs `50336858457` and `50338477322`). It was ready 26 and 24 seconds after `up` started, every download included, and its scoped-key check also covered `/v1/responses` and `/v1/messages`. A trimmed transcript is in the pull request that added this record.
+
+### Independent reviews (evidence)
+
+- Release: `claude-fable-5-2` checked the finished release and asked for the `linux/amd64` run above and clearer first-run steps in the README.
+- PR #195: `gemini-4-neon` requested changes at `ed062ebd`. The fixes were re-reviewed by `gemini-4-neon` at `006c0b33`, whose tree is identical to the merge commit: **Approve**.
+
+### Limitations and open human items
+
+- One gateway instance and one PostgreSQL instance, with synthetic fixtures. Cloud KMS/SSM, ACME TLS, real model providers and multi-region latency are not covered.
+- The load benchmark used images built locally from the commit, not the published ones.
+- The published Helm chart is unsigned and was linted and rendered, not installed in a cluster.
+- The quickstart was run in headless Chromium on macOS and Linux. Safari, Firefox and Windows were not tested.
+- `release.yml` publishes the Helm chart before the final image tags. If the tag step fails, rerun the job so the chart does not point at a missing image.
+- PR #74 is still open, superseded by merged PR #77, for a human to close.
 
 ## Record: 2026-12-07
 

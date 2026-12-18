@@ -1,0 +1,86 @@
+name: Published quickstart
+
+# Runs the README quickstart on the released images, from a clean clone and with no registry login.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version to run, such as 0.5.0 (default is the version in Cargo.toml)
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/published-quickstart.yml
+
+permissions:
+  contents: read
+
+jobs:
+  quickstart:
+    name: Run the released images (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Chromium headless shell for the quickstart proof
+        run: |
+          set -euo pipefail
+          tools_dir="$RUNNER_TEMP/quickstart-tools"
+          mkdir -p "$tools_dir"
+          npm --prefix "$tools_dir" install --no-save --no-audit --no-fund playwright-core@1.65.1
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/playwright-quickstart"
+          "$tools_dir/node_modules/.bin/playwright-core" install --with-deps --only-shell chromium
+          shells=("$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell)
+          if [[ ${#shells[@]} != 1 || ! -x ${shells[0]} ]]; then
+            echo 'Expected one executable Chromium headless shell' >&2
+            exit 1
+          fi
+          {
+            echo "CHROME_PATH=${shells[0]}"
+            echo "PLAYWRIGHT_CORE=${tools_dir}/node_modules/playwright-core"
+          } >> "$GITHUB_ENV"
+      - name: Follow the README on the released images
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version=${REQUESTED:-$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)}
+          image=ghcr.io/greglum/kurokeep:$version
+          if docker image ls --format '{{.Repository}}' | grep -E 'kurokeep|pgvector'; then
+            echo 'The runner already has quickstart images, so this is not a first run' >&2
+            exit 1
+          fi
+          git clone --branch "v$version" --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/kuro-keep"
+          cd "$RUNNER_TEMP/kuro-keep"
+          start=$SECONDS
+          docker compose -f deploy/compose.quickstart.yaml up -d 2>&1 | tee "$RUNNER_TEMP/up.log"
+          if grep -q 'Building' "$RUNNER_TEMP/up.log"; then
+            echo 'Compose built from source instead of pulling' >&2
+            exit 1
+          fi
+          seed=$(docker compose -f deploy/compose.quickstart.yaml ps --all --quiet seed-workbench)
+          [[ $(docker wait "$seed") == 0 ]]
+          echo "Ready $((SECONDS - start)) s after up started, including every image download"
+          # Compose gives a local build the same name, and it can have a digest too. Only the release
+          # workflow sets the tag commit as the revision.
+          for pair in middleware:kurokeep oidc:kurokeep-fixtures; do
+            repo=ghcr.io/greglum/${pair#*:}
+            container=$(docker compose -f deploy/compose.quickstart.yaml ps --quiet "${pair%%:*}")
+            ref=$(docker inspect "$container" --format '{{.Config.Image}}')
+            id=$(docker inspect "$container" --format '{{.Image}}')
+            digests=$(docker image inspect "$id" --format '{{join .RepoDigests " "}}')
+            revision=$(docker image inspect "$id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+            echo "$ref digests=[$digests] revision=$revision"
+            if [[ $ref != "$repo:$version" || $digests != "$repo@sha256:"* || $revision != "$(git rev-parse HEAD)" ]]; then
+              echo "$repo is not the released $version image" >&2
+              exit 1
+            fi
+          done
+          curl -fsS http://console.localhost:8080/readyz
+          cd "$GITHUB_WORKSPACE"
+          bash scripts/quickstart-proof.sh --expect-image "$image"
+      - name: Show quickstart logs on failure
+        if: failure()
+        run: docker compose -f deploy/compose.quickstart.yaml logs --no-color --tail 80

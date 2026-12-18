@@ -124,4 +124,4 @@ Canonical record for autonomous continuous improvement waves in this repository.
 
 ### Qualification Complete (`2026-12-07`)
 
-- Merged `origin/main` (`9bc30155ca35ce3792f965595ae912c4f449d24b`) passed live E2E (`13/13`), `bench-load.sh --bootstrap-local`, `make test-probes`, `make check-kubernetes`, `make compose-config`, and companion desktop/CLI checks; see [handoff.md](qualification/handoff.md). After Wave 40 closed `check_priced_users` parity, `D1` and PR #74 remain deferred/open.
+- Merged `origin/main` (`9bc30155ca35ce3792f965595ae912c4f449d24b`) passed live E2E (`13/13`), `bench-load.sh --bootstrap-local`, `make test-probes`, `make check-kubernetes`, `make compose-config`, and companion desktop/CLI checks; see [handoff.md](qualification/handoff.md). After Wave 40 closed `check_priced_users` parity, `D1` and PR #74 remain deferred/open. (`D1` is a label from the 2026-12-06 host and release audit queue. Its description was never recorded in this repository, so treat it as dropped unless the owner can restate it.)
