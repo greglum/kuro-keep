@@ -83,7 +83,7 @@ scripts/quickstart-proof.sh --expect-image ghcr.io/greglum/kurokeep:0.5.0 --skip
 docker compose -f deploy/compose.quickstart.yaml down -v                      # exit 0
 ```
 
-The stack was ready 18 seconds after `up` started. That includes pulling both Kurokeep images, but the PostgreSQL image (about 155 MB compressed) and the Debian base layer were already on the machine. The image revision label equals the tag commit. The full transcript is in the pull request that added this record.
+The stack was ready 18 seconds after `up` started. That includes pulling both Kurokeep images, but the PostgreSQL image (about 155 MB compressed) and the Debian base layer were already on the machine. The image revision label equals the tag commit. A trimmed transcript is in the pull request that added this record.
 
 ### Independent reviews (evidence)
 
