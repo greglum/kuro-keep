@@ -63,9 +63,20 @@ jobs:
           seed=$(docker compose -f deploy/compose.quickstart.yaml ps --all --quiet seed-workbench)
           [[ $(docker wait "$seed") == 0 ]]
           echo "Ready $((SECONDS - start)) s after up started, including every image download"
-          docker image inspect "$image" --format '{{.Architecture}} {{json .RepoDigests}}'
-          revision=$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
-          [[ $revision == "$(git rev-parse HEAD)" ]]
+          # A local build has no registry digest and no release revision, whatever Compose printed.
+          for pair in middleware:kurokeep oidc:kurokeep-fixtures; do
+            repo=ghcr.io/greglum/${pair#*:}
+            container=$(docker compose -f deploy/compose.quickstart.yaml ps --quiet "${pair%%:*}")
+            ref=$(docker inspect "$container" --format '{{.Config.Image}}')
+            id=$(docker inspect "$container" --format '{{.Image}}')
+            digests=$(docker image inspect "$id" --format '{{join .RepoDigests " "}}')
+            revision=$(docker image inspect "$id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+            echo "$ref digests=[$digests] revision=$revision"
+            if [[ $ref != "$repo:$version" || $digests != "$repo@sha256:"* || $revision != "$(git rev-parse HEAD)" ]]; then
+              echo "$repo is not the released $version image" >&2
+              exit 1
+            fi
+          done
           curl -fsS http://console.localhost:8080/readyz
           cd "$GITHUB_WORKSPACE"
           bash scripts/quickstart-proof.sh --expect-image "$image"
